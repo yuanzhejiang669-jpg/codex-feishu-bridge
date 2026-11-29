@@ -198,7 +198,26 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     };
   }
 
-  if (lower.includes("stopped by user") || lower.includes("已停止") || lower.includes("interrupted")) {
+  const isStreamDisconnect =
+    structured.includes("responsestreamdisconnected")
+    || structured.includes("responsesstreamdisconnected")
+    || lower.includes("responsestreamdisconnected")
+    || lower.includes("responsesstreamdisconnected")
+    || lower.includes("stream disconnected before completion")
+    || lower.includes("upstream response stream was interrupted")
+    || lower.includes("response stream was interrupted")
+    || lower.includes("transport error")
+    || lower.includes("network error")
+    || lower.includes("error decoding response body");
+
+  const isExplicitUserStop =
+    errorCode === "USER_STOP"
+    || lower.includes("stopped by user")
+    || lower.includes("已停止")
+    || /\b(?:interrupted|cancelled|canceled)\s+by\s+user\b/.test(lower)
+    || /\buser\s+(?:interrupted|cancelled|canceled|stopped)\b/.test(lower);
+
+  if (isExplicitUserStop && !isStreamDisconnect && value?.willRetry !== true) {
     return { ...base, kind: "user_stop", label: "用户停止", message: "任务已被用户停止。", suggestion: "" };
   }
 
@@ -256,21 +275,21 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     };
   }
 
-  if (
-    lower.includes("responsestreamdisconnected")
-    || lower.includes("responsesstreamdisconnected")
-    || lower.includes("stream disconnected before completion")
-    || lower.includes("transport error")
-    || lower.includes("network error")
-    || lower.includes("error decoding response body")
-  ) {
+  if (isStreamDisconnect) {
+    const engineName = value?.engine === "antigravity"
+      ? "Antigravity"
+      : value?.engine === "claude"
+        ? "Claude Code"
+        : "Codex";
     return {
       ...base,
       kind: "stream_disconnect",
-      label: "Codex 流式连接断开",
+      label: `${engineName} 流式连接断开`,
       recoverable: true,
-      message: "Codex 原生输出流在完成前断开。",
-      suggestion: "Bridge 会等待原生重连；如果最终仍失败，仅对这类断流尝试一次断点续跑。",
+      message: `${engineName} 原生输出流在完成前断开。`,
+      suggestion: engineName === "Codex"
+        ? "Bridge 会等待原生重连；如果最终仍失败，仅对这类断流尝试一次断点续跑。"
+        : "原会话和工作区已保留。这通常是上游网络或响应流闪断，稍后重试即可继续。",
     };
   }
 

@@ -114,3 +114,43 @@ test("local Windows file locks never trigger service tier fallback", () => {
   });
   assert.equal(policy.shouldRetryWithoutServiceTier(failure, tierPlan), false);
 });
+
+test("v0.10.31: Upstream response stream was interrupted is classified as recoverable stream_disconnect, never user_stop", () => {
+  const params = {
+    message: "Reconnecting... 1/5\nstream disconnected before completion: Upstream response stream was interrupted",
+    codexErrorInfo: {
+      responseStreamDisconnected: {
+        httpStatusCode: null,
+      },
+    },
+    threadId: "01a220ff-5a12-7c93-b023-dea31285de2b",
+    turnId: "01a226a0-6f2c-7812-9255-6aaf4e75f852",
+    willRetry: true,
+  };
+  const failure = classifyCodexFailure(params);
+  assert.equal(failure.kind, "stream_disconnect");
+  assert.equal(failure.recoverable, true);
+  assert.equal(shouldWaitForNativeRetry(failure, params.willRetry), true);
+
+  // Also ensure non-Codex engines (Claude / Antigravity) never mislabel generic interrupted stream errors as user_stop.
+  for (const engine of ["claude", "antigravity"]) {
+    const streamErr = classifyCodexFailure(Object.assign(
+      new Error("Upstream response stream was interrupted"),
+      { engine },
+    ));
+    assert.equal(streamErr.kind, "stream_disconnect");
+    assert.notEqual(streamErr.label, "用户停止");
+
+    const genericInterrupted = classifyCodexFailure(Object.assign(
+      new Error("connection interrupted by peer"),
+      { engine },
+    ));
+    assert.notEqual(genericInterrupted.kind, "user_stop");
+  }
+
+  // Genuine user stops still classify as user_stop across all three engines.
+  assert.equal(classifyCodexFailure(new Error("codex job stopped by user")).kind, "user_stop");
+  assert.equal(classifyCodexFailure(Object.assign(new Error("Antigravity 已停止"), { code: "USER_STOP", engine: "antigravity" })).kind, "user_stop");
+  assert.equal(classifyCodexFailure(Object.assign(new Error("Claude Code 已停止"), { code: "USER_STOP", engine: "claude" })).kind, "user_stop");
+  assert.equal(classifyCodexFailure(new Error("turn interrupted by user")).kind, "user_stop");
+});
