@@ -49,9 +49,11 @@ function providerCheck(bot, currentProvider = {}, codexLoginState = "unknown") {
       detail: available ? `${provider.name || provider.id} / ${bot.provider.model || provider.model || '原生默认'}${provider.mode === 'official' ? '；官方登录需原生生成验证' : ''}` : 'Antigravity 渠道或密钥不可用' };
   }
   if (bot.engine === 'claude') {
-    const provider = (currentProvider.providers || []).find((item) => item.id === bot.provider?.id);
-    return { id: 'provider', label: 'Claude Provider', status: provider?.credentialAvailable ? 'good' : 'bad',
-      detail: provider?.credentialAvailable ? `${provider.name || provider.id} / ${bot.provider.model || provider.model}` : 'Claude 渠道或安全凭据不可用，请在 Claude Provider 中配置' };
+    const all = [...(currentProvider.officialAccounts || []), ...(currentProvider.providers || [])];
+    const provider = all.find((item) => item.id === bot.provider?.id);
+    const isOfficial = provider?.authMode === 'official';
+    return { id: 'provider', label: isOfficial ? 'Claude 官方账号' : 'Claude Provider', status: provider?.credentialAvailable ? 'good' : 'bad',
+      detail: provider?.credentialAvailable ? `${provider.name || provider.id} / ${bot.provider.model || provider.model}` : (isOfficial ? 'Claude 官方账号凭据不可用，请重新登录或导入 Token' : 'Claude 渠道或安全凭据不可用，请在 Claude 账号与渠道中配置') };
   }
   if (bot.provider?.mode === "global") {
     const available = Boolean(bot.provider.envKey && process.env[bot.provider.envKey]);

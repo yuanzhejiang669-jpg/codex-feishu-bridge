@@ -6,7 +6,41 @@ import { showToast } from "../components/toast.js";
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 let codexModelSuggestions = [];
 let claudeModelSuggestions = [];
+let claudeLiveCapabilities = {};
+let claudeAssignModels = [];
+let claudeAssignCapabilities = {};
 let agyModelSuggestions = [];
+
+function lookupClaudeEfforts(modelId, capabilities = {}) {
+  const id = String(modelId || "").trim();
+  if (!id || !capabilities || typeof capabilities !== "object") return EFFORTS;
+  const direct = capabilities[id];
+  if (Array.isArray(direct?.supportedEffortLevels) && direct.supportedEffortLevels.length) return direct.supportedEffortLevels;
+  const lower = id.toLowerCase();
+  for (const [k, cap] of Object.entries(capabilities)) {
+    if (k.toLowerCase() === lower && Array.isArray(cap?.supportedEffortLevels) && cap.supportedEffortLevels.length) {
+      return cap.supportedEffortLevels;
+    }
+  }
+  for (const alias of ["opus", "fable", "sonnet", "haiku"]) {
+    if (lower.includes(alias) && Array.isArray(capabilities[alias]?.supportedEffortLevels) && capabilities[alias].supportedEffortLevels.length) {
+      return capabilities[alias].supportedEffortLevels;
+    }
+  }
+  if (Array.isArray(capabilities.default?.supportedEffortLevels) && capabilities.default.supportedEffortLevels.length) {
+    return capabilities.default.supportedEffortLevels;
+  }
+  return EFFORTS;
+}
+
+function updateEffortSelectOptions(selectEl, efforts, preferred = "") {
+  if (!selectEl) return;
+  const list = Array.isArray(efforts) && efforts.length ? efforts : EFFORTS;
+  const current = preferred || selectEl.value || "high";
+  const nextVal = list.includes(current) ? current : (list.includes("high") ? "high" : list[0]);
+  selectEl.innerHTML = list.map((e) => `<option value="${escapeHtml(e)}" ${e === nextVal ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
+  selectEl.value = nextVal;
+}
 
 function formValues(form) {
   return Object.fromEntries(new FormData(form));
@@ -56,6 +90,7 @@ function renderCodexProvidersTab(state) {
                 <div class="item-sub mono">${escapeHtml(acc.alias)}${acc.boundBots?.length ? ` · 绑定：${escapeHtml(acc.boundBots.join("、"))}` : ""}</div>
               </div>
               <div class="inline-actions">
+                <button class="btn btn-sm" type="button" data-probe-openai="${escapeHtml(acc.alias)}">实时模型</button>
                 <button class="btn btn-sm" type="button" data-relogin-openai="${escapeHtml(acc.alias)}" ${loginInProgress ? "disabled" : ""}>重登</button>
                 <button class="btn btn-danger btn-sm" type="button" data-forget-openai="${escapeHtml(acc.alias)}">解绑</button>
               </div>
@@ -189,14 +224,61 @@ function renderCodexProvidersTab(state) {
 
 function renderClaudeProvidersTab(state) {
   const providers = state.claudeProviders?.providers || [];
+  const officialAccounts = state.claudeAccounts?.accounts || [];
+  const allAssignProviders = [
+    ...(state.claudeProviders?.officialAccounts || []),
+    ...providers,
+  ].filter((p) => p.credentialAvailable);
   const claudeBots = getManagedBots(state).filter((b) => normalizeEngine(b.engine) === "claude");
   const pending = Object.keys(state.claudePendingConfiguration?.bots || {});
+  const loginJob = state.claudeAccounts?.accountLoginJob || null;
+  const loginInProgress = ["running", "finishing"].includes(loginJob?.status);
+  const firstAssign = allAssignProviders[0] || null;
+  const assignModels = claudeAssignModels.length ? claudeAssignModels : (firstAssign?.models || []);
+  const assignEfforts = lookupClaudeEfforts(firstAssign?.model || "", Object.keys(claudeAssignCapabilities).length ? claudeAssignCapabilities : (firstAssign?.modelCapabilities || {}));
 
   return `
     <div class="card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">Claude Code 渠道列表</h2>
+          <h2 class="card-title">Claude 官方订阅账号池</h2>
+          <div class="card-sub">支持 Pro / Max 官方订阅浏览器登录或导入 setup-token；切换官方账号与第三方渠道自动保留共享会话上下文</div>
+        </div>
+        <div class="inline-actions">
+          <button class="btn btn-sm" type="button" id="btn-import-claude-token">导入 setup-token</button>
+          <button class="btn btn-primary btn-sm" type="button" id="btn-add-claude-account" ${loginInProgress ? "disabled" : ""}>
+            ${loginInProgress ? "登录进行中..." : "+ 浏览器登录官方账号"}
+          </button>
+        </div>
+      </div>
+      ${loginInProgress ? `<div class="loading-band">正在等待浏览器完成 Claude 官方授权（授权后自动读取账号信息与实时模型目录）...</div>` : ""}
+      ${loginJob?.status === "failed" || loginJob?.status === "timed-out" ? `<div class="alert-row danger"><div class="alert-text">上次官方登录未完成：${escapeHtml(loginJob.error || loginJob.status)}</div></div>` : ""}
+      <div class="item-list">
+        ${officialAccounts.length ? officialAccounts.map((acc) => `
+          <div class="item-row">
+            <div class="item-main">
+              <div class="item-title">
+                <span>${escapeHtml(acc.email || acc.label || acc.alias)}</span>
+                <span class="pill ${acc.credentialAvailable ? "pill-ok" : "pill-warn"}">${acc.credentialAvailable ? "已授权" : "需重新登录"}</span>
+                <span class="pill pill-neutral">${escapeHtml(acc.authKind === "config-dir" ? "CLI 凭据目录" : "加密 OAuth Token")}</span>
+              </div>
+              <div class="item-sub mono">${escapeHtml(acc.alias)} · 模型 ${escapeHtml(acc.defaultModel || acc.models?.[0] || "opus")}（${(acc.models || []).length} 个）${acc.boundBots?.length ? ` · 绑定：${escapeHtml(acc.boundBots.join("、"))}` : ""}</div>
+            </div>
+            <div class="inline-actions">
+              <button class="btn btn-sm" type="button" data-probe-claude-account="${escapeHtml(acc.alias)}">探测实时模型</button>
+              <button class="btn btn-sm" type="button" data-relogin-claude="${escapeHtml(acc.alias)}" ${loginInProgress ? "disabled" : ""}>重登</button>
+              <button class="btn btn-sm" type="button" data-update-claude-token="${escapeHtml(acc.alias)}">更新 Token</button>
+              <button class="btn btn-danger btn-sm" type="button" data-forget-claude="${escapeHtml(acc.alias)}">解绑</button>
+            </div>
+          </div>
+        `).join("") : `<div class="empty-state"><div class="empty-state-sub">尚未添加 Claude 官方订阅账号；可点击右上角通过浏览器登录，或在终端执行 <span class="mono">claude setup-token</span> 后粘贴导入。</div></div>`}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Claude Code 第三方 API 渠道</h2>
           <div class="card-sub">支持 Anthropic Messages API；修改渠道或 Key 后，忙碌 Bot 自动等任务结束后应用</div>
         </div>
       </div>
@@ -216,11 +298,11 @@ function renderClaudeProvidersTab(state) {
               <button class="btn btn-sm" type="button" data-claude-edit="${escapeHtml(prov.id)}">编辑</button>
             </div>
           </div>
-        `).join("") : `<div class="empty-state"><div class="empty-state-sub">尚未配置 Claude Code 渠道。</div></div>`}
+        `).join("") : `<div class="empty-state"><div class="empty-state-sub">尚未配置第三方 Claude Code API 渠道。</div></div>`}
       </div>
       <div class="card-body">
         <details class="details-box" id="claude-provider-details">
-          <summary>+ 添加或编辑 Claude 渠道</summary>
+          <summary>+ 添加或编辑第三方 Claude 渠道</summary>
           <div class="details-body">
             <form id="claude-provider-form" class="form-grid-2">
               <div class="field">
@@ -248,17 +330,17 @@ function renderClaudeProvidersTab(state) {
               </div>
               <div class="field">
                 <label>默认模型 <span class="req-mark">*</span></label>
-                <input class="input" name="model" required list="claude-model-list" placeholder="例如 claude-opus-5-5" />
+                <input class="input" name="model" id="claude-form-model" required list="claude-model-list" placeholder="例如 claude-opus-5-5" />
                 <datalist id="claude-model-list">${claudeModelSuggestions.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}</datalist>
               </div>
               <div class="field">
-                <label>默认思考强度（保留 max 不降级）</label>
-                <select class="select" name="effort">
+                <label>默认思考强度（随实时探测动态更新）</label>
+                <select class="select" name="effort" id="claude-form-effort">
                   ${EFFORTS.map((e) => `<option value="${e}" ${e === "high" ? "selected" : ""}>${e}</option>`).join("")}
                 </select>
               </div>
               <div class="inline-actions form-span-2">
-                <button class="btn btn-sm" type="button" id="btn-claude-list-models">拉取模型列表</button>
+                <button class="btn btn-sm" type="button" id="btn-claude-list-models">拉取实时模型与强度</button>
                 <button class="btn btn-sm" type="button" id="btn-claude-probe">测试连接</button>
                 <button class="btn btn-primary btn-sm" type="submit">验证并保存</button>
               </div>
@@ -267,24 +349,29 @@ function renderClaudeProvidersTab(state) {
         </details>
 
         <details class="details-box">
-          <summary>批量分配渠道到 Claude Bot（共 ${claudeBots.length} 个）</summary>
+          <summary>批量分配账号或渠道到 Claude Bot（共 ${claudeBots.length} 个）</summary>
           <div class="details-body">
             <form id="claude-assign-form" class="form-grid-2">
               <div class="field">
-                <label>Claude 渠道 <span class="req-mark">*</span></label>
+                <label>Claude 官方账号或渠道 <span class="req-mark">*</span></label>
                 <select class="select" name="providerId" id="claude-assign-provider" required>
-                  ${providers.filter((p) => p.credentialAvailable).map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name || p.id)}</option>`).join("")}
+                  ${allAssignProviders.map((p) => `<option value="${escapeHtml(p.id)}">${p.authMode === "official" ? "[官方] " : ""}${escapeHtml(p.name || p.id)}</option>`).join("") || `<option value="">请先添加官方账号或 API 渠道</option>`}
                 </select>
               </div>
               <div class="field">
                 <label>模型 <span class="req-mark">*</span></label>
-                <input class="input" name="model" id="claude-assign-model" required value="${escapeHtml(providers[0]?.model || "")}" />
+                <input class="input" name="model" id="claude-assign-model" list="claude-assign-model-list" required value="${escapeHtml(firstAssign?.model || "")}" />
+                <datalist id="claude-assign-model-list">${assignModels.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}</datalist>
               </div>
               <div class="field">
                 <label>思考强度</label>
-                <select class="select" name="reasoning">
-                  ${EFFORTS.map((e) => `<option value="${e}" ${e === "high" ? "selected" : ""}>${e}</option>`).join("")}
+                <select class="select" name="reasoning" id="claude-assign-reasoning">
+                  ${assignEfforts.map((e) => `<option value="${e}" ${e === (firstAssign?.effort || "high") ? "selected" : ""}>${e}</option>`).join("")}
                 </select>
+              </div>
+              <div class="field">
+                <label>实时能力刷新</label>
+                <button class="btn btn-sm" type="button" id="btn-claude-assign-probe" ${!allAssignProviders.length ? "disabled" : ""}>拉取所选渠道实时模型与强度</button>
               </div>
               <div class="field form-span-2">
                 <label>选择目标 Claude Bot</label>
@@ -299,7 +386,7 @@ function renderClaudeProvidersTab(state) {
               </div>
               <div class="inline-actions form-span-2">
                 <button class="btn btn-sm" type="button" id="btn-claude-select-all">全选</button>
-                <button class="btn btn-primary btn-sm" type="submit" ${!claudeBots.length ? "disabled" : ""}>应用到所选 Bot</button>
+                <button class="btn btn-primary btn-sm" type="submit" ${!claudeBots.length || !allAssignProviders.length ? "disabled" : ""}>应用到所选 Bot</button>
               </div>
             </form>
           </div>
@@ -501,7 +588,7 @@ export function renderProvidersView(container, actions = {}) {
     <div class="toolbar card">
       <div class="segmented" role="tablist" aria-label="渠道与账号引擎切换">
         <button class="seg-btn ${activeTab === "codex" ? "active" : ""}" type="button" data-provider-tab="codex">Codex 渠道与 OpenAI 账号</button>
-        <button class="seg-btn ${activeTab === "claude" ? "active" : ""}" type="button" data-provider-tab="claude">Claude Code 渠道</button>
+        <button class="seg-btn ${activeTab === "claude" ? "active" : ""}" type="button" data-provider-tab="claude">Claude Code 账号与渠道</button>
         <button class="seg-btn ${activeTab === "antigravity" ? "active" : ""}" type="button" data-provider-tab="antigravity">Antigravity 账号与渠道</button>
       </div>
     </div>
@@ -530,6 +617,23 @@ export function renderProvidersView(container, actions = {}) {
     } finally {
       btn.disabled = false;
     }
+  });
+
+  container.querySelectorAll("[data-probe-openai]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const alias = btn.dataset.probeOpenai;
+      btn.disabled = true;
+      try {
+        const res = await api.codexProbeCapabilities({ accountAlias: alias });
+        const count = (res?.models || []).length;
+        const sample = (res?.models || []).slice(0, 3).map((m) => `${m.id}[${(m.supportedReasoningEfforts || []).join("/")}]`).join("，");
+        showToast(`实时探测 ${alias}：${count} 个模型${sample ? `（${sample}）` : ""}`, "ok");
+      } catch (error) {
+        showToast(formatIpcError(error), "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 
   container.querySelectorAll("[data-relogin-openai]").forEach((btn) => {
@@ -726,7 +830,111 @@ export function renderProvidersView(container, actions = {}) {
     }
   });
 
-  // Claude bindings
+  // Claude official account bindings
+  container.querySelector("#btn-add-claude-account")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      await api.claudeAddAccount({});
+      showToast("已启动 Claude 官方浏览器登录，请在浏览器中完成授权", "info");
+      await actions.onRefresh?.({ force: true });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  const openImportClaudeTokenModal = (alias = "") => {
+    openConfirmModal({
+      title: alias ? `更新 Claude 官方 Token：${alias}` : "导入 Claude 官方 OAuth Token",
+      description: "在终端执行 `claude setup-token` 获取长期官方订阅 Token；保存前会实时调用本机 Claude CLI 校验并拉取可用模型与思考强度，凭据以系统 DPAPI 加密存储。",
+      inputs: [
+        ...(!alias ? [{
+          name: "label",
+          label: "显示备注（可选，未识别邮箱时用于命名）",
+          type: "text",
+          required: false,
+          placeholder: "例如 Max 主号",
+        }] : []),
+        {
+          name: "oauthToken",
+          label: "Claude OAuth Token",
+          type: "password",
+          required: true,
+          autocomplete: "new-password",
+          placeholder: "粘贴 sk-ant-oat01-... 完整 Token",
+        },
+      ],
+      confirmLabel: "实时校验并保存",
+      onConfirm: async (values) => {
+        const oauthToken = String(values.oauthToken || "").trim();
+        if (!oauthToken) throw new Error("OAuth Token 不能为空");
+        const res = await api.claudeSaveOAuthToken({
+          alias: alias || undefined,
+          label: values.label || "",
+          oauthToken,
+        });
+        const count = (res?.models || []).length;
+        showToast(`Claude 官方账号已校验并保存（${res?.account?.alias || ""} · ${count} 个模型）`, "ok");
+        await actions.onRefresh?.({ force: true });
+      },
+    });
+  };
+
+  container.querySelector("#btn-import-claude-token")?.addEventListener("click", () => openImportClaudeTokenModal(""));
+  container.querySelectorAll("[data-update-claude-token]").forEach((btn) => {
+    btn.addEventListener("click", () => openImportClaudeTokenModal(btn.dataset.updateClaudeToken));
+  });
+
+  container.querySelectorAll("[data-relogin-claude]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api.claudeAddAccount({ alias: btn.dataset.reloginClaude });
+        showToast("已启动该 Claude 官方账号重新登录流程", "info");
+        await actions.onRefresh?.({ force: true });
+      } catch (error) {
+        showToast(formatIpcError(error), "error");
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-probe-claude-account]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const alias = btn.dataset.probeClaudeAccount;
+      btn.disabled = true;
+      try {
+        const res = await api.claudeProbeCapabilities({ providerId: alias, authMode: "official" });
+        const count = (res?.models || []).length;
+        const firstCap = res?.models?.[0] ? lookupClaudeEfforts(res.models[0], res.modelCapabilities) : [];
+        showToast(`实时探测 ${alias}：${count} 个模型${firstCap.length ? `（档位：${firstCap.join("/")}）` : ""}`, "ok");
+        await actions.onRefresh?.({ force: false });
+      } catch (error) {
+        showToast(formatIpcError(error), "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-forget-claude]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const alias = btn.dataset.forgetClaude;
+      openConfirmModal({
+        title: `解绑并移除 Claude 官方账号 ${alias}`,
+        description: "将删除本机保存的该 Claude 官方账号配置及加密 Token；如仍有 Claude Bot 绑定此账号，需先切换到其他渠道。",
+        danger: true,
+        confirmLabel: "确认移除账号",
+        onConfirm: async () => {
+          await api.claudeForgetAccount({ alias });
+          showToast(`已移除 Claude 官方账号：${alias}`, "ok");
+          await actions.onRefresh?.({ force: true });
+        },
+      });
+    });
+  });
+
+  // Claude provider bindings
   const claudeForm = container.querySelector("#claude-provider-form");
   container.querySelectorAll("[data-claude-replace-key]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -781,15 +989,24 @@ export function renderProvidersView(container, actions = {}) {
     const btn = event.currentTarget;
     btn.disabled = true;
     try {
-      const res = await api.claudeListModels(formValues(claudeForm));
+      const values = formValues(claudeForm);
+      const res = await api.claudeProbeCapabilities(values);
       claudeModelSuggestions = res.models || [];
+      claudeLiveCapabilities = res.modelCapabilities || {};
       updateDatalistOptions(container, "claude-model-list", claudeModelSuggestions);
-      showToast(`读取到 ${claudeModelSuggestions.length} 个 Claude 模型`, "ok");
+      const modelInput = container.querySelector("#claude-form-model");
+      const effortSelect = container.querySelector("#claude-form-effort");
+      if (modelInput && !modelInput.value && claudeModelSuggestions[0]) modelInput.value = claudeModelSuggestions[0];
+      updateEffortSelectOptions(effortSelect, lookupClaudeEfforts(modelInput?.value || claudeModelSuggestions[0] || "", claudeLiveCapabilities));
+      showToast(`实时读取到 ${claudeModelSuggestions.length} 个 Claude 模型（来源：${res.source || "live"}）`, "ok");
     } catch (error) {
       showToast(formatIpcError(error), "error");
     } finally {
       btn.disabled = false;
     }
+  });
+  container.querySelector("#claude-form-model")?.addEventListener("change", (event) => {
+    updateEffortSelectOptions(container.querySelector("#claude-form-effort"), lookupClaudeEfforts(event.target.value, claudeLiveCapabilities));
   });
   container.querySelector("#btn-claude-probe")?.addEventListener("click", async (event) => {
     if (!claudeForm) return;
@@ -821,13 +1038,51 @@ export function renderProvidersView(container, actions = {}) {
   });
 
   const claudeAssignForm = container.querySelector("#claude-assign-form");
+  const allClaudeAssignTargets = [
+    ...(state.claudeProviders?.officialAccounts || []),
+    ...(state.claudeProviders?.providers || []),
+  ];
   container.querySelector("#btn-claude-select-all")?.addEventListener("click", () => {
     claudeAssignForm?.querySelectorAll('input[name="botNames"]').forEach((box) => { box.checked = true; });
   });
   container.querySelector("#claude-assign-provider")?.addEventListener("change", (event) => {
-    const prov = (state.claudeProviders?.providers || []).find((p) => p.id === event.target.value);
+    const prov = allClaudeAssignTargets.find((p) => p.id === event.target.value);
     const modelInput = container.querySelector("#claude-assign-model");
-    if (prov && modelInput) modelInput.value = prov.model || "";
+    const effortSelect = container.querySelector("#claude-assign-reasoning");
+    if (prov) {
+      claudeAssignModels = Array.isArray(prov.models) ? prov.models : [];
+      claudeAssignCapabilities = prov.modelCapabilities || {};
+      updateDatalistOptions(container, "claude-assign-model-list", claudeAssignModels);
+      if (modelInput) modelInput.value = prov.model || claudeAssignModels[0] || "";
+      updateEffortSelectOptions(effortSelect, lookupClaudeEfforts(modelInput?.value || "", claudeAssignCapabilities), prov.effort || "high");
+    }
+  });
+  container.querySelector("#claude-assign-model")?.addEventListener("change", (event) => {
+    updateEffortSelectOptions(container.querySelector("#claude-assign-reasoning"), lookupClaudeEfforts(event.target.value, claudeAssignCapabilities));
+  });
+  container.querySelector("#btn-claude-assign-probe")?.addEventListener("click", async (event) => {
+    const providerId = container.querySelector("#claude-assign-provider")?.value || "";
+    if (!providerId) return;
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      const prov = allClaudeAssignTargets.find((p) => p.id === providerId);
+      const res = await api.claudeProbeCapabilities({ providerId, authMode: prov?.authMode || undefined });
+      claudeAssignModels = res.models || [];
+      claudeAssignCapabilities = res.modelCapabilities || {};
+      updateDatalistOptions(container, "claude-assign-model-list", claudeAssignModels);
+      const modelInput = container.querySelector("#claude-assign-model");
+      const effortSelect = container.querySelector("#claude-assign-reasoning");
+      if (modelInput && claudeAssignModels.length && (!modelInput.value || !claudeAssignModels.includes(modelInput.value))) {
+        modelInput.value = claudeAssignModels[0];
+      }
+      updateEffortSelectOptions(effortSelect, lookupClaudeEfforts(modelInput?.value || "", claudeAssignCapabilities));
+      showToast(`已实时刷新 ${claudeAssignModels.length} 个模型与支持强度`, "ok");
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      btn.disabled = false;
+    }
   });
   claudeAssignForm?.addEventListener("submit", async (event) => {
     event.preventDefault();

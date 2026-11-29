@@ -1173,11 +1173,19 @@ export function createCodexRunner(deps = {}) {
       ).trim();
       if (!id || seen.has(id)) continue;
       seen.add(id);
+      const rawEfforts = item?.supportedReasoningEfforts || item?.supported_reasoning_efforts || item?.reasoning_efforts || item?.reasoningEfforts;
+      const supportedReasoningEfforts = Array.isArray(rawEfforts)
+        ? rawEfforts.map((entry) => {
+          const effort = typeof entry === "string" ? entry : (entry?.reasoningEffort || entry?.effort || entry?.value || "");
+          return effort ? { reasoningEffort: String(effort).trim().toLowerCase() } : null;
+        }).filter(Boolean)
+        : [];
       models.push({
         id,
         displayName: String(item?.displayName || item?.display_name || item?.name || id).trim(),
         ownedBy: String(item?.owned_by || item?.ownedBy || "").trim(),
         object: String(item?.object || "").trim(),
+        ...(supportedReasoningEfforts.length ? { supportedReasoningEfforts } : {}),
       });
     }
     return models.sort((a, b) => a.id.localeCompare(b.id));

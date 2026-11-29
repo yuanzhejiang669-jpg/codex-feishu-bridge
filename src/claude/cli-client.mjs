@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import readline from 'node:readline';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
 
@@ -25,9 +26,22 @@ function extractUsageInputTokens(usage) {
 export function claudeEnvironment(environment, { home, provider, toolHome = home }) {
   const env = { ...environment };
   for (const key of Object.keys(env)) {
-    if (/^(ANTHROPIC_|CLAUDE_PROVIDER_)/.test(key)
+    if (/^(ANTHROPIC_|CLAUDE_PROVIDER_|CLAUDE_ACCOUNT_)/.test(key)
         || ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
           'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_EFFORT_LEVEL'].includes(key)) delete env[key];
+  }
+  if (provider?.authMode === 'official') {
+    const oauthToken = String(provider.oauthToken || '').trim();
+    const authHome = String(provider.authHome || '').trim();
+    if (!oauthToken && !authHome) throw new Error('Claude 官方账号凭据不可用，请重新登录');
+    // Keep CLAUDE_CONFIG_DIR on the session home when oauthToken is available so shared sessions stay intact across account switches.
+    env.CLAUDE_CONFIG_DIR = oauthToken ? home : authHome;
+    env.CFB_CLAUDE_BOT_HOME = toolHome;
+    if (oauthToken) env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
+    env.CLAUDE_CODE_MAX_RETRIES ??= '2';
+    env.PYTHONUTF8 ??= '1';
+    env.PYTHONIOENCODING ??= 'utf-8';
+    return env;
   }
   if (!provider?.apiKey) throw new Error('Claude Provider API Key 不可用');
   env.CLAUDE_CONFIG_DIR = home;
@@ -39,6 +53,178 @@ export function claudeEnvironment(environment, { home, provider, toolHome = home
   env.PYTHONUTF8 ??= '1';
   env.PYTHONIOENCODING ??= 'utf-8';
   return env;
+}
+
+export function normalizeClaudeModelCapabilities(models = []) {
+  const map = {};
+  const list = [];
+  const seen = new Set();
+  const pushModel = (id) => {
+    const clean = String(id || '').trim();
+    if (!clean || clean === 'default' || seen.has(clean)) return;
+    seen.add(clean);
+    list.push(clean);
+  };
+  for (const item of Array.isArray(models) ? models : []) {
+    if (!item || typeof item !== 'object') continue;
+    const value = String(item.value || '').trim();
+    const resolvedModel = String(item.resolvedModel || '').trim();
+    const supportedEffortLevels = Array.isArray(item.supportedEffortLevels)
+      ? item.supportedEffortLevels.map((e) => String(e || '').trim().toLowerCase()).filter((e) => EFFORTS.has(e))
+      : [];
+    const cap = {
+      value,
+      resolvedModel,
+      displayName: String(item.displayName || value || resolvedModel).trim(),
+      description: String(item.description || '').trim(),
+      supportsEffort: item.supportsEffort !== false,
+      supportedEffortLevels: supportedEffortLevels.length ? supportedEffortLevels : [...EFFORTS],
+      supportsAdaptiveThinking: item.supportsAdaptiveThinking === true,
+      supportsThinkingOff: item.supportsThinkingOff === true,
+      supportsFastMode: item.supportsFastMode === true,
+      supportsAutoMode: item.supportsAutoMode === true,
+    };
+    if (resolvedModel) {
+      map[resolvedModel] = cap;
+      pushModel(resolvedModel);
+    }
+    if (value && value !== 'default') {
+      map[value] = cap;
+      pushModel(value);
+    }
+    if (value === 'default' && !map.default) {
+      map.default = cap;
+    }
+  }
+  return { models: list, modelCapabilities: map };
+}
+
+export function lookupClaudeModelCapability(modelId, modelCapabilities = {}) {
+  const target = String(modelId || '').trim();
+  if (!target || !modelCapabilities || typeof modelCapabilities !== 'object') return null;
+  if (modelCapabilities[target]) return modelCapabilities[target];
+  const lower = target.toLowerCase();
+  for (const [key, cap] of Object.entries(modelCapabilities)) {
+    if (key.toLowerCase() === lower) return cap;
+  }
+  for (const alias of ['opus', 'fable', 'sonnet', 'haiku']) {
+    if (lower.includes(alias) && modelCapabilities[alias]) return modelCapabilities[alias];
+  }
+  return modelCapabilities.default || null;
+}
+
+export async function probeClaudeCapabilities({
+  command,
+  cwd,
+  home,
+  provider,
+  environment = process.env,
+  spawnProcess = spawn,
+  timeoutMs = 15_000,
+} = {}) {
+  if (!command) throw new Error('Claude CLI 路径未配置');
+  const env = claudeEnvironment(environment, { home, provider, toolHome: home });
+  const args = [
+    '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+    '--verbose', '--no-session-persistence',
+    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+  ];
+  return new Promise((resolve, reject) => {
+    const child = spawnProcess(command, args, {
+      cwd: os.tmpdir(),
+      env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let settled = false;
+    let exited = false;
+    let stderr = '';
+    const secrets = [provider?.apiKey, provider?.oauthToken].filter(Boolean);
+    const redact = (value) => secrets.reduce((acc, s) => acc.replaceAll(s, '[redacted]'), String(value || ''));
+    const finalize = (error, result) => {
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const cleanupAndResolve = (error, result) => {
+      clearTimeout(timer);
+      try { rl.close(); } catch {}
+      try { child.stdin?.end?.(); } catch {}
+      if (exited || spawnProcess !== spawn) {
+        try { child.kill?.(); } catch {}
+        finalize(error, result);
+        return;
+      }
+      let done = false;
+      const doneOnce = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(exitWait);
+        finalize(error, result);
+      };
+      const exitWait = setTimeout(doneOnce, 400);
+      exitWait.unref?.();
+      child.once('close', doneOnce);
+      try { child.kill?.('SIGKILL'); } catch {}
+      try { if (child.pid) terminateProcessTree(child.pid, true); } catch {}
+    };
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      cleanupAndResolve(error, result);
+    };
+    const timer = setTimeout(() => {
+      finish(new Error(`Claude CLI 实时能力探测超时（${Math.round(timeoutMs / 1000)}s）`));
+    }, Math.max(2000, Number(timeoutMs) || 15_000));
+    timer.unref?.();
+
+    child.stderr?.on('data', (chunk) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-4096);
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed) return;
+      let msg;
+      try { msg = JSON.parse(trimmed); } catch { return; }
+      if (msg?.type !== 'control_response') return;
+      const resp = msg.response || {};
+      if (resp.subtype !== 'success') {
+        finish(new Error(redact(resp.error || 'Claude CLI initialize 返回失败')));
+        return;
+      }
+      const payload = resp.response || {};
+      const { models, modelCapabilities } = normalizeClaudeModelCapabilities(payload.models || []);
+      finish(null, {
+        models,
+        rawModels: Array.isArray(payload.models) ? payload.models : [],
+        modelCapabilities,
+        account: payload.account || null,
+        claudeCodeVersion: String(payload.claude_code_version || ''),
+        fastModeState: String(payload.fast_mode_state || ''),
+        capabilities: Array.isArray(payload.capabilities) ? payload.capabilities : [],
+        observedAt: new Date().toISOString(),
+      });
+    });
+    child.once('error', (error) => {
+      exited = true;
+      finish(new Error(redact(error?.message || '无法启动 Claude CLI')));
+    });
+    child.once('close', (code) => {
+      exited = true;
+      if (!settled) {
+        finish(new Error(redact(stderr.trim() || `Claude CLI 能力探测异常退出（code ${code}）`)));
+      }
+    });
+    try {
+      child.stdin.write(`${JSON.stringify({
+        type: 'control_request',
+        request_id: `cap-${crypto.randomUUID()}`,
+        request: { subtype: 'initialize' },
+      })}\n`);
+    } catch (error) {
+      finish(new Error(redact(error?.message || '无法向 Claude CLI 发送 initialize 请求')));
+    }
+  });
 }
 
 export function claudeArguments({ sessionId, resume, model, effort = 'high', permissionMode = 'manual',
@@ -110,7 +296,7 @@ export class ClaudeCliClient {
   }
 
   redact(text) {
-    const secrets = [this.provider?.apiKey].filter(Boolean);
+    const secrets = [this.provider?.apiKey, this.provider?.oauthToken].filter(Boolean);
     return secrets.reduce((value, secret) => value.replaceAll(secret, '[redacted]'), String(text || ''));
   }
 

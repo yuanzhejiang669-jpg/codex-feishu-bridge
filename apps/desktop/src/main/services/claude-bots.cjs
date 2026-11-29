@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { readCatalog, EFFORTS } = require('./claude-providers.cjs');
+const { readCatalog, listOfficialClaudeProviders, EFFORTS } = require('./claude-providers.cjs');
 const { publicPermissionPolicy } = require('./permission-policy.cjs');
 const sourceEngineRoot = process.resourcesPath && fs.existsSync(path.join(process.resourcesPath, 'engine', 'src', 'claude', 'defaults.cjs'))
   ? path.join(process.resourcesPath, 'engine') : path.resolve(__dirname, '../../../../..');
@@ -11,10 +11,42 @@ const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$/;
 
 function providerReference(raw, options) {
   const defaults = options?.dataRoot ? readClaudeEngineDefaults(options.dataRoot) : {};
+  const env = options.env || process.env;
   const id = String(raw.providerId || raw.provider?.id || defaults.provider || '').trim();
+  const official = options?.dataRoot
+    ? listOfficialClaudeProviders(options.dataRoot, env).find((item) => item.id === id)
+    : null;
+  if (official) {
+    if (!official.credentialAvailable) throw new Error(`Claude 官方账号 ${id} 的凭据不可用，请重新登录`);
+    const models = Array.isArray(official.models) ? official.models : [];
+    const defaultModel = defaults.model
+      && (!defaults.modelProvider || defaults.modelProvider === official.id)
+      && (!models.length || models.includes(defaults.model))
+      ? defaults.model
+      : '';
+    const model = String(raw.model || raw.provider?.model || defaultModel || official.model || 'opus').trim();
+    if (!model || /[\r\n\0]/.test(model)) throw new Error('Claude 默认模型不能为空');
+    const defaultReasoning = EFFORTS.has(defaults.reasoning) ? defaults.reasoning : '';
+    const reasoning = String(raw.reasoning || raw.provider?.reasoning || defaultReasoning || official.effort || 'high');
+    if (!EFFORTS.has(reasoning)) throw new Error('Claude 思考强度无效');
+    return {
+      mode: 'claude',
+      id,
+      name: official.name,
+      model,
+      reasoning,
+      authMode: 'official',
+      accountAlias: official.accountAlias || id,
+      authKind: official.authKind || 'oauth-token',
+      envKey: official.envKey,
+      authHome: official.authHome || '',
+      baseUrl: official.baseUrl,
+      wireApi: 'claude-official',
+    };
+  }
   const provider = readCatalog(options.dataRoot).providers.find((item) => item.id === id);
-  if (!provider) throw new Error('请选择已保存的 Claude Provider');
-  if (!(options.env || process.env)[provider.envKey]) throw new Error(`Claude Provider ${id} 的密钥不可用`);
+  if (!provider) throw new Error('请选择已保存的 Claude Provider 或官方账号');
+  if (!env[provider.envKey]) throw new Error(`Claude Provider ${id} 的密钥不可用`);
   const defaultModel = defaults.model
     && (!defaults.modelProvider || defaults.modelProvider === provider.id)
     && provider.models.includes(defaults.model)
@@ -25,7 +57,7 @@ function providerReference(raw, options) {
   const defaultReasoning = EFFORTS.has(defaults.reasoning) ? defaults.reasoning : '';
   const reasoning = String(raw.reasoning || raw.provider?.reasoning || defaultReasoning || provider.effort || 'high');
   if (!EFFORTS.has(reasoning)) throw new Error('Claude 思考强度无效');
-  return { mode: 'claude', id, name: provider.name, model, reasoning, envKey: provider.envKey,
+  return { mode: 'claude', id, name: provider.name, model, reasoning, authMode: 'api-key', envKey: provider.envKey,
     baseUrl: provider.baseUrl, wireApi: 'anthropic-messages' };
 }
 

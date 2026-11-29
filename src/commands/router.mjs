@@ -985,13 +985,14 @@ export function createCommandRouter(deps = {}) {
     const persist = action === 'save';
     const id = normalizeProviderTarget(persist ? args.slice(1).join(' ') : args.join(' '));
     let defaults = null;
+    let bundle = null;
     try {
       if (['clear', 'default', 'reset'].includes(action)) {
         target.providerOverride = ''; target.openaiAccountOverride = '';
         clearProviderBundleOverride(target);
       } else {
         const savedAccount = openaiAccounts.listAccounts(openaiAccounts.accountsRoot()).find(account => account.alias === id);
-        const bundle = savedAccount ? null : findProviderBundle(id);
+        bundle = savedAccount ? null : findProviderBundle(id);
         const provider = savedAccount ? { id: 'openai' } : findCodexProvider(bundle?.provider || id);
         if (!provider) { await sendMarkdown(chatId, providerListMarkdown(session, '没有找到 provider：' + id), 'provider-miss', messageId); return; }
         if (savedAccount) openaiAccounts.readAccountAuth(openaiAccounts.accountsRoot(), savedAccount.alias);
@@ -1005,8 +1006,50 @@ export function createCommandRouter(deps = {}) {
         if (persist) defaults = { values: { model_provider: provider.id,
           ...(bundle ? { model: bundle.model, ...(bundle.reasoning ? { model_reasoning_effort: bundle.reasoning } : {}) } : {}) }, account: savedAccount?.alias || '' };
       }
+      let autoModelNote = "";
+      if (!bundle && !['clear', 'default', 'reset'].includes(action) && typeof listCurrentProviderModels === "function" && typeof effectiveSessionSettings === "function") {
+        try {
+          const listed = await listCurrentProviderModels(target);
+          const models = Array.isArray(listed?.models) ? listed.models : [];
+          if (models.length) {
+            const targetSettings = effectiveSessionSettings(target);
+            const currentModel = targetSettings.model;
+            const matchedCurrent = models.find((item) => (item.id || item.model) === currentModel);
+            if (currentModel && !matchedCurrent) {
+              const fallbackModel = models.find((item) => item.isDefault) || models[0];
+              const nextModelId = fallbackModel?.id || fallbackModel?.model || "";
+              if (nextModelId) {
+                target.modelOverride = nextModelId;
+                const liveEfforts = extractLiveEffortsFromModel(fallbackModel);
+                let nextEffort = "";
+                if (liveEfforts.length && targetSettings.requestedReasoning && !liveEfforts.includes(targetSettings.requestedReasoning)) {
+                  nextEffort = liveEfforts.includes("high") ? "high" : (liveEfforts.includes("medium") ? "medium" : liveEfforts[0]);
+                  target.reasoningOverride = nextEffort;
+                }
+                if (persist && defaults?.values) {
+                  defaults.values.model = nextModelId;
+                  if (nextEffort) defaults.values.model_reasoning_effort = nextEffort;
+                }
+                if (liveEfforts.length) {
+                  rememberLiveReasoningEfforts(target, targetSettings.accountAlias || targetSettings.provider, nextModelId, liveEfforts, listed.source);
+                }
+                autoModelNote = `\n（原模型 \`${currentModel}\` 不适用于目标渠道/账号，已自动切换为 \`${nextModelId}\`${nextEffort ? ` / \`${nextEffort}\`` : ""}）`;
+              }
+            } else if (matchedCurrent) {
+              const liveEfforts = extractLiveEffortsFromModel(matchedCurrent);
+              if (liveEfforts.length) {
+                rememberLiveReasoningEfforts(target, targetSettings.accountAlias || targetSettings.provider, currentModel, liveEfforts, listed.source);
+              }
+            }
+          }
+        } catch {}
+      }
       await providerSwitcher.switch(session, target, defaults);
-      await sendMarkdown(chatId, providerStatusMarkdown(session, persist ? '已接续当前会话，并保存默认设置。' : '已接续当前会话，历史与工作区保留。'), 'provider-set', messageId);
+      if (target.liveReasoningCapabilities) {
+        session.liveReasoningCapabilities = { ...(session.liveReasoningCapabilities || {}), ...target.liveReasoningCapabilities };
+        saveSessions();
+      }
+      await sendMarkdown(chatId, `${providerStatusMarkdown(session, persist ? '已接续当前会话，并保存默认设置。' : '已接续当前会话，历史与工作区保留。')}${autoModelNote}`, 'provider-set', messageId);
     } catch (error) {
       await sendMarkdown(chatId, runtimeCommandErrorMarkdown('Provider 切换未完成，原绑定保留', error), 'provider-error', messageId);
     }
@@ -1170,10 +1213,20 @@ export function createCommandRouter(deps = {}) {
       if (first === "effort" || first === "reasoning") {
         const effort = normalizeReasoningEffort(args[1]);
         if (!effort) {
-          await sendMarkdown(chatId, modelCapabilityMarkdown(session, { includeUsage: true }), "model-effort-usage", messageId);
+          let liveLookup = null;
+          try {
+            const listed = await listCurrentProviderModels(session);
+            const activeModel = effectiveSessionSettings(session).model;
+            const matched = (listed.models || []).find((item) => (item.id || item.model) === activeModel) || null;
+            liveLookup = { ok: true, source: listed.source, totalModels: (listed.models || []).length, matched };
+          } catch (err) {
+            liveLookup = { ok: false, error: String(err?.message || err).slice(0, 160) };
+          }
+          await sendMarkdown(chatId, modelCapabilityMarkdown(session, { includeUsage: true, liveLookup }), "model-effort-usage", messageId);
           return;
         }
-        validateReasoningSelection(effectiveSessionSettings(session).provider, effectiveSessionSettings(session).model, effort);
+        const curSettings = effectiveSessionSettings(session);
+        await validateReasoningSelectionLive(session, curSettings.provider, curSettings.model, effort);
         if (persist) await writeCodexConfigValue("model_reasoning_effort", effort);
         setSessionOverride(session, "reasoningOverride", effort);
         await sendMarkdown(chatId, modelStatusMarkdown(session, persist ? "已切换并保存 reasoning。" : "已切换当前会话 reasoning。"), "model-effort", messageId);
@@ -1191,7 +1244,7 @@ export function createCommandRouter(deps = {}) {
         return;
       }
       await assertCurrentProviderModelAvailable(session, model);
-      if (effort) validateReasoningSelection(effectiveSessionSettings(session).provider, model, effort);
+      if (effort) await validateReasoningSelectionLive(session, effectiveSessionSettings(session).provider, model, effort);
 
       if (model.toLowerCase() === "default") {
         session.modelOverride = "";
@@ -1218,7 +1271,21 @@ export function createCommandRouter(deps = {}) {
     if (!trimmed || lower === "status" || lower === "view") {
       await syncChatSessionsWithCodex(chatId);
       const session = getSession(chatId);
-      await sendMarkdown(chatId, modelCapabilityMarkdown(session, { includeUsage: true }), "effort-status", messageId);
+      let liveLookup = null;
+      try {
+        const listed = await listCurrentProviderModels(session);
+        const cur = effectiveSessionSettings(session);
+        const matched = (listed.models || []).find((item) => (item.id || item.model) === cur.model) || null;
+        const liveEfforts = extractLiveEffortsFromModel(matched);
+        if (liveEfforts.length) {
+          rememberLiveReasoningEfforts(session, cur.accountAlias || cur.provider, cur.model, liveEfforts, listed.source || "live");
+          saveSessions();
+        }
+        liveLookup = { ok: true, source: listed.source, totalModels: (listed.models || []).length, matched };
+      } catch (err) {
+        liveLookup = { ok: false, error: String(err?.message || err).slice(0, 160) };
+      }
+      await sendMarkdown(chatId, modelCapabilityMarkdown(session, { includeUsage: true, liveLookup }), "effort-status", messageId);
       return;
     }
     if (["clear", "default", "reset"].includes(lower)) {
@@ -1242,12 +1309,48 @@ export function createCommandRouter(deps = {}) {
     return REASONING_EFFORTS.has(text) ? text : "";
   }
 
+  function extractLiveEffortsFromModel(modelEntry) {
+    if (!modelEntry || !Array.isArray(modelEntry.supportedReasoningEfforts)) return [];
+    const validEfforts = REASONING_EFFORTS || new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    return [...new Set(modelEntry.supportedReasoningEfforts
+      .map((item) => String(typeof item === "string" ? item : item?.reasoningEffort || "").trim().toLowerCase())
+      .filter((e) => validEfforts.has(e)))];
+  }
+
+  function rememberLiveReasoningEfforts(session, providerKey, model, efforts, source = "live") {
+    if (!session || !model || !Array.isArray(efforts) || !efforts.length) return;
+    session.liveReasoningCapabilities = {
+      ...(session.liveReasoningCapabilities || {}),
+      [`${providerKey || "openai"}\0${model}`]: { efforts: [...efforts], source, observedAt: Date.now() },
+    };
+  }
+
   function validateReasoningSelection(provider, model, effort) {
     const mapping = mapReasoningEffort({ provider, model, effort }, MODEL_REASONING_REGISTRY);
     if (!mapping.supported) {
       throw new Error(`${mapping.capability.name} 不支持推理强度 ${mapping.requestedEffort}；可接受请求值：${acceptedEfforts(mapping.capability, MODEL_REASONING_REGISTRY).join("、") || "无"}`);
     }
     return mapping;
+  }
+
+  async function validateReasoningSelectionLive(session, provider, model, effort) {
+    const normalized = String(effort || "").trim().toLowerCase();
+    try {
+      const listed = await listCurrentProviderModels(session);
+      const matched = (listed?.models || []).find((item) => (item.id || item.model) === model) || null;
+      const liveEfforts = extractLiveEffortsFromModel(matched);
+      if (liveEfforts.length) {
+        const cur = effectiveSessionSettings(session);
+        rememberLiveReasoningEfforts(session, cur.accountAlias || provider, model, liveEfforts, listed.source || "live");
+        if (!liveEfforts.includes(normalized)) {
+          throw new Error(`模型 ${model} 实时上游不支持推理强度 ${normalized}；实时支持档位：${liveEfforts.join("、")}`);
+        }
+        return { supported: true, requestedEffort: normalized, effectiveEffort: normalized, upstreamValue: normalized, liveVerified: true, liveEfforts };
+      }
+    } catch (error) {
+      if (String(error?.message || "").includes("实时上游不支持推理强度")) throw error;
+    }
+    return validateReasoningSelection(provider, model, normalized);
   }
 
   function modelStatusMarkdown(session, title = "Codex model") {
@@ -1293,11 +1396,13 @@ export function createCommandRouter(deps = {}) {
         ? liveLookup.matched.serviceTiers.map((tier) => `${tier.name || tier.id}(${tier.id})`).filter(Boolean)
         : [];
       if (liveEfforts.length) {
-        const srcLabel = liveLookup.source === "openai-account" ? "官方账号实时查询" : "Codex app-server 实时查询";
-        liveLines.push(`实时上游支持档位：${liveEfforts.map((effort) => `\`${effort}\``).join("、")}（来源：${srcLabel}）`);
+        const srcLabel = liveLookup.source === "openai-account"
+          ? "官方账号实时查询"
+          : (liveLookup.source === "provider-api" ? "渠道实时接口" : "Codex app-server 实时查询");
+        liveLines.push(`实时上游支持档位：${liveEfforts.map((effort) => `\`${effort}\``).join("、")}（来源：${srcLabel}）· 优先作为生效依据`);
         if (liveTiers.length) liveLines.push(`实时速度档：${liveTiers.join("、")}`);
       } else {
-        liveLines.push(`实时渠道核验：\`${settings.model}\` 在当前渠道实时目录中可见（共 ${liveLookup.totalModels} 个模型；接口未返回档位元数据，下方使用本地规则表）`);
+        liveLines.push(`实时渠道核验：\`${settings.model}\` 在当前渠道实时目录中可见（共 ${liveLookup.totalModels} 个模型；接口未返回档位元数据，下方使用本地规则表兜底）`);
       }
     } else if (liveLookup?.ok && !liveLookup.matched && settings.model) {
       liveLines.push(`实时渠道核验：⚠️ \`${settings.model}\` 未出现在当前实时目录中（共 ${liveLookup.totalModels} 个模型）`);

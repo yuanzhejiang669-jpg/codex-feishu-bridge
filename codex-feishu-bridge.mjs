@@ -131,6 +131,9 @@ const CONFIG = {
     return fs.existsSync(candidate) ? candidate : '';
   })(),
   claudeProviderCatalog: process.env.CLAUDE_FEISHU_PROVIDER_CATALOG || '',
+  claudeAccountsRoot: process.env.CLAUDE_FEISHU_ACCOUNTS_ROOT
+    || (process.env.CLAUDE_FEISHU_TOOLS_ROOT ? path.join(path.dirname(process.env.CLAUDE_FEISHU_TOOLS_ROOT), 'claude-accounts') : '')
+    || (process.env.CLAUDE_FEISHU_PROVIDER_CATALOG ? path.join(path.dirname(process.env.CLAUDE_FEISHU_PROVIDER_CATALOG), 'claude-accounts') : ''),
   claudeProviderId: process.env.CLAUDE_FEISHU_PROVIDER_ID || '',
   claudeBotConfig: process.env.CLAUDE_FEISHU_BOT_CONFIG || '',
   claudePermissionMode: process.env.CLAUDE_FEISHU_PERMISSION_MODE || 'bypassPermissions',

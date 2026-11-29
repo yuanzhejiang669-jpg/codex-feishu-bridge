@@ -234,6 +234,22 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return `${provider?.id || 'official'}\0${provider?.accountId || ''}`;
   }
 
+  function higherContextUsage(current, candidate) {
+    if (!candidate) return current || null;
+    if (!current) return candidate;
+    const score = (u) => {
+      const p = Number(u?.percent);
+      if (Number.isFinite(p) && p > 0) return p;
+      const t = Number(u?.usedTokens);
+      return Number.isFinite(t) && t > 0 ? t : null;
+    };
+    const cs = score(current);
+    const ns = score(candidate);
+    if (ns === null) return current;
+    if (cs === null) return candidate;
+    return ns >= cs ? candidate : current;
+  }
+
   function syncAntigravityCompaction(session, target, state = null, { fallbackNow = false } = {}) {
     if (!session) return false;
     let detectedAt = null;
@@ -256,7 +272,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       return false;
     }
     session.lastCompactedAt = nextAt;
-    if (state) state.meta.compactedAt = nextAt;
+    session.lastContextPeakUsage = session.lastContextUsage || null;
+    if (state) {
+      state.meta.compactedAt = nextAt;
+      state.meta.contextPeakUsage = session.lastContextPeakUsage;
+    }
     return true;
   }
 
@@ -612,6 +632,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           percent: update.size > 0 ? Math.round(update.used / update.size * 1000) / 10 : null,
           updatedAt: Date.now(),
         };
+        session.lastContextPeakUsage = higherContextUsage(session.lastContextPeakUsage, session.lastContextUsage);
         syncAntigravityCompaction(session, target, null, {
           fallbackNow: detectAntigravityContextDropCompaction(prevUsed, update.used),
         });
@@ -891,7 +912,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         const prevUsed = Number(session.lastContextUsage?.usedTokens || 0);
         session.lastContextUsage = { usedTokens: update.used, contextWindow: update.size,
           percent: update.size > 0 ? Math.round(update.used / update.size * 1000) / 10 : null, updatedAt: Date.now() };
-        if (state) state.meta.contextUsage = session.lastContextUsage;
+        session.lastContextPeakUsage = higherContextUsage(session.lastContextPeakUsage, session.lastContextUsage);
+        if (state) {
+          state.meta.contextUsage = session.lastContextUsage;
+          state.meta.contextPeakUsage = session.lastContextPeakUsage;
+        }
         syncAntigravityCompaction(session, target, state, {
           fallbackNow: detectAntigravityContextDropCompaction(prevUsed, update.used),
         });

@@ -1,11 +1,14 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+const { execFileSync } = require("node:child_process");
 const { readManagedBots } = require("./bot-setup.cjs");
 const { inspectManagedBots, startManagedBot, stopManagedBot } = require("./supervisor.cjs");
 const { isTrustedCodexHome, trustCodexHome } = require("./trusted-codex-homes.cjs");
 const { accountState } = require("./openai-accounts.cjs");
 const TOML = require("smol-toml");
 const { inspectProviderCapacity } = require("./provider-capacity.cjs");
+const { reasoningRegistry } = require("./reasoning-effort.cjs");
 
 const managers = new Map();
 
@@ -175,10 +178,133 @@ async function applyDesktopModelSourceSwitch(raw, options) {
   }
 }
 
+async function probeCodexLiveCapabilities(raw = {}, options = {}) {
+  const engineRoot = options.engineRoot || path.resolve(__dirname, "../../../../..");
+  const reasoningMod = require(path.join(engineRoot, "src", "config", "model-reasoning.cjs"));
+  const accountsMod = require(path.join(engineRoot, "src", "codex", "openai-accounts.cjs"));
+  const catalogMod = await import(pathToFileURL(path.join(engineRoot, "src", "providers", "openai-model-catalog.mjs")).href);
+  const canonicalEfforts = new Set(reasoningRegistry().canonicalEfforts || ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+  const detectCliVersion = () => {
+    if (options.clientVersion) return String(options.clientVersion);
+    if (!options.codexPath || !fs.existsSync(options.codexPath)) return "0.118.0";
+    try {
+      const out = execFileSync(options.codexPath, ["--version"], { encoding: "utf8", timeout: 5_000, windowsHide: true });
+      return String(out || "").match(/(\d+\.\d+\.\d+)/)?.[1] || "0.118.0";
+    } catch {
+      return "0.118.0";
+    }
+  };
+
+  const enrichModels = (models = [], providerId = "openai") => models.map((item) => {
+    const id = String(item?.id || item?.model || "").trim();
+    const rawEfforts = Array.isArray(item?.supportedReasoningEfforts)
+      ? [...new Set(item.supportedReasoningEfforts
+        .map((entry) => String(typeof entry === "string" ? entry : entry?.reasoningEffort || "").trim().toLowerCase())
+        .filter((e) => canonicalEfforts.has(e)))]
+      : [];
+    const fallbackCap = reasoningMod.resolveCapability({ provider: providerId, model: id });
+    const fallbackEfforts = reasoningMod.acceptedEfforts(fallbackCap);
+    return {
+      id,
+      displayName: String(item?.displayName || id),
+      supportedReasoningEfforts: rawEfforts.length ? rawEfforts : fallbackEfforts,
+      liveEfforts: rawEfforts.length > 0,
+      defaultReasoningEffort: String(item?.defaultReasoningEffort || "").trim(),
+    };
+  }).filter((m) => m.id);
+
+  const accountAlias = String(raw.accountAlias || "").trim();
+  if (accountAlias) {
+    const root = accountsMod.accountsRoot(options.defaultCodexHome);
+    const tokens = typeof options.accountTokens === "function"
+      ? await options.accountTokens(root, accountAlias)
+      : await accountsMod.accountTokens(root, accountAlias, { codexPath: options.codexPath });
+    const catalog = await catalogMod.fetchOpenaiModelCatalog({
+      tokens,
+      clientVersion: detectCliVersion(),
+      timeoutMs: Number(options.timeoutMs || 20_000),
+      fetchImpl: options.fetchImpl || fetch,
+    });
+    return {
+      source: "openai-account",
+      providerId: "openai",
+      accountAlias,
+      models: enrichModels(catalog.models, "openai"),
+      observedAt: catalog.checkedAt || new Date().toISOString(),
+    };
+  }
+
+  const targetHome = String(raw.codexHome || options.defaultCodexHome || "").trim();
+  const configFile = targetHome ? path.join(targetHome, "config.toml") : "";
+  let parsedConfig = {};
+  try {
+    if (configFile && fs.existsSync(configFile)) {
+      parsedConfig = TOML.parse(fs.readFileSync(configFile, "utf8").replace(/^\uFEFF/, ""));
+    }
+  } catch {}
+  const providerId = String(raw.providerId || parsedConfig.model_provider || "openai").trim() || "openai";
+  const providerDef = parsedConfig.model_providers?.[providerId] || null;
+
+  if (providerId === "openai" || !providerDef?.base_url) {
+    const authFile = targetHome ? path.join(targetHome, "auth.json") : "";
+    if (authFile && fs.existsSync(authFile)) {
+      const auth = JSON.parse(fs.readFileSync(authFile, "utf8").replace(/^\uFEFF/, ""));
+      const identity = accountsMod.authIdentity(auth);
+      const catalog = await catalogMod.fetchOpenaiModelCatalog({
+        tokens: { accessToken: auth.tokens.access_token, chatgptAccountId: identity.accountId },
+        clientVersion: detectCliVersion(),
+        timeoutMs: Number(options.timeoutMs || 20_000),
+        fetchImpl: options.fetchImpl || fetch,
+      });
+      return {
+        source: "openai-home",
+        providerId: "openai",
+        accountAlias: "",
+        models: enrichModels(catalog.models, "openai"),
+        observedAt: catalog.checkedAt || new Date().toISOString(),
+      };
+    }
+    throw new Error("未检测到 OpenAI 官方登录凭据，请先绑定官方账号或配置第三方 Provider");
+  }
+
+  const baseUrl = String(raw.baseUrl || providerDef.base_url || "").trim().replace(/\/+$/, "");
+  const envKey = String(raw.envKey || providerDef.env_key || "").trim();
+  const apiKey = String(raw.apiKey || (envKey ? (options.envValue?.(envKey) || process.env[envKey] || "") : "")).trim();
+  if (!baseUrl || !apiKey) throw new Error(`无法查询 ${providerId} 实时模型：缺少 Base URL 或密钥（${envKey || "apiKey"}）`);
+  const resp = await (options.fetchImpl || fetch)(`${baseUrl}/models`, {
+    method: "GET",
+    headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
+    signal: AbortSignal.timeout(Number(options.timeoutMs || 20_000)),
+  });
+  const text = await resp.text();
+  if (!resp.ok) throw new Error(`GET /models 失败（HTTP ${resp.status}）：${text.replaceAll(apiKey, "[redacted]").slice(0, 300)}`);
+  const body = JSON.parse(text);
+  const items = Array.isArray(body?.data) ? body.data : (Array.isArray(body?.models) ? body.models : []);
+  const rawModels = items.map((item) => ({
+    id: String(item?.id || item?.slug || "").trim(),
+    displayName: String(item?.display_name || item?.name || item?.id || "").trim(),
+    supportedReasoningEfforts: Array.isArray(item?.supported_reasoning_levels)
+      ? item.supported_reasoning_levels.map((l) => (typeof l === "string" ? l : l?.effort)).filter(Boolean)
+      : (Array.isArray(item?.supportedReasoningEfforts)
+        ? item.supportedReasoningEfforts
+        : (Array.isArray(item?.reasoning_efforts) ? item.reasoning_efforts : [])),
+    defaultReasoningEffort: String(item?.default_reasoning_level || item?.defaultReasoningEffort || "").trim(),
+  }));
+  return {
+    source: "provider-api",
+    providerId,
+    accountAlias: "",
+    models: enrichModels(rawModels, providerId),
+    observedAt: new Date().toISOString(),
+  };
+}
+
 module.exports = {
   applyDesktopModelSourceSwitch,
   listDesktopModelSources,
   previewDesktopModelSourceSwitch,
+  probeCodexLiveCapabilities,
   startDesktopOpenAiLogin,
   trustDesktopCodexHome,
 };

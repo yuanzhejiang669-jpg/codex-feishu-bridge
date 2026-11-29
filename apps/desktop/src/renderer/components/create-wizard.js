@@ -80,7 +80,11 @@ export function closeCreateWizard() {
 
 function defaultBatchValues(engine, state) {
   if (engine === "claude") {
-    const provider = (state?.claudeProviders?.providers || []).find((item) => item.credentialAvailable) || state?.claudeProviders?.providers?.[0];
+    const allClaude = state?.claudeProviders?.allProviders || [
+      ...(state?.claudeProviders?.officialAccounts || []),
+      ...(state?.claudeProviders?.providers || []),
+    ];
+    const provider = allClaude.find((item) => item.credentialAvailable) || allClaude[0];
     return {
       spaceName: "Claude",
       slug: "claude",
@@ -148,21 +152,27 @@ function renderEnginePicker() {
 function renderProviderFieldsForEngine(engine, state, defaults = {}) {
   const efforts = ["low", "medium", "high", "xhigh", "max"];
   if (engine === "claude") {
-    const providers = (state?.claudeProviders?.providers || []).filter((item) => item.credentialAvailable);
+    const allClaude = state?.claudeProviders?.allProviders || [
+      ...(state?.claudeProviders?.officialAccounts || []),
+      ...(state?.claudeProviders?.providers || []),
+    ];
+    const providers = allClaude.filter((item) => item.credentialAvailable);
     const selectedId = defaults.providerId || providers[0]?.id || "";
     const selectedProv = providers.find((item) => item.id === selectedId) || providers[0];
     const model = defaults.model ?? selectedProv?.model ?? "";
     const reasoning = defaults.reasoning || selectedProv?.effort || "high";
+    const models = Array.isArray(selectedProv?.models) ? selectedProv.models : [];
     return `
       <div class="field">
-        <label for="wiz-provider">Claude 渠道 <span class="req-mark">*</span></label>
+        <label for="wiz-provider">Claude 官方账号或渠道 <span class="req-mark">*</span></label>
         <select class="select" id="wiz-provider" name="providerId" required>
-          ${providers.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === selectedId ? "selected" : ""}>${escapeHtml(p.name || p.id)}</option>`).join("") || `<option value="">请先在“渠道与账号”配置 Claude 渠道</option>`}
+          ${providers.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === selectedId ? "selected" : ""}>${p.authMode === "official" ? "[官方] " : ""}${escapeHtml(p.name || p.id)}</option>`).join("") || `<option value="">请先在“渠道与账号”登录官方账号或配置渠道</option>`}
         </select>
       </div>
       <div class="field">
         <label for="wiz-model">默认模型 <span class="req-mark">*</span></label>
-        <input class="input" id="wiz-model" name="model" value="${escapeHtml(model)}" required placeholder="例如 claude-opus-5-5" />
+        <input class="input" id="wiz-model" name="model" list="wiz-claude-model-list" value="${escapeHtml(model)}" required placeholder="例如 claude-opus-5-5 或 opus" />
+        <datalist id="wiz-claude-model-list">${models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}</datalist>
       </div>
       <div class="field">
         <label for="wiz-reasoning">默认思考强度</label>
@@ -572,6 +582,25 @@ export function renderCreateWizard() {
       renderCreateWizard();
     });
   });
+
+  if (selectedEngine === "claude") {
+    const wizProv = backdrop.querySelector("#wiz-provider");
+    const wizModel = backdrop.querySelector("#wiz-model");
+    const wizDatalist = backdrop.querySelector("#wiz-claude-model-list");
+    wizProv?.addEventListener("change", () => {
+      const allClaude = state?.claudeProviders?.allProviders || [
+        ...(state?.claudeProviders?.officialAccounts || []),
+        ...(state?.claudeProviders?.providers || []),
+      ];
+      const prov = allClaude.find((p) => p.id === wizProv.value);
+      if (prov) {
+        if (wizModel) wizModel.value = prov.model || prov.models?.[0] || "";
+        if (wizDatalist) {
+          wizDatalist.innerHTML = (prov.models || []).map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+        }
+      }
+    });
+  }
 
   backdrop.querySelector("#btn-wizard-cancel-qr")?.addEventListener("click", async () => {
     try {

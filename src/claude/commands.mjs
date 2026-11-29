@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readJsonFile, writeJsonFileAtomicSync } from '../utils/json.mjs';
 import { claudeSessionArtifacts } from './session-deletion.mjs';
+import { lookupClaudeModelCapability } from './cli-client.mjs';
 import nativeLock from '../sessions/native-lock.cjs';
 import claudeDefaults from './defaults.cjs';
 const { lockDirectoryAsync } = nativeLock;
@@ -57,10 +58,22 @@ export function claudeHelpMarkdown({ shared = false } = {}) {
 
 export function createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions,
   activeJobs, getChatState, getSession, queueSummary = () => '无', testModel,
-  refreshModels = null, now = Date.now, sharedSessions, resolveSession, accessContextFor,
+  refreshModels = null, probeCapabilities = null, now = Date.now, sharedSessions, resolveSession, accessContextFor,
   onConfigChange = null, hasWarm = null }) {
   const dataRoot = claudeDataRootFromConfig(config);
   function currentProvider(session) { return providers().find((p) => p.id === settings(session).provider); }
+  function isProviderReady(p) {
+    if (!p) return false;
+    if (p.authMode === 'official') return p.credentialAvailable !== false && Boolean(p.oauthToken || p.authHome || process.env[p.envKey]);
+    return Boolean(p.envKey && process.env[p.envKey]);
+  }
+  function liveEffortsFor(model, capabilitiesMap = {}) {
+    const cap = lookupClaudeModelCapability(model, capabilitiesMap);
+    if (cap && Array.isArray(cap.supportedEffortLevels) && cap.supportedEffortLevels.length) {
+      return { efforts: cap.supportedEffortLevels, capability: cap, fromLive: true };
+    }
+    return { efforts: [...CLAUDE_EFFORTS], capability: null, fromLive: false };
+  }
   function persistDefaults(patch, { enginePatch = null, providerMeta = null } = {}) {
     if (!config.claudeBotConfig) throw new Error('当前 Bot 没有可写的默认配置路径');
     const bot = botConfiguration();
@@ -123,7 +136,16 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       '用法：`/model list`、`/model refresh`、`/model capability`、`/model test <模型ID>`、`/model <模型ID> [强度]`、`/model effort <强度|clear>`、`/model save [模型ID] [强度]`、`/model clear`',
     ].join('\n');
   }
-  async function fetchModels(provider) {
+  async function fetchModels(provider, { forceRefresh = false } = {}) {
+    if (provider?.authMode === 'official') {
+      if (refreshModels) {
+        const refreshed = await refreshModels(provider);
+        return Array.isArray(refreshed) ? refreshed : (refreshed?.models || provider.models || [provider.model]);
+      }
+      if (!probeCapabilities) return provider.models || [provider.model];
+      const probed = await probeCapabilities(provider, { forceRefresh: true });
+      return probed.models?.length ? probed.models : (provider.models || [provider.model]);
+    }
     if (refreshModels) return refreshModels(provider);
     const apiKey = process.env[provider.envKey];
     if (!apiKey) throw new Error('渠道密钥不可用，请在客户端配置并应用');
@@ -138,7 +160,33 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     try { body = await response.json(); } catch { throw new Error('渠道 /models 未返回有效 JSON'); }
     const models = (body.data || body.models || []).map((m) => typeof m === 'string' ? m : m.id).filter((m) => typeof m === 'string' && m);
     if (!models.length) throw new Error('渠道 /models 没有返回模型');
+    if (probeCapabilities && forceRefresh) {
+      await probeCapabilities(provider, { forceRefresh: true }).catch(() => {});
+    }
     return [...new Set(models)];
+  }
+  async function fetchLiveCapabilities(provider, { forceRefresh = false } = {}) {
+    if (!probeCapabilities || !provider) {
+      return { ok: false, modelCapabilities: provider?.modelCapabilities || {}, models: provider?.models || [], error: '未启用实时探针' };
+    }
+    try {
+      const probed = await probeCapabilities(provider, { forceRefresh });
+      return {
+        ok: true,
+        fromCache: Boolean(probed.fromCache),
+        models: probed.models || [],
+        modelCapabilities: probed.modelCapabilities || {},
+        account: probed.account || null,
+        claudeCodeVersion: probed.claudeCodeVersion || '',
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        modelCapabilities: provider?.modelCapabilities || {},
+        models: provider?.models || [],
+        error: String(error?.message || error),
+      };
+    }
   }
   async function handle(event, command, reply) {
     const accessCtx = accessContextFor ? accessContextFor(event) : undefined;
@@ -196,13 +244,20 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     if (command.name === '/provider') {
       if (!action) {
         const p = currentProvider(session);
-        await reply(`当前 Claude 渠道：${p.name || p.id} (${p.id})\n${p.baseUrl}\n\n用法：/provider list、/provider <id>、/provider save <id>、/provider clear`); return true;
+        const modeLabel = p?.authMode === 'official' ? '官方订阅账号' : p?.baseUrl || '';
+        await reply(`当前 Claude 渠道：${p.name || p.id} (${p.id})\n${modeLabel}\n\n用法：/provider list、/provider <id>、/provider save <id>、/provider clear`); return true;
       }
       if (action === 'list' && !args[1]) {
-        await reply(providers().map((p) => `${p.id}${p.id === settings(session).provider ? ' ← 当前' : ''} · ${p.name || p.id} · ${p.baseUrl}`).join('\n') || '尚无 Claude Provider'); return true;
+        const listLines = providers().map((p) => {
+          const tag = p.authMode === 'official'
+            ? `官方订阅账号${p.subscriptionType ? ` (${p.subscriptionType})` : ''}${isProviderReady(p) ? '' : ' · 需重登'}`
+            : p.baseUrl;
+          return `${p.id}${p.id === settings(session).provider ? ' ← 当前' : ''} · ${p.name || p.id} · ${tag}`;
+        });
+        await reply(listLines.join('\n') || '尚无 Claude 渠道或官方账号'); return true;
       }
       if (['shortcuts', 'shortcut', 'bundles', 'bundle'].includes(action) || (action === 'list' && ['shortcuts', 'shortcut', 'bundles', 'bundle'].includes(args[1]))) {
-        await reply('Claude 当前未配置旧渠道组合快捷方式。使用 /provider list 查看真实渠道。'); return true;
+        await reply('Claude 当前未配置旧渠道组合快捷方式。使用 /provider list 查看真实渠道与官方账号。'); return true;
       }
       if (activeJobs.has(event.chat_id)) throw new Error('请在当前任务结束后更换渠道');
       if (['clear', 'default', 'reset'].includes(action)) {
@@ -214,19 +269,41 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       const id = persist ? args[1] : args[0];
       if (!id || args.length > (persist ? 2 : 1)) throw new Error('用法：/provider <id>；或 /provider save <id>');
       const p = providers().find((item) => item.id === id);
-      if (!p || !process.env[p.envKey]) throw new Error('Claude 渠道或密钥不可用，请在客户端配置并应用');
+      if (!p || !isProviderReady(p)) throw new Error('Claude 渠道或官方账号凭据不可用，请在客户端配置并登录/应用');
       await onConfigChange?.(event.chat_id, 'provider-change');
+      const prevSettings = settings(session);
+      let targetModels = Array.isArray(p.models) && p.models.length ? [...p.models] : [p.model];
+      let targetCaps = p.modelCapabilities || {};
+      try {
+        const live = await fetchModels(p, { forceRefresh: false });
+        if (Array.isArray(live) && live.length) targetModels = live;
+      } catch {}
+      const capRes = await fetchLiveCapabilities(p, { forceRefresh: false });
+      if (capRes.ok && Object.keys(capRes.modelCapabilities || {}).length) {
+        targetCaps = capRes.modelCapabilities;
+        if (p.authMode === 'official' && capRes.models?.length) targetModels = capRes.models;
+      }
+      const modelCompatible = Boolean(prevSettings.model && targetModels.includes(prevSettings.model));
+      const nextModel = modelCompatible ? prevSettings.model : (p.model || targetModels[0]);
+      const { efforts: allowedEfforts } = liveEffortsFor(nextModel, targetCaps);
+      const nextEffort = allowedEfforts.includes(prevSettings.reasoning)
+        ? prevSettings.reasoning
+        : (allowedEfforts.includes(p.effort) ? p.effort : (allowedEfforts.includes('high') ? 'high' : allowedEfforts[0] || 'high'));
+      const compatNote = !modelCompatible && prevSettings.model && nextModel !== prevSettings.model
+        ? `\n（原模型 \`${prevSettings.model}\` 不在目标渠道目录中，已自动切换为 \`${nextModel}\`）`
+        : '';
       if (persist) {
         persistDefaults(
-          { mode: 'claude', id: p.id, name: p.name, baseUrl: p.baseUrl,
-            envKey: p.envKey, wireApi: 'anthropic-messages', model: p.model, reasoning: p.effort || 'high' },
-          { enginePatch: { provider: p.id, model: p.model, modelProvider: p.id, reasoning: p.effort || 'high' }, providerMeta: p },
+          { mode: 'claude', id: p.id, name: p.name, authMode: p.authMode || 'api-key',
+            ...(p.authMode === 'official' ? { accountAlias: p.accountAlias || p.id, authKind: p.authKind || 'oauth-token', authHome: p.authHome || '' } : {}),
+            baseUrl: p.baseUrl, envKey: p.envKey, wireApi: p.wireApi || 'anthropic-messages', model: nextModel, reasoning: nextEffort },
+          { enginePatch: { provider: p.id, model: nextModel, modelProvider: p.id, reasoning: nextEffort }, providerMeta: p },
         );
         session.providerOverride = ''; session.modelOverride = ''; session.reasoningOverride = '';
       } else {
-        session.providerOverride = p.id; session.modelOverride = p.model; session.reasoningOverride = p.effort || 'high';
+        session.providerOverride = p.id; session.modelOverride = nextModel; session.reasoningOverride = nextEffort;
       }
-      changed(session); await reply(modelStatus(session, persist ? '已切换并保存为全部 Claude Bot 引擎默认渠道' : '已切换当前会话渠道')); return true;
+      changed(session); await reply(`${modelStatus(session, persist ? '已切换并保存为全部 Claude Bot 引擎默认渠道' : '已切换当前会话渠道')}${compatNote}`); return true;
     }
     if (!['/model', '/effort'].includes(command.name)) return false;
     if (command.name === '/effort') {
@@ -239,27 +316,40 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     const provider = currentProvider(session);
     if (['list', 'refresh'].includes(op)) {
       let models = provider.models || [provider.model]; let notice = '';
+      const force = op === 'refresh' || op === 'list';
+      let capRes = { ok: false, modelCapabilities: provider.modelCapabilities || {} };
       try {
-        models = await fetchModels(provider);
-        // Hold the shared cross-process lock around catalog read-modify-write so desktop & bridge edits never clobber each other.
-        const lockDir = path.join(path.dirname(config.claudeProviderCatalog), 'claude-providers.lock');
-        const releaseLock = await lockDirectoryAsync(lockDir, { purpose: 'claude-providers', bot: config.larkProfile || 'bridge' }, 3000);
-        try {
-          const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8'));
-          const current = catalog.providers.find((p) => p.id === provider.id);
-          if (current) {
-            current.models = models;
-            writeJsonFileAtomicSync(config.claudeProviderCatalog, catalog);
+        models = await fetchModels(provider, { forceRefresh: force });
+        if (provider.authMode !== 'official' && config.claudeProviderCatalog && fs.existsSync(config.claudeProviderCatalog)) {
+          // Hold the shared cross-process lock around catalog read-modify-write so desktop & bridge edits never clobber each other.
+          const lockDir = path.join(path.dirname(config.claudeProviderCatalog), 'claude-providers.lock');
+          const releaseLock = await lockDirectoryAsync(lockDir, { purpose: 'claude-providers', bot: config.larkProfile || 'bridge' }, 3000);
+          try {
+            const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8'));
+            const current = catalog.providers.find((p) => p.id === provider.id);
+            if (current) {
+              current.models = models;
+              writeJsonFileAtomicSync(config.claudeProviderCatalog, catalog);
+            }
+          } finally {
+            releaseLock();
           }
-        } finally {
-          releaseLock();
         }
       } catch (error) { notice = `\n查询失败：${error.message}；以下使用已保存的模型列表。`; }
+      capRes = await fetchLiveCapabilities(provider, { forceRefresh: op === 'refresh' });
+      const capMap = capRes.modelCapabilities || provider.modelCapabilities || {};
       const activeModel = settings(session).model;
-      const formatted = models.map((m) => (m === activeModel ? `● \`${m}\` ← 当前` : `  \`${m}\``));
+      const formatted = models.map((m) => {
+        const cap = lookupClaudeModelCapability(m, capMap);
+        const effortTag = cap?.supportedEffortLevels?.length ? `（强度：${cap.supportedEffortLevels.join(' / ')}）` : '';
+        return m === activeModel ? `● \`${m}\`${effortTag} ← 当前` : `  \`${m}\`${effortTag}`;
+      });
+      const sourceLabel = provider.authMode === 'official'
+        ? (capRes.ok ? '原生 CLI 实时探测' : '已保存目录')
+        : (capRes.ok ? '渠道实时 /v1/models + 原生 CLI 实时能力' : '渠道实时 /v1/models');
       await reply([
         '**Claude 可用模型列表**',
-        `当前模型：\`${activeModel}\` · 思考强度：\`${settings(session).reasoning}\` · 渠道：\`${provider.id}\`${notice}`,
+        `当前模型：\`${activeModel}\` · 思考强度：\`${settings(session).reasoning}\` · 渠道：\`${provider.id}\` · 来源：${sourceLabel}${notice}`,
         '',
         formatted.join('\n'),
         '',
@@ -270,19 +360,28 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       const activeModel = settings(session).model;
       let liveLine = '';
       try {
-        const liveModels = await fetchModels(provider);
+        const liveModels = await fetchModels(provider, { forceRefresh: true });
         liveLine = liveModels.includes(activeModel)
           ? `渠道实时核验：\`${activeModel}\` 在 \`${provider.id}\` 实时目录中可见（共 ${liveModels.length} 个模型）`
-          : `渠道实时核验：⚠️ \`${activeModel}\` 当前不在 \`${provider.id}\` 实时 \`/v1/models\` 目录中（共 ${liveModels.length} 个模型）`;
+          : `渠道实时核验：⚠️ \`${activeModel}\` 当前不在 \`${provider.id}\` 实时目录中（共 ${liveModels.length} 个模型）`;
       } catch (error) {
         liveLine = `渠道实时核验：暂不可用（${error.message}）`;
       }
+      const capRes = await fetchLiveCapabilities(provider, { forceRefresh: true });
+      const { efforts, capability, fromLive } = liveEffortsFor(activeModel, capRes.modelCapabilities);
+      const effortSource = capRes.ok && fromLive
+        ? `原生 CLI 实时探测（v${capRes.claudeCodeVersion || 'live'}）`
+        : '本地默认兜底（CLI 实时探针暂不可用）';
+      const detailParts = [];
+      if (capability?.resolvedModel && capability.resolvedModel !== activeModel) detailParts.push(`映射模型 \`${capability.resolvedModel}\``);
+      if (capability?.supportsAdaptiveThinking) detailParts.push('支持自适应思考');
+      if (capability && capability.supportsThinkingOff === false) detailParts.push('不支持关闭思考');
       await reply([
         '**Claude 模型能力说明**',
         `当前模型：\`${activeModel}\` · 思考强度：\`${settings(session).reasoning}\` · 渠道：\`${provider.id}\``,
         liveLine,
-        'Claude CLI 接受的强度：`low`、`medium`、`high`、`xhigh`、`max`。',
-        '注：Anthropic / 第三方 `/v1/models` 接口不返回思考强度元数据，强度原样透传给 CLI，实际支持情况以渠道响应为准。',
+        `实时支持强度：${efforts.map((e) => `\`${e}\``).join('、')}（来源：${effortSource}）`,
+        ...(detailParts.length ? [`模型特性：${detailParts.join(' · ')}`] : []),
         '',
         '用法：`/model effort high`、`/effort high`、`/model <模型ID> high`、`/model test <模型ID>`',
       ].join('\n')); return true;
@@ -326,7 +425,18 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     }
     const model = effortOnly ? settings(session).model : args[0];
     const effort = effortOnly || args[1] ? validEffort(args[1]) : null;
-    if (!(provider.models || [provider.model]).includes(model)) throw new Error('模型不在该渠道列表中，请先 /model list');
+    if (effort) {
+      const capRes = await fetchLiveCapabilities(provider, { forceRefresh: false });
+      const { efforts: allowedEfforts, fromLive } = liveEffortsFor(model, capRes.modelCapabilities);
+      if (fromLive && !allowedEfforts.includes(effort)) {
+        throw new Error(`模型 ${model} 当前实时支持的思考强度为：${allowedEfforts.join('、')}`);
+      }
+    }
+    if (!(provider.models || [provider.model]).includes(model)) {
+      let liveModels = [];
+      try { liveModels = await fetchModels(provider, { forceRefresh: true }); } catch {}
+      if (!liveModels.includes(model)) throw new Error('模型不在该渠道列表中，请先 /model list');
+    }
     await onConfigChange?.(event.chat_id, effortOnly ? 'effort-change' : 'model-change');
     if (persist) {
       if (effortOnly) {
@@ -335,8 +445,9 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       } else {
         const nextEffort = effort || settings(session).reasoning;
         persistDefaults(
-          { mode: 'claude', id: provider.id, name: provider.name,
-            baseUrl: provider.baseUrl, envKey: provider.envKey, wireApi: 'anthropic-messages',
+          { mode: 'claude', id: provider.id, name: provider.name, authMode: provider.authMode || 'api-key',
+            ...(provider.authMode === 'official' ? { accountAlias: provider.accountAlias || provider.id, authKind: provider.authKind || 'oauth-token', authHome: provider.authHome || '' } : {}),
+            baseUrl: provider.baseUrl, envKey: provider.envKey, wireApi: provider.wireApi || 'anthropic-messages',
             model, reasoning: nextEffort },
           { enginePatch: { model, modelProvider: provider.id, reasoning: nextEffort } },
         );

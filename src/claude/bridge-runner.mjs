@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ClaudeCliClient } from './cli-client.mjs';
+import { ClaudeCliClient, probeClaudeCapabilities } from './cli-client.mjs';
+import claudeAccounts from './accounts.cjs';
 import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
 import {
   formatAttachmentFailurePromptNote,
@@ -39,6 +40,24 @@ function prepareClaudeMcpConfig(filePath, config, env = process.env) {
 }
 
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+function contextUsageScore(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const pct = Number(usage.percent);
+  if (Number.isFinite(pct) && pct > 0) return pct;
+  const used = Number(usage.usedTokens);
+  return Number.isFinite(used) && used > 0 ? used : null;
+}
+
+function higherContextUsage(current, candidate) {
+  if (!candidate) return current || null;
+  if (!current) return candidate;
+  const curScore = contextUsageScore(current);
+  const nextScore = contextUsageScore(candidate);
+  if (nextScore === null) return current;
+  if (curScore === null) return candidate;
+  return nextScore >= curScore ? candidate : current;
+}
 
 export function extractClaudeContextWindow(result, activeModel = '') {
   const modelUsage = result?.modelUsage && typeof result.modelUsage === 'object' ? result.modelUsage : null;
@@ -80,7 +99,8 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   userText, sendText, sendMarkdown, activeChildren, activeJobs, appendText, reduceEvent,
   markPhase, ensureDone, markInterrupted, markError, terminateProcessTree, log,
   queueSummary, refreshModels, sharedSessions, pendingAttachments = null, cleanupClearedDownloads = null,
-  createClient = (options) => new ClaudeCliClient(options) }) {
+  createClient = (options) => new ClaudeCliClient(options),
+  probeCapabilitiesImpl = probeClaudeCapabilities }) {
   const withAttachmentLock = (chatId, fn) => (
     pendingAttachments?.withAttachmentLock
       ? pendingAttachments.withAttachmentLock(chatId, fn)
@@ -255,16 +275,77 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     collectNativeSessions: collectNativeClaudeSessions,
     onBeforeDelete: retireWarmMatching,
   });
+  const capabilityCache = new Map();
+  const CAPABILITY_CACHE_TTL_MS = 5 * 60_000;
+
+  function claudeAccountsDir() {
+    if (config.claudeAccountsRoot) return path.resolve(config.claudeAccountsRoot);
+    const dataRoot = claudeDataRootFromConfig(config);
+    return dataRoot ? claudeAccounts.accountsRoot(dataRoot) : '';
+  }
+
+  function resolveProviderRuntimePayload(definition, modelOverride = '') {
+    if (!definition) throw new Error('Claude 渠道未找到');
+    const model = modelOverride || definition.model;
+    if (definition.authMode === 'official') {
+      const cred = claudeAccounts.resolveAccountCredential(definition, process.env);
+      if (!cred.available) {
+        throw new Error(`Claude 官方账号 ${definition.accountAlias || definition.id} 凭据不可用，请在客户端重新登录`);
+      }
+      return {
+        ...definition,
+        model,
+        oauthToken: cred.oauthToken,
+        authHome: cred.authHome,
+      };
+    }
+    const apiKey = process.env[definition.envKey];
+    if (!apiKey) throw new Error(`Claude 渠道 ${definition.name || definition.id} 的密钥不可用，请应用最新 Provider 配置`);
+    return { ...definition, model, apiKey };
+  }
+
+  async function probeCapabilities(definition, { forceRefresh = false } = {}) {
+    if (!definition) throw new Error('Claude 渠道未找到');
+    const cacheKey = `${definition.id}\0${definition.authMode || 'api-key'}\0${definition.baseUrl || ''}`;
+    const cached = capabilityCache.get(cacheKey);
+    if (!forceRefresh && cached && Date.now() - cached.fetchedAt < CAPABILITY_CACHE_TTL_MS) {
+      return { ...cached, fromCache: true };
+    }
+    const payload = resolveProviderRuntimePayload(definition);
+    const probed = await probeCapabilitiesImpl({
+      command: config.claudeCli?.command,
+      cwd: config.workspace,
+      home: config.claudeHome,
+      provider: payload,
+      environment: process.env,
+    });
+    const entry = { ...probed, fetchedAt: Date.now() };
+    capabilityCache.set(cacheKey, entry);
+    if (definition.authMode === 'official') {
+      const accRoot = claudeAccountsDir();
+      if (accRoot && probed.models?.length) {
+        try {
+          claudeAccounts.updateAccountCatalog(accRoot, definition.id, {
+            models: probed.models,
+            modelCapabilities: probed.modelCapabilities,
+          });
+        } catch {}
+      }
+    }
+    return { ...entry, fromCache: false };
+  }
+
   const commands = createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions,
     activeJobs, getChatState, getSession, queueSummary, refreshModels, sharedSessions, resolveSession, accessContextFor,
-    hasWarm,
+    hasWarm, probeCapabilities,
     onConfigChange: (chatId, reason) => retireWarmSession(chatId, reason),
     testModel: async (event, session, model) => {
       const selected = settings(session);
       const definition = providers().find((p) => p.id === selected.provider);
+      const runtimeProvider = resolveProviderRuntimePayload(definition, model);
       const started = Date.now();
       const client = createClient({ command: config.claudeCli.command, cwd: config.workspace, home: config.claudeHome,
-        provider: { ...definition, model, apiKey: process.env[definition.envKey] }, model, effort: selected.reasoning,
+        provider: runtimeProvider, model, effort: selected.reasoning,
         disableMcp: true, tools: '', persistSession: false, permissionMode: selected.permissionMode,
         totalTimeoutMs: 90_000, upstreamTimeoutMs: 60_000,
         onStarted: (child) => {
@@ -286,9 +367,17 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   }
 
   function providers() {
-    if (!config.claudeProviderCatalog) return [];
-    const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8'));
-    return catalog.providers || [];
+    const apiProviders = [];
+    if (config.claudeProviderCatalog && fs.existsSync(config.claudeProviderCatalog)) {
+      try {
+        const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8'));
+        if (Array.isArray(catalog.providers)) apiProviders.push(...catalog.providers);
+      } catch {}
+    }
+    const accRoot = claudeAccountsDir();
+    const officialAccounts = accRoot ? claudeAccounts.listAccountProviders(accRoot, process.env) : [];
+    const seenIds = new Set(officialAccounts.map((item) => item.id));
+    return [...officialAccounts, ...apiProviders.filter((item) => item && !seenIds.has(item.id))];
   }
 
   function settings(session) {
@@ -347,8 +436,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     if (session.engine && session.engine !== 'claude') throw new Error('该会话属于其他内核，请新建 Claude 会话');
     const selected = settings(session);
     const definition = providers().find((item) => item.id === selected.provider);
-    const apiKey = process.env[definition.envKey];
-    if (!apiKey) throw new Error(`Claude 渠道 ${definition.name} 的密钥不可用，请应用最新 Provider 配置`);
+    const runtimeProvider = resolveProviderRuntimePayload(definition, selected.model);
     const startedAt = Date.now();
     let flushTimer;
     let flushPromise = Promise.resolve();
@@ -389,7 +477,11 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       if (item.type === 'compacted') {
         session.lastCompactedAt = item.at;
         session.lastContextUsage = null;
-        if (state) state.meta.contextUsage = null;
+        session.lastContextPeakUsage = null;
+        if (state) {
+          state.meta.contextUsage = null;
+          state.meta.contextPeakUsage = null;
+        }
         saveSessions();
       }
       if (!state) return;
@@ -434,7 +526,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
             ? Math.min(100, Math.round((contextTokens / existingWindow) * 1000) / 10)
             : null;
           session.lastContextUsage = { usedTokens: contextTokens, contextWindow: existingWindow, percent, updatedAt: Date.now() };
+          session.lastContextPeakUsage = higherContextUsage(session.lastContextPeakUsage, session.lastContextUsage);
           state.meta.contextUsage = session.lastContextUsage;
+          state.meta.contextPeakUsage = session.lastContextPeakUsage;
         }
       } else if (item.type === 'compacting_started') {
         markPhase(state, 'compacting', { connection: 'connected' });
@@ -456,7 +550,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
             ? Math.min(100, Math.round((usedTokens / contextWindow) * 1000) / 10)
             : null;
           session.lastContextUsage = { usedTokens, contextWindow, percent, updatedAt: Date.now() };
+          session.lastContextPeakUsage = higherContextUsage(session.lastContextPeakUsage, session.lastContextUsage);
           state.meta.contextUsage = session.lastContextUsage;
+          state.meta.contextPeakUsage = session.lastContextPeakUsage;
         }
         session.lastTokenUsage = {
           total: {
@@ -503,7 +599,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
       if (!reusedWarm) {
         client = createClient({ command: config.claudeCli.command, cwd: workspace,
-          home: nativeHome, toolHome: config.claudeHome, provider: { ...definition, model: selected.model, apiKey },
+          home: nativeHome, toolHome: config.claudeHome, provider: runtimeProvider,
           sessionId, resume: Boolean(session.claudeSessionId), model: selected.model, effort: selected.reasoning,
           permissionMode: selected.permissionMode, disableMcp: config.disableMcp, keepAlive: IDLE_TTL_MS > 0,
           allowedTools: ['Read', 'Glob', 'Grep', 'LS', 'Skill', 'mcp__feishu_bridge__current_conversation'],
@@ -679,7 +775,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         ? (sharedSessions.acquireAsync ? await sharedSessions.acquireAsync(session, 'reset') : sharedSessions.acquire(session, 'reset'))
         : null;
       try {
-        session.claudeSessionId = ''; session.messages = []; session.lastContextUsage = null; session.lastTokenUsage = null;
+        session.claudeSessionId = ''; session.messages = []; session.lastContextUsage = null; session.lastContextPeakUsage = null; session.lastTokenUsage = null;
         session.lastCompactedAt = null;
         if (sharedSessions?.saveSessionsAsync) await sharedSessions.saveSessionsAsync();
         else saveSessions();

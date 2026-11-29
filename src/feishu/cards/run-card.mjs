@@ -1430,13 +1430,15 @@ export function createRunCardRenderer(deps = {}) {
     if (state.meta.engine === 'claude') {
       const context = state.meta.contextUsage;
       const compactLabel = state.meta.compactedAt ? `上次压缩 ${formatTime(state.meta.compactedAt)}` : '未观察到压缩';
+      const peak = renderContextUsage(state.meta.contextPeakUsage, '曾达');
+      const showPeak = peak && isContextUsageHigher(state.meta.contextPeakUsage, context);
       if (Number(context?.contextWindow || 0) > 0) {
         const renderedContext = renderContextUsage(context, '当前窗口');
-        return [renderedContext || '当前上下文未知', compactLabel].join(' · ');
+        return [renderedContext || '当前上下文未知', showPeak ? peak : '', compactLabel].filter(Boolean).join(' · ');
       }
       const used = context?.usedTokens;
       return [used == null ? '当前上下文未知' : `当前请求上下文 ${formatNumber(used)} tokens`,
-        '容量未提供', compactLabel].join(' · ');
+        '容量未提供', showPeak ? peak : '', compactLabel].filter(Boolean).join(' · ');
     }
     const parts = [];
     const context = renderContextUsage(state.meta.contextUsage, "当前窗口");

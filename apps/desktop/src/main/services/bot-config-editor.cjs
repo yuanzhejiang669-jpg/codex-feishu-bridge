@@ -2,7 +2,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { normalizeEngine } = require("./agent-engines.cjs");
-const { readCatalog: readClaudeCatalog, EFFORTS: CLAUDE_EFFORTS } = require("./claude-providers.cjs");
+const { readCatalog: readClaudeCatalog, listOfficialClaudeProviders, EFFORTS: CLAUDE_EFFORTS } = require("./claude-providers.cjs");
 const { queueClaudeReconfiguration } = require("./claude-reconfiguration.cjs");
 const { queueCodexBotReload } = require("./codex-reconfiguration.cjs");
 
@@ -98,13 +98,16 @@ async function updateManagedBotConfig(input = {}, options = {}) {
       const targetProviderId = providerChanged
         ? String(input.providerId || "").trim()
         : String(next.provider?.id || "").trim();
+      const officialDef = listOfficialClaudeProviders(options.dataRoot, options.env || process.env)
+        .find((item) => item.id === targetProviderId);
       const catalog = readClaudeCatalog(options.dataRoot);
-      const providerDef = catalog.providers.find((item) => item.id === targetProviderId);
-      if (!providerDef) throw new Error(`找不到 Claude 渠道：${targetProviderId || "(空)"}`);
+      const providerDef = officialDef || catalog.providers.find((item) => item.id === targetProviderId);
+      if (!providerDef) throw new Error(`找不到 Claude 渠道或官方账号：${targetProviderId || "(空)"}`);
+      const isOfficial = providerDef.authMode === "official";
       const targetModel = modelChanged
         ? String(input.model || "").trim()
         : (providerChanged && targetProviderId !== next.provider?.id ? providerDef.model : (next.provider?.model || providerDef.model));
-      if (!targetModel || (Array.isArray(providerDef.models) && providerDef.models.length && !providerDef.models.includes(targetModel))) {
+      if (!targetModel || (!isOfficial && Array.isArray(providerDef.models) && providerDef.models.length && !providerDef.models.includes(targetModel))) {
         throw new Error(`模型不在渠道 ${providerDef.id} 列表中：${targetModel}`);
       }
       const targetReasoning = reasoningChanged
@@ -113,16 +116,32 @@ async function updateManagedBotConfig(input = {}, options = {}) {
       if (!CLAUDE_EFFORTS.has(targetReasoning)) {
         throw new Error(`Claude 思考强度无效：${targetReasoning}`);
       }
-      next.provider = {
-        mode: "claude",
-        id: providerDef.id,
-        name: providerDef.name,
-        model: targetModel,
-        reasoning: targetReasoning,
-        envKey: providerDef.envKey,
-        baseUrl: providerDef.baseUrl,
-        wireApi: "anthropic-messages",
-      };
+      next.provider = isOfficial
+        ? {
+            mode: "claude",
+            id: providerDef.id,
+            name: providerDef.name,
+            model: targetModel,
+            reasoning: targetReasoning,
+            authMode: "official",
+            accountAlias: providerDef.accountAlias || providerDef.id,
+            authKind: providerDef.authKind || "oauth-token",
+            envKey: providerDef.envKey,
+            authHome: providerDef.authHome || "",
+            baseUrl: providerDef.baseUrl,
+            wireApi: "claude-official",
+          }
+        : {
+            mode: "claude",
+            id: providerDef.id,
+            name: providerDef.name,
+            model: targetModel,
+            reasoning: targetReasoning,
+            authMode: "api-key",
+            envKey: providerDef.envKey,
+            baseUrl: providerDef.baseUrl,
+            wireApi: "anthropic-messages",
+          };
       if (next.claudeHome) {
         const settingsPath = path.join(next.claudeHome, "settings.json");
         const originalNative = readJsonOptional(settingsPath);

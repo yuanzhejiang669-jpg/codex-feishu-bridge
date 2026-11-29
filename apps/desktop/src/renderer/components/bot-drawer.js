@@ -7,6 +7,7 @@ let previousFocus = null;
 let refreshCallback = null;
 let larkAuthBotName = "";
 const readinessCache = new Map();
+const liveProbeCache = new Map();
 const logState = {
   stream: "stdout",
   lines: 200,
@@ -155,10 +156,26 @@ function renderConfigTab(bot, state) {
     `;
   } else if (engine === "claude") {
     const currentMode = bot.claude?.permissionMode || "bypassPermissions";
-    const providers = state?.claudeProviders?.providers || [];
+    const providers = state?.claudeProviders?.allProviders || [
+      ...(state?.claudeProviders?.officialAccounts || []),
+      ...(state?.claudeProviders?.providers || []),
+    ];
     const currentProviderId = bot.provider?.id || "";
+    const selectedProv = providers.find((p) => p.id === currentProviderId) || null;
     const currentModel = bot.provider?.model || "";
     const currentReasoning = bot.provider?.reasoning || "high";
+    const cachedProbe = liveProbeCache.get(`claude:${currentProviderId}`) || null;
+    const modelList = cachedProbe?.models?.length ? cachedProbe.models : (selectedProv?.models || []);
+    const caps = cachedProbe?.modelCapabilities || selectedProv?.modelCapabilities || {};
+    const matchedCap = caps[currentModel]
+      || Object.entries(caps).find(([k]) => k.toLowerCase() === currentModel.toLowerCase())?.[1]
+      || (["opus", "fable", "sonnet", "haiku"].find((a) => currentModel.toLowerCase().includes(a)) ? caps[["opus", "fable", "sonnet", "haiku"].find((a) => currentModel.toLowerCase().includes(a))] : null)
+      || caps.default
+      || null;
+    const effortOptions = Array.isArray(matchedCap?.supportedEffortLevels) && matchedCap.supportedEffortLevels.length
+      ? matchedCap.supportedEffortLevels
+      : efforts;
+    const finalEfforts = effortOptions.includes(currentReasoning) ? effortOptions : [...effortOptions, currentReasoning];
     authSection = `
       <div class="field">
         <label for="cfg-perm-mode">工具授权模式</label>
@@ -172,26 +189,40 @@ function renderConfigTab(bot, state) {
     providerSection = `
       <div class="form-grid-2">
         <div class="field">
-          <label for="cfg-provider">Claude 渠道</label>
+          <label for="cfg-provider">Claude 官方账号或渠道</label>
           <select class="select" id="cfg-provider" name="providerId">
-            ${providers.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === currentProviderId ? "selected" : ""}>${escapeHtml(p.name || p.id)}${p.credentialAvailable ? "" : "（缺 Key）"}</option>`).join("") || `<option value="">未配置 Claude 渠道</option>`}
+            ${providers.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === currentProviderId ? "selected" : ""}>${p.authMode === "official" ? "[官方] " : ""}${escapeHtml(p.name || p.id)}${p.credentialAvailable ? "" : "（凭据不可用）"}</option>`).join("") || `<option value="">未配置 Claude 账号或渠道</option>`}
           </select>
         </div>
         <div class="field">
-          <label for="cfg-reasoning">默认思考强度</label>
+          <label for="cfg-reasoning">默认思考强度${cachedProbe ? "（实时）" : ""}</label>
           <select class="select" id="cfg-reasoning" name="reasoning">
-            ${efforts.map((effort) => `<option value="${effort}" ${effort === currentReasoning ? "selected" : ""}>${effort}</option>`).join("")}
+            ${finalEfforts.map((effort) => `<option value="${effort}" ${effort === currentReasoning ? "selected" : ""}>${effort}</option>`).join("")}
           </select>
         </div>
         <div class="field form-span-2">
           <label for="cfg-model">默认模型</label>
-          <input class="input" id="cfg-model" name="model" value="${escapeHtml(currentModel)}" placeholder="填写所选渠道支持的模型 ID" />
+          <div class="inline-actions">
+            <input class="input" id="cfg-model" name="model" list="cfg-claude-model-list" value="${escapeHtml(currentModel)}" placeholder="填写所选账号或渠道支持的模型 ID" />
+            <button class="btn btn-sm" type="button" id="btn-drawer-probe-claude">刷新实时模型与强度</button>
+          </div>
+          <datalist id="cfg-claude-model-list">${modelList.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}</datalist>
+          <span class="field-hint" id="cfg-live-hint">${cachedProbe ? `实时探测：${modelList.length} 个模型 · 支持档位 ${effortOptions.join(" / ")}` : "可点击右侧按钮实时查询当前账号/渠道的最新模型与支持思考强度。"}</span>
         </div>
       </div>
     `;
   } else {
     const accounts = state?.modelSources?.accounts || [];
     const currentAlias = bot.openaiAccount || "";
+    const currentModel = bot.provider?.model || "";
+    const currentReasoning = bot.provider?.reasoning || "";
+    const codexEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const cacheKey = `codex:${currentAlias || bot.codexHome || "default"}`;
+    const cachedProbe = liveProbeCache.get(cacheKey) || null;
+    const liveModels = cachedProbe?.models || [];
+    const matchedLive = liveModels.find((m) => m.id === currentModel) || null;
+    const effortOptions = matchedLive?.supportedReasoningEfforts?.length ? matchedLive.supportedReasoningEfforts : codexEfforts;
+    const finalEfforts = !currentReasoning || effortOptions.includes(currentReasoning) ? effortOptions : [...effortOptions, currentReasoning];
     authSection = `
       <div class="field">
         <label>工具授权策略</label>
@@ -211,6 +242,24 @@ function renderConfigTab(bot, state) {
             <option value="" ${!currentAlias ? "selected" : ""}>跟随所属 Codex Home 默认</option>
             ${accounts.map((acc) => `<option value="${escapeHtml(acc.alias)}" ${acc.alias === currentAlias ? "selected" : ""}>${escapeHtml(acc.email || acc.alias)}</option>`).join("")}
           </select>
+        </div>
+        <div class="field">
+          <label for="cfg-model">默认模型（可选，留空跟随配置）</label>
+          <input class="input" id="cfg-model" name="model" list="cfg-codex-model-list" value="${escapeHtml(currentModel)}" placeholder="例如 gpt-5.6-sol 或留空" />
+          <datalist id="cfg-codex-model-list">${liveModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.displayName || "")}</option>`).join("")}</datalist>
+        </div>
+        <div class="field">
+          <label for="cfg-reasoning">默认推理强度${matchedLive?.liveEfforts ? "（实时）" : ""}</label>
+          <select class="select" id="cfg-reasoning" name="reasoning">
+            <option value="" ${!currentReasoning ? "selected" : ""}>跟随默认</option>
+            ${finalEfforts.map((effort) => `<option value="${effort}" ${effort === currentReasoning ? "selected" : ""}>${effort}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field form-span-2">
+          <div class="inline-actions">
+            <button class="btn btn-sm" type="button" id="btn-drawer-probe-codex">刷新实时模型与强度</button>
+            <span class="field-hint" id="cfg-live-hint">${cachedProbe ? `实时探测（${cachedProbe.source}）：共 ${liveModels.length} 个模型${matchedLive ? ` · 当前模型档位 ${matchedLive.supportedReasoningEfforts.join(" / ")}` : ""}` : "实时拉取当前绑定账号或渠道的最新模型与支持推理档位。"}</span>
+          </div>
         </div>
       </div>
     `;
@@ -456,6 +505,140 @@ export function renderBotDrawer() {
     }
   });
 
+  const probeClaudeBtn = backdrop.querySelector("#btn-drawer-probe-claude");
+  probeClaudeBtn?.addEventListener("click", async () => {
+    const provSelect = backdrop.querySelector("#cfg-provider");
+    const providerId = provSelect?.value || bot.provider?.id || "";
+    if (!providerId) return;
+    probeClaudeBtn.disabled = true;
+    probeClaudeBtn.textContent = "探测中...";
+    try {
+      const all = state?.claudeProviders?.allProviders || [
+        ...(state?.claudeProviders?.officialAccounts || []),
+        ...(state?.claudeProviders?.providers || []),
+      ];
+      const target = all.find((p) => p.id === providerId);
+      const res = await api.claudeProbeCapabilities({ providerId, authMode: target?.authMode || undefined });
+      liveProbeCache.set(`claude:${providerId}`, res);
+      const modelInput = backdrop.querySelector("#cfg-model");
+      const datalist = backdrop.querySelector("#cfg-claude-model-list");
+      const reasoningSelect = backdrop.querySelector("#cfg-reasoning");
+      const hintEl = backdrop.querySelector("#cfg-live-hint");
+      if (datalist) {
+        datalist.innerHTML = (res.models || []).map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+      }
+      if (modelInput && res.models?.length && (!modelInput.value.trim() || !res.models.includes(modelInput.value.trim()))) {
+        modelInput.value = res.models[0];
+      }
+      const chosenModel = modelInput?.value?.trim() || res.models?.[0] || "";
+      const caps = res.modelCapabilities || {};
+      const cap = caps[chosenModel] || caps.default || null;
+      const levels = Array.isArray(cap?.supportedEffortLevels) && cap.supportedEffortLevels.length
+        ? cap.supportedEffortLevels
+        : ["low", "medium", "high", "xhigh", "max"];
+      if (reasoningSelect) {
+        const prev = reasoningSelect.value || "high";
+        const nextVal = levels.includes(prev) ? prev : (levels.includes("high") ? "high" : levels[0]);
+        reasoningSelect.innerHTML = levels.map((e) => `<option value="${escapeHtml(e)}" ${e === nextVal ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
+        reasoningSelect.value = nextVal;
+      }
+      if (hintEl) hintEl.textContent = `实时探测：${(res.models || []).length} 个模型 · 支持档位 ${levels.join(" / ")}`;
+      showToast(`已实时刷新 ${(res.models || []).length} 个 Claude 模型`, "ok");
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      probeClaudeBtn.disabled = false;
+      probeClaudeBtn.textContent = "刷新实时模型与强度";
+    }
+  });
+
+  const probeCodexBtn = backdrop.querySelector("#btn-drawer-probe-codex");
+  probeCodexBtn?.addEventListener("click", async () => {
+    probeCodexBtn.disabled = true;
+    probeCodexBtn.textContent = "探测中...";
+    try {
+      const accountAlias = backdrop.querySelector("#cfg-openai-account")?.value || "";
+      const res = await api.codexProbeCapabilities({
+        accountAlias,
+        codexHome: bot.codexHome || "",
+        providerId: bot.provider?.id || "",
+      });
+      const cacheKey = `codex:${accountAlias || bot.codexHome || "default"}`;
+      liveProbeCache.set(cacheKey, res);
+      const modelInput = backdrop.querySelector("#cfg-model");
+      const datalist = backdrop.querySelector("#cfg-codex-model-list");
+      const reasoningSelect = backdrop.querySelector("#cfg-reasoning");
+      const hintEl = backdrop.querySelector("#cfg-live-hint");
+      const liveModels = res.models || [];
+      if (datalist) {
+        datalist.innerHTML = liveModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.displayName || "")}</option>`).join("");
+      }
+      const chosenModel = modelInput?.value?.trim() || "";
+      const matched = liveModels.find((m) => m.id === chosenModel) || liveModels[0] || null;
+      if (reasoningSelect && matched?.supportedReasoningEfforts?.length) {
+        const prev = reasoningSelect.value || "";
+        const levels = matched.supportedReasoningEfforts;
+        reasoningSelect.innerHTML = `<option value="" ${!prev ? "selected" : ""}>跟随默认</option>`
+          + levels.map((e) => `<option value="${escapeHtml(e)}" ${e === prev ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
+      }
+      if (hintEl) {
+        hintEl.textContent = `实时探测（${res.source}）：共 ${liveModels.length} 个模型${matched ? ` · 档位 ${matched.supportedReasoningEfforts.join(" / ")}` : ""}`;
+      }
+      showToast(`已实时刷新 ${liveModels.length} 个 Codex 模型`, "ok");
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      probeCodexBtn.disabled = false;
+      probeCodexBtn.textContent = "刷新实时模型与强度";
+    }
+  });
+
+  if (engine === "claude") {
+    const provSelect = backdrop.querySelector("#cfg-provider");
+    const modelInput = backdrop.querySelector("#cfg-model");
+    const reasoningSelect = backdrop.querySelector("#cfg-reasoning");
+    provSelect?.addEventListener("change", () => {
+      const all = state?.claudeProviders?.allProviders || [
+        ...(state?.claudeProviders?.officialAccounts || []),
+        ...(state?.claudeProviders?.providers || []),
+      ];
+      const target = all.find((p) => p.id === provSelect.value);
+      if (target && modelInput) {
+        modelInput.value = target.model || target.models?.[0] || "";
+        const datalist = backdrop.querySelector("#cfg-claude-model-list");
+        if (datalist && Array.isArray(target.models)) {
+          datalist.innerHTML = target.models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+        }
+      }
+    });
+    modelInput?.addEventListener("change", () => {
+      const cached = liveProbeCache.get(`claude:${provSelect?.value || bot.provider?.id || ""}`);
+      const caps = cached?.modelCapabilities || {};
+      const cap = caps[modelInput.value.trim()] || caps.default || null;
+      if (reasoningSelect && Array.isArray(cap?.supportedEffortLevels) && cap.supportedEffortLevels.length) {
+        const prev = reasoningSelect.value || "high";
+        const levels = cap.supportedEffortLevels;
+        const nextVal = levels.includes(prev) ? prev : (levels.includes("high") ? "high" : levels[0]);
+        reasoningSelect.innerHTML = levels.map((e) => `<option value="${escapeHtml(e)}" ${e === nextVal ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
+        reasoningSelect.value = nextVal;
+      }
+    });
+  } else if (engine === "codex") {
+    const modelInput = backdrop.querySelector("#cfg-model");
+    const reasoningSelect = backdrop.querySelector("#cfg-reasoning");
+    modelInput?.addEventListener("change", () => {
+      const accountAlias = backdrop.querySelector("#cfg-openai-account")?.value || "";
+      const cached = liveProbeCache.get(`codex:${accountAlias || bot.codexHome || "default"}`);
+      const matched = (cached?.models || []).find((m) => m.id === modelInput.value.trim());
+      if (reasoningSelect && matched?.supportedReasoningEfforts?.length) {
+        const prev = reasoningSelect.value || "";
+        const levels = matched.supportedReasoningEfforts;
+        reasoningSelect.innerHTML = `<option value="" ${!prev ? "selected" : ""}>跟随默认</option>`
+          + levels.map((e) => `<option value="${escapeHtml(e)}" ${e === prev ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
+      }
+    });
+  }
+
   const saveBtn = backdrop.querySelector("#btn-drawer-save");
   saveBtn?.addEventListener("click", async () => {
     const form = backdrop.querySelector("#drawer-config-form");
@@ -470,6 +653,11 @@ export function renderBotDrawer() {
       const reasoning = form.querySelector("#cfg-reasoning");
       if (perm) payload.permissionMode = perm.value;
       if (prov && prov.value) payload.providerId = prov.value;
+      if (model) payload.model = model.value.trim();
+      if (reasoning) payload.reasoning = reasoning.value;
+    } else {
+      const model = form.querySelector("#cfg-model");
+      const reasoning = form.querySelector("#cfg-reasoning");
       if (model) payload.model = model.value.trim();
       if (reasoning) payload.reasoning = reasoning.value;
     }

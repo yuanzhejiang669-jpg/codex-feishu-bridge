@@ -206,7 +206,8 @@ function scheduleBackgroundPoll() {
     if (isConfirmModalOpen() || isCreateWizardOpen() || isBotDrawerOpen()) return;
     if (isUserEditingForm()) return;
     const loginStatus = store.desktopState?.modelSources?.accountLoginJob?.status;
-    const force = ["running", "finishing"].includes(loginStatus);
+    const claudeLoginStatus = store.desktopState?.claudeAccounts?.accountLoginJob?.status;
+    const force = ["running", "finishing"].includes(loginStatus) || ["running", "finishing"].includes(claudeLoginStatus);
     void refreshState({ force, silent: true });
   }, 10_000);
 }

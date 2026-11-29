@@ -43,6 +43,7 @@ const {
   applyDesktopModelSourceSwitch,
   listDesktopModelSources,
   previewDesktopModelSourceSwitch,
+  probeCodexLiveCapabilities,
   startDesktopOpenAiLogin,
   trustDesktopCodexHome,
 } = require("./services/model-source.cjs");
@@ -92,8 +93,10 @@ const { inspectClaudeRuntime } = require('./services/agent-engines.cjs');
 const { inspectAntigravityRuntime, inspectAntigravity, listAntigravityModels, probeAntigravityProvider,
   saveAntigravityProvider, captureAntigravityAccount, switchAntigravityAccount,
   inspectAntigravityClients, openAntigravityLogin, assignAntigravityProvider } = require('./services/antigravity.cjs');
-const { inspectClaudeProviders, listClaudeModels, probeClaudeProvider, saveClaudeProvider,
+const { inspectClaudeProviders, listClaudeModels, probeClaudeLiveCapabilities, probeClaudeProvider, saveClaudeProvider,
   replaceClaudeProviderKey } = require('./services/claude-providers.cjs');
+const { claudeAccountState, startClaudeAccountLogin, saveClaudeOAuthToken,
+  forgetClaudeAccount } = require('./services/claude-accounts.cjs');
 const { assignClaudeProvider } = require('./services/claude-bots.cjs');
 const { inspectClaudeCapabilities, migrateClaudeCapabilities, saveClaudeMcp } = require('./services/claude-capabilities.cjs');
 const { queueClaudeReconfiguration, processClaudeReconfiguration, readPending: readClaudePending } = require('./services/claude-reconfiguration.cjs');
@@ -362,7 +365,13 @@ function providerManagerOptions() {
 function claudeOptions() {
   return { dataRoot: managedDataRoot(), userHome: app.getPath('home'),
     sourceCodexHome: path.join(app.getPath('home'), '.codex'),
+    engineRoot: currentState?.engine?.engineRoot || '',
+    claudePath: currentState?.claude?.runtimePath || '',
     env: process.env, timeoutMs: 30_000,
+    onAccountSaved: async (saved) => {
+      if (saved?.alias) queueClaudeProviderUsers(saved.alias);
+      await loadState({ force: true }).catch(() => {});
+    },
     readCredential: async (name) => {
       if (!claudeCredentialStore) throw new Error('安全凭据存储尚未初始化');
       return claudeCredentialStore.read(name);
@@ -715,6 +724,7 @@ async function loadState({ force = false } = {}) {
   currentState = {
     claude: cold.claude,
     claudeProviders: inspectClaudeProviders(managedDataRoot()),
+    claudeAccounts: claudeAccountState({ dataRoot: managedDataRoot(), engineRoot: cold.engine?.engineRoot || '', env: process.env }),
     claudeCapabilities: cold.claudeCapabilities,
     claudePendingConfiguration: readClaudePending(managedDataRoot()),
     antigravity: cold.antigravity,
@@ -1036,6 +1046,33 @@ if (!singleInstance) {
       await loadState(); return result;
     });
     ipcMain.handle('desktop:claude-probe-provider', (_event, input) => probeClaudeProvider(input, claudeOptions()));
+    ipcMain.handle('desktop:claude-probe-capabilities', async (_event, input) => {
+      const result = await probeClaudeLiveCapabilities(input, claudeOptions());
+      if (result.authMode === 'official') await loadState({ force: false }).catch(() => {});
+      return result;
+    });
+    ipcMain.handle('desktop:claude-add-account', async (_event, input) => {
+      assertStartupReady();
+      const result = startClaudeAccountLogin(input || {}, claudeOptions());
+      await loadState({ force: false });
+      return result;
+    });
+    ipcMain.handle('desktop:claude-save-oauth-token', async (_event, input) => {
+      assertStartupReady();
+      const result = await saveClaudeOAuthToken(input || {}, claudeOptions());
+      if (result?.account?.alias) result.pendingBots = queueClaudeProviderUsers(result.account.alias);
+      await loadState({ force: true });
+      return result;
+    });
+    ipcMain.handle('desktop:claude-forget-account', async (_event, input) => {
+      assertStartupReady();
+      const result = await forgetClaudeAccount(input || {}, claudeOptions());
+      await loadState({ force: true });
+      return result;
+    });
+    ipcMain.handle('desktop:codex-probe-capabilities', (_event, input) => (
+      probeCodexLiveCapabilities(input || {}, modelSourceOptions())
+    ));
     ipcMain.handle('desktop:claude-save-provider', async (_event, input) => {
       assertStartupReady();
       const result = await saveClaudeProvider(input, claudeOptions());

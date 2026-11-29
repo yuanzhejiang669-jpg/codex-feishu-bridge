@@ -280,6 +280,7 @@ function processEnvironment(options, bot = null) {
     environment.CLAUDE_CLI_BIN = options.claudePath || '';
     environment.CLAUDE_CONFIG_DIR = bot.claudeHome;
     environment.CLAUDE_FEISHU_PROVIDER_CATALOG = path.join(options.dataRoot, 'claude-providers.json');
+    environment.CLAUDE_FEISHU_ACCOUNTS_ROOT = path.join(options.dataRoot, 'claude-accounts');
     environment.CLAUDE_FEISHU_PROVIDER_ID = bot.provider?.id || '';
     environment.CLAUDE_FEISHU_BOT_CONFIG = bot.configPath;
     environment.CLAUDE_FEISHU_TOOLS_ROOT = path.join(options.dataRoot, 'claude-tools');

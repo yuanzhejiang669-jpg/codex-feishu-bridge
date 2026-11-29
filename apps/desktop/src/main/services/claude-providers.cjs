@@ -1,12 +1,22 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const sourceEngineRoot = process.resourcesPath && fs.existsSync(path.join(process.resourcesPath, 'engine', 'src', 'sessions', 'native-lock.cjs'))
   ? path.join(process.resourcesPath, 'engine') : path.resolve(__dirname, '../../../../..');
 const { lockDirectoryAsync } = require(path.join(sourceEngineRoot, 'src', 'sessions', 'native-lock.cjs'));
+const claudeAccounts = require(path.join(sourceEngineRoot, 'src', 'claude', 'accounts.cjs'));
+const { inspectClaudeRuntime } = require('./agent-engines.cjs');
 
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+function engineRootFor(options = {}) {
+  if (options.engineRoot && fs.existsSync(path.join(options.engineRoot, 'src', 'claude', 'cli-client.mjs'))) {
+    return options.engineRoot;
+  }
+  return sourceEngineRoot;
+}
 
 function catalogPath(dataRoot) { return path.join(dataRoot, 'claude-providers.json'); }
 
@@ -48,20 +58,43 @@ function normalizeClaudeProvider(raw = {}) {
     models: Array.isArray(raw.models) ? raw.models.filter((m) => typeof m === 'string') : [] };
 }
 
-function inspectClaudeProviders(dataRoot, env = process.env) {
+function listOfficialClaudeProviders(dataRoot, env = process.env) {
   try {
-    return { configPath: catalogPath(dataRoot), providers: readCatalog(dataRoot).providers.map((provider) => ({
-      ...provider, engine: 'claude', wireApi: 'anthropic-messages', credentialAvailable: Boolean(env[provider.envKey]),
-    })), error: '' };
-  } catch (error) { return { configPath: catalogPath(dataRoot), providers: [], error: error.message }; }
+    return claudeAccounts.listAccountProviders(claudeAccounts.accountsRoot(dataRoot), env);
+  } catch {
+    return [];
+  }
+}
+
+function inspectClaudeProviders(dataRoot, env = process.env) {
+  const officialAccounts = listOfficialClaudeProviders(dataRoot, env);
+  try {
+    const providers = readCatalog(dataRoot).providers.map((provider) => ({
+      ...provider, engine: 'claude', authMode: 'api-key', wireApi: 'anthropic-messages', credentialAvailable: Boolean(env[provider.envKey]),
+    }));
+    return {
+      configPath: catalogPath(dataRoot),
+      providers,
+      officialAccounts,
+      allProviders: [...officialAccounts, ...providers],
+      error: '',
+    };
+  } catch (error) {
+    return { configPath: catalogPath(dataRoot), providers: [], officialAccounts, allProviders: [...officialAccounts], error: error.message };
+  }
 }
 
 function resolveClaudeProvider(dataRoot, id, env = process.env) {
+  const official = listOfficialClaudeProviders(dataRoot, env).find((item) => item.id === id);
+  if (official) {
+    if (!official.credentialAvailable) throw new Error(`Claude 官方账号 ${id} 凭据不可用，请重新登录或重新导入 Token`);
+    return official;
+  }
   const provider = readCatalog(dataRoot).providers.find((item) => item.id === id);
   if (!provider) throw new Error(`Claude Provider 不存在：${id}`);
   const apiKey = String(env[provider.envKey] || '');
   if (!apiKey) throw new Error(`Claude Provider ${id} 的 API Key 不可用`);
-  return { ...provider, apiKey };
+  return { ...provider, authMode: 'api-key', apiKey };
 }
 
 async function request(provider, apiKey, endpoint, body, options = {}) {
@@ -83,7 +116,114 @@ async function request(provider, apiKey, endpoint, body, options = {}) {
   }
 }
 
-async function listClaudeModels(raw, options) {
+async function probeClaudeLiveCapabilities(raw = {}, options = {}) {
+  const env = options.env || process.env;
+  const dataRoot = options.dataRoot || '';
+  const claudePath = String(options.claudePath || inspectClaudeRuntime({ userHome: options.userHome }).runtimePath || '').trim();
+  const targetId = String(raw.providerId || raw.id || '').trim();
+  let runtimeProvider = null;
+  let officialAccount = null;
+
+  if (raw.authMode === 'official' || raw.oauthToken || (targetId && dataRoot && listOfficialClaudeProviders(dataRoot, env).some((item) => item.id === targetId))) {
+    officialAccount = dataRoot && targetId
+      ? listOfficialClaudeProviders(dataRoot, env).find((item) => item.id === targetId) || null
+      : null;
+    const oauthToken = String(raw.oauthToken || officialAccount?.oauthToken || '').trim();
+    const authHome = String(raw.authHome || officialAccount?.authHome || '').trim();
+    if (!oauthToken && !authHome) throw new Error('Claude 官方账号凭据不可用，请重新登录');
+    runtimeProvider = {
+      id: targetId || officialAccount?.id || 'claude-official',
+      authMode: 'official',
+      oauthToken,
+      authHome,
+      model: String(raw.model || officialAccount?.model || 'opus').trim(),
+    };
+  } else {
+    const saved = dataRoot && targetId ? readCatalog(dataRoot).providers.find((item) => item.id === targetId) : null;
+    const merged = saved ? { ...saved, ...raw, id: saved.id, baseUrl: raw.baseUrl || saved.baseUrl, model: raw.model || saved.model || 'claude-opus-5-5' } : { ...raw, model: raw.model || 'claude-opus-5-5' };
+    const normalized = normalizeClaudeProvider(merged);
+    const apiKey = String(raw.apiKey || env[normalized.envKey] || (options.readCredential ? await options.readCredential(normalized.envKey).catch(() => '') : '') || '');
+    if (!apiKey) throw new Error('Claude API Key 不可用，请先填写或保存密钥');
+    runtimeProvider = { ...normalized, authMode: 'api-key', apiKey };
+  }
+
+  let httpModels = [];
+  if (runtimeProvider.authMode !== 'official') {
+    try {
+      const body = await request(runtimeProvider, runtimeProvider.apiKey, 'models', null, options);
+      httpModels = [...new Set((Array.isArray(body.data) ? body.data : []).map((item) => String(item.id || '')).filter(Boolean))];
+    } catch {
+      httpModels = Array.isArray(runtimeProvider.models) ? runtimeProvider.models : [];
+    }
+  }
+
+  let cliProbe = null;
+  if (typeof options.probeCapabilities === 'function') {
+    cliProbe = await options.probeCapabilities({ claudePath, provider: runtimeProvider });
+  } else if (claudePath && fs.existsSync(claudePath)) {
+    const probeHome = dataRoot ? path.join(dataRoot, 'claude-accounts', '.probe') : path.join(require('node:os').tmpdir(), 'cfb-claude-probe');
+    fs.mkdirSync(probeHome, { recursive: true, mode: 0o700 });
+    const modUrl = pathToFileURL(path.join(engineRootFor(options), 'src', 'claude', 'cli-client.mjs')).href;
+    const { probeClaudeCapabilities } = await import(modUrl);
+    try {
+      cliProbe = await probeClaudeCapabilities({
+        command: claudePath,
+        cwd: probeHome,
+        home: probeHome,
+        provider: runtimeProvider,
+        environment: env,
+        timeoutMs: Number(options.probeTimeoutMs || 15_000),
+      });
+    } catch (error) {
+      if (runtimeProvider.authMode === 'official') throw error;
+      cliProbe = null;
+    }
+  } else if (runtimeProvider.authMode === 'official') {
+    throw new Error('Claude Code CLI 不可用，无法探测官方账号实时模型与思考强度');
+  }
+
+  const models = runtimeProvider.authMode === 'official'
+    ? (cliProbe?.models?.length ? cliProbe.models : (officialAccount?.models || []))
+    : (httpModels.length ? httpModels : (cliProbe?.models || runtimeProvider.models || []));
+  const modelCapabilities = cliProbe?.modelCapabilities || officialAccount?.modelCapabilities || {};
+
+  if (officialAccount && dataRoot && (models.length || Object.keys(modelCapabilities).length)) {
+    try {
+      claudeAccounts.updateAccountCatalog(claudeAccounts.accountsRoot(dataRoot), officialAccount.id, {
+        models,
+        modelCapabilities,
+      });
+    } catch {}
+  }
+
+  return {
+    providerId: runtimeProvider.id,
+    authMode: runtimeProvider.authMode,
+    models,
+    modelCapabilities,
+    account: cliProbe?.account || null,
+    claudeCodeVersion: cliProbe?.claudeCodeVersion || '',
+    source: runtimeProvider.authMode === 'official'
+      ? 'claude-cli-live'
+      : (cliProbe ? 'provider-api+cli-live' : 'provider-api'),
+    observedAt: cliProbe?.observedAt || new Date().toISOString(),
+  };
+}
+
+async function listClaudeModels(raw = {}, options = {}) {
+  const targetId = String(raw.providerId || raw.id || '').trim();
+  const isOfficial = raw.authMode === 'official'
+    || Boolean(raw.oauthToken)
+    || Boolean(targetId && options.dataRoot && listOfficialClaudeProviders(options.dataRoot, options.env || process.env).some((item) => item.id === targetId));
+  if (isOfficial) {
+    const probed = await probeClaudeLiveCapabilities(raw, options);
+    return {
+      provider: probed.providerId,
+      models: probed.models,
+      modelCapabilities: probed.modelCapabilities,
+      source: probed.source,
+    };
+  }
   const provider = normalizeClaudeProvider(raw);
   const apiKey = String(raw.apiKey || options.env?.[provider.envKey] || process.env[provider.envKey] || '');
   const body = await request(provider, apiKey, 'models', null, options);
@@ -91,7 +231,25 @@ async function listClaudeModels(raw, options) {
   return { provider: provider.id, models: [...new Set(models)] };
 }
 
-async function probeClaudeProvider(raw, options) {
+async function probeClaudeProvider(raw = {}, options = {}) {
+  const targetId = String(raw.providerId || raw.id || '').trim();
+  const isOfficial = raw.authMode === 'official'
+    || Boolean(raw.oauthToken)
+    || Boolean(targetId && options.dataRoot && listOfficialClaudeProviders(options.dataRoot, options.env || process.env).some((item) => item.id === targetId));
+  if (isOfficial) {
+    const startedAt = Date.now();
+    const probed = await probeClaudeLiveCapabilities(raw, options);
+    return {
+      ok: true,
+      provider: probed.providerId,
+      model: raw.model || probed.models?.[0] || 'opus',
+      elapsedMs: Date.now() - startedAt,
+      responseId: '',
+      scope: 'official-initialize',
+      models: probed.models,
+      modelCapabilities: probed.modelCapabilities,
+    };
+  }
   const provider = normalizeClaudeProvider(raw);
   const apiKey = String(raw.apiKey || options.env?.[provider.envKey] || process.env[provider.envKey] || '');
   const startedAt = Date.now();
@@ -149,5 +307,6 @@ async function replaceClaudeProviderKey(raw, options) {
   return saveClaudeProvider({ ...provider, apiKey: raw.apiKey }, options);
 }
 
-module.exports = { EFFORTS, catalogPath, inspectClaudeProviders, listClaudeModels, normalizeClaudeProvider,
-  probeClaudeProvider, readCatalog, replaceClaudeProviderKey, resolveClaudeProvider, saveClaudeProvider, writeCatalog };
+module.exports = { EFFORTS, catalogPath, inspectClaudeProviders, listClaudeModels, listOfficialClaudeProviders,
+  normalizeClaudeProvider, probeClaudeLiveCapabilities, probeClaudeProvider, readCatalog,
+  replaceClaudeProviderKey, resolveClaudeProvider, saveClaudeProvider, writeCatalog };

@@ -84,16 +84,37 @@ export function createSessionInventory(deps = {}) {
     const model = cleanOverride(session?.modelOverride) || CONFIG.codexModel || resolveCodexConfigValue("model") || "";
     const provider = cleanOverride(session?.providerOverride) || (process.env.CODEX_FEISHU_OPENAI_DEFAULT_ACCOUNT ? "openai" : resolveCodexConfigValue("model_provider")) || "openai";
     const requestedReasoning = cleanOverride(session?.reasoningOverride) || CONFIG.codexReasoning || resolveCodexConfigValue("model_reasoning_effort") || MODEL_REASONING_REGISTRY.defaultRequestedEffort;
-    const reasoningMapping = mapReasoningEffort({ provider, model, effort: requestedReasoning }, MODEL_REASONING_REGISTRY);
-    const reasoning = reasoningMapping.supported ? reasoningMapping.effectiveEffort : "";
-    const serviceTier = cleanOverride(session?.serviceTierOverride) || resolveCodexConfigValue("service_tier") || "";
+    const baseMapping = mapReasoningEffort({ provider, model, effort: requestedReasoning }, MODEL_REASONING_REGISTRY);
     const accountAlias = provider === "openai"
       ? cleanOverride(session?.openaiAccountOverride) || (!session?.providerOverride ? process.env.CODEX_FEISHU_OPENAI_DEFAULT_ACCOUNT || openaiAccounts.defaultAccount(CONFIG.codexHome) : "") : "";
+    const liveKey = `${accountAlias || provider}\0${model}`;
+    const liveEntry = session?.liveReasoningCapabilities?.[liveKey];
+    const liveEfforts = Array.isArray(liveEntry?.efforts) && liveEntry.efforts.length ? liveEntry.efforts : null;
+    const normalizedReq = String(requestedReasoning || "").trim().toLowerCase();
+    const reasoningMapping = liveEfforts
+      ? {
+          supported: liveEfforts.includes(normalizedReq),
+          requestedEffort: normalizedReq,
+          effectiveEffort: liveEfforts.includes(normalizedReq) ? normalizedReq : "",
+          upstreamValue: liveEfforts.includes(normalizedReq) ? normalizedReq : "",
+          mapped: false,
+          liveVerified: true,
+          liveEfforts,
+          liveSource: liveEntry.source || "live",
+          capability: baseMapping.capability,
+          reason: liveEfforts.includes(normalizedReq) ? "live_upstream" : "unsupported_by_live_upstream",
+        }
+      : baseMapping;
+    const reasoning = reasoningMapping.supported ? reasoningMapping.effectiveEffort : "";
+    const serviceTier = cleanOverride(session?.serviceTierOverride) || resolveCodexConfigValue("service_tier") || "";
     return { model, provider, accountAlias, requestedReasoning, reasoning, reasoningMapping, serviceTier };
   }
 
   function assertReasoningSupported(settings) {
     if (settings.reasoningMapping.supported) return settings;
+    if (settings.reasoningMapping.liveVerified && Array.isArray(settings.reasoningMapping.liveEfforts)) {
+      throw new Error(`模型 ${settings.model || "当前模型"} 实时上游不支持推理强度 ${settings.requestedReasoning}；实时支持档位：${settings.reasoningMapping.liveEfforts.join("、")}`);
+    }
     const capability = settings.reasoningMapping.capability;
     throw new Error(`${capability.name} 不支持推理强度 ${settings.requestedReasoning}；可接受请求值：${acceptedEfforts(capability, MODEL_REASONING_REGISTRY).join("、") || "无"}`);
   }
@@ -215,6 +236,16 @@ export function createSessionInventory(deps = {}) {
       openaiAccountOverride: cleanOverride(session?.openaiAccountOverride),
       providerBundleOverride: cleanOverride(session?.providerBundleOverride),
       serviceTierOverride: cleanOverride(session?.serviceTierOverride),
+      ...(session?.liveReasoningCapabilities && typeof session.liveReasoningCapabilities === "object"
+        ? {
+            liveReasoningCapabilities: Object.fromEntries(
+              Object.entries(session.liveReasoningCapabilities).filter(([, entry]) => (
+                entry && Array.isArray(entry.efforts) && entry.efforts.length > 0
+                && (!entry.observedAt || Date.now() - Number(entry.observedAt) < 7 * 24 * 60 * 60_000)
+              )),
+            ),
+          }
+        : {}),
     };
   }
 
