@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("bridgeDesktop", Object.freeze({
   getVersion: () => ipcRenderer.invoke("desktop:get-version"),
   addOpenAiAccount: (input) => ipcRenderer.invoke("desktop:add-openai-account", input),
+  cancelOpenAiAccountLogin: () => ipcRenderer.invoke("desktop:cancel-openai-account-login"),
   setBotOpenAiAccount: (input) => ipcRenderer.invoke("desktop:set-bot-openai-account", input),
   forgetOpenAiAccount: (input) => ipcRenderer.invoke("desktop:forget-openai-account", input),
   getState: (options) => ipcRenderer.invoke("desktop:get-state", options || {}),
@@ -19,6 +20,7 @@ contextBridge.exposeInMainWorld("bridgeDesktop", Object.freeze({
   claudeProbeProvider: (value) => ipcRenderer.invoke('desktop:claude-probe-provider', value),
   claudeProbeCapabilities: (value) => ipcRenderer.invoke('desktop:claude-probe-capabilities', value),
   claudeAddAccount: (value) => ipcRenderer.invoke('desktop:claude-add-account', value),
+  claudeCancelAccountLogin: () => ipcRenderer.invoke('desktop:claude-cancel-account-login'),
   claudeSaveOAuthToken: (value) => ipcRenderer.invoke('desktop:claude-save-oauth-token', value),
   claudeForgetAccount: (value) => ipcRenderer.invoke('desktop:claude-forget-account', value),
   claudeSaveProvider: (value) => ipcRenderer.invoke('desktop:claude-save-provider', value),

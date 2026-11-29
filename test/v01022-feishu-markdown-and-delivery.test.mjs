@@ -108,7 +108,7 @@ test("v0.10.22 (P0-2): preserves inline backticks, protects underscores/Windows 
   assert.match(out, /<https:\/\/open\.feishu\.cn>/);
 });
 
-test("v0.10.22 (P0-3): lark-cli sendText, sendMarkdown, and replyFallback use stdin so leading @ or - never fail", async () => {
+test("v0.10.22 (P0-3): lark-cli sendText, sendMarkdown, and replyFallback use OpenAPI --data - stdin JSON so leading @ or - never fail or send literal '-'", async () => {
   const calls = [];
   const lark = createLarkClient({
     larkCli: "lark-cli",
@@ -126,17 +126,25 @@ test("v0.10.22 (P0-3): lark-cli sendText, sendMarkdown, and replyFallback use st
   await lark.replyFallback("om_1", "-", "rsfx");
 
   assert.equal(calls.length, 3);
-  assert.equal(calls[0].args[calls[0].args.indexOf("--text") + 1], "-");
-  assert.equal(calls[0].stdin, "@echo off\n- item");
+  assert.equal(calls[0].args[0], "api");
+  assert.equal(calls[0].args[2], "/open-apis/im/v1/messages");
+  assert.equal(calls[0].args[calls[0].args.indexOf("--data") + 1], "-");
+  const textBody = JSON.parse(calls[0].stdin);
+  assert.equal(textBody.msg_type, "text");
+  assert.equal(textBody.receive_id, "oc_1");
+  assert.equal(JSON.parse(textBody.content).text, "@echo off\n- item");
 
-  assert.equal(calls[1].args[calls[1].args.indexOf("--msg-type") + 1], "interactive");
-  assert.equal(calls[1].args[calls[1].args.indexOf("--content") + 1], "-");
-  const cardPayload = JSON.parse(calls[1].stdin);
+  const cardBody = JSON.parse(calls[1].stdin);
+  assert.equal(cardBody.msg_type, "interactive");
+  const cardPayload = JSON.parse(cardBody.content);
   assert.equal(cardPayload.schema, "2.0");
   assert.match(cardPayload.body.elements[0].content, /^@decorator\n1\. step\n\n```sh\necho hi\n```$/);
 
-  assert.equal(calls[2].args[calls[2].args.indexOf("--text") + 1], "-");
-  assert.equal(calls[2].stdin, "-");
+  assert.equal(calls[2].args[2], "/open-apis/im/v1/messages/om_1/reply");
+  assert.equal(calls[2].args[calls[2].args.indexOf("--data") + 1], "-");
+  const replyBody = JSON.parse(calls[2].stdin);
+  assert.equal(replyBody.msg_type, "text");
+  assert.equal(JSON.parse(replyBody.content).text, "-");
 });
 
 test("v0.10.22 (P0-4): splitText, truncateCardText, and wrapCodeBlock keep code fences intact", () => {

@@ -49,18 +49,23 @@ export function createLarkClient({
   async function sendText(chatId, text, idempotencySuffix, baseId = chatId) {
     const chunks = splitText(text, maxReplyChars);
     for (let i = 0; i < chunks.length; i += 1) {
+      const body = {
+        receive_id: chatId,
+        msg_type: "text",
+        content: JSON.stringify({ text: chunks[i] }),
+        uuid: idempotencyKey(baseId, `${idempotencySuffix}-text-${i}`),
+      };
       const result = await runLark([
-        "im",
-        "+messages-send",
+        "api",
+        "POST",
+        "/open-apis/im/v1/messages",
         "--as",
         "bot",
-        "--chat-id",
-        chatId,
-        "--text",
+        "--params",
+        JSON.stringify({ receive_id_type: "chat_id" }),
+        "--data",
         "-",
-        "--idempotency-key",
-        idempotencyKey(baseId, `${idempotencySuffix}-text-${i}`),
-      ], { stdin: chunks[i] });
+      ], { stdin: JSON.stringify(body) });
       if (result.code !== 0) throw new Error(`lark-cli send failed (${result.code}): ${result.stderr || result.stdout}`);
     }
   }
@@ -68,6 +73,7 @@ export function createLarkClient({
   async function sendMarkdown(chatId, markdown, idempotencySuffix, baseId = chatId) {
     const normalized = cardMarkdownContent(markdown);
     const chunks = splitText(normalized, maxReplyChars);
+    const paramsJson = JSON.stringify({ receive_id_type: "chat_id" });
     for (let i = 0; i < chunks.length; i += 1) {
       const chunk = chunks[i];
       const preferCard = containsMarkdownTable(chunk) || hasFencedCodeBlock(chunk);
@@ -78,56 +84,69 @@ export function createLarkClient({
           body: { elements: markdownElements(chunk) },
         });
         if (Buffer.byteLength(cardPayload, "utf8") <= 28_000) {
+          const cardBody = {
+            receive_id: chatId,
+            msg_type: "interactive",
+            content: cardPayload,
+            uuid: idempotencyKey(baseId, `${idempotencySuffix}-md-${i}`),
+          };
           const cardResult = await runLark([
-            "im",
-            "+messages-send",
+            "api",
+            "POST",
+            "/open-apis/im/v1/messages",
             "--as",
             "bot",
-            "--chat-id",
-            chatId,
-            "--msg-type",
-            "interactive",
-            "--content",
+            "--params",
+            paramsJson,
+            "--data",
             "-",
-            "--idempotency-key",
-            idempotencyKey(baseId, `${idempotencySuffix}-md-${i}`),
-          ], { stdin: cardPayload });
+          ], { stdin: JSON.stringify(cardBody) });
           if (cardResult.code === 0) continue;
           log("WARN", "static Card 2.0 markdown send failed; falling back to post markdown", {
             chatId,
             chunk: i,
             error: String(cardResult.stderr || cardResult.stdout || "").slice(0, 500),
           });
+          const fallbackBody = {
+            receive_id: chatId,
+            msg_type: "post",
+            content: JSON.stringify({ zh_cn: { content: [[{ tag: "md", text: chunk }]] } }),
+            uuid: idempotencyKey(baseId, `${idempotencySuffix}-md-fb-${i}`),
+          };
           const fallbackResult = await runLark([
-            "im",
-            "+messages-send",
+            "api",
+            "POST",
+            "/open-apis/im/v1/messages",
             "--as",
             "bot",
-            "--chat-id",
-            chatId,
-            "--markdown",
+            "--params",
+            paramsJson,
+            "--data",
             "-",
-            "--idempotency-key",
-            idempotencyKey(baseId, `${idempotencySuffix}-md-fb-${i}`),
-          ], { stdin: chunk });
+          ], { stdin: JSON.stringify(fallbackBody) });
           if (fallbackResult.code !== 0) {
             throw new Error(`lark-cli markdown send failed (${fallbackResult.code}): ${fallbackResult.stderr || fallbackResult.stdout}`);
           }
           continue;
         }
       }
+      const postBody = {
+        receive_id: chatId,
+        msg_type: "post",
+        content: JSON.stringify({ zh_cn: { content: [[{ tag: "md", text: chunk }]] } }),
+        uuid: idempotencyKey(baseId, `${idempotencySuffix}-md-${i}`),
+      };
       const result = await runLark([
-        "im",
-        "+messages-send",
+        "api",
+        "POST",
+        "/open-apis/im/v1/messages",
         "--as",
         "bot",
-        "--chat-id",
-        chatId,
-        "--markdown",
+        "--params",
+        paramsJson,
+        "--data",
         "-",
-        "--idempotency-key",
-        idempotencyKey(baseId, `${idempotencySuffix}-md-${i}`),
-      ], { stdin: chunk });
+      ], { stdin: JSON.stringify(postBody) });
       if (result.code !== 0) throw new Error(`lark-cli markdown send failed (${result.code}): ${result.stderr || result.stdout}`);
     }
   }
@@ -152,20 +171,21 @@ export function createLarkClient({
   async function replyFallback(messageId, text, idempotencySuffix) {
     const chunks = splitText(text, maxReplyChars);
     for (let i = 0; i < chunks.length; i += 1) {
-      const args = [
-        "im",
-        "+messages-reply",
+      const body = {
+        msg_type: "text",
+        content: JSON.stringify({ text: chunks[i] }),
+        uuid: idempotencyKey(messageId, `${idempotencySuffix}-${i}`),
+        ...(useThreadReply ? { reply_in_thread: true } : {}),
+      };
+      const result = await runLark([
+        "api",
+        "POST",
+        `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`,
         "--as",
         "bot",
-        "--message-id",
-        messageId,
-        "--text",
+        "--data",
         "-",
-        "--idempotency-key",
-        idempotencyKey(messageId, `${idempotencySuffix}-${i}`),
-      ];
-      if (useThreadReply) args.push("--reply-in-thread");
-      const result = await runLark(args, { stdin: chunks[i] });
+      ], { stdin: JSON.stringify(body) });
       if (result.code !== 0) throw new Error(`lark-cli reply failed (${result.code}): ${result.stderr || result.stdout}`);
     }
   }

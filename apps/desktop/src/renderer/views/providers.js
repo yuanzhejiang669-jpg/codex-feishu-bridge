@@ -75,9 +75,12 @@ function renderCodexProvidersTab(state) {
             <h2 class="card-title">OpenAI 官方账号池</h2>
             <div class="card-sub">多账号独立凭据快照，可在 Bot 抽屉按需绑定</div>
           </div>
-          <button class="btn btn-primary btn-sm" type="button" id="btn-add-openai-account" ${loginInProgress ? "disabled" : ""}>
-            ${loginInProgress ? "登录进行中..." : "+ 添加官方账号"}
-          </button>
+          <div class="inline-actions">
+            ${loginInProgress ? `<button class="btn btn-danger btn-sm" type="button" id="btn-cancel-openai-account">取消登录</button>` : ""}
+            <button class="btn btn-primary btn-sm" type="button" id="btn-add-openai-account" ${loginInProgress ? "disabled" : ""}>
+              ${loginInProgress ? "登录进行中..." : "+ 添加官方账号"}
+            </button>
+          </div>
         </div>
         <div class="item-list">
           ${accounts.length ? accounts.map((acc) => `
@@ -246,6 +249,7 @@ function renderClaudeProvidersTab(state) {
         </div>
         <div class="inline-actions">
           <button class="btn btn-sm" type="button" id="btn-import-claude-token">导入 setup-token</button>
+          ${loginInProgress ? `<button class="btn btn-danger btn-sm" type="button" id="btn-cancel-claude-account">取消登录</button>` : ""}
           <button class="btn btn-primary btn-sm" type="button" id="btn-add-claude-account" ${loginInProgress ? "disabled" : ""}>
             ${loginInProgress ? "登录进行中..." : "+ 浏览器登录官方账号"}
           </button>
@@ -619,6 +623,20 @@ export function renderProvidersView(container, actions = {}) {
     }
   });
 
+  container.querySelector("#btn-cancel-openai-account")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      await api.cancelOpenAiAccountLogin();
+      showToast("已取消 OpenAI 官方登录", "ok");
+      await actions.onRefresh?.({ force: true });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   container.querySelectorAll("[data-probe-openai]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const alias = btn.dataset.probeOpenai;
@@ -837,6 +855,20 @@ export function renderProvidersView(container, actions = {}) {
     try {
       await api.claudeAddAccount({});
       showToast("已启动 Claude 官方浏览器登录，请在浏览器中完成授权", "info");
+      await actions.onRefresh?.({ force: true });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  container.querySelector("#btn-cancel-claude-account")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      await api.claudeCancelAccountLogin();
+      showToast("已取消 Claude 官方登录", "ok");
       await actions.onRefresh?.({ force: true });
     } catch (error) {
       showToast(formatIpcError(error), "error");

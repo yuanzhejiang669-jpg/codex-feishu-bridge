@@ -461,3 +461,10 @@ test('v0.10.33: Codex inventory prefers liveReasoningCapabilities over static re
   assert.equal(routerSession.modelOverride, 'gpt-5.4');
   assert.match(sent.at(-1), /原模型 `gpt-6\.1-sol-custom` 不适用于目标渠道\/账号，已自动切换为 `gpt-5\.4`/);
 });
+
+test('v0.10.34: src/feishu/lark-cli.mjs never passes literal "-" to +messages-send/+messages-reply text/markdown/content flags', () => {
+  const src = fs.readFileSync(new URL('../src/feishu/lark-cli.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /\+messages-(?:send|reply)/);
+  assert.match(src, /\/open-apis\/im\/v1\/messages/);
+  assert.match(src, /receive_id_type/);
+});

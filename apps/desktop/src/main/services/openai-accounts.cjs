@@ -64,16 +64,18 @@ function startAccountLogin(input = {}, options) {
   const child = (options.spawn || spawn)(options.codexPath, ["-c", 'cli_auth_credentials_store="file"', "login"], {
     windowsHide: true, stdio: "ignore", env: { ...process.env, CODEX_HOME: home, OPENAI_API_KEY: undefined, CODEX_API_KEY: undefined, CODEX_ACCESS_TOKEN: undefined },
   });
-  const job = { home, alias: input.alias || "", status: "running", expiresAt: new Date(Date.now() + 600_000).toISOString() };
+  const job = { home, alias: input.alias || "", status: "running", expiresAt: new Date(Date.now() + 600_000).toISOString(), child, timer: null };
   jobs.set(root(options), job);
   const timer = setTimeout(() => {
     if (job.status !== "running") return;
-    job.status = "timed-out"; try { child.kill(); } catch {}
+    job.status = "timed-out"; job.child = null; try { child.kill(); } catch {}
   }, 600_000);
   timer.unref?.();
-  child.once("error", () => { clearTimeout(timer); job.status = "failed"; job.error = "无法启动官方登录"; fs.rmSync(home, { recursive: true, force: true }); });
+  job.timer = timer;
+  child.once("error", () => { clearTimeout(timer); job.child = null; if (job.status !== "running") return; job.status = "failed"; job.error = "无法启动官方登录"; fs.rmSync(home, { recursive: true, force: true }); });
   child.once("exit", async (code) => {
     clearTimeout(timer);
+    job.child = null;
     if (job.status === "running") job.status = code === 0 ? "finishing" : "failed";
     if (job.status === "finishing") {
       try { await settlePending(options); } catch { job.status = "failed"; job.error = "保存账号失败，请重试"; }
@@ -81,6 +83,25 @@ function startAccountLogin(input = {}, options) {
   });
   child.unref?.();
   return publicJob(job);
+}
+function cancelAccountLogin(options) {
+  const job = jobs.get(root(options));
+  if (!job || !["running", "finishing"].includes(job.status)) return { cancelled: false, accountLoginJob: publicJob(job) };
+  clearTimeout(job.timer);
+  job.status = "cancelled";
+  job.error = "";
+  const child = job.child;
+  job.child = null;
+  if (child) {
+    try {
+      if (process.platform === "win32" && child.pid) {
+        spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).unref?.();
+      }
+      child.kill?.();
+    } catch {}
+  }
+  if (job.home) { try { fs.rmSync(job.home, { recursive: true, force: true }); } catch {} }
+  return { cancelled: true, accountLoginJob: publicJob(job) };
 }
 async function setBotAccount(input, options) {
   const key = `${path.resolve(options.dataRoot)}\0${input.name}`;
@@ -128,4 +149,4 @@ async function forgetAccount(input, options) {
   if (bots.some((bot) => bot.openaiAccount === input.alias)) throw new Error("请先解除使用该账号的 Bot 默认绑定");
   return accounts.removeAccount(root(options), input.alias);
 }
-module.exports = { accountState, startAccountLogin, setBotAccount, forgetAccount };
+module.exports = { accountState, cancelAccountLogin, startAccountLogin, setBotAccount, forgetAccount };

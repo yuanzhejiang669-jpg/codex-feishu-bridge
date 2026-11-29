@@ -209,13 +209,15 @@ async function switchAntigravityAccount(raw, options) {
   return { accountId: account.id, sharedSystemLogin: true, appliesToNextTurn: true };
 }
 
-async function inspectAntigravityClients() {
-  if (process.platform !== 'win32') return [];
-  return new Promise((resolve, reject) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    "Get-Process -Name Antigravity,agy -ErrorAction SilentlyContinue | Select-Object Id,ProcessName | ConvertTo-Json -Compress"],
+async function inspectAntigravityClients(options = {}) {
+  if ((options.platform || process.platform) !== 'win32') return [];
+  const exec = options.execFile || execFile;
+  return new Promise((resolve, reject) => exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "$p = @(Get-Process -Name Antigravity,agy -ErrorAction SilentlyContinue | Select-Object Id,ProcessName); if ($p.Count -eq 0) { '[]' } else { $p | ConvertTo-Json -Compress }; exit 0"],
   { windowsHide: true, timeout: 15_000, encoding: 'utf8' }, (error, stdout) => {
-    if (error && !stdout.trim()) { reject(new Error('无法检查 Antigravity 原生进程，请稍后重试')); return; }
-    try { const data = stdout.trim() ? JSON.parse(stdout) : []; resolve(Array.isArray(data) ? data : [data]); }
+    const text = String(stdout || '').trim();
+    if (error && !text) { reject(new Error('无法检查 Antigravity 原生进程，请稍后重试')); return; }
+    try { const data = text ? JSON.parse(text) : []; resolve(Array.isArray(data) ? data : [data]); }
     catch { reject(new Error('Antigravity 进程检查未返回有效结果')); }
   }));
 }

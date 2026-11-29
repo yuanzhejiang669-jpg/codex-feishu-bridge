@@ -154,6 +154,8 @@ function startClaudeAccountLogin(input = {}, options = {}) {
     status: 'running',
     error: '',
     expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    child,
+    timer: null,
   };
   jobs.set(root, job);
 
@@ -168,12 +170,16 @@ function startClaudeAccountLogin(input = {}, options = {}) {
     job.status = 'timed-out';
     job.error = '官方浏览器登录超时（10 分钟），请重试';
     try { child.kill(); } catch {}
+    job.child = null;
     cleanupNewHome();
   }, Number(options.loginTimeoutMs || 600_000));
   timer.unref?.();
+  job.timer = timer;
 
   child.once('error', (error) => {
     clearTimeout(timer);
+    job.child = null;
+    if (job.status !== 'running') return;
     job.status = 'failed';
     job.error = `无法启动 Claude 官方登录：${error?.message || '未知错误'}`;
     cleanupNewHome();
@@ -181,6 +187,7 @@ function startClaudeAccountLogin(input = {}, options = {}) {
 
   child.once('exit', async (code) => {
     clearTimeout(timer);
+    job.child = null;
     if (job.status !== 'running') return;
     if (code !== 0) {
       job.status = 'failed';
@@ -349,7 +356,33 @@ async function forgetClaudeAccount(input = {}, options = {}) {
   return removed;
 }
 
+function cancelClaudeAccountLogin(options = {}) {
+  const root = rootDir(options);
+  const job = jobs.get(root);
+  if (!job || !['running', 'finishing'].includes(job.status)) {
+    return { cancelled: false, accountLoginJob: publicJob(job) };
+  }
+  clearTimeout(job.timer);
+  job.status = 'cancelled';
+  job.error = '';
+  const child = job.child;
+  job.child = null;
+  if (child) {
+    try {
+      if (process.platform === 'win32' && child.pid) {
+        spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref?.();
+      }
+      child.kill?.();
+    } catch {}
+  }
+  if (!job.reusedHome && job.authHome) {
+    try { fs.rmSync(job.authHome, { recursive: true, force: true }); } catch {}
+  }
+  return { cancelled: true, accountLoginJob: publicJob(job) };
+}
+
 module.exports = {
+  cancelClaudeAccountLogin,
   claudeAccountState,
   forgetClaudeAccount,
   saveClaudeOAuthToken,

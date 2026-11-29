@@ -87,7 +87,7 @@ const {
 } = require("./services/workspace-factory.cjs");
 const { createOperationCoordinator } = require("./services/operation-coordinator.cjs");
 const { readTrustedCodexHomes } = require("./services/trusted-codex-homes.cjs");
-const { startAccountLogin, setBotAccount, forgetAccount } = require("./services/openai-accounts.cjs");
+const { cancelAccountLogin, startAccountLogin, setBotAccount, forgetAccount } = require("./services/openai-accounts.cjs");
 const { createWindowReadiness } = require("./services/window-readiness.cjs");
 const { inspectClaudeRuntime } = require('./services/agent-engines.cjs');
 const { inspectAntigravityRuntime, inspectAntigravity, listAntigravityModels, probeAntigravityProvider,
@@ -95,7 +95,7 @@ const { inspectAntigravityRuntime, inspectAntigravity, listAntigravityModels, pr
   inspectAntigravityClients, openAntigravityLogin, assignAntigravityProvider } = require('./services/antigravity.cjs');
 const { inspectClaudeProviders, listClaudeModels, probeClaudeLiveCapabilities, probeClaudeProvider, saveClaudeProvider,
   replaceClaudeProviderKey } = require('./services/claude-providers.cjs');
-const { claudeAccountState, startClaudeAccountLogin, saveClaudeOAuthToken,
+const { cancelClaudeAccountLogin, claudeAccountState, startClaudeAccountLogin, saveClaudeOAuthToken,
   forgetClaudeAccount } = require('./services/claude-accounts.cjs');
 const { assignClaudeProvider } = require('./services/claude-bots.cjs');
 const { inspectClaudeCapabilities, migrateClaudeCapabilities, saveClaudeMcp } = require('./services/claude-capabilities.cjs');
@@ -1057,6 +1057,11 @@ if (!singleInstance) {
       await loadState({ force: false });
       return result;
     });
+    ipcMain.handle('desktop:claude-cancel-account-login', async () => {
+      const result = cancelClaudeAccountLogin(claudeOptions());
+      await loadState({ force: false });
+      return result;
+    });
     ipcMain.handle('desktop:claude-save-oauth-token', async (_event, input) => {
       assertStartupReady();
       const result = await saveClaudeOAuthToken(input || {}, claudeOptions());
@@ -1223,6 +1228,11 @@ if (!singleInstance) {
     ipcMain.handle("desktop:add-openai-account", (_event, input) => {
       assertStartupReady();
       return startAccountLogin(input || {}, modelSourceOptions());
+    });
+    ipcMain.handle("desktop:cancel-openai-account-login", async () => {
+      const result = cancelAccountLogin(modelSourceOptions());
+      await loadState({ force: true });
+      return result;
     });
     ipcMain.handle("desktop:set-bot-openai-account", async (_event, input) => {
       assertStartupReady();

@@ -6,11 +6,14 @@ const path = require('node:path');
 const test = require('node:test');
 
 const {
+  cancelClaudeAccountLogin,
   claudeAccountState,
   forgetClaudeAccount,
   saveClaudeOAuthToken,
   startClaudeAccountLogin,
 } = require('../src/main/services/claude-accounts.cjs');
+const { cancelAccountLogin, startAccountLogin } = require('../src/main/services/openai-accounts.cjs');
+const { inspectAntigravityClients } = require('../src/main/services/antigravity.cjs');
 const {
   inspectClaudeProviders,
   probeClaudeLiveCapabilities,
@@ -304,10 +307,12 @@ test('v0.10.33: desktop main, preload, and renderer ipc expose all 5 new account
   const ipcSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'ipc.js'), 'utf8');
   const required = [
     ['claudeAddAccount', 'desktop:claude-add-account'],
+    ['claudeCancelAccountLogin', 'desktop:claude-cancel-account-login'],
     ['claudeSaveOAuthToken', 'desktop:claude-save-oauth-token'],
     ['claudeForgetAccount', 'desktop:claude-forget-account'],
     ['claudeProbeCapabilities', 'desktop:claude-probe-capabilities'],
     ['codexProbeCapabilities', 'desktop:codex-probe-capabilities'],
+    ['cancelOpenAiAccountLogin', 'desktop:cancel-openai-account-login'],
   ];
   for (const [method, channel] of required) {
     assert.ok(mainSrc.includes(`'${channel}'`) || mainSrc.includes(`"${channel}"`), `main missing ${channel}`);
@@ -315,4 +320,56 @@ test('v0.10.33: desktop main, preload, and renderer ipc expose all 5 new account
     assert.ok(preloadSrc.includes(channel), `preload missing ${channel}`);
     assert.ok(ipcSrc.includes(`${method}:`), `renderer ipc missing ${method}`);
   }
+});
+
+test('v0.10.34: cancelClaudeAccountLogin, cancelAccountLogin, and inspectAntigravityClients handle cancellation and empty process lists cleanly', async (t) => {
+  const fx = createFixture(t);
+  let claudeKilled = false;
+  let claudeHomeDir = '';
+  startClaudeAccountLogin({}, {
+    ...fx,
+    claudePath: 'claude',
+    spawn: (_cmd, _args, opts) => {
+      claudeHomeDir = opts.env.CLAUDE_CONFIG_DIR;
+      const child = new EventEmitter();
+      child.kill = () => { claudeKilled = true; };
+      child.unref = () => {};
+      return child;
+    },
+  });
+  const cancelledClaude = cancelClaudeAccountLogin(fx);
+  assert.equal(cancelledClaude.cancelled, true);
+  assert.equal(cancelledClaude.accountLoginJob.status, 'cancelled');
+  assert.equal(claudeKilled, true);
+  assert.equal(fs.existsSync(claudeHomeDir), false);
+
+  let openaiKilled = false;
+  const codexHome = path.join(fx.root, '.codex');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const fakeCodex = path.join(fx.root, 'codex.exe');
+  fs.writeFileSync(fakeCodex, 'stub');
+  startAccountLogin({}, {
+    engineRoot: fx.engineRoot,
+    defaultCodexHome: codexHome,
+    codexPath: fakeCodex,
+    spawn: () => {
+      const child = new EventEmitter();
+      child.kill = () => { openaiKilled = true; };
+      child.unref = () => {};
+      return child;
+    },
+  });
+  const cancelledOpenAi = cancelAccountLogin({ engineRoot: fx.engineRoot, defaultCodexHome: codexHome });
+  assert.equal(cancelledOpenAi.cancelled, true);
+  assert.equal(cancelledOpenAi.accountLoginJob.status, 'cancelled');
+  assert.equal(openaiKilled, true);
+
+  const emptyClients = await inspectAntigravityClients({
+    platform: 'win32',
+    execFile: (_cmd, args, _opts, cb) => {
+      assert.match(args.join(' '), /exit 0/);
+      cb(null, '[]');
+    },
+  });
+  assert.deepEqual(emptyClients, []);
 });

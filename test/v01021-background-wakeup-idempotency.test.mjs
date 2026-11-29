@@ -20,21 +20,18 @@ function createDeduplicatingLarkHarness() {
     maxReplyChars: 6000,
     delay: async () => {},
     runTool: async (_cmd, args, options) => {
-      const keyIndex = args.indexOf('--idempotency-key');
-      const mdIndex = args.indexOf('--markdown');
-      const contentIndex = args.indexOf('--content');
-      const key = keyIndex >= 0 ? args[keyIndex + 1] : '';
+      let key = '';
       let markdown = '';
-      if (mdIndex >= 0) {
-        const mdArg = args[mdIndex + 1];
-        markdown = mdArg === '-' ? String(options?.stdin || '') : mdArg;
-      } else if (contentIndex >= 0) {
-        const raw = args[contentIndex + 1] === '-' ? String(options?.stdin || '') : args[contentIndex + 1];
-        try {
-          const card = JSON.parse(raw);
-          markdown = (card?.body?.elements || []).map((e) => e.content || '').join('\n\n');
-        } catch {
-          markdown = raw;
+      if (args.includes('--data') && args[args.indexOf('--data') + 1] === '-') {
+        const body = JSON.parse(String(options?.stdin || '{}'));
+        key = String(body.uuid || '');
+        const content = JSON.parse(String(body.content || '{}'));
+        if (body.msg_type === 'interactive') {
+          markdown = (content?.body?.elements || []).map((e) => e.content || '').join('\n\n');
+        } else if (body.msg_type === 'post') {
+          markdown = (content?.zh_cn?.content || []).flat().map((e) => e.text || '').join('\n');
+        } else {
+          markdown = String(content.text || '');
         }
       }
       const deduplicated = Boolean(key && seenKeys.has(key));

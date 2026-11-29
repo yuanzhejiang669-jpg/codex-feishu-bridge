@@ -189,12 +189,13 @@ test("v0.10.23 (#18): isTransientLarkError retries Feishu 2200/server_error/retr
   });
   await lark1.sendMarkdown("oc_1", "对比表：\n| 项目 | 状态 |\n|---|---|\n| A | OK |", "bg-1", "om_1");
   assert.equal(attempt, 2);
-  assert.equal(sent[1].args[sent[1].args.indexOf("--msg-type") + 1], "interactive");
-  const card = JSON.parse(sent[1].stdin);
+  const sentBody = JSON.parse(sent[1].stdin);
+  assert.equal(sentBody.msg_type, "interactive");
+  const card = JSON.parse(sentBody.content);
   assert.equal(card.schema, "2.0");
   assert.match(card.body.elements[0].content, /\| 项目 \| 状态 \|/);
 
-  // 2) Permanent Card 2.0 failure automatically falls back to post `--markdown -`
+  // 2) Permanent Card 2.0 failure automatically falls back to post markdown via OpenAPI `--data -`
   const fbCalls = [];
   const lark2 = createLarkClient({
     larkCli: "lark-cli",
@@ -203,7 +204,8 @@ test("v0.10.23 (#18): isTransientLarkError retries Feishu 2200/server_error/retr
     delay: async () => {},
     runTool: async (_cmd, args, options) => {
       fbCalls.push({ args, stdin: options?.stdin });
-      if (args.includes("interactive")) {
+      const body = JSON.parse(String(options?.stdin || "{}"));
+      if (body.msg_type === "interactive") {
         return { code: 1, stdout: "", stderr: "HTTP 400 invalid card" };
       }
       return { code: 0, stdout: "{}", stderr: "" };
@@ -211,7 +213,8 @@ test("v0.10.23 (#18): isTransientLarkError retries Feishu 2200/server_error/retr
   });
   await lark2.sendMarkdown("oc_1", "```bash\necho fallback\n```", "bg-2", "om_2");
   assert.equal(fbCalls.length, 2);
-  assert.equal(fbCalls[0].args.includes("interactive"), true);
-  assert.equal(fbCalls[1].args[fbCalls[1].args.indexOf("--markdown") + 1], "-");
-  assert.match(fbCalls[1].stdin, /echo fallback/);
+  assert.equal(JSON.parse(fbCalls[0].stdin).msg_type, "interactive");
+  const fbBody = JSON.parse(fbCalls[1].stdin);
+  assert.equal(fbBody.msg_type, "post");
+  assert.match(JSON.parse(fbBody.content).zh_cn.content[0][0].text, /echo fallback/);
 });
