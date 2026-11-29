@@ -7,9 +7,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { AntigravityAcpClient, antigravityEnvironment, safeMessage } from '../src/antigravity/acp-client.mjs';
-import { createAntigravityBridge } from '../src/antigravity/bridge-runner.mjs';
+import { createAntigravityBridge, detectAntigravityContextDropCompaction } from '../src/antigravity/bridge-runner.mjs';
 import {
   getAntigravityConversationState,
+  getAntigravityLastCompactedAt,
   isAntigravityConversationBusy,
   isInAntigravityDesktopSidebar,
   listAntigravityNativeConversations,
@@ -663,4 +664,144 @@ test('Antigravity routes new Feishu sessions to Bridge CLI store, checks agyhub_
   await bridge.handleCommand(dmEvt, { name: '/help', rest: '' });
   assert.match(replies.at(-1), /\*\*Antigravity Bot 命令\*\*/);
   assert.match(replies.at(-1), /`\/model effort <强度\|clear>`/);
+});
+
+test('getAntigravityLastCompactedAt reads latest valid CHECKPOINT across large multi-chunk UTF-8 transcripts', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-checkpoint-'));
+  const convId = '98fc39b5-7ef1-4fd8-8485-0decf2c6abd2';
+  const logsDir = path.join(root, 'antigravity-cli', 'brain', convId, '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  const transcriptPath = path.join(logsDir, 'transcript.jsonl');
+
+  assert.equal(getAntigravityLastCompactedAt({ geminiDir: root, appDataDir: 'antigravity-cli', conversationId: convId }), null);
+
+  const firstTs = '2026-11-29T05:52:52Z';
+  const paddingLine = JSON.stringify({ step_index: 10, type: 'PLANNER_RESPONSE', content: '中文填充'.repeat(4000) });
+  // Exceed 256 KB reverse-scan chunk boundary after the first CHECKPOINT
+  const lines = [
+    JSON.stringify({ step_index: 1, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: firstTs, content: '# Resuming from a compaction' }),
+    ...Array.from({ length: 12 }, () => paddingLine),
+    JSON.stringify({ step_index: 99, source: 'SYSTEM', type: 'CHECKPOINT', status: 'FAILED', created_at: '2026-11-29T06:00:00Z' }),
+  ];
+  fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+
+  assert.equal(
+    getAntigravityLastCompactedAt({ geminiDir: root, appDataDir: 'antigravity-cli', conversationId: convId }),
+    Date.parse(firstTs),
+  );
+
+  // Appending a newer CHECKPOINT invalidates the stat-keyed cache and returns the newer timestamp
+  const secondTs = '2026-11-29T07:15:30Z';
+  fs.appendFileSync(
+    transcriptPath,
+    `${JSON.stringify({ step_index: 150, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: secondTs, content: '# Resuming from a compaction' })}\n`,
+    'utf8',
+  );
+  assert.equal(
+    getAntigravityLastCompactedAt({ geminiDir: root, appDataDir: 'antigravity-cli', conversationId: convId }),
+    Date.parse(secondTs),
+  );
+});
+
+test('detectAntigravityContextDropCompaction distinguishes real auto-compaction drops from minor usage jitter', () => {
+  assert.equal(detectAntigravityContextDropCompaction(508851, 67551), true);
+  assert.equal(detectAntigravityContextDropCompaction(120000, 45000), true);
+  assert.equal(detectAntigravityContextDropCompaction(50000, 35000), false);
+  assert.equal(detectAntigravityContextDropCompaction(200000, 185000), false);
+  assert.equal(detectAntigravityContextDropCompaction(0, 67551), false);
+  assert.equal(detectAntigravityContextDropCompaction(508851, 520000), false);
+});
+
+test('Antigravity bridge detects automatic compaction via transcript CHECKPOINT and usage drop fallback', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-autocompact-'));
+  const stateDir = path.join(root, 'state');
+  const logDir = path.join(root, 'logs');
+  const agyHome = path.join(root, 'antigravity-home');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.mkdirSync(agyHome, { recursive: true });
+
+  const convWithTranscript = '44444444-4444-4444-8444-444444444444';
+  const convDropOnly = '55555555-5555-4555-8555-555555555555';
+  const checkpointIso = '2026-11-29T05:52:52Z';
+
+  const sessionA = {
+    id: 'autoA', title: 'Auto Compact Transcript', engine: 'antigravity',
+    antigravitySessionId: convWithTranscript, antigravityHome: agyHome, antigravityAppDataDir: 'antigravity-cli',
+    lastContextUsage: { usedTokens: 508851, contextWindow: 1048576, percent: 48.5, updatedAt: Date.now() },
+    lastCompactedAt: null, createdAt: Date.now(), updatedAt: Date.now(), messages: [],
+  };
+  const sessionB = {
+    id: 'autoB', title: 'Auto Compact Usage Drop', engine: 'antigravity',
+    antigravitySessionId: convDropOnly, antigravityHome: agyHome, antigravityAppDataDir: 'antigravity-cli',
+    lastContextUsage: { usedTokens: 508851, contextWindow: 1048576, percent: 48.5, updatedAt: Date.now() },
+    lastCompactedAt: null, createdAt: Date.now(), updatedAt: Date.now(), messages: [],
+  };
+  const chat = { currentSessionId: 'autoA', sessions: [sessionA, sessionB] };
+  const replies = [];
+
+  const bridge = createAntigravityBridge({
+    config: {
+      stateDir, logDir, workspace: root, antigravityDataRoot: root, antigravityHome: agyHome,
+      ownerOpenId: 'ou_owner', antigravityCli: { command: 'fixture' }, antigravityIdleTtlMs: 0,
+    },
+    getSession: () => chat.sessions.find((s) => s.id === chat.currentSessionId),
+    getChatState: () => chat,
+    getChats: () => ({ dm: chat }),
+    resetSession: () => sessionA,
+    saveSessions: () => {},
+    userText: (c) => String(c || ''),
+    sendMarkdown: async (_c, text) => { replies.push(text); },
+    activeChildren: new Map(),
+    activeJobs: new Map(),
+    appendText: () => {}, reduceEvent: () => {}, markPhase: () => {}, ensureDone: () => {}, markInterrupted: () => {}, markError: () => {},
+    createClient: (opts) => {
+      const f = fixture((req, send) => {
+        if (req.method === 'session/load') {
+          send({ id: req.id, result: { sessionId: req.params.sessionId } });
+          return true;
+        }
+        if (req.method === 'session/prompt') {
+          const activeId = f.client.sessionId;
+          if (activeId === convWithTranscript) {
+            const logsDir = path.join(agyHome, 'antigravity-cli', 'brain', convWithTranscript, '.system_generated', 'logs');
+            fs.mkdirSync(logsDir, { recursive: true });
+            fs.writeFileSync(
+              path.join(logsDir, 'transcript.jsonl'),
+              `${JSON.stringify({ step_index: 381, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: checkpointIso, content: '# Resuming from a compaction' })}\n`,
+              'utf8',
+            );
+          }
+          send({ method: 'session/update', params: { sessionId: activeId, update: { sessionUpdate: 'usage_update', used: 67551, size: 1048576 } } });
+          send({ method: 'session/update', params: { sessionId: activeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '继续执行完成' } } } });
+          send({ id: req.id, result: { stopReason: 'end_turn', usage: { inputTokens: 1200, outputTokens: 300, totalTokens: 67551 } } });
+          return true;
+        }
+        return false;
+      }, opts);
+      return f.client;
+    },
+  });
+  t.after(() => bridge.close());
+
+  const dmEvt = { chat_id: 'dm', chat_type: 'p2p', sender_id: 'ou_owner', message_id: 'm_auto' };
+
+  // Case 1: Transcript CHECKPOINT sets exact compaction timestamp on both session and card state
+  const stateA = { meta: { compactedAt: null, contextUsage: null } };
+  await bridge.run({ ...dmEvt, content: '继续' }, sessionA, stateA);
+  assert.equal(sessionA.lastCompactedAt, Date.parse(checkpointIso));
+  assert.equal(stateA.meta.compactedAt, Date.parse(checkpointIso));
+  assert.equal(sessionA.lastContextUsage.usedTokens, 67551);
+
+  await bridge.handleCommand(dmEvt, { name: '/status', rest: '' });
+  assert.match(replies.at(-1), /上次压缩：/);
+  assert.doesNotMatch(replies.at(-1), /上次压缩：未压缩/);
+
+  // Case 2: Without transcript.jsonl, sharp usage_update drop (508,851 -> 67,551) still marks compaction
+  chat.currentSessionId = 'autoB';
+  const beforeB = Date.now();
+  const stateB = { meta: { compactedAt: null, contextUsage: null } };
+  await bridge.run({ ...dmEvt, content: '继续' }, sessionB, stateB);
+  assert.ok(Number(sessionB.lastCompactedAt) >= beforeB);
+  assert.equal(stateB.meta.compactedAt, sessionB.lastCompactedAt);
 });

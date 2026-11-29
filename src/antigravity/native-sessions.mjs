@@ -101,6 +101,96 @@ export function listAntigravityNativeConversations({ geminiDir, appDataDir = 'an
 }
 
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const CHECKPOINT_CACHE_LIMIT = 64;
+const CHECKPOINT_SCAN_CHUNK_BYTES = 256 * 1024;
+const CHECKPOINT_NEEDLE_UPPER = Buffer.from('CHECKPOINT');
+const CHECKPOINT_NEEDLE_LOWER = Buffer.from('checkpoint');
+const checkpointCache = new Map();
+
+function extractCheckpointTimestampFromLine(lineBuf, fallbackMs = 0) {
+  if (!lineBuf || !lineBuf.length) return null;
+  if (!lineBuf.includes(CHECKPOINT_NEEDLE_UPPER) && !lineBuf.includes(CHECKPOINT_NEEDLE_LOWER)) return null;
+  const text = lineBuf.toString('utf8').trim();
+  if (!text || text[0] !== '{') return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (String(parsed?.type || '').trim().toUpperCase() !== 'CHECKPOINT') return null;
+  const status = String(parsed?.status || '').trim();
+  if (status && /^(?:error|failed|cancelled|canceled)$/i.test(status)) return null;
+  const ts = parseTimestamp(parsed.created_at || parsed.createdAt || parsed.timestamp);
+  if (ts > 0) return ts;
+  return fallbackMs > 0 ? fallbackMs : null;
+}
+
+export function getAntigravityLastCompactedAt({ geminiDir, appDataDir = 'antigravity', conversationId } = {}) {
+  const id = String(conversationId || '').trim();
+  if (!geminiDir || !id || !UUID_RE.test(id)) return null;
+  const transcriptPath = path.join(path.resolve(geminiDir), appDataDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  let stat;
+  try {
+    stat = fs.statSync(transcriptPath);
+  } catch {
+    checkpointCache.delete(transcriptPath);
+    return null;
+  }
+  if (!stat.isFile() || stat.size <= 0) return null;
+  const cached = checkpointCache.get(transcriptPath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached.compactedAt;
+  }
+
+  let compactedAt = null;
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    let pos = stat.size;
+    let carry = Buffer.alloc(0);
+    const fallbackMs = Math.round(stat.mtimeMs || 0);
+    while (pos > 0 && compactedAt === null) {
+      const readLen = Math.min(CHECKPOINT_SCAN_CHUNK_BYTES, pos);
+      pos -= readLen;
+      const chunk = Buffer.allocUnsafe(readLen);
+      const bytesRead = fs.readSync(fd, chunk, 0, readLen, pos);
+      const activeChunk = bytesRead === readLen ? chunk : chunk.subarray(0, bytesRead);
+      const combined = carry.length ? Buffer.concat([activeChunk, carry]) : activeChunk;
+      let lineEnd = combined.length;
+      for (let i = combined.length - 1; i >= 0; i -= 1) {
+        if (combined[i] === 0x0a) {
+          const ts = extractCheckpointTimestampFromLine(combined.subarray(i + 1, lineEnd), fallbackMs);
+          if (ts) {
+            compactedAt = ts;
+            break;
+          }
+          lineEnd = i;
+        }
+      }
+      if (compactedAt !== null) break;
+      if (pos === 0) {
+        const ts = extractCheckpointTimestampFromLine(combined.subarray(0, lineEnd), fallbackMs);
+        if (ts) compactedAt = ts;
+      } else {
+        carry = Buffer.from(combined.subarray(0, lineEnd));
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+
+  if (checkpointCache.size >= CHECKPOINT_CACHE_LIMIT) {
+    const oldestKey = checkpointCache.keys().next().value;
+    if (oldestKey) checkpointCache.delete(oldestKey);
+  }
+  checkpointCache.set(transcriptPath, { size: stat.size, mtimeMs: stat.mtimeMs, compactedAt });
+  return compactedAt;
+}
 
 function isInsideRoot(root, target) {
   const rel = path.relative(root, target);

@@ -21,6 +21,7 @@ import {
   antigravityNativeArtifacts,
   deleteAntigravityNativeConversation,
   getAntigravityConversationState,
+  getAntigravityLastCompactedAt,
   isAntigravityConversationBusy,
   isInAntigravityDesktopSidebar,
   listAntigravityNativeConversations,
@@ -55,6 +56,19 @@ export function detectAntigravityResultError(text) {
     break;
   }
   return null;
+}
+
+const AUTO_COMPACT_MIN_PREV_TOKENS = 80_000;
+const AUTO_COMPACT_MIN_DROP_TOKENS = 50_000;
+const AUTO_COMPACT_MIN_DROP_RATIO = 0.35;
+
+export function detectAntigravityContextDropCompaction(prevUsedTokens, nextUsedTokens) {
+  const prev = Number(prevUsedTokens);
+  const next = Number(nextUsedTokens);
+  if (!Number.isFinite(prev) || !Number.isFinite(next)) return false;
+  if (prev < AUTO_COMPACT_MIN_PREV_TOKENS || next <= 0 || next >= prev) return false;
+  const drop = prev - next;
+  return drop >= Math.max(AUTO_COMPACT_MIN_DROP_TOKENS, prev * AUTO_COMPACT_MIN_DROP_RATIO);
 }
 
 function stripTrailingAntigravityErrorBlock(state) {
@@ -218,6 +232,32 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
 
   function catalogCacheKey(provider) {
     return `${provider?.id || 'official'}\0${provider?.accountId || ''}`;
+  }
+
+  function syncAntigravityCompaction(session, target, state = null, { fallbackNow = false } = {}) {
+    if (!session) return false;
+    let detectedAt = null;
+    if (session.antigravitySessionId && target?.geminiDir) {
+      detectedAt = getAntigravityLastCompactedAt({
+        geminiDir: target.geminiDir,
+        appDataDir: target.appDataDir || session.antigravityAppDataDir || 'antigravity-cli',
+        conversationId: session.antigravitySessionId,
+      });
+    }
+    const currentAt = Number(session.lastCompactedAt) || 0;
+    let nextAt = detectedAt && detectedAt > currentAt ? detectedAt : null;
+    if (!nextAt && fallbackNow) {
+      nextAt = Date.now();
+    }
+    if (!nextAt) {
+      if (state && currentAt && !state.meta.compactedAt) {
+        state.meta.compactedAt = currentAt;
+      }
+      return false;
+    }
+    session.lastCompactedAt = nextAt;
+    if (state) state.meta.compactedAt = nextAt;
+    return true;
   }
 
   function resolvedDefaults(bot) {
@@ -565,12 +605,16 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         saveSessions();
       }
       if (item.type === 'usage_update') {
+        const prevUsed = Number(session.lastContextUsage?.usedTokens || 0);
         session.lastContextUsage = {
           usedTokens: update.used,
           contextWindow: update.size,
           percent: update.size > 0 ? Math.round(update.used / update.size * 1000) / 10 : null,
           updatedAt: Date.now(),
         };
+        syncAntigravityCompaction(session, target, null, {
+          fallbackNow: detectAntigravityContextDropCompaction(prevUsed, update.used),
+        });
         saveSessions();
         if (entry.outOfTurnText.trim()) scheduleOutOfTurnFlush(BG_USAGE_FLUSH_MS);
       }
@@ -844,9 +888,13 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const update = item.update;
       if (item.type === 'session_info_update' && update.title && !session.userRenamed) { session.title = update.title; saveSessions(); }
       if (item.type === 'usage_update') {
+        const prevUsed = Number(session.lastContextUsage?.usedTokens || 0);
         session.lastContextUsage = { usedTokens: update.used, contextWindow: update.size,
           percent: update.size > 0 ? Math.round(update.used / update.size * 1000) / 10 : null, updatedAt: Date.now() };
         if (state) state.meta.contextUsage = session.lastContextUsage;
+        syncAntigravityCompaction(session, target, state, {
+          fallbackNow: detectAntigravityContextDropCompaction(prevUsed, update.used),
+        });
         saveSessions();
       }
       if (item.type === 'tool_call') attemptToolCalls += 1;
@@ -937,6 +985,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           session.antigravityHome = target.geminiDir || session.antigravityHome || config.antigravityHome;
           session.antigravityAppDataDir = effectiveAppDataDir;
           session.antigravityWorkspace ||= config.workspace;
+          syncAntigravityCompaction(session, target, state);
           saveSessions();
           const observedCatalog = extractAntigravityModelCatalog(opened.models, opened.configOptions);
           atomicJson(runtimePath, { engine: 'antigravity', version: client.runtime.agentInfo?.version,
@@ -952,11 +1001,14 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             markPhase(state, 'model_thinking', { connection: 'connected' });
             await flush();
           }
-        } else if (state) {
-          state.threadId = session.antigravitySessionId || client.sessionId;
-          const info = displayModelInfo(session);
-          if (info.effectiveModel) state.meta.model = info.effectiveEffort ? `${info.effectiveModel} (${info.effectiveEffort})` : info.effectiveModel;
-          await flush();
+        } else {
+          if (syncAntigravityCompaction(session, target, state)) saveSessions();
+          if (state) {
+            state.threadId = session.antigravitySessionId || client.sessionId;
+            const info = displayModelInfo(session);
+            if (info.effectiveModel) state.meta.model = info.effectiveEffort ? `${info.effectiveModel} (${info.effectiveEffort})` : info.effectiveModel;
+            await flush();
+          }
         }
         const baseUserText = contentOverride ?? userText(event.content);
         const failurePromptNote = formatAttachmentFailurePromptNote(event.attachmentFailures, config.maxFileAttachmentBytes);
@@ -1055,11 +1107,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       }
       const usage = result.usage || {};
       const rawPromptText = String(contentOverride ?? userText(event.content) ?? '');
-      if (/^\s*\/compact(?:\s|$)/i.test(rawPromptText)) {
-        const compactedAt = Date.now();
-        session.lastCompactedAt = compactedAt;
-        if (state) state.meta.compactedAt = compactedAt;
-      }
+      const manualCompact = /^\s*\/compact(?:\s|$)/i.test(rawPromptText);
+      syncAntigravityCompaction(session, target, state, { fallbackNow: manualCompact });
       session.lastTokenUsage = { total: { inputTokens: usage.inputTokens || 0, outputTokens: usage.outputTokens || 0,
         totalTokens: usage.totalTokens || 0 }, modelContextWindow: session.lastContextUsage?.contextWindow || null };
       session.updatedAt = Date.now();
@@ -1375,6 +1424,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         }
         await retireWarmSession(event.chat_id, 'switch-session');
         const stoppedBg = await retireBackgroundSession(event.chat_id, 'switch-session', { interrupt: true, flush: true });
+        const nativeCompactedAt = getAntigravityLastCompactedAt({
+          geminiDir: native.geminiDir,
+          appDataDir: native.appDataDir,
+          conversationId: native.conversationId,
+        });
         const seed = {
           title: native.title,
           engine: 'antigravity',
@@ -1384,10 +1438,15 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           antigravityWorkspace: native.cwd || config.workspace,
           antigravitySourceId: 'official',
           antigravityOriginBot: native.sourceLabel,
+          ...(nativeCompactedAt ? { lastCompactedAt: nativeCompactedAt } : {}),
         };
         let bound;
         if (sharedSessions?.bindNativeSession) {
           bound = sharedSessions.bindNativeSession(event.chat_id, seed, accessCtx);
+          if (nativeCompactedAt && nativeCompactedAt > (Number(bound?.lastCompactedAt) || 0)) {
+            bound.lastCompactedAt = nativeCompactedAt;
+            saveSessions();
+          }
         } else {
           bound = resetSession(event.chat_id, native.title, accessCtx);
           Object.assign(bound, seed);
@@ -1788,6 +1847,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const info = displayModelInfo(session);
       const usage = session.lastContextUsage;
       const target = resolveSessionTarget(session, info.provider);
+      if (syncAntigravityCompaction(session, target, null)) saveSessions();
       const inDesktopSidebar = isDesktopSidebarOwned({
         geminiDir: target.geminiDir,
         appDataDir: target.appDataDir,
@@ -1796,6 +1856,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const usageText = usage
         ? `${Number(usage.usedTokens || 0).toLocaleString('en-US')} / ${usage.contextWindow ? Number(usage.contextWindow).toLocaleString('en-US') : '未知'} tokens${usage.percent != null ? ` (${usage.percent}%)` : ''}`
         : '等待原生使用量事件';
+      const compactText = session.lastCompactedAt
+        ? new Date(session.lastCompactedAt).toLocaleString('zh-CN', { hour12: false })
+        : '未压缩';
       await reply([
         `**Antigravity Bot ${command.name === '/context' ? '上下文' : '状态'}**`,
         '',
@@ -1809,6 +1872,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         `权限模式：\`${info.selected.permissionMode}\``,
         `工作区：\`${session.antigravityWorkspace || config.workspace}\``,
         `上下文：${usageText}`,
+        `上次压缩：${compactText}`,
         backgroundSessions.has(event.chat_id) ? '后台保活：活跃（等待后台任务/定时器唤醒，结果会自动发到本聊天；可发消息续问或 `/stop` 停止）' : '',
         !backgroundSessions.has(event.chat_id) && warmSessions.has(event.chat_id) ? '温热保活：就绪（下轮免冷启动）' : '',
         queueSummary?.(event.chat_id) || '',
