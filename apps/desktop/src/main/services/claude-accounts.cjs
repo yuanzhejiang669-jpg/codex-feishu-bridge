@@ -25,6 +25,7 @@ function rootDir(options = {}) {
 }
 
 function publicJob(job) {
+  const running = job?.status === 'running';
   return job
     ? {
         status: job.status,
@@ -32,8 +33,104 @@ function publicJob(job) {
         label: job.label || '',
         error: job.error || '',
         expiresAt: job.expiresAt || '',
+        authUrl: running ? (job.authUrl || '') : '',
+        browserOpened: Boolean(running && job.browserOpened),
       }
     : null;
+}
+
+function isAllowedClaudeAuthUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'claude.com'
+      || host.endsWith('.claude.com')
+      || host === 'claude.ai'
+      || host.endsWith('.claude.ai')
+      || host === 'anthropic.com'
+      || host.endsWith('.anthropic.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractAuthUrlFromText(text) {
+  const matches = String(text || '').match(/https:\/\/[^\s"'<>]+/g) || [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[),.;]+$/, '');
+    if (isAllowedClaudeAuthUrl(cleaned)) return cleaned;
+  }
+  return '';
+}
+
+function summarizeCliFailure(output) {
+  const cleaned = String(output || '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/https:\/\/[^\s"'<>]+/g, '[url]');
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => (
+      line
+      && !/^Opening browser to sign in/i.test(line)
+      && !/^If the browser didn't open/i.test(line)
+      && !/^Paste code here/i.test(line)
+      && line !== '[url]'
+    ));
+  return (lines[lines.length - 1] || '').slice(0, 240);
+}
+
+function prepareBrowserBridge(authHome, options = {}) {
+  const platform = options.platform || process.platform;
+  const captureScript = path.join(authHome, '.cfb-browser-capture.cjs');
+  const urlFile = path.join(authHome, '.cfb-auth-url.txt');
+  const bridgePath = path.join(authHome, platform === 'win32' ? '.cfb-open-browser.cmd' : '.cfb-open-browser.sh');
+  const configuredNode = String(options.nodePath || '').trim();
+  const useBundledNode = Boolean(configuredNode && fs.existsSync(configuredNode));
+  const nodeExe = useBundledNode ? configuredNode : process.execPath;
+  const useElectronAsNode = !useBundledNode && Boolean(process.versions?.electron);
+
+  fs.writeFileSync(
+    captureScript,
+    [
+      "const fs = require('node:fs');",
+      "const url = String(process.argv[2] || '').trim();",
+      "const target = String(process.env.CFB_CLAUDE_LOGIN_URL_FILE || '').trim();",
+      'if (url && target) {',
+      '  const tmp = `${target}.tmp`;',
+      "  fs.writeFileSync(tmp, url, { encoding: 'utf8', mode: 0o600 });",
+      '  fs.renameSync(tmp, target);',
+      '}',
+      '',
+    ].join('\n'),
+    { encoding: 'utf8', mode: 0o600 },
+  );
+
+  if (platform === 'win32') {
+    const lines = ['@echo off', 'setlocal DisableDelayedExpansion'];
+    if (useElectronAsNode) lines.push('set ELECTRON_RUN_AS_NODE=1');
+    lines.push(`"${nodeExe}" "${captureScript}" %1`);
+    fs.writeFileSync(bridgePath, `${lines.join('\r\n')}\r\n`, { encoding: 'utf8', mode: 0o700 });
+  } else {
+    const escapedNode = nodeExe.replace(/"/g, '\\"');
+    const escapedCapture = captureScript.replace(/"/g, '\\"');
+    const prefix = useElectronAsNode ? 'ELECTRON_RUN_AS_NODE=1 ' : '';
+    fs.writeFileSync(
+      bridgePath,
+      `#!/bin/sh\n${prefix}exec "${escapedNode}" "${escapedCapture}" "$1"\n`,
+      { encoding: 'utf8', mode: 0o700 },
+    );
+    try { fs.chmodSync(bridgePath, 0o700); } catch {}
+  }
+
+  return {
+    bridgePath,
+    urlFile,
+    files: [captureScript, bridgePath, urlFile, `${urlFile}.tmp`],
+  };
 }
 
 function cleanOfficialEnv(baseEnv = process.env, authHome = '') {
@@ -140,10 +237,15 @@ function startClaudeAccountLogin(input = {}, options = {}) {
     ? (fs.mkdirSync(existingRecord.authHome, { recursive: true, mode: 0o700 }), existingRecord.authHome)
     : store.allocateAccountHome(root);
 
+  const bridge = prepareBrowserBridge(authHome, options);
+  const spawnEnv = cleanOfficialEnv(options.env || process.env, authHome);
+  spawnEnv.BROWSER = bridge.bridgePath;
+  spawnEnv.CFB_CLAUDE_LOGIN_URL_FILE = bridge.urlFile;
+
   const child = (options.spawn || spawn)(claudePath, ['auth', 'login', '--claudeai'], {
     windowsHide: true,
-    stdio: 'ignore',
-    env: cleanOfficialEnv(options.env || process.env, authHome),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: spawnEnv,
   });
 
   const job = {
@@ -153,17 +255,103 @@ function startClaudeAccountLogin(input = {}, options = {}) {
     label,
     status: 'running',
     error: '',
+    authUrl: '',
+    browserOpened: false,
     expiresAt: new Date(Date.now() + 600_000).toISOString(),
     child,
     timer: null,
+    urlPollTimer: null,
+    stdoutFallbackTimer: null,
+    bridgeFiles: bridge.files,
+    urlWaiters: [],
   };
   jobs.set(root, job);
 
+  let outputTail = '';
+  const appendOutput = (chunk) => {
+    const text = String(chunk || '');
+    if (!text) return;
+    outputTail = `${outputTail}${text}`.slice(-4096);
+  };
+
+  const resolveUrlWaiters = () => {
+    const waiters = job.urlWaiters.splice(0);
+    for (const done of waiters) {
+      try { done(publicJob(job)); } catch {}
+    }
+  };
+
+  const cleanupBridgeFiles = () => {
+    clearInterval(job.urlPollTimer);
+    job.urlPollTimer = null;
+    clearTimeout(job.stdoutFallbackTimer);
+    job.stdoutFallbackTimer = null;
+    for (const file of job.bridgeFiles || []) {
+      try { fs.rmSync(file, { force: true }); } catch {}
+    }
+  };
+
   const cleanupNewHome = () => {
+    cleanupBridgeFiles();
     if (!reusedHome) {
       try { fs.rmSync(authHome, { recursive: true, force: true }); } catch {}
     }
   };
+
+  const recordAuthUrl = (candidateUrl) => {
+    if (job.status !== 'running' || job.authUrl) return false;
+    if (!isAllowedClaudeAuthUrl(candidateUrl)) return false;
+    job.authUrl = String(candidateUrl).trim();
+    clearInterval(job.urlPollTimer);
+    job.urlPollTimer = null;
+    clearTimeout(job.stdoutFallbackTimer);
+    job.stdoutFallbackTimer = null;
+    if (typeof options.openExternal === 'function') {
+      Promise.resolve(options.openExternal(job.authUrl))
+        .then(() => {
+          if (job.status === 'running') job.browserOpened = true;
+          try { options.onLoginUpdated?.(publicJob(job)); } catch {}
+        })
+        .catch(() => {
+          try { options.onLoginUpdated?.(publicJob(job)); } catch {}
+        });
+    } else {
+      try { options.onLoginUpdated?.(publicJob(job)); } catch {}
+    }
+    resolveUrlWaiters();
+    return true;
+  };
+
+  const checkCapturedUrlFile = () => {
+    if (job.status !== 'running' || job.authUrl) return;
+    try {
+      if (!fs.existsSync(bridge.urlFile)) return;
+      const raw = fs.readFileSync(bridge.urlFile, 'utf8').trim();
+      if (raw) recordAuthUrl(raw);
+    } catch {}
+  };
+
+  job.urlPollTimer = setInterval(checkCapturedUrlFile, 120);
+  job.urlPollTimer.unref?.();
+
+  child.stdin?.on?.('error', () => {});
+  child.stdout?.on?.('data', (chunk) => {
+    appendOutput(chunk);
+    checkCapturedUrlFile();
+    if (job.status !== 'running' || job.authUrl || job.stdoutFallbackTimer) return;
+    const fallbackUrl = extractAuthUrlFromText(outputTail);
+    if (!fallbackUrl) return;
+    // Prefer the automatic localhost-callback URL captured by BROWSER bridge; only fall back to stdout URL if BROWSER never fires.
+    job.stdoutFallbackTimer = setTimeout(() => {
+      job.stdoutFallbackTimer = null;
+      checkCapturedUrlFile();
+      if (job.status === 'running' && !job.authUrl) recordAuthUrl(fallbackUrl);
+    }, Number(options.stdoutFallbackDelayMs ?? 1500));
+    job.stdoutFallbackTimer.unref?.();
+  });
+  child.stderr?.on?.('data', (chunk) => {
+    appendOutput(chunk);
+  });
 
   const timer = setTimeout(() => {
     if (job.status !== 'running') return;
@@ -172,6 +360,7 @@ function startClaudeAccountLogin(input = {}, options = {}) {
     try { child.kill(); } catch {}
     job.child = null;
     cleanupNewHome();
+    resolveUrlWaiters();
   }, Number(options.loginTimeoutMs || 600_000));
   timer.unref?.();
   job.timer = timer;
@@ -183,19 +372,29 @@ function startClaudeAccountLogin(input = {}, options = {}) {
     job.status = 'failed';
     job.error = `无法启动 Claude 官方登录：${error?.message || '未知错误'}`;
     cleanupNewHome();
+    resolveUrlWaiters();
   });
 
   child.once('exit', async (code) => {
     clearTimeout(timer);
     job.child = null;
-    if (job.status !== 'running') return;
+    cleanupBridgeFiles();
+    if (job.status !== 'running') {
+      resolveUrlWaiters();
+      return;
+    }
     if (code !== 0) {
       job.status = 'failed';
-      job.error = `Claude 官方登录未完成（退出码 ${code}）`;
+      const detail = summarizeCliFailure(outputTail);
+      job.error = detail
+        ? `Claude 官方登录未完成（退出码 ${code}：${detail}）`
+        : `Claude 官方登录未完成（退出码 ${code}）`;
       cleanupNewHome();
+      resolveUrlWaiters();
       return;
     }
     job.status = 'finishing';
+    resolveUrlWaiters();
     try {
       const status = await runClaudeAuthStatus(claudePath, authHome, options);
       const token = store.readCredentialsFileToken(authHome);
@@ -363,10 +562,19 @@ function cancelClaudeAccountLogin(options = {}) {
     return { cancelled: false, accountLoginJob: publicJob(job) };
   }
   clearTimeout(job.timer);
+  clearInterval(job.urlPollTimer);
+  clearTimeout(job.stdoutFallbackTimer);
+  job.urlPollTimer = null;
+  job.stdoutFallbackTimer = null;
   job.status = 'cancelled';
   job.error = '';
+  job.authUrl = '';
+  job.browserOpened = false;
   const child = job.child;
   job.child = null;
+  for (const done of (job.urlWaiters || []).splice(0)) {
+    try { done(publicJob(job)); } catch {}
+  }
   if (child) {
     try {
       if (process.platform === 'win32' && child.pid) {
@@ -375,16 +583,51 @@ function cancelClaudeAccountLogin(options = {}) {
       child.kill?.();
     } catch {}
   }
+  for (const file of job.bridgeFiles || []) {
+    try { fs.rmSync(file, { force: true }); } catch {}
+  }
   if (!job.reusedHome && job.authHome) {
     try { fs.rmSync(job.authHome, { recursive: true, force: true }); } catch {}
   }
   return { cancelled: true, accountLoginJob: publicJob(job) };
 }
 
+function getActiveClaudeLoginUrl(options = {}) {
+  const root = rootDir(options);
+  const job = jobs.get(root);
+  if (!job || job.status !== 'running' || !isAllowedClaudeAuthUrl(job.authUrl)) return '';
+  return job.authUrl;
+}
+
+function waitForClaudeLoginUrl(options = {}, timeoutMs = 1500) {
+  const root = rootDir(options);
+  const job = jobs.get(root);
+  if (!job || job.status !== 'running' || job.authUrl) {
+    return Promise.resolve(publicJob(job));
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(waitTimer);
+      const idx = job.urlWaiters.indexOf(finish);
+      if (idx >= 0) job.urlWaiters.splice(idx, 1);
+      resolve(publicJob(job));
+    };
+    const waitTimer = setTimeout(finish, Math.max(50, Number(timeoutMs || 1500)));
+    waitTimer.unref?.();
+    job.urlWaiters.push(finish);
+  });
+}
+
 module.exports = {
   cancelClaudeAccountLogin,
   claudeAccountState,
   forgetClaudeAccount,
+  getActiveClaudeLoginUrl,
+  isAllowedClaudeAuthUrl,
   saveClaudeOAuthToken,
   startClaudeAccountLogin,
+  waitForClaudeLoginUrl,
 };

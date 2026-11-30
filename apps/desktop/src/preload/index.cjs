@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld("bridgeDesktop", Object.freeze({
   claudeProbeProvider: (value) => ipcRenderer.invoke('desktop:claude-probe-provider', value),
   claudeProbeCapabilities: (value) => ipcRenderer.invoke('desktop:claude-probe-capabilities', value),
   claudeAddAccount: (value) => ipcRenderer.invoke('desktop:claude-add-account', value),
+  claudeOpenLoginUrl: () => ipcRenderer.invoke('desktop:claude-open-login-url'),
+  claudeCopyLoginUrl: () => ipcRenderer.invoke('desktop:claude-copy-login-url'),
   claudeCancelAccountLogin: () => ipcRenderer.invoke('desktop:claude-cancel-account-login'),
   claudeSaveOAuthToken: (value) => ipcRenderer.invoke('desktop:claude-save-oauth-token', value),
   claudeForgetAccount: (value) => ipcRenderer.invoke('desktop:claude-forget-account', value),

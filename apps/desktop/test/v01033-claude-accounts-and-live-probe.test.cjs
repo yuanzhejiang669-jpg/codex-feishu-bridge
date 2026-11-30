@@ -9,11 +9,14 @@ const {
   cancelClaudeAccountLogin,
   claudeAccountState,
   forgetClaudeAccount,
+  getActiveClaudeLoginUrl,
+  isAllowedClaudeAuthUrl,
   saveClaudeOAuthToken,
   startClaudeAccountLogin,
+  waitForClaudeLoginUrl,
 } = require('../src/main/services/claude-accounts.cjs');
 const { cancelAccountLogin, startAccountLogin } = require('../src/main/services/openai-accounts.cjs');
-const { inspectAntigravityClients } = require('../src/main/services/antigravity.cjs');
+const { inspectAntigravityClients, openAntigravityLogin } = require('../src/main/services/antigravity.cjs');
 const {
   inspectClaudeProviders,
   probeClaudeLiveCapabilities,
@@ -307,6 +310,8 @@ test('v0.10.33: desktop main, preload, and renderer ipc expose all 5 new account
   const ipcSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'ipc.js'), 'utf8');
   const required = [
     ['claudeAddAccount', 'desktop:claude-add-account'],
+    ['claudeOpenLoginUrl', 'desktop:claude-open-login-url'],
+    ['claudeCopyLoginUrl', 'desktop:claude-copy-login-url'],
     ['claudeCancelAccountLogin', 'desktop:claude-cancel-account-login'],
     ['claudeSaveOAuthToken', 'desktop:claude-save-oauth-token'],
     ['claudeForgetAccount', 'desktop:claude-forget-account'],
@@ -372,4 +377,114 @@ test('v0.10.34: cancelClaudeAccountLogin, cancelAccountLogin, and inspectAntigra
     },
   });
   assert.deepEqual(emptyClients, []);
+});
+
+test('v0.10.35: Claude browser bridge captures localhost callback URL, invokes openExternal, validates origins, and cleans up bridge files', async (t) => {
+  assert.equal(isAllowedClaudeAuthUrl('https://claude.com/cai/oauth/authorize?code=true'), true);
+  assert.equal(isAllowedClaudeAuthUrl('https://claude.ai/oauth/authorize?code=true'), true);
+  assert.equal(isAllowedClaudeAuthUrl('https://console.anthropic.com/oauth/authorize'), true);
+  assert.equal(isAllowedClaudeAuthUrl('http://claude.ai/oauth/authorize'), false);
+  assert.equal(isAllowedClaudeAuthUrl('https://evil.example.com/oauth/authorize'), false);
+  assert.equal(isAllowedClaudeAuthUrl('javascript:alert(1)'), false);
+
+  const fx = createFixture(t);
+  const openedUrls = [];
+  let capturedEnv = null;
+  let spawnedChild = null;
+  const oauthUrl = 'https://claude.com/cai/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=abc123';
+
+  startClaudeAccountLogin({}, {
+    ...fx,
+    claudePath: 'claude',
+    openExternal: async (url) => { openedUrls.push(url); },
+    spawn: (_cmd, _args, opts) => {
+      capturedEnv = opts.env;
+      spawnedChild = new EventEmitter();
+      spawnedChild.stdout = new EventEmitter();
+      spawnedChild.stderr = new EventEmitter();
+      spawnedChild.stdin = new EventEmitter();
+      spawnedChild.kill = () => {};
+      spawnedChild.unref = () => {};
+      // Simulate Claude CLI invoking BROWSER bridge with localhost callback URL shortly after stdout prints manual URL
+      setTimeout(() => {
+        spawnedChild.stdout.emit('data', 'Opening browser to sign in...\nhttps://claude.ai/oauth/authorize?manual-only\n');
+        fs.writeFileSync(opts.env.CFB_CLAUDE_LOGIN_URL_FILE, oauthUrl, 'utf8');
+      }, 30);
+      return spawnedChild;
+    },
+  });
+
+  assert.ok(capturedEnv.BROWSER && fs.existsSync(capturedEnv.BROWSER));
+  const waited = await waitForClaudeLoginUrl(fx, 1500);
+  assert.equal(waited.authUrl, oauthUrl);
+  assert.equal(getActiveClaudeLoginUrl(fx), oauthUrl);
+  assert.deepEqual(openedUrls, [oauthUrl]);
+
+  // Cancelling clears authUrl and removes bridge files cleanly
+  const cancelled = cancelClaudeAccountLogin(fx);
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.accountLoginJob.authUrl, '');
+  assert.equal(getActiveClaudeLoginUrl(fx), '');
+  assert.equal(fs.existsSync(capturedEnv.BROWSER), false);
+
+  // Stdout fallback still works if BROWSER bridge does not fire
+  const fallbackOpened = [];
+  let fallbackChild = null;
+  startClaudeAccountLogin({}, {
+    ...fx,
+    claudePath: 'claude',
+    stdoutFallbackDelayMs: 60,
+    openExternal: async (url) => { fallbackOpened.push(url); },
+    spawn: () => {
+      fallbackChild = new EventEmitter();
+      fallbackChild.stdout = new EventEmitter();
+      fallbackChild.stderr = new EventEmitter();
+      fallbackChild.stdin = new EventEmitter();
+      fallbackChild.kill = () => {};
+      fallbackChild.unref = () => {};
+      setTimeout(() => {
+        fallbackChild.stdout.emit('data', 'If the browser did not open, visit:\nhttps://claude.ai/oauth/authorize?z-fallback123\n');
+      }, 15);
+      return fallbackChild;
+    },
+  });
+  const fallbackJob = await waitForClaudeLoginUrl(fx, 1000);
+  assert.equal(fallbackJob.authUrl, 'https://claude.ai/oauth/authorize?z-fallback123');
+  assert.deepEqual(fallbackOpened, ['https://claude.ai/oauth/authorize?z-fallback123']);
+  cancelClaudeAccountLogin(fx);
+});
+
+test('v0.10.35: openAntigravityLogin launches a real console window via Start-Process -PassThru instead of detached PowerShell', async (t) => {
+  const fx = createFixture(t);
+  let capturedCmd = '';
+  let capturedArgs = null;
+  let capturedEnv = null;
+
+  const result = await openAntigravityLogin({
+    dataRoot: fx.dataRoot,
+    platform: 'win32',
+    inspectRuntime: async () => ({ available: true, runtimePath: 'C:\\Tools\\agy.exe', version: '1.5.18' }),
+    inspectExternalClients: async () => [],
+    execFileSync: (cmd, args, opts) => {
+      capturedCmd = cmd;
+      capturedArgs = args;
+      capturedEnv = opts.env;
+      return `${process.pid}`;
+    },
+  });
+
+  assert.equal(result.opened, true);
+  assert.equal(result.pid, process.pid);
+  assert.equal(capturedCmd, 'powershell.exe');
+  assert.ok(capturedArgs.includes('-Command'));
+  const launcher = capturedArgs[capturedArgs.indexOf('-Command') + 1];
+  assert.match(launcher, /Start-Process -FilePath 'powershell\.exe'/);
+  assert.match(launcher, /-PassThru/);
+  assert.equal(capturedEnv.GEMINI_API_KEY, undefined);
+  assert.equal(capturedEnv.GOOGLE_API_KEY, undefined);
+  assert.equal(capturedEnv.GOOGLE_GEMINI_BASE_URL, undefined);
+
+  const session = JSON.parse(fs.readFileSync(path.join(fx.dataRoot, 'antigravity-login-session.json'), 'utf8'));
+  assert.equal(session.pid, process.pid);
+  fs.rmSync(path.join(fx.dataRoot, 'antigravity-login-session.json'), { force: true });
 });

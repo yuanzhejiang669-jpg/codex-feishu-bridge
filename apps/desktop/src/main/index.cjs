@@ -95,8 +95,8 @@ const { inspectAntigravityRuntime, inspectAntigravity, listAntigravityModels, pr
   inspectAntigravityClients, openAntigravityLogin, assignAntigravityProvider } = require('./services/antigravity.cjs');
 const { inspectClaudeProviders, listClaudeModels, probeClaudeLiveCapabilities, probeClaudeProvider, saveClaudeProvider,
   replaceClaudeProviderKey } = require('./services/claude-providers.cjs');
-const { cancelClaudeAccountLogin, claudeAccountState, startClaudeAccountLogin, saveClaudeOAuthToken,
-  forgetClaudeAccount } = require('./services/claude-accounts.cjs');
+const { cancelClaudeAccountLogin, claudeAccountState, getActiveClaudeLoginUrl, startClaudeAccountLogin,
+  saveClaudeOAuthToken, forgetClaudeAccount, waitForClaudeLoginUrl } = require('./services/claude-accounts.cjs');
 const { assignClaudeProvider } = require('./services/claude-bots.cjs');
 const { inspectClaudeCapabilities, migrateClaudeCapabilities, saveClaudeMcp } = require('./services/claude-capabilities.cjs');
 const { queueClaudeReconfiguration, processClaudeReconfiguration, readPending: readClaudePending } = require('./services/claude-reconfiguration.cjs');
@@ -366,8 +366,13 @@ function claudeOptions() {
   return { dataRoot: managedDataRoot(), userHome: app.getPath('home'),
     sourceCodexHome: path.join(app.getPath('home'), '.codex'),
     engineRoot: currentState?.engine?.engineRoot || '',
+    nodePath: currentState?.engine?.nodePath || '',
     claudePath: currentState?.claude?.runtimePath || '',
     env: process.env, timeoutMs: 30_000,
+    openExternal: (url) => shell.openExternal(url),
+    onLoginUpdated: () => {
+      void loadState({ force: false }).catch(() => {});
+    },
     onAccountSaved: async (saved) => {
       if (saved?.alias) queueClaudeProviderUsers(saved.alias);
       await loadState({ force: true }).catch(() => {});
@@ -1053,9 +1058,23 @@ if (!singleInstance) {
     });
     ipcMain.handle('desktop:claude-add-account', async (_event, input) => {
       assertStartupReady();
-      const result = startClaudeAccountLogin(input || {}, claudeOptions());
+      const opts = claudeOptions();
+      startClaudeAccountLogin(input || {}, opts);
+      const result = await waitForClaudeLoginUrl(opts, 1500);
       await loadState({ force: false });
       return result;
+    });
+    ipcMain.handle('desktop:claude-open-login-url', async () => {
+      const url = getActiveClaudeLoginUrl(claudeOptions());
+      if (!url) throw new Error('当前没有可打开的 Claude 官方登录链接，请重新点击浏览器登录');
+      await shell.openExternal(url);
+      return { ok: true };
+    });
+    ipcMain.handle('desktop:claude-copy-login-url', () => {
+      const url = getActiveClaudeLoginUrl(claudeOptions());
+      if (!url) throw new Error('当前没有可复制的 Claude 官方登录链接，请重新点击浏览器登录');
+      clipboard.writeText(url);
+      return { ok: true };
     });
     ipcMain.handle('desktop:claude-cancel-account-login', async () => {
       const result = cancelClaudeAccountLogin(claudeOptions());

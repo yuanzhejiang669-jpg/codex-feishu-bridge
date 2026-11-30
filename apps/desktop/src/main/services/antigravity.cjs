@@ -224,22 +224,56 @@ async function inspectAntigravityClients(options = {}) {
 
 async function openAntigravityLogin(options) {
   if ((options.platform || process.platform) !== 'win32') throw new Error('请在系统终端中运行 agy 完成官方登录，再回到客户端');
-  const runtime = await inspectAntigravityRuntime(options);
+  const runtime = await (options.inspectRuntime || inspectAntigravityRuntime)(options);
   if (!runtime.available) throw new Error(runtime.error);
   const external = await (options.inspectExternalClients || inspectAntigravityClients)();
   if (external.length) throw new Error('请先退出已有 Antigravity App 和 CLI，再打开官方账号登录窗口');
   const home = path.join(options.dataRoot, 'antigravity-home'); fs.mkdirSync(home, { recursive: true });
   const literal = (value) => "'" + value.replace(/'/g, "''") + "'";
-  const script = `$Host.UI.RawUI.WindowTitle='Antigravity official login'; & ${literal(runtime.runtimePath)} --gemini-dir ${literal(home)}`;
+  const script = [
+    "$Host.UI.RawUI.WindowTitle='Antigravity official login'",
+    'Remove-Item Env:GEMINI_API_KEY,Env:GOOGLE_API_KEY,Env:GOOGLE_GEMINI_BASE_URL,Env:AGY_ADC_AUTH -ErrorAction SilentlyContinue',
+    `& ${literal(runtime.runtimePath)} --gemini-dir ${literal(home)}`,
+  ].join('; ');
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.GEMINI_API_KEY;
+  delete cleanEnv.GOOGLE_API_KEY;
+  delete cleanEnv.GOOGLE_GEMINI_BASE_URL;
+  delete cleanEnv.AGY_ADC_AUTH;
   return accountLock.withAccountMutex(options.dataRoot, () => {
     accountLock.assertLoginClosed(options.dataRoot);
     if (accountLock.liveLeases(options.dataRoot).length) throw new Error('Antigravity 任务仍在使用官方账号，请结束任务后登录');
-    const child = (options.spawn || spawn)('powershell.exe', ['-NoProfile', '-NoExit', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-      { detached: true, windowsHide: false, stdio: 'ignore', env: { ...process.env, GEMINI_API_KEY: '', GOOGLE_API_KEY: '', GOOGLE_GEMINI_BASE_URL: '' } });
-    if (!child.pid) throw new Error('无法打开官方 CLI 登录窗口');
-    child.on('error', () => {}); child.unref();
-    atomicJson(path.join(options.dataRoot, 'antigravity-login-session.json'), { pid: child.pid, openedAt: Date.now() });
-    return { opened: true, pid: child.pid, instruction: '在原生 CLI 中按提示登录；更换账号使用 /logout。完成后关闭此窗口，再保存账号别名。' };
+    let pid = 0;
+    if (typeof options.launchLoginWindow === 'function') {
+      const launched = options.launchLoginWindow({ runtimePath: runtime.runtimePath, home, script, encoded, env: cleanEnv });
+      pid = Number(launched?.pid || 0);
+    } else if (typeof options.spawn === 'function') {
+      const child = options.spawn('powershell.exe', ['-NoProfile', '-NoExit', '-EncodedCommand', encoded],
+        { detached: true, windowsHide: false, stdio: 'ignore', env: cleanEnv });
+      pid = Number(child?.pid || 0);
+      child?.on?.('error', () => {});
+      child?.unref?.();
+    } else {
+      // Avoid Node spawn({ detached: true }) on Windows because libuv passes DETACHED_PROCESS (0x8),
+      // under which Windows PowerShell 5.1 exits silently in ~100ms without creating a console window.
+      // Start-Process creates a real visible console window (CREATE_NEW_CONSOLE) and returns its live PID.
+      const launcher = `$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NoExit','-EncodedCommand','${encoded}') -WorkingDirectory ${literal(home)} -PassThru; [Console]::Out.Write($p.Id)`;
+      let stdout = '';
+      try {
+        stdout = (options.execFileSync || execFileSync)(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', launcher],
+          { windowsHide: true, timeout: 15_000, encoding: 'utf8', env: cleanEnv },
+        );
+      } catch {
+        throw new Error('无法打开官方 CLI 登录窗口');
+      }
+      pid = Number(String(stdout || '').trim());
+    }
+    if (!Number.isInteger(pid) || pid <= 0) throw new Error('无法打开官方 CLI 登录窗口');
+    atomicJson(path.join(options.dataRoot, 'antigravity-login-session.json'), { pid, openedAt: Date.now() });
+    return { opened: true, pid, instruction: '在原生 CLI 中按提示登录；更换账号使用 /logout。完成后关闭此窗口，再保存账号别名。' };
   });
 }
 

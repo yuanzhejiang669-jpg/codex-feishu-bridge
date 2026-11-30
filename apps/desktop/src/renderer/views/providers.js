@@ -255,7 +255,17 @@ function renderClaudeProvidersTab(state) {
           </button>
         </div>
       </div>
-      ${loginInProgress ? `<div class="loading-band">正在等待浏览器完成 Claude 官方授权（授权后自动读取账号信息与实时模型目录）...</div>` : ""}
+      ${loginInProgress ? `
+        <div class="loading-band" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span>${loginJob?.authUrl ? "已生成 Claude 官方授权页，请在浏览器中完成授权（完成后自动读取账号信息与实时模型目录）..." : "正在启动 Claude 官方授权页，请稍候..."}</span>
+          ${loginJob?.authUrl ? `
+            <span class="inline-actions">
+              <button class="btn btn-sm" type="button" id="btn-open-claude-login-url">重新打开浏览器</button>
+              <button class="btn btn-sm" type="button" id="btn-copy-claude-login-url">复制授权链接</button>
+            </span>
+          ` : ""}
+        </div>
+      ` : ""}
       ${loginJob?.status === "failed" || loginJob?.status === "timed-out" ? `<div class="alert-row danger"><div class="alert-text">上次官方登录未完成：${escapeHtml(loginJob.error || loginJob.status)}</div></div>` : ""}
       <div class="item-list">
         ${officialAccounts.length ? officialAccounts.map((acc) => `
@@ -870,6 +880,32 @@ export function renderProvidersView(container, actions = {}) {
       await api.claudeCancelAccountLogin();
       showToast("已取消 Claude 官方登录", "ok");
       await actions.onRefresh?.({ force: true });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  container.querySelector("#btn-open-claude-login-url")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      await api.claudeOpenLoginUrl();
+      showToast("已在系统默认浏览器中打开 Claude 官方授权页", "info");
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  container.querySelector("#btn-copy-claude-login-url")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      await api.claudeCopyLoginUrl();
+      showToast("已复制 Claude 官方授权链接，可直接粘贴到浏览器打开", "ok");
     } catch (error) {
       showToast(formatIpcError(error), "error");
     } finally {
