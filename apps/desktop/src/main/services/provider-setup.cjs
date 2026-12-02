@@ -4,6 +4,7 @@ const path = require("node:path");
 const TOML = require("smol-toml");
 const { normalizeReasoningEffort, resolveReasoningSelection } = require("./reasoning-effort.cjs");
 const { catalogUrl } = require("./provider-capacity.cjs");
+const { desktopFetch } = require("./proxy-fetch.cjs");
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const ENV_PATTERN = /^[A-Z_][A-Z0-9_]{0,127}$/;
@@ -233,7 +234,7 @@ async function testProvider(raw, options = {}) {
   const timer = setTimeout(() => abort.abort(), timeoutMs);
   timer.unref?.();
   try {
-    const response = await (options.fetchImpl || fetch)(providerResponsesUrl(provider.baseUrl), {
+    const response = await (options.fetchImpl || desktopFetch)(providerResponsesUrl(provider.baseUrl), {
       method: "POST",
       headers: {
         "content-type": "application/json",

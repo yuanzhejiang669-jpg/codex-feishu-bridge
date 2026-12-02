@@ -26,6 +26,13 @@ import {
 } from "../sessions/native-inputs.mjs";
 import { parseCodexCliVersion } from "./runtime-version.mjs";
 import { fetchOpenaiModelCatalog } from "../providers/openai-model-catalog.mjs";
+import {
+  buildCrossProviderHandoff,
+  extractPlainTurnsFromCodexRollout,
+  isCrossProviderHistoryIncompatibleError,
+  normalizePendingProviderHandoff,
+  prependProviderHandoff,
+} from "../providers/context-handoff.mjs";
 import { createRunWatchdog as createBaseRunWatchdog } from "../runtime/run-watchdog.mjs";
 import {
   markModelEvent,
@@ -186,6 +193,18 @@ export function createCodexRunner(deps = {}) {
     }
   }
 
+  async function loadCodexFallbackTurns(threadId) {
+    if (!threadId || typeof deps.loadCodexThreadResumeInfo !== "function") return [];
+    try {
+      const info = await loadCodexThreadResumeInfo(threadId);
+      const rolloutPath = String(info?.rolloutPath || info?.record?.rollout_path || "").trim();
+      if (!rolloutPath) return [];
+      return extractPlainTurnsFromCodexRollout(rolloutPath);
+    } catch {
+      return [];
+    }
+  }
+
   async function prepareProviderBinding(session, staged) {
     const snapshot = runtimeOptionsForSession(staged);
     let model = snapshot.settings.model;
@@ -197,7 +216,7 @@ export function createCodexRunner(deps = {}) {
     }
     const current = effectiveSessionSettings(session);
     const targetChanged = current.provider !== snapshot.provider || current.accountAlias !== snapshot.accountAlias
-      || Boolean(session.codexThreadId && session.codexThreadProvider !== snapshot.provider);
+      || Boolean(session.codexThreadId && (session.codexThreadProvider !== snapshot.provider || (session.codexThreadAccount || '') !== (snapshot.accountAlias || '')));
     const previousFailure = ['auth', 'quota', 'model_provider_mismatch', 'configuration'].includes(session.lastFailure?.kind);
     if (targetChanged || previousFailure || !verifiedModels.has(snapshot.verificationIdentity, model)) await testCurrentProviderModel(staged, model);
     if (runtimeOptionsForSession(staged).configIdentity !== snapshot.configIdentity) throw new Error('Provider 配置在准备期间发生变化，原会话保持不变');
@@ -206,7 +225,9 @@ export function createCodexRunner(deps = {}) {
       await initializeAppServerClient(client);
       return await prepareThreadContinuation({ client, session,
         params: { ...appServerStartParams(staged), model }, save: saveSessions,
+        targetAccount: snapshot.accountAlias || '',
         isBusy: sourceThreadIsBusy,
+        loadFallbackTurns: loadCodexFallbackTurns,
         targetKey: snapshot.verificationIdentity + ':' + model });
     } finally { await client.stop(); }
   }
@@ -1219,7 +1240,15 @@ export function createCodexRunner(deps = {}) {
   }
 
   async function startOrResumeAppServerThread(client, session, options = {}) {
-    if (session.codexThreadId) {
+    const effective = options.settings || effectiveSessionSettings(session);
+    const targetProvider = effective.provider || 'openai';
+    const targetAccount = effective.accountAlias || '';
+    const sameBinding = Boolean(
+      session.codexThreadId
+      && (!session.codexThreadProvider || session.codexThreadProvider === targetProvider)
+      && (session.codexThreadAccount || '') === targetAccount,
+    );
+    if (session.codexThreadId && sameBinding) {
       const info = await loadCodexThreadResumeInfo(session.codexThreadId);
       if (!info.resumeable) {
         markSessionResumeFailure(session, info);
@@ -1228,8 +1257,10 @@ export function createCodexRunner(deps = {}) {
     }
     const binding = await prepareThreadContinuation({ client, session,
       params: appServerStartParams(session, options), save: saveSessions,
+      targetAccount,
       isBusy: sourceThreadIsBusy,
-      targetKey: (options.settings || effectiveSessionSettings(session)).provider });
+      loadFallbackTurns: loadCodexFallbackTurns,
+      targetKey: targetAccount ? `${targetProvider}:${targetAccount}` : targetProvider });
     return commitThreadBinding(session, binding, saveSessions);
   }
 
@@ -1274,6 +1305,7 @@ export function createCodexRunner(deps = {}) {
     });
     let serviceTierPlan = null;
     let discardClient = false;
+    let consumedProviderHandoff = null;
 
     try {
       const settings = assertReasoningSupported(effectiveSessionSettings(session));
@@ -1325,12 +1357,18 @@ export function createCodexRunner(deps = {}) {
         throw new Error("codex job stopped by user");
       }
       const carried = nativeInputContext(session, messageId);
+      const pendingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
       const inputEvent = { ...event, attachments: [...carried.attachments, ...(event.attachments || [])] };
-      const turnParams = appServerTurnParams(threadId, inputEvent, carried.text + userContent, session, options);
+      const turnText = prependProviderHandoff(carried.text + userContent, pendingHandoff);
+      const turnParams = appServerTurnParams(threadId, inputEvent, turnText, session, options);
       markNativeInputSubmitting(session, messageId);
       saveSessions();
       activeJob.turnRequestSubmitted = true;
       const turn = await client.request("turn/start", turnParams, 60_000);
+      if (pendingHandoff) {
+        consumedProviderHandoff = pendingHandoff;
+        session.pendingProviderHandoff = null;
+      }
       acknowledgeNativeInput(session, messageId, carried.messageIds);
       saveSessions();
       const turnStartedAt = Date.now();
@@ -1465,6 +1503,63 @@ export function createCodexRunner(deps = {}) {
           liveState.failure = failure;
           liveState.errorMsg = failureDetailText(failure).slice(0, 1500);
           updateSessionFailure(liveState.session, failure);
+        } else if (
+          !options.crossProviderHistoryFallbackAttempt
+          && !liveState.blocks.some((block) => block.kind === "tool")
+          && (failure.kind === "cross_provider_history_incompatible" || isCrossProviderHistoryIncompatibleError(error))
+          && session.codexThreadId
+        ) {
+          const brokenThreadId = session.codexThreadId;
+          const currentSettings = effectiveSessionSettings(session);
+          let handoff = consumedProviderHandoff || normalizePendingProviderHandoff(session.pendingProviderHandoff);
+          if (!handoff) {
+            const fallbackTurns = (Array.isArray(session.messages) ? session.messages.length : 0) < 2
+              ? await loadCodexFallbackTurns(brokenThreadId)
+              : [];
+            handoff = buildCrossProviderHandoff({
+              messages: session.messages,
+              initialGoal: session.initialGoal,
+              fallbackTurns,
+              fromProvider: session.codexThreadProvider || 'previous',
+              fromAccount: session.codexThreadAccount || '',
+              toProvider: currentSettings.provider || 'openai',
+              toAccount: currentSettings.accountAlias || '',
+              sourceNativeId: '',
+            });
+          }
+          const lineage = [...(session.codexThreadLineage || [])];
+          if (!lineage.some((item) => item.threadId === brokenThreadId)) {
+            lineage.push({
+              threadId: brokenThreadId,
+              provider: session.codexThreadProvider || '',
+              account: session.codexThreadAccount || '',
+              fromThreadId: '',
+              at: Date.now(),
+            });
+          }
+          session.codexThreadLineage = lineage.slice(-32);
+          session.codexThreadId = '';
+          session.codexThreadProvider = '';
+          session.codexThreadAccount = '';
+          session.codexThreadTransition = null;
+          session.pendingProviderHandoff = handoff;
+          saveSessions();
+          markRunRecovering(liveState, failure, 1);
+          if (state) await flushState();
+          log("WARN", "retrying codex app-server on clean thread after cross-provider history incompatibility", {
+            messageId,
+            sessionId: session.id,
+            brokenThreadId,
+            provider: currentSettings.provider || "",
+            accountAlias: currentSettings.accountAlias || "",
+            detail: failure.detail.slice(0, 1000),
+          });
+          await lease.release({ discard: true, reason: "cross-provider-history-fallback" });
+          return await runCodexAppServer(event, session, liveState, onState, {
+            ...options,
+            crossProviderHistoryFallbackAttempt: true,
+            rootMessageId: activeJob.rootMessageId,
+          });
         } else if (shouldRetryWithoutServiceTier(failure, serviceTierPlan, { ...options, hasExecutedTools: liveState.blocks.some(block => block.kind === "tool") })) {
           const fallbackFailure = serviceTierFallbackFailure(failure, serviceTierPlan);
           markRunRecovering(liveState, fallbackFailure, 1);
@@ -1761,6 +1856,10 @@ export function createCodexRunner(deps = {}) {
       ensureRunDone(state, finalText);
       state.meta.durationMs = durationMs;
       await flushState();
+    }
+    if (session.pendingProviderHandoff) {
+      session.pendingProviderHandoff = null;
+      saveSessions();
     }
     await syncCodexSidebarThread({ event, session, promptFile, outFile, stdoutRaw });
     return {

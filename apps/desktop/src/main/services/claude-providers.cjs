@@ -7,6 +7,7 @@ const sourceEngineRoot = process.resourcesPath && fs.existsSync(path.join(proces
 const { lockDirectoryAsync } = require(path.join(sourceEngineRoot, 'src', 'sessions', 'native-lock.cjs'));
 const claudeAccounts = require(path.join(sourceEngineRoot, 'src', 'claude', 'accounts.cjs'));
 const { inspectClaudeRuntime } = require('./agent-engines.cjs');
+const { desktopFetch } = require('./proxy-fetch.cjs');
 
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -103,7 +104,7 @@ async function request(provider, apiKey, endpoint, body, options = {}) {
   headers[provider.auth === 'x-api-key' ? 'x-api-key' : 'authorization'] = provider.auth === 'x-api-key' ? apiKey : `Bearer ${apiKey}`;
   let response;
   try {
-    response = await (options.fetchImpl || fetch)(`${provider.baseUrl}/v1/${endpoint}`, {
+    response = await (options.fetchImpl || desktopFetch)(`${provider.baseUrl}/v1/${endpoint}`, {
       method: body ? 'POST' : 'GET', headers, redirect: 'error',
       signal: AbortSignal.timeout(options.timeoutMs || 30_000),
       ...(body ? { body: JSON.stringify(body) } : {}),

@@ -59,7 +59,7 @@ export function claudeHelpMarkdown({ shared = false } = {}) {
 export function createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions,
   activeJobs, getChatState, getSession, queueSummary = () => '无', testModel,
   refreshModels = null, probeCapabilities = null, now = Date.now, sharedSessions, resolveSession, accessContextFor,
-  onConfigChange = null, hasWarm = null }) {
+  onConfigChange = null, onProviderSwitched = null, hasWarm = null }) {
   const dataRoot = claudeDataRootFromConfig(config);
   function currentProvider(session) { return providers().find((p) => p.id === settings(session).provider); }
   function isProviderReady(p) {
@@ -261,9 +261,18 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       }
       if (activeJobs.has(event.chat_id)) throw new Error('请在当前任务结束后更换渠道');
       if (['clear', 'default', 'reset'].includes(action)) {
+        const prevProviderId = (() => { try { return settings(session).provider; } catch { return ''; } })();
         await onConfigChange?.(event.chat_id, 'provider-change');
         session.providerOverride = ''; session.modelOverride = ''; session.reasoningOverride = '';
-        changed(session); await reply(modelStatus(session, '已恢复 Claude 引擎默认渠道、模型与强度')); return true;
+        const nextProviderId = (() => { try { return settings(session).provider; } catch { return ''; } })();
+        const handoffMode = onProviderSwitched?.(session, nextProviderId, prevProviderId) || 'unchanged';
+        changed(session);
+        const clearTitle = handoffMode === 'clean-handoff'
+          ? '已恢复 Claude 引擎默认渠道，并通过跨渠道上下文承接保留历史与工作区'
+          : handoffMode === 'restored-original'
+            ? '已恢复 Claude 引擎默认渠道，并无损恢复原原生会话'
+            : '已恢复 Claude 引擎默认渠道、模型与强度';
+        await reply(modelStatus(session, clearTitle)); return true;
       }
       const persist = action === 'save';
       const id = persist ? args[1] : args[0];
@@ -303,7 +312,20 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       } else {
         session.providerOverride = p.id; session.modelOverride = nextModel; session.reasoningOverride = nextEffort;
       }
-      changed(session); await reply(`${modelStatus(session, persist ? '已切换并保存为全部 Claude Bot 引擎默认渠道' : '已切换当前会话渠道')}${compatNote}`); return true;
+      const handoffMode = onProviderSwitched?.(session, p.id, prevSettings.provider) || 'unchanged';
+      changed(session);
+      const switchTitle = handoffMode === 'clean-handoff'
+        ? (persist
+          ? '已通过跨渠道上下文承接切换并保存为全部 Claude Bot 引擎默认渠道（历史与工作区保留）'
+          : '已通过跨渠道上下文承接切换当前会话渠道（历史与工作区保留）')
+        : handoffMode === 'restored-original'
+          ? (persist
+            ? '已切回原渠道并无损恢复原生会话，并保存为全部 Claude Bot 引擎默认渠道'
+            : '已切回原渠道并无损恢复原生会话')
+          : (persist
+            ? '已切换并保存为全部 Claude Bot 引擎默认渠道'
+            : '已切换当前会话渠道');
+      await reply(`${modelStatus(session, switchTitle)}${compatNote}`); return true;
     }
     if (!['/model', '/effort'].includes(command.name)) return false;
     if (command.name === '/effort') {

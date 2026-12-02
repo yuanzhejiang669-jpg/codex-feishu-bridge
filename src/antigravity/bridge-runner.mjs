@@ -26,6 +26,15 @@ import {
   isInAntigravityDesktopSidebar,
   listAntigravityNativeConversations,
 } from './native-sessions.mjs';
+import {
+  antigravityTranscriptPath,
+  appendNativeLineage,
+  buildCrossProviderHandoff,
+  extractPlainTurnsFromAntigravityTranscript,
+  lineageSessionIds,
+  normalizePendingProviderHandoff,
+  prependProviderHandoff,
+} from '../providers/context-handoff.mjs';
 
 const { readCatalog, readJson, atomicJson, readEngineDefaults, writeEngineDefaults, selectProvider, assertOfficialAccount, EFFORTS, NATIVE_MODES } = configuration;
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -405,9 +414,12 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
 
   function collectNativeConversations(chat, accessCtx) {
     if (!isOwnerDmContext(accessCtx)) return [];
-    const seenNativeIds = new Set(
-      (chat.sessions || []).map((item) => String(item.antigravitySessionId || '').trim()).filter(Boolean),
-    );
+    const seenNativeIds = new Set();
+    for (const item of chat.sessions || []) {
+      const currentId = String(item.antigravitySessionId || '').trim();
+      if (currentId) seenNativeIds.add(currentId);
+      for (const archivedId of lineageSessionIds(item.antigravitySessionLineage)) seenNativeIds.add(archivedId);
+    }
     const sources = [];
     if (config.antigravityDesktopGeminiDir) {
       sources.push({ geminiDir: config.antigravityDesktopGeminiDir, appDataDir: 'antigravity', sourceLabel: '客户端侧边栏' });
@@ -796,10 +808,87 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
   }
 
+  function prepareAntigravityCrossProviderHandoff(session, targetProvider, fromProviderHint = '') {
+    const targetId = String(targetProvider?.id || targetProvider || '').trim();
+    if (!session || !targetId) return 'unchanged';
+    const nextAppDataDir = targetProvider?.mode === 'gemini-api'
+      ? `antigravity-api-${targetId}`
+      : 'antigravity-cli';
+    const existingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
+
+    if (!session.antigravitySessionId && existingHandoff) {
+      if (
+        existingHandoff.sourceNativeId
+        && existingHandoff.fromProvider === targetId
+        && existingHandoff.toProvider !== targetId
+      ) {
+        session.antigravitySessionId = existingHandoff.sourceNativeId;
+        session.antigravitySourceId = targetId;
+        if (existingHandoff.sourceHome) session.antigravityHome = existingHandoff.sourceHome;
+        if (existingHandoff.sourceAppDataDir) session.antigravityAppDataDir = existingHandoff.sourceAppDataDir;
+        session.pendingProviderHandoff = null;
+        return 'restored-original';
+      }
+      if (existingHandoff.toProvider !== targetId) {
+        session.pendingProviderHandoff = { ...existingHandoff, toProvider: targetId };
+        session.antigravitySourceId = targetId;
+        session.antigravityHome = config.antigravityHome;
+        session.antigravityAppDataDir = nextAppDataDir;
+        return 'clean-handoff';
+      }
+      return 'unchanged';
+    }
+
+    if (!session.antigravitySessionId) return 'unchanged';
+    const sourceId = String(session.antigravitySourceId || fromProviderHint || '').trim();
+    if (!sourceId || sourceId === targetId) return 'unchanged';
+
+    const oldSessionId = session.antigravitySessionId;
+    const oldHome = session.antigravityHome || config.antigravityHome;
+    const oldAppDataDir = session.antigravityAppDataDir || 'antigravity-cli';
+    session.antigravitySessionLineage = appendNativeLineage(session.antigravitySessionLineage, {
+      sessionId: oldSessionId,
+      provider: sourceId,
+      home: oldHome,
+      appDataDir: oldAppDataDir,
+      at: Date.now(),
+    });
+    let fallbackTurns = [];
+    if ((Array.isArray(session.messages) ? session.messages.length : 0) < 2) {
+      const transcriptFile = antigravityTranscriptPath({
+        geminiDir: oldHome,
+        appDataDir: oldAppDataDir,
+        conversationId: oldSessionId,
+      });
+      if (transcriptFile) fallbackTurns = extractPlainTurnsFromAntigravityTranscript(transcriptFile);
+    }
+    session.pendingProviderHandoff = buildCrossProviderHandoff({
+      messages: session.messages,
+      initialGoal: session.initialGoal,
+      fallbackTurns,
+      fromProvider: sourceId,
+      toProvider: targetId,
+      sourceNativeId: oldSessionId,
+      sourceHome: oldHome,
+      sourceAppDataDir: oldAppDataDir,
+    });
+    session.antigravitySessionId = '';
+    session.antigravitySourceId = targetId;
+    session.antigravityHome = config.antigravityHome;
+    session.antigravityAppDataDir = nextAppDataDir;
+    return 'clean-handoff';
+  }
+
   async function runInternal(event, session, state, onState, contentOverride) {
     if (session.engine && session.engine !== 'antigravity') throw new Error('此会话属于其他内核，请 /new 创建 Antigravity 会话');
     const selected = settings(session); const startedAt = Date.now();
     const provider = selectProvider(catalogRoot, selected.provider);
+    const handoffPrepared = prepareAntigravityCrossProviderHandoff(session, provider);
+    if (handoffPrepared !== 'unchanged') {
+      await retireWarmSession(event.chat_id, 'provider-change');
+      await retireBackgroundSession(event.chat_id, 'provider-change', { interrupt: true, flush: true });
+      saveSessions();
+    }
     const target = resolveSessionTarget(session, provider);
     const desiredFingerprint = sessionFingerprint(session, selected, target);
 
@@ -987,10 +1076,6 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     let shouldPark = false;
     try {
       if (state) { state.meta.engine = 'antigravity'; markPhase(state, reusedClient ? 'model_thinking' : 'initializing', { connection: reusedClient ? 'connected' : 'starting' }); await flush(); }
-      // Record the exact source. Switching a channel must not silently replay into an unrelated native session.
-      if (session.antigravitySourceId && session.antigravitySourceId !== selected.provider) {
-        throw new Error('此原生会话已绑定另一渠道。请切回原渠道继续，或 /new 创建新会话后使用新渠道。');
-      }
       let result = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (!reusedClient) {
@@ -1037,7 +1122,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         }
         const baseUserText = contentOverride ?? userText(event.content);
         const failurePromptNote = formatAttachmentFailurePromptNote(event.attachmentFailures, config.maxFileAttachmentBytes);
-        const fullUserText = [baseUserText, failurePromptNote].filter(Boolean).join('\n\n');
+        const pendingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
+        const fullUserText = prependProviderHandoff(
+          [baseUserText, failurePromptNote].filter(Boolean).join('\n\n'),
+          pendingHandoff,
+        );
         const promptInput = attempt === 1 && attemptToolCalls > 0 && session.antigravitySessionId
           ? antigravityContent('上一轮因认证凭证刷新中断（HTTP 401），已自动重连。请基于上述已完成的步骤继续回复用户，不要重复执行已完成的操作。', [])
           : antigravityContent(fullUserText, event.attachments);
@@ -1088,6 +1177,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           if (activeAttempt === attemptCtx) activeAttempt = null;
         }
         if (!resultErr) {
+          if (pendingHandoff) {
+            session.pendingProviderHandoff = null;
+            saveSessions();
+          }
           if (state?.meta?.upstreamRetry) delete state.meta.upstreamRetry;
           result = turnResult;
           break;
@@ -1922,10 +2015,19 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       if (activeJobs.has(event.chat_id)) throw new Error('当前任务仍在运行，不能切换渠道');
       assertSessionIdleIgnoringOwnBg(session);
       if (parts[0] === 'clear') {
+        const prevProviderId = (() => { try { return settings(session).provider; } catch { return ''; } })();
         await retireWarmSession(event.chat_id, 'provider-change');
         await retireBackgroundSession(event.chat_id, 'provider-change', { interrupt: true, flush: true });
-        delete session.providerOverride; delete session.modelOverride; delete session.reasoningOverride; saveSessions();
-        await reply('已清除会话渠道覆盖，使用引擎默认配置。原生会话仍绑定原渠道。'); return true;
+        delete session.providerOverride; delete session.modelOverride; delete session.reasoningOverride;
+        const nextProvider = (() => { try { return selectProvider(catalogRoot, settings(session).provider); } catch { return null; } })();
+        const handoffMode = nextProvider ? prepareAntigravityCrossProviderHandoff(session, nextProvider, prevProviderId) : 'unchanged';
+        saveSessions();
+        const clearReply = handoffMode === 'clean-handoff'
+          ? '已清除会话渠道覆盖并切回引擎默认渠道；已启用跨渠道上下文承接，历史结论与工作区保留。'
+          : handoffMode === 'restored-original'
+            ? '已清除会话渠道覆盖，并无损恢复原渠道原生会话。'
+            : '已清除会话渠道覆盖，使用引擎默认配置。';
+        await reply(clearReply); return true;
       }
       if (parts[0] === 'save') {
         const current = settings(session);
@@ -1934,12 +2036,19 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         saveSessions();
         await reply('已将当前渠道、模型和强度保存为全部 Antigravity Bot 引擎默认值。'); return true;
       }
+      const prevProviderId = (() => { try { return settings(session).provider; } catch { return ''; } })();
       const provider = selectProvider(catalogRoot, parts[0]); assertOfficialAccount(catalogRoot, provider);
-      if (session.antigravitySessionId && session.antigravitySourceId !== provider.id) { await reply('原生会话绑定了原渠道。请先 /new，再切换渠道；已有会话仍可切回继续。'); return true; }
       await retireWarmSession(event.chat_id, 'provider-change');
       await retireBackgroundSession(event.chat_id, 'provider-change', { interrupt: true, flush: true });
       session.providerOverride = provider.id; session.modelOverride = provider.model || ''; session.reasoningOverride = provider.effort || '';
-      saveSessions(); await reply(`已选择渠道 \`${provider.id}\`（${provider.name}）；下一轮由官方 CLI 使用该渠道。`); return true;
+      const handoffMode = prepareAntigravityCrossProviderHandoff(session, provider, prevProviderId);
+      saveSessions();
+      const switchReply = handoffMode === 'clean-handoff'
+        ? `已通过跨渠道上下文承接切换至 \`${provider.id}\`（${provider.name}），历史结论与工作区保留；下一轮将在新渠道续聊。`
+        : handoffMode === 'restored-original'
+          ? `已切回原渠道 \`${provider.id}\`（${provider.name}）并无损恢复原生会话。`
+          : `已选择渠道 \`${provider.id}\`（${provider.name}）；下一轮由官方 CLI 使用该渠道。`;
+      await reply(switchReply); return true;
     }
     if (command.name === '/model') {
       const parts = command.rest.trim().split(/\s+/).filter(Boolean);

@@ -7,6 +7,7 @@ import {
 } from "../config/paths.mjs";
 import openaiAccounts from "../codex/openai-accounts.cjs";
 import { collapseContinuationEntries, normalizeThreadContinuity } from "../codex/thread-continuity.mjs";
+import { normalizeNativeLineage, normalizePendingProviderHandoff } from "../providers/context-handoff.mjs";
 import { normalizeProviderSwitch } from "../providers/session-switch.mjs";
 import { normalizeNativeInputs } from "./native-inputs.mjs";
 import {
@@ -181,7 +182,11 @@ export function createSessionInventory(deps = {}) {
     await syncChatSessionsWithCodex(chatId);
     const session = getSession(chatId);
     session.messages = [];
+    session.initialGoal = "";
     session.codexThreadId = "";
+    session.codexThreadProvider = "";
+    session.codexThreadAccount = "";
+    session.pendingProviderHandoff = null;
     session.lastTokenUsage = null;
     session.lastContextUsage = null;
     session.lastContextPeakUsage = null;
@@ -201,15 +206,20 @@ export function createSessionInventory(deps = {}) {
       createdAt: Number(session?.createdAt) || now,
       updatedAt: Number(session?.updatedAt) || Number(session?.createdAt) || now,
       messages: Array.isArray(session?.messages) ? session.messages : [],
+      initialGoal: typeof session?.initialGoal === "string" ? session.initialGoal.slice(0, 1200) : "",
       codexThreadId: typeof session?.codexThreadId === "string" ? session.codexThreadId : "",
       codexWorkspace: typeof session?.codexWorkspace === "string" ? session.codexWorkspace : "",
       ...normalizeThreadContinuity(session),
       providerSwitchTransaction: normalizeProviderSwitch(session?.providerSwitchTransaction),
+      pendingProviderHandoff: normalizePendingProviderHandoff(session?.pendingProviderHandoff),
       pendingNativeInputs: normalizeNativeInputs(session?.pendingNativeInputs),
       engine: session?.engine || 'codex',
       claudeSessionId: typeof session?.claudeSessionId === 'string' ? session.claudeSessionId : '',
+      claudeSessionProvider: typeof session?.claudeSessionProvider === 'string' ? session.claudeSessionProvider : '',
+      claudeSessionLineage: normalizeNativeLineage(session?.claudeSessionLineage),
       antigravitySessionId: typeof session?.antigravitySessionId === 'string' ? session.antigravitySessionId : '',
       antigravitySourceId: typeof session?.antigravitySourceId === 'string' ? session.antigravitySourceId : '',
+      antigravitySessionLineage: normalizeNativeLineage(session?.antigravitySessionLineage),
       antigravityHome: typeof session?.antigravityHome === 'string' ? session.antigravityHome : '',
       antigravityAppDataDir: typeof session?.antigravityAppDataDir === 'string' ? session.antigravityAppDataDir : '',
       antigravityWorkspace: typeof session?.antigravityWorkspace === 'string' ? session.antigravityWorkspace : '',
@@ -1411,12 +1421,16 @@ export function createSessionInventory(deps = {}) {
   }
 
   function appendHistory(session, role, content) {
+    const text = String(content || "").slice(0, 4000);
+    if (role === "user" && !session.initialGoal && text.trim()) {
+      session.initialGoal = text.trim().slice(0, 1000);
+    }
     session.messages.push({
       role,
-      content: String(content || "").slice(0, 4000),
+      content: text,
       at: Date.now(),
     });
-    session.messages = session.messages.slice(-20);
+    session.messages = session.messages.slice(-40);
     session.updatedAt = Date.now();
     saveSessions();
   }

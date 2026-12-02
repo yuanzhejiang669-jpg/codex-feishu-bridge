@@ -19,7 +19,11 @@ export function normalizeProviderSwitch(value) {
 export function createProviderSwitchController({ save, prepare, snapshotDefaults, applyDefaults, restoreDefaults, validate = () => {} }) {
   async function execute(session, transaction, recovering = false) {
     const oldSelection = selection(session);
-    const oldBinding = { ...normalizeThreadContinuity(session), codexThreadId: session.codexThreadId };
+    const oldBinding = {
+      ...normalizeThreadContinuity(session),
+      codexThreadId: session.codexThreadId,
+      pendingProviderHandoff: session.pendingProviderHandoff || null,
+    };
     validate(session);
     session.providerSwitchTransaction = transaction;
     save();
@@ -41,8 +45,18 @@ export function createProviderSwitchController({ save, prepare, snapshotDefaults
         defaultsApplied = true;
         applyDefaults(transaction.defaults, recovering ? transaction.beforeDefaults : null);
       }
-      Object.assign(session, transaction.target, { codexThreadId: binding.threadId, codexThreadProvider: binding.provider,
-        codexThreadLineage: binding.lineage, codexThreadTransition: binding.transition || null, providerSwitchTransaction: null, updatedAt: Date.now() });
+      Object.assign(session, transaction.target, {
+        codexThreadId: binding.threadId,
+        codexThreadProvider: binding.provider,
+        codexThreadAccount: binding.account || '',
+        codexThreadLineage: binding.lineage,
+        codexThreadTransition: binding.transition || null,
+        ...(Object.prototype.hasOwnProperty.call(binding, 'pendingProviderHandoff')
+          ? { pendingProviderHandoff: binding.pendingProviderHandoff || null }
+          : {}),
+        providerSwitchTransaction: null,
+        updatedAt: Date.now(),
+      });
       save();
       return binding;
     } catch (error) {

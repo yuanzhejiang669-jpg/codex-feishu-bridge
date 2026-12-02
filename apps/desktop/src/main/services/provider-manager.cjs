@@ -8,6 +8,7 @@ const { readManagedBots } = require("./bot-setup.cjs");
 const {
   catalogUrl, checkProviderCapacity, discoverProviderCapacity, inspectProviderCapacity, rememberCapacity,
 } = require("./provider-capacity.cjs");
+const { desktopFetch } = require("./proxy-fetch.cjs");
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const ENV_PATTERN = /^[A-Z_][A-Z0-9_]{0,127}$/;
@@ -203,7 +204,7 @@ function fetchWithTimeout(url, init, options = {}) {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), Number(options.timeoutMs || 30_000));
   timer.unref?.();
-  return (options.fetchImpl || fetch)(url, { ...init, signal: abort.signal }).finally(() => clearTimeout(timer));
+  return (options.fetchImpl || desktopFetch)(url, { ...init, signal: abort.signal }).finally(() => clearTimeout(timer));
 }
 
 async function listProviderModels(raw, options = {}) {

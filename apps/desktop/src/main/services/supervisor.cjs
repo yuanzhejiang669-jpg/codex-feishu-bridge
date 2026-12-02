@@ -9,6 +9,7 @@ const { activeRunCount, isProcessAlive, readJson } = require("./bridge-discovery
 const { readManagedBots } = require("./bot-setup.cjs");
 const { inspectProviderCatalog } = require("./provider-manager.cjs");
 const { readDesktopSettings } = require("./desktop-settings.cjs");
+const { withNodeEnvProxy } = require("./proxy-fetch.cjs");
 
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 
@@ -290,7 +291,7 @@ function processEnvironment(options, bot = null) {
       if (fs.existsSync(desktopClaude)) environment.CLAUDE_DESKTOP_HOME = desktopClaude;
     }
   }
-  return environment;
+  return withNodeEnvProxy(environment);
 }
 
 function macosProviderEnvironment(codexHome, bot, options = {}) {

@@ -1044,12 +1044,23 @@ export function createCommandRouter(deps = {}) {
           }
         } catch {}
       }
-      await providerSwitcher.switch(session, target, defaults);
+      const switchBinding = await providerSwitcher.switch(session, target, defaults);
       if (target.liveReasoningCapabilities) {
         session.liveReasoningCapabilities = { ...(session.liveReasoningCapabilities || {}), ...target.liveReasoningCapabilities };
         saveSessions();
       }
-      await sendMarkdown(chatId, `${providerStatusMarkdown(session, persist ? '已接续当前会话，并保存默认设置。' : '已接续当前会话，历史与工作区保留。')}${autoModelNote}`, 'provider-set', messageId);
+      const switchTitle = switchBinding?.handoffMode === 'clean-handoff'
+        ? (persist
+          ? '已通过跨渠道上下文承接切换至新渠道，并保存默认设置。'
+          : '已通过跨渠道上下文承接切换至新渠道，历史结论与工作区保留。')
+        : switchBinding?.handoffMode === 'restored-original'
+          ? (persist
+            ? '已切回原渠道并无损恢复原生会话，并保存默认设置。'
+            : '已切回原渠道并无损恢复原生会话。')
+          : (persist
+            ? '已接续当前会话，并保存默认设置。'
+            : '已接续当前会话，历史与工作区保留。');
+      await sendMarkdown(chatId, `${providerStatusMarkdown(session, switchTitle)}${autoModelNote}`, 'provider-set', messageId);
     } catch (error) {
       await sendMarkdown(chatId, runtimeCommandErrorMarkdown('Provider 切换未完成，原绑定保留', error), 'provider-error', messageId);
     }

@@ -16,6 +16,17 @@ import { createClaudeCommands } from './commands.mjs';
 import { applyCloakBrowserIsolationToMcpConfig, resolveCloakBrowserDirs } from '../config/cloakbrowser.mjs';
 import { buildAccessContext, isOwnerDmContext } from '../sessions/access-control.mjs';
 import { listClaudeNativeSessions } from './native-sessions.mjs';
+import {
+  appendNativeLineage,
+  buildCrossProviderHandoff,
+  extractPlainTurnsFromClaudeTranscript,
+  findClaudeTranscriptFile,
+  isCrossProviderHistoryIncompatibleError,
+  isMissingResumeSessionError,
+  lineageSessionIds,
+  normalizePendingProviderHandoff,
+  prependProviderHandoff,
+} from '../providers/context-handoff.mjs';
 import claudeDefaults from './defaults.cjs';
 const { claudeDataRootFromConfig, readClaudeEngineDefaults } = claudeDefaults;
 import {
@@ -219,11 +230,72 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   );
   function collectNativeClaudeSessions(chat, accessCtx) {
     if (!isOwnerDmContext(accessCtx) || !config.claudeDesktopHome) return [];
-    const seen = new Set(
-      (chat.sessions || []).map((item) => String(item.claudeSessionId || '').trim()).filter(Boolean),
-    );
+    const seen = new Set();
+    for (const item of chat.sessions || []) {
+      const currentId = String(item.claudeSessionId || '').trim();
+      if (currentId) seen.add(currentId);
+      for (const archivedId of lineageSessionIds(item.claudeSessionLineage)) seen.add(archivedId);
+    }
     return listClaudeNativeSessions({ claudeHome: config.claudeDesktopHome, limit: 100 })
       .filter((item) => item.sessionId && !seen.has(item.sessionId));
+  }
+
+  function prepareClaudeCrossProviderHandoff(session, targetProviderId, fromProviderHint = '') {
+    const targetProvider = String(targetProviderId || '').trim();
+    if (!session || !targetProvider) return 'unchanged';
+    const existingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
+
+    if (!session.claudeSessionId && existingHandoff) {
+      if (
+        existingHandoff.sourceNativeId
+        && existingHandoff.fromProvider === targetProvider
+        && existingHandoff.toProvider !== targetProvider
+      ) {
+        session.claudeSessionId = existingHandoff.sourceNativeId;
+        session.claudeSessionProvider = targetProvider;
+        if (existingHandoff.sourceHome) session.claudeSessionHome = existingHandoff.sourceHome;
+        session.pendingProviderHandoff = null;
+        return 'restored-original';
+      }
+      if (existingHandoff.toProvider !== targetProvider) {
+        session.pendingProviderHandoff = { ...existingHandoff, toProvider: targetProvider };
+        return 'clean-handoff';
+      }
+      return 'unchanged';
+    }
+
+    if (!session.claudeSessionId) return 'unchanged';
+    const sourceProvider = String(session.claudeSessionProvider || fromProviderHint || '').trim();
+    if (!sourceProvider || sourceProvider === targetProvider) return 'unchanged';
+
+    const oldSessionId = session.claudeSessionId;
+    const oldHome = (() => {
+      try { return sharedSessions ? sharedSessions.sessionHome(session) : (session.claudeSessionHome || config.claudeHome); }
+      catch { return session.claudeSessionHome || config.claudeHome; }
+    })();
+    session.claudeSessionLineage = appendNativeLineage(session.claudeSessionLineage, {
+      sessionId: oldSessionId,
+      provider: sourceProvider,
+      home: oldHome,
+      at: Date.now(),
+    });
+    let fallbackTurns = [];
+    if ((Array.isArray(session.messages) ? session.messages.length : 0) < 2) {
+      const transcriptFile = findClaudeTranscriptFile(oldHome, oldSessionId);
+      if (transcriptFile) fallbackTurns = extractPlainTurnsFromClaudeTranscript(transcriptFile);
+    }
+    session.pendingProviderHandoff = buildCrossProviderHandoff({
+      messages: session.messages,
+      initialGoal: session.initialGoal,
+      fallbackTurns,
+      fromProvider: sourceProvider,
+      toProvider: targetProvider,
+      sourceNativeId: oldSessionId,
+      sourceHome: oldHome,
+    });
+    session.claudeSessionId = '';
+    session.claudeSessionProvider = '';
+    return 'clean-handoff';
   }
   function resolveBridgeOrNativeTarget(event, target) {
     const accessCtx = accessContextFor(event);
@@ -339,6 +411,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     activeJobs, getChatState, getSession, queueSummary, refreshModels, sharedSessions, resolveSession, accessContextFor,
     hasWarm, probeCapabilities,
     onConfigChange: (chatId, reason) => retireWarmSession(chatId, reason),
+    onProviderSwitched: (session, nextProvider, prevProvider) => prepareClaudeCrossProviderHandoff(session, nextProvider, prevProvider),
     testModel: async (event, session, model) => {
       const selected = settings(session);
       const definition = providers().find((p) => p.id === selected.provider);
@@ -432,11 +505,16 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function runInternal(event, session, state, onState, contentOverride) {
+  async function runInternal(event, session, state, onState, contentOverride, options = {}) {
     if (session.engine && session.engine !== 'claude') throw new Error('该会话属于其他内核，请新建 Claude 会话');
     const selected = settings(session);
     const definition = providers().find((item) => item.id === selected.provider);
     const runtimeProvider = resolveProviderRuntimePayload(definition, selected.model);
+    const handoffPrepared = prepareClaudeCrossProviderHandoff(session, selected.provider);
+    if (handoffPrepared !== 'unchanged') {
+      await retireWarmSession(event.chat_id, 'provider-change');
+      saveSessions();
+    }
     const startedAt = Date.now();
     let flushTimer;
     let flushPromise = Promise.resolve();
@@ -468,7 +546,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     let client;
     let reusedWarm = false;
 
-    const turnOnSession = (id) => { session.engine = 'claude'; session.claudeSessionId = id; saveSessions(); };
+    const turnOnSession = (id) => {
+      session.engine = 'claude';
+      session.claudeSessionId = id;
+      session.claudeSessionProvider = selected.provider;
+      saveSessions();
+    };
     const turnOnPermission = (request) => (selected.permissionMode === 'bypassPermissions' ? true : requestPermission(event, request));
     const turnOnEvent = (item) => {
       if (item.type === 'permission_cancelled') {
@@ -627,7 +710,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     } catch (error) { releaseSession?.(); throw error; }
 
     const supportsWarm = IDLE_TTL_MS > 0 && typeof client.runTurn === 'function' && typeof client.close === 'function';
+    const pendingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
     let runSucceeded = false;
+    let shouldRetryCrossProvider = false;
     try {
       if (state) {
         state.meta.engine = 'claude';
@@ -636,11 +721,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         await flush();
       }
       const failurePromptNote = formatAttachmentFailurePromptNote(event.attachmentFailures, config.maxFileAttachmentBytes);
-      const fullText = [text, failurePromptNote].filter(Boolean).join('\n\n');
+      const baseText = [text, failurePromptNote].filter(Boolean).join('\n\n');
+      const fullText = prependProviderHandoff(baseText, pendingHandoff);
       const payload = claudeContent(fullText, event.attachments);
       const result = supportsWarm
         ? await client.runTurn(payload, { dispatchCommand, onEvent: turnOnEvent, onPermission: turnOnPermission, onSession: turnOnSession })
         : await client.run(payload);
+      if (pendingHandoff) session.pendingProviderHandoff = null;
+      session.claudeSessionProvider = selected.provider;
       session.updatedAt = Date.now();
       saveSessions();
       runSucceeded = true;
@@ -648,9 +736,47 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       return { text: result.result || '(Claude 没有返回文字)', durationMs: Date.now() - startedAt,
         tokens: `${state?.meta?.inputTokens || 0}↑ ${state?.meta?.outputTokens || 0}↓` };
     } catch (error) {
-      if (error && typeof error === 'object') error.engine = 'claude';
-      if (state) { if (error.code === 'USER_STOP') markInterrupted(state); else markError(state, error); await flush(); }
-      throw error;
+      const canFallback = !options.crossProviderHistoryFallbackAttempt
+        && error?.code !== 'USER_STOP'
+        && Boolean(session.claudeSessionId)
+        && (isCrossProviderHistoryIncompatibleError(error) || isMissingResumeSessionError(error));
+      if (canFallback) {
+        shouldRetryCrossProvider = true;
+        const oldSessionId = session.claudeSessionId;
+        session.claudeSessionLineage = appendNativeLineage(session.claudeSessionLineage, {
+          sessionId: oldSessionId,
+          provider: session.claudeSessionProvider || 'previous',
+          home: nativeHome,
+          at: Date.now(),
+        });
+        let fallbackTurns = [];
+        if ((Array.isArray(session.messages) ? session.messages.length : 0) < 2) {
+          const transcriptFile = findClaudeTranscriptFile(nativeHome, oldSessionId);
+          if (transcriptFile) fallbackTurns = extractPlainTurnsFromClaudeTranscript(transcriptFile);
+        }
+        session.pendingProviderHandoff = pendingHandoff || buildCrossProviderHandoff({
+          messages: session.messages,
+          initialGoal: session.initialGoal,
+          fallbackTurns,
+          fromProvider: session.claudeSessionProvider || 'previous',
+          toProvider: selected.provider,
+          sourceNativeId: '',
+          sourceHome: nativeHome,
+        });
+        session.claudeSessionId = '';
+        session.claudeSessionProvider = '';
+        saveSessions();
+        log?.('WARN', 'retrying Claude turn on clean session after cross-provider history incompatibility', {
+          sessionId: session.id,
+          oldSessionId,
+          provider: selected.provider,
+          error: String(error?.message || error).slice(0, 400),
+        });
+      } else {
+        if (error && typeof error === 'object') error.engine = 'claude';
+        if (state) { if (error.code === 'USER_STOP') markInterrupted(state); else markError(state, error); await flush(); }
+        throw error;
+      }
     } finally {
       clearTimeout(flushTimer);
       if (activeJobs.get(event.chat_id)?.client === client) activeJobs.delete(event.chat_id);
@@ -671,6 +797,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       } else if (supportsWarm && !client.closed) {
         await client.close();
       }
+    }
+    if (shouldRetryCrossProvider) {
+      return await runInternal(event, session, state, onState, contentOverride, {
+        ...options,
+        crossProviderHistoryFallbackAttempt: true,
+      });
     }
   }
 
@@ -775,7 +907,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         ? (sharedSessions.acquireAsync ? await sharedSessions.acquireAsync(session, 'reset') : sharedSessions.acquire(session, 'reset'))
         : null;
       try {
-        session.claudeSessionId = ''; session.messages = []; session.lastContextUsage = null; session.lastContextPeakUsage = null; session.lastTokenUsage = null;
+        session.claudeSessionId = ''; session.claudeSessionProvider = ''; session.pendingProviderHandoff = null; session.initialGoal = ''; session.messages = []; session.lastContextUsage = null; session.lastContextPeakUsage = null; session.lastTokenUsage = null;
         session.lastCompactedAt = null;
         if (sharedSessions?.saveSessionsAsync) await sharedSessions.saveSessionsAsync();
         else saveSessions();

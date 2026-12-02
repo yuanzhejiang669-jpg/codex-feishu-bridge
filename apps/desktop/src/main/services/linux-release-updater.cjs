@@ -5,6 +5,7 @@ const { spawn } = require("node:child_process");
 const { EventEmitter } = require("node:events");
 const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
+const { desktopFetch } = require("./proxy-fetch.cjs");
 
 const RELEASES_URL = "https://api.github.com/repos/yuanzhejiang669-jpg/codex-feishu-bridge/releases?per_page=30";
 const LINUX_ASSET_PATTERN = /^Codex-Feishu-Bridge-(.+)-linux-amd64\.deb$/;
@@ -150,7 +151,7 @@ class LinuxReleaseUpdater extends EventEmitter {
     this.helperPath = path.resolve(String(options.helperPath || ""));
     this.executablePath = path.resolve(String(options.executablePath || ""));
     this.logPath = path.resolve(String(options.logPath || path.join(this.cacheRoot, "install.log")));
-    this.fetch = options.fetch || globalThis.fetch;
+    this.fetch = options.fetch || desktopFetch;
     this.spawn = options.spawn || spawn;
     this.quit = options.quit || (() => {});
     this.releasesUrl = options.releasesUrl || RELEASES_URL;

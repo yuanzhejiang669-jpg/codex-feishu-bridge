@@ -20,7 +20,18 @@ function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cfb-provider-continuity-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const backend = new Map([['A0', { id: 'A0', modelProvider: 'openai', forkedFromId: null, history: ['A-fact', 'tool-result'], revision: 'a-turn' }]]);
-  const session = { id: 'logical', title: 'task', codexThreadId: 'A0', codexThreadProvider: 'openai', providerOverride: 'openai', messages: ['bridge-cache'] };
+  const session = {
+    id: 'logical',
+    title: 'task',
+    codexThreadId: 'A0',
+    codexThreadProvider: 'openai',
+    codexThreadAccount: '',
+    providerOverride: 'openai',
+    messages: [
+      { role: 'user', content: 'A-fact question', at: 1 },
+      { role: 'assistant', content: 'A-fact answer', at: 2 },
+    ],
+  };
   const calls = []; let serial = 0;
   const client = { async request(method, params) {
     calls.push({ method, params }); const row = backend.get(params.threadId);
@@ -31,9 +42,9 @@ function fixture(t) {
       if (params.modelProvider !== row.modelProvider) throw new AppServerRpcError({ code: -32600, message: 'Cannot change provider' }, method);
       return { thread: row, modelProvider: row.modelProvider, model: params.model };
     }
-    if (method === 'thread/fork') {
+    if (method === 'thread/start') {
       if (params.modelProvider === 'missing') throw new AppServerRpcError({ code: -32600, message: 'Model provider missing not found' }, method);
-      const next = { ...structuredClone(row), id: 'fork-' + ++serial, modelProvider: params.modelProvider, forkedFromId: row.id };
+      const next = { id: 'clean-' + ++serial, modelProvider: params.modelProvider, forkedFromId: null, history: [], revision: 'start-' + serial };
       backend.set(next.id, next); return { thread: next, modelProvider: next.modelProvider };
     }
     throw new Error('Unexpected method ' + method);
@@ -45,85 +56,84 @@ function fixture(t) {
   return { directory, session, backend, calls, client, disk, save, prepare };
 }
 
-test('same provider resume/model changes preserve native ID and do not fork', async t => {
+test('same provider resume/model changes preserve native ID and do not start a new thread', async t => {
   const f = fixture(t);
   for (const model of ['model-1', 'model-2']) {
     const b = await f.prepare('openai', { params: { cwd: f.directory, modelProvider: 'openai', model } });
     commitThreadBinding(f.session, b, f.save); assert.equal(f.session.codexThreadId, 'A0');
   }
-  assert.equal(f.calls.filter(x => x.method === 'thread/fork').length, 0);
+  assert.equal(f.calls.filter(x => x.method === 'thread/start' || x.method === 'thread/fork').length, 0);
   const resumes = f.calls.filter(x => x.method === 'thread/resume');
   assert.equal(resumes.length, 2);
   assert.ok(resumes.every(x => x.params.excludeTurns === true));
 });
-test('A to B to A forks the latest history and keeps the logical session, files and originals', async t => {
+test('A to B to A uses clean thread/start with plain-text handoff, archives lineage, and keeps files and originals', async t => {
   const f = fixture(t); fs.writeFileSync(path.join(f.directory, 'work.txt'), 'kept');
   const b = await f.prepare('channel-b'); assert.equal(f.session.codexThreadId, 'A0');
-  commitThreadBinding(f.session, b, f.save); f.backend.get(b.threadId).history.push('B-fact');
-  f.backend.get(b.threadId).revision = 'b-turn';
+  assert.equal(b.handoffMode, 'clean-handoff');
+  assert.match(b.pendingProviderHandoff.text, /A-fact question/);
+  assert.equal(f.calls.some(x => x.method === 'thread/fork'), false);
+  commitThreadBinding(f.session, b, f.save);
+  // Simulate a completed turn on B (handoff consumed and new message recorded)
+  f.session.pendingProviderHandoff = null;
+  f.session.messages.push({ role: 'user', content: 'B-fact question', at: 3 }, { role: 'assistant', content: 'B-fact answer', at: 4 });
   const a = await f.prepare('openai'); commitThreadBinding(f.session, a, f.save);
-  assert.deepEqual(f.backend.get(a.threadId).history, ['A-fact', 'tool-result', 'B-fact']);
-  assert.equal(f.session.id, 'logical'); assert.equal(f.backend.get('A0').history.includes('B-fact'), false);
+  assert.equal(a.handoffMode, 'clean-handoff');
+  assert.match(a.pendingProviderHandoff.text, /B-fact answer/);
+  assert.equal(f.session.id, 'logical');
+  assert.equal(f.backend.get('A0').history.includes('B-fact'), false);
   assert.equal(fs.readFileSync(path.join(f.directory, 'work.txt'), 'utf8'), 'kept');
   const restored = JSON.parse(fs.readFileSync(f.disk, 'utf8'));
   assert.equal(restored.codexThreadId, a.threadId); assert.equal(normalizeThreadContinuity(restored).codexThreadLineage.length, 3);
   assert.deepEqual(collapseContinuationEntries([...f.backend.values()].map(x => ({ codexThreadId: x.id })), [restored]), [{ codexThreadId: a.threadId }]);
 });
+test('A to B to A before speaking restores original native thread A losslessly', async t => {
+  const f = fixture(t);
+  const b = await f.prepare('channel-b');
+  commitThreadBinding(f.session, b, f.save);
+  assert.equal(f.session.codexThreadId, 'clean-1');
+  assert.ok(f.session.pendingProviderHandoff);
+  const backToA = await f.prepare('openai');
+  commitThreadBinding(f.session, backToA, f.save);
+  assert.equal(backToA.handoffMode, 'restored-original');
+  assert.equal(f.session.codexThreadId, 'A0');
+  assert.equal(f.session.pendingProviderHandoff, null);
+});
+test('A to B to C before speaking preserves original handoff built from A and retargets C', async t => {
+  const f = fixture(t);
+  const b = await f.prepare('channel-b');
+  commitThreadBinding(f.session, b, f.save);
+  const c = await f.prepare('channel-c');
+  commitThreadBinding(f.session, c, f.save);
+  assert.equal(f.session.codexThreadId, 'clean-2');
+  assert.equal(f.session.pendingProviderHandoff.fromProvider, 'openai');
+  assert.equal(f.session.pendingProviderHandoff.toProvider, 'channel-c');
+  assert.match(f.session.pendingProviderHandoff.text, /A-fact answer/);
+});
+test('cross OpenAI account switch (account-1 to account-2) starts a clean thread instead of resuming across accounts', async t => {
+  const f = fixture(t);
+  f.session.codexThreadAccount = 'openai-a@example.com';
+  const switched = await f.prepare('openai', { targetAccount: 'openai-b@example.com' });
+  commitThreadBinding(f.session, switched, f.save);
+  assert.equal(switched.handoffMode, 'clean-handoff');
+  assert.equal(f.session.codexThreadId, 'clean-1');
+  assert.equal(f.session.codexThreadAccount, 'openai-b@example.com');
+  assert.equal(f.session.pendingProviderHandoff.fromAccount, 'openai-a@example.com');
+  assert.equal(f.session.pendingProviderHandoff.toAccount, 'openai-b@example.com');
+});
 test('legacy bindings discover their actual Provider before cross-provider preparation', async t => {
   const f = fixture(t); delete f.session.codexThreadProvider; await f.prepare('channel-b');
   assert.equal(f.calls[0].method, 'thread/read'); assert.equal(f.session.codexThreadId, 'A0');
 });
-test('failed target preparation keeps settings/history and rejects without an empty thread', async t => {
+test('failed target preparation keeps settings/history and rejects without mutating current thread', async t => {
   const f = fixture(t); await assert.rejects(f.prepare('missing'), /not found/);
   assert.equal(f.session.codexThreadId, 'A0'); assert.equal(f.session.providerOverride, 'openai');
-  assert.deepEqual(f.session.messages, ['bridge-cache']); assert.equal(f.backend.size, 1);
-  assert.equal(f.session.codexThreadTransition, null); assert.equal(f.calls.some(x => x.method === 'thread/start'), false);
+  assert.equal(f.session.messages.length, 2); assert.equal(f.backend.size, 1);
+  assert.equal(f.session.pendingProviderHandoff, undefined);
 });
-test('repeated command reuses the prepared candidate, including after reloading persisted state', async t => {
-  const f = fixture(t); const first = await f.prepare('channel-b');
-  Object.assign(f.session, JSON.parse(fs.readFileSync(f.disk, 'utf8')));
-  const again = await f.prepare('channel-b'); assert.equal(again.threadId, first.threadId);
-  assert.equal(f.calls.filter(x => x.method === 'thread/fork').length, 1);
-});
-test('new source turns after a failed switch invalidate a stale prepared branch', async t => {
-  const f = fixture(t); const old = await f.prepare('channel-b');
-  f.backend.get('A0').history.push('new-A-fact'); f.backend.get('A0').revision = 'new-a-turn';
-  const fresh = await f.prepare('channel-b'); assert.notEqual(fresh.threadId, old.threadId);
-  assert.equal(f.backend.get(fresh.threadId).history.includes('new-A-fact'), true);
-});
-test('fork is not sent if its journal cannot be saved', async t => {
-  const f = fixture(t); await assert.rejects(f.prepare('channel-b', { save: () => { throw new Error('disk-full'); } }), /disk-full/);
-  assert.equal(f.calls.some(x => x.method === 'thread/fork'), false); assert.equal(f.session.codexThreadId, 'A0');
-});
-test('unknown fork result is reconciled from native metadata instead of blindly retried', async t => {
-  const f = fixture(t); const request = f.client.request.bind(f.client); let failOnce = true;
-  f.client.request = async (method, params) => {
-    const result = await request(method, params);
-    if (method === 'thread/fork' && failOnce) { failOnce = false; throw Object.assign(new Error('timeout'), { code: 'APP_SERVER_REQUEST_TIMEOUT' }); }
-    return result;
-  };
-  await assert.rejects(f.prepare('channel-b'), /timeout/); assert.equal(f.session.codexThreadId, 'A0');
-  const recovered = await f.prepare('channel-b'); assert.equal(recovered.threadId, 'fork-1');
-  assert.equal(f.calls.filter(x => x.method === 'thread/fork').length, 1);
-});
-test('ambiguous fork results keep the old binding without network or tool retry', async t => {
-  const f = fixture(t); f.session.codexThreadTransition = { sourceThreadId: 'A0', targetProvider: 'channel-b', targetKey: 'channel-b', phase: 'uncertain', at: Date.now() };
-  await assert.rejects(f.prepare('channel-b'), e => e.code === 'PROVIDER_HANDOFF_UNCERTAIN');
-  assert.equal(f.backend.size, 1); assert.equal(f.session.codexThreadId, 'A0');
-});
-test('busy native source is not forked or terminated', async t => {
+test('busy native source is not switched or terminated', async t => {
   const f = fixture(t); await assert.rejects(f.prepare('channel-b', { isBusy: () => true }), /活动任务/);
-  assert.equal(f.calls.some(x => x.method === 'thread/fork'), false);
-});
-test('concurrent status normalization cannot detach the persisted native handoff', async t => {
-  const f = fixture(t), request = f.client.request.bind(f.client);
-  f.client.request = async (method, params) => {
-    const result = await request(method, params);
-    if (method === 'thread/fork') Object.assign(f.session, normalizeThreadContinuity(f.session));
-    return result;
-  };
-  const binding = await f.prepare('channel-b');
-  assert.equal(JSON.parse(fs.readFileSync(f.disk, 'utf8')).codexThreadTransition.candidateThreadId, binding.threadId);
+  assert.equal(f.calls.some(x => x.method === 'thread/start' || x.method === 'thread/fork'), false);
 });
 test('internal candidates are hidden but distinct explicit Bridge bindings remain accessible', () => {
   const session = { id: 'logical', codexThreadId: 'current', codexThreadLineage: [{ threadId: 'old' }], codexThreadTransition: { candidateThreadId: 'candidate' } };
@@ -138,10 +148,10 @@ test('a user selecting another logical session during preparation prevents a fal
   await assert.rejects(controller.switch(f.session, { providerOverride: 'channel-b' }), /session changed/);
   assert.equal(f.session.codexThreadId, 'A0'); assert.equal(f.session.providerOverride, 'openai');
 });
-test('binding persistence failure restores the previous binding and retains the candidate', async t => {
+test('binding persistence failure restores the previous binding cleanly', async t => {
   const f = fixture(t), prepared = await f.prepare('channel-b');
   assert.throws(() => commitThreadBinding(f.session, prepared, () => { throw new Error('disk'); }), /disk/);
-  assert.equal(f.session.codexThreadId, 'A0'); assert.equal(f.session.codexThreadTransition.candidateThreadId, prepared.threadId);
+  assert.equal(f.session.codexThreadId, 'A0'); assert.equal(f.session.pendingProviderHandoff, null);
 });
 test('selection/defaults commit only after native preparation and roll back when session save fails', async t => {
   const f = fixture(t); let defaults = { provider: 'openai' }, shouldFail = false;
@@ -155,13 +165,14 @@ test('selection/defaults commit only after native preparation and roll back when
   assert.equal(f.session.providerOverride, 'openai'); assert.equal(f.session.codexThreadId, 'A0'); assert.equal(defaults.provider, 'openai');
   shouldFail = false;
   await controller.switch(f.session, { providerOverride: 'channel-b' });
-  assert.equal(f.session.codexThreadId, 'fork-1'); assert.equal(f.session.providerOverride, 'channel-b');
+  assert.equal(f.session.codexThreadId, 'clean-2'); assert.equal(f.session.providerOverride, 'channel-b');
+  assert.ok(f.session.pendingProviderHandoff);
 });
 test('committing transaction recovers selection/binding after process restart', async t => {
-  const f = fixture(t); await f.prepare('channel-b');
+  const f = fixture(t);
   f.session.providerSwitchTransaction = { id: 'crash', stage: 'committing', target: { providerOverride: 'channel-b' }, defaults: { values: { model_provider: 'channel-b' }, account: '' }, beforeDefaults: { values: { model_provider: 'openai' }, account: '' } };
   const controller = createProviderSwitchController({ save: f.save, prepare: () => f.prepare('channel-b'), snapshotDefaults: () => { throw Error('must use snapshot'); }, applyDefaults: () => {}, restoreDefaults: () => {} });
-  await controller.recover(f.session); assert.equal(f.session.codexThreadId, 'fork-1'); assert.equal(f.session.providerOverride, 'channel-b'); assert.equal(f.session.providerSwitchTransaction, null);
+  await controller.recover(f.session); assert.equal(f.session.codexThreadId, 'clean-1'); assert.equal(f.session.providerOverride, 'channel-b'); assert.equal(f.session.providerSwitchTransaction, null);
 });
 
 test('RPC errors retain numeric code, data and method for precise classification', async () => {

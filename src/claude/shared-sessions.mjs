@@ -240,12 +240,12 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
       if (!current.sessions[item.id]) current.sessions[item.id] = value;
       else if (baseline) {
         const delta = changes(baseline, value);
-        const allowInitialHomeBind = !current.sessions[item.id][nativeField]
+        const allowHomeBind = (!current.sessions[item.id][nativeField] || delta[nativeField] === '')
           && delta[homeField]
           && allowedHomes.has(homeKey(delta[homeField]));
         // Ownership and access-control scope are fixed at creation; selecting a session never migrates them.
         for (const key of ['id', 'scopeType', 'ownerOpenId', 'ownerUnionId', 'originChatId', workspaceField, originField]) delete delta[key];
-        if (!allowInitialHomeBind) delete delta[homeField];
+        if (!allowHomeBind) delete delta[homeField];
         Object.assign(current.sessions[item.id], delta);
       }
     }

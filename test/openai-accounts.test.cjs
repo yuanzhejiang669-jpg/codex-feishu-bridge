@@ -162,6 +162,8 @@ test("session account survives normalization and prevents exec fallback", async 
     normalizeGoal: () => null, normalizeFailure: () => null,
     normalizeThreadContinuity: (await import('../src/codex/thread-continuity.mjs')).normalizeThreadContinuity,
     normalizeProviderSwitch: (await import('../src/providers/session-switch.mjs')).normalizeProviderSwitch,
+    normalizePendingProviderHandoff: (await import('../src/providers/context-handoff.mjs')).normalizePendingProviderHandoff,
+    normalizeNativeLineage: (await import('../src/providers/context-handoff.mjs')).normalizeNativeLineage,
     normalizeNativeInputs: (await import('../src/sessions/native-inputs.mjs')).normalizeNativeInputs,
   });
   const saved = JSON.parse(JSON.stringify(normalize({ id: "one", codexThreadId: "thread", openaiAccountOverride: "openai-a@example.com", providerOverride: "openai" })));

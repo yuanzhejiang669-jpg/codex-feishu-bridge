@@ -618,6 +618,7 @@ export function createAttachmentManager(deps = {}) {
 
     const parts = [];
     if (history) parts.push(`最近上下文：\n${history}`);
+    else if (session?.pendingProviderHandoff?.text) parts.push(session.pendingProviderHandoff.text);
     parts.push(content || (attachments.length ? "(attachment only)" : "(empty message)"));
     if (attachments.length) parts.push(attachmentPromptBlock(attachments));
     if (failures.length) parts.push(formatAttachmentFailurePromptNote(failures, CONFIG.maxFileAttachmentBytes));

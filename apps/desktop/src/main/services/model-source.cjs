@@ -9,6 +9,7 @@ const { accountState } = require("./openai-accounts.cjs");
 const TOML = require("smol-toml");
 const { inspectProviderCapacity } = require("./provider-capacity.cjs");
 const { reasoningRegistry } = require("./reasoning-effort.cjs");
+const { desktopFetch } = require("./proxy-fetch.cjs");
 
 const managers = new Map();
 
@@ -224,7 +225,7 @@ async function probeCodexLiveCapabilities(raw = {}, options = {}) {
       tokens,
       clientVersion: detectCliVersion(),
       timeoutMs: Number(options.timeoutMs || 20_000),
-      fetchImpl: options.fetchImpl || fetch,
+      fetchImpl: options.fetchImpl || desktopFetch,
     });
     return {
       source: "openai-account",
@@ -255,7 +256,7 @@ async function probeCodexLiveCapabilities(raw = {}, options = {}) {
         tokens: { accessToken: auth.tokens.access_token, chatgptAccountId: identity.accountId },
         clientVersion: detectCliVersion(),
         timeoutMs: Number(options.timeoutMs || 20_000),
-        fetchImpl: options.fetchImpl || fetch,
+        fetchImpl: options.fetchImpl || desktopFetch,
       });
       return {
         source: "openai-home",
@@ -272,7 +273,7 @@ async function probeCodexLiveCapabilities(raw = {}, options = {}) {
   const envKey = String(raw.envKey || providerDef.env_key || "").trim();
   const apiKey = String(raw.apiKey || (envKey ? (options.envValue?.(envKey) || process.env[envKey] || "") : "")).trim();
   if (!baseUrl || !apiKey) throw new Error(`无法查询 ${providerId} 实时模型：缺少 Base URL 或密钥（${envKey || "apiKey"}）`);
-  const resp = await (options.fetchImpl || fetch)(`${baseUrl}/models`, {
+  const resp = await (options.fetchImpl || desktopFetch)(`${baseUrl}/models`, {
     method: "GET",
     headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
     signal: AbortSignal.timeout(Number(options.timeoutMs || 20_000)),

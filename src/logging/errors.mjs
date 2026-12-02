@@ -222,6 +222,22 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
   }
 
   if (
+    lower.includes("does not support user-supplied input item ids")
+    || lower.includes("user-supplied input item id")
+    || /invalid\s+[`'"]?signature[`'"]?\s+in\s+[`'"]?thinking[`'"]?/i.test(detail)
+    || /thinking\s+block.*invalid\s+signature|invalid\s+signature.*thinking/i.test(detail)
+  ) {
+    return {
+      ...base,
+      kind: "cross_provider_history_incompatible",
+      label: "跨渠道历史格式不兼容",
+      recoverable: true,
+      message: "当前上游接口拒绝了旧渠道遗留的会话项 ID 或加密思考签名（HTTP 400）。",
+      suggestion: "Bridge 会自动切到干净底层会话并注入纯文本上下文承接重试；若仍失败，可直接重发或 /new 开新会话。",
+    };
+  }
+
+  if (
     httpStatus === 401
     || lower.includes("invalid_api_key")
     || lower.includes("invalid api key")

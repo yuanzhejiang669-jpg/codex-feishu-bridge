@@ -4,6 +4,7 @@ const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+const { desktopFetch, withNodeEnvProxy } = require("./proxy-fetch.cjs");
 
 const DEFAULT_PORT = 18788;
 const DEFAULT_INNER_PORT = 19788;
@@ -233,7 +234,7 @@ function createProtocolProxyService(options) {
 
   async function fetchUpstreamModels(provider) {
     const secret = await readSecret(provider);
-    const response = await (options.fetchImpl || fetch)(`${provider.upstreamBaseUrl}/models`, {
+    const response = await (options.fetchImpl || desktopFetch)(`${provider.upstreamBaseUrl}/models`, {
       method: "GET",
       headers: { accept: "application/json", authorization: `Bearer ${secret}` },
       signal: AbortSignal.timeout(Number(options.timeoutMs || 30_000)),
@@ -292,7 +293,7 @@ function createProtocolProxyService(options) {
     const value = providersFileValue({ providers: [{ ...provider, models }] }, options.resolveModelCapabilities);
     atomicWriteJson(runtimePaths.providers, value);
     fs.mkdirSync(runtimePaths.root, { recursive: true });
-    const environment = { ...process.env };
+    const environment = withNodeEnvProxy({ ...process.env });
     for (const name of BUILTIN_PROVIDER_KEYS) {
       if (name !== provider.envKey) delete environment[name];
     }

@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 const TOML = require("smol-toml");
+const { desktopFetch } = require("./proxy-fetch.cjs");
 
 const MAX_CATALOG_BYTES = 1024 * 1024;
 // Codex's ModelInfo default when a catalog omits this optional field.
@@ -119,7 +120,7 @@ async function discoverProviderCapacity(provider, options = {}) {
       if (!value) throw new Error("容量目录所需的环境变量凭据不可用");
       headers[name] = value;
     }
-    const response = await (options.fetchImpl || fetch)(requestUrl.toString(), {
+    const response = await (options.fetchImpl || desktopFetch)(requestUrl.toString(), {
       method: "GET", headers, redirect: "error", signal: abort.signal,
     });
     if (!response.ok) {

@@ -322,7 +322,12 @@ $envKeysToImport = @(
   "APIDEEPSEEK_API_KEY",
   "KIMI_API_KEY",
   "GLM_API_KEY",
-  "XAI_API_KEY"
+  "XAI_API_KEY",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "NODE_USE_ENV_PROXY"
 )
 
 $codexConfigFile = Join-Path $resolvedCodexHome "config.toml"
@@ -340,6 +345,11 @@ if (Test-Path -LiteralPath $codexConfigFile) {
 }
 
 Import-UserEnvIfMissing ($envKeysToImport | Sort-Object -Unique)
+
+$hasProxyEnv = -not [string]::IsNullOrWhiteSpace($env:HTTP_PROXY) -or -not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY) -or -not [string]::IsNullOrWhiteSpace($env:ALL_PROXY)
+if ($hasProxyEnv -and [string]::IsNullOrWhiteSpace($env:NODE_USE_ENV_PROXY)) {
+  $env:NODE_USE_ENV_PROXY = "1"
+}
 
 $resolvedCodexCli = if ($AgentEngine -eq 'codex') { Resolve-CodexCliBin } else { $null }
 if ($resolvedCodexCli) {
