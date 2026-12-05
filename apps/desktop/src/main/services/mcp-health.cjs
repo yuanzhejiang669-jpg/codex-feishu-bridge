@@ -3,6 +3,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const TOML = require("smol-toml");
+const { isWindowsStoreCodexCommand } = require("./windows-store-codex.cjs");
 
 function readJsonSafe(filePath) {
   try {
@@ -272,13 +273,16 @@ async function probeMcpHealth(options = {}) {
     }
 
     if (command) {
+      const staleStoreHint = !commandAvailable && lowerName === "node_repl" && isWindowsStoreCodexCommand(command)
+        ? `命令未找到：${command}（Microsoft Store 版 Codex 版本目录已更新或被移除；重新点击探针自愈或打开一次 Codex 桌面端即可刷新）`
+        : `命令未找到：${command}`;
       servers.push({
         name,
         engines,
         active: true,
         disabled: false,
         status: commandAvailable ? "ok" : "error",
-        detail: commandAvailable ? `命令可执行（${command}）` : `命令未找到：${command}`,
+        detail: commandAvailable ? `命令可执行（${command}）` : staleStoreHint,
         commandAvailable,
       });
     } else if (url) {

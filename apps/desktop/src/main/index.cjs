@@ -33,6 +33,7 @@ const { readDesktopSettings, setOwnerOpenId, writeDesktopSettings } = require(".
 const { updateManagedBotConfig } = require("./services/bot-config-editor.cjs");
 const { readBotLogs } = require("./services/bot-logs.cjs");
 const { probeMcpHealth } = require("./services/mcp-health.cjs");
+const { repairStaleStoreCodexConfig } = require("./services/windows-store-codex.cjs");
 const { createDesktopStartup } = require("./services/windows-startup.cjs");
 const { createCredentialStore, waitForCredentialStoreHydration } = require("./services/credential-store.cjs");
 const { assertSecureStorage, inspectSecureStorage } = require("./services/secure-storage.cjs");
@@ -688,6 +689,7 @@ async function loadState({ force = false } = {}) {
 
   let cold = coldStateCache;
   if (!useColdCache) {
+    try { repairStaleStoreCodexConfig(defaultCodexHome); } catch {}
     const [codex, bridge, engine, capabilities, claude, antigravity] = await Promise.all([
       inspectCodex(detectorScriptPath()),
       Promise.resolve(discoverBridge(process.platform === "win32" ? undefined : path.join(runtimeLocalAppData(), "CodexFeishuBridge"))),
@@ -1463,14 +1465,21 @@ if (!singleInstance) {
       await loadState({ force: false });
       return { ok: true, discardedCount };
     });
-    ipcMain.handle("desktop:probe-mcp-health", async () => probeMcpHealth({
-      dataRoot: managedDataRoot(),
-      userHome: app.getPath("home"),
-      codexHome: path.join(app.getPath("home"), ".codex"),
-      engineRoot: currentState?.engine?.engineRoot || "",
-      env: process.env,
-      platform: process.platform,
-    }));
+    ipcMain.handle("desktop:probe-mcp-health", async () => {
+      const codexHome = path.join(app.getPath("home"), ".codex");
+      try {
+        const repair = repairStaleStoreCodexConfig(codexHome);
+        if (repair?.repaired) coldStateCache = null;
+      } catch {}
+      return probeMcpHealth({
+        dataRoot: managedDataRoot(),
+        userHome: app.getPath("home"),
+        codexHome,
+        engineRoot: currentState?.engine?.engineRoot || "",
+        env: process.env,
+        platform: process.platform,
+      });
+    });
     ipcMain.handle("desktop:set-owner-open-id", async (_event, input) => {
       assertStartupReady();
       const result = setOwnerOpenId(input || {}, {
