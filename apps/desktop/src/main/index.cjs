@@ -29,7 +29,7 @@ const {
 const { checkBotReadiness } = require("./services/bot-readiness.cjs");
 const { permissionImportJson, publicPermissionPolicy } = require("./services/permission-policy.cjs");
 const { createRecoverySupervisor } = require("./services/recovery-supervisor.cjs");
-const { readDesktopSettings, setOwnerOpenId, writeDesktopSettings } = require("./services/desktop-settings.cjs");
+const { queueAllManagedBotsReload, readDesktopSettings, setOwnerOpenId, writeDesktopSettings } = require("./services/desktop-settings.cjs");
 const { updateManagedBotConfig } = require("./services/bot-config-editor.cjs");
 const { readBotLogs } = require("./services/bot-logs.cjs");
 const { probeMcpHealth } = require("./services/mcp-health.cjs");
@@ -137,7 +137,7 @@ let recoverySupervisor = null;
 let updaterService = null;
 let protocolProxyService = null;
 let proxyStoppedForQuit = false;
-let desktopSettings = { launchAtLogin: false, closeToTray: true, error: "" };
+let desktopSettings = { launchAtLogin: false, closeToTray: true, ownerOpenId: "", idleTimeoutMinutes: 60, error: "" };
 const desktopStartup = createDesktopStartup(app);
 let providerCredentialStore = null;
 let claudeCredentialStore = null;
@@ -1365,8 +1365,21 @@ if (!singleInstance) {
       if (Object.prototype.hasOwnProperty.call(patch || {}, "closeToTray")) {
         next.closeToTray = patch.closeToTray === true;
       }
+      const prevIdleTimeoutMinutes = readDesktopSettings(managedDataRoot()).idleTimeoutMinutes;
+      if (Object.prototype.hasOwnProperty.call(patch || {}, "idleTimeoutMinutes")) {
+        next.idleTimeoutMinutes = patch.idleTimeoutMinutes;
+      }
       desktopSettings = writeDesktopSettings(managedDataRoot(), next);
-      await loadState();
+      const idleTimeoutChanged = Object.prototype.hasOwnProperty.call(next, "idleTimeoutMinutes")
+        && desktopSettings.idleTimeoutMinutes !== prevIdleTimeoutMinutes;
+      if (idleTimeoutChanged) {
+        queueAllManagedBotsReload(managedDataRoot(), {
+          readManagedBots,
+          queueClaude: queueClaudeReconfiguration,
+          queueCodexBotReload,
+        });
+      }
+      await loadState({ force: idleTimeoutChanged });
       return currentState.settings;
     });
     ipcMain.handle("desktop:check-bot-readiness", async (_event, name) => {

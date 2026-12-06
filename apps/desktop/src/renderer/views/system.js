@@ -49,6 +49,14 @@ export function renderSystemView(container, actions = {}) {
   const ownerHintText = !settings.ownerOpenId && settings.autoBoundOwnerOpenId
     ? `已通过首次私聊自动绑定：${settings.autoBoundOwnerOpenId}${/^on_/.test(settings.autoBoundOwnerOpenId) ? "（跨 Bot 统一 Union ID）" : ""}（留空将继续沿用自动绑定；如需显式指定请填写 on_ 开头的 Union ID）。`
     : "留空则自动通过首次私聊绑定跨 Bot 统一 Union ID；如需手动覆盖建议填写 on_ 开头的 Union ID（全引擎通用），保存后同步至所有共享库并重载空闲 Bot。";
+  const currentIdleTimeoutMinutes = Number.isInteger(settings.idleTimeoutMinutes) ? settings.idleTimeoutMinutes : 60;
+  const idleTimeoutPresets = [
+    { value: 60, label: "60 分钟（默认）" },
+    { value: 120, label: "120 分钟（2 小时）" },
+    { value: 240, label: "240 分钟（4 小时）" },
+    { value: 0, label: "关闭（永不自动中止，仅手动 /stop）" },
+  ];
+  const hasCustomIdleTimeout = !idleTimeoutPresets.some((item) => item.value === currentIdleTimeoutMinutes);
 
   container.innerHTML = `
     <div class="two-col">
@@ -100,6 +108,15 @@ export function renderSystemView(container, actions = {}) {
               <div class="field-hint">保持受管 Bot 持续在线，可通过系统托盘随时恢复窗口。</div>
             </span>
           </label>
+
+          <div class="field">
+            <label for="sys-idle-timeout-minutes">空闲无进展自动中止（三引擎通用）</label>
+            <select class="select" id="sys-idle-timeout-minutes">
+              ${idleTimeoutPresets.map((item) => `<option value="${item.value}" ${currentIdleTimeoutMinutes === item.value ? "selected" : ""}>${escapeHtml(item.label)}</option>`).join("")}
+              ${hasCustomIdleTimeout ? `<option value="${currentIdleTimeoutMinutes}" selected>自定义：${currentIdleTimeoutMinutes} 分钟</option>` : ""}
+            </select>
+            <span class="field-hint">Codex / Claude Code / Antigravity 统一生效；单轮总时长不限，仅连续无任何进展超过该时长才自动中止，Claude 超过 3 分钟无新流式事件仅在卡片提醒不强杀；修改后将自动滚动重载空闲 Bot。</span>
+          </div>
 
           <form id="sys-owner-form" class="field">
             <label for="input-owner-open-id">主用户飞书 Union ID / Open ID（跨 Bot 私聊共享归属）</label>
@@ -219,6 +236,28 @@ export function renderSystemView(container, actions = {}) {
       showToast(formatIpcError(error), "error");
     } finally {
       input.disabled = false;
+    }
+  });
+
+  container.querySelector("#sys-idle-timeout-minutes")?.addEventListener("change", async (event) => {
+    const select = event.currentTarget;
+    const prevValue = String(currentIdleTimeoutMinutes);
+    const minutes = Number(select.value);
+    select.disabled = true;
+    try {
+      await api.setSettings({ idleTimeoutMinutes: minutes });
+      showToast(
+        minutes === 0
+          ? "已关闭三引擎空闲自动中止（仅手动 /stop），空闲 Bot 将自动重载"
+          : `已将三引擎空闲自动中止设为 ${minutes} 分钟，空闲 Bot 将自动重载`,
+        "ok",
+      );
+      await actions.onRefresh?.({ force: true });
+    } catch (error) {
+      select.value = prevValue;
+      showToast(formatIpcError(error), "error");
+    } finally {
+      select.disabled = false;
     }
   });
 

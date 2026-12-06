@@ -151,8 +151,12 @@ export function runActivityView(state, now = Date.now(), formatToolName = toolDi
         ? '正在初始化 Antigravity'
         : PHASE_LABELS[effectivePhase] || "正在处理",
     currentTool: effectivePhase === "tool_running" ? formatToolName(currentTool) : "",
-    statusNote: [unresolvedTools.length ? `${unresolvedTools.length} 个较早工具尚未收到结束状态` : '',
-      effectivePhase === 'reconnecting' ? upstreamRetryNote(state.meta?.upstreamRetry, timestamp) : ''].filter(Boolean).join('；'),
+    statusNote: [
+      unresolvedTools.length ? `${unresolvedTools.length} 个较早工具尚未收到结束状态` : '',
+      effectivePhase === 'reconnecting'
+        ? upstreamRetryNote(state.meta?.upstreamRetry, timestamp)
+        : upstreamSilentNote(state.meta?.upstreamSilent, effectivePhase, silenceMs, timestamp),
+    ].filter(Boolean).join('；'),
     recentProgress: latestProgress.text(timestamp),
     connectionLabel: connectionLabel(activity.connection),
     upstreamLabel: upstreamLabel(effectivePhase, activity),
@@ -169,6 +173,16 @@ function upstreamRetryNote(retry, now) {
   return `${retry.provider || '上游'}${retry.statusCode ? ` 返回 HTTP ${retry.statusCode}` : ' 请求失败'}`
     + `${retry.attempt ? `，第 ${retry.attempt}${retry.maxRetries ? `/${retry.maxRetries}` : ''} 次重试` : ''}`
     + (waitSeconds ? `，约 ${waitSeconds} 秒后重新请求` : '，正在重新请求');
+}
+
+function upstreamSilentNote(silentMeta, phase, silenceMs, now) {
+  if (!['model_thinking', 'waiting_model'].includes(phase)) return '';
+  const metaWaitMs = silentMeta
+    ? Math.max(Number(silentMeta.silentMs) || 0, silentMeta.waitingSince ? Math.max(0, now - silentMeta.waitingSince) : 0)
+    : 0;
+  const waitMs = Math.max(silenceMs, metaWaitMs);
+  if (!silentMeta && waitMs < 3 * 60_000) return '';
+  return `上游已静默等待 ${formatDurationShort(waitMs)}（模型可能正在深度思考或响应缓慢，继续等待中；如需中止可发送 /stop）`;
 }
 
 export function appServerToolStatus(item, { completed = false } = {}) {

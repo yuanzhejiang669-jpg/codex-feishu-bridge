@@ -226,7 +226,11 @@ function processEnvironment(options, bot = null) {
     path.dirname(options.larkCliPath),
     ...macosToolDirs,
   ])];
-  const configuredOwnerId = String(options.ownerOpenId || (options.dataRoot ? readDesktopSettings(options.dataRoot).ownerOpenId : "") || "").trim();
+  const desktopSettings = options.dataRoot ? readDesktopSettings(options.dataRoot) : null;
+  const configuredOwnerId = String(options.ownerOpenId || desktopSettings?.ownerOpenId || "").trim();
+  const configuredIdleTimeoutMs = desktopSettings
+    ? (desktopSettings.idleTimeoutMinutes > 0 ? String(desktopSettings.idleTimeoutMinutes * 60_000) : "0")
+    : "";
   const environment = {
     ...process.env,
     LOCALAPPDATA: options.localAppData,
@@ -236,6 +240,7 @@ function processEnvironment(options, bot = null) {
     LARK_CLI_BIN: options.larkCliPath,
     ...(configuredOwnerId ? { CODEX_FEISHU_OWNER_OPEN_ID: configuredOwnerId } : {}),
     ...(/^on_[A-Za-z0-9]+$/.test(configuredOwnerId) ? { CODEX_FEISHU_OWNER_UNION_ID: configuredOwnerId } : {}),
+    ...(configuredIdleTimeoutMs !== "" ? { CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS: configuredIdleTimeoutMs } : {}),
     PATH: [...toolDirs, process.env.PATH || ""].join(path.delimiter),
   };
   if (bot?.name) {

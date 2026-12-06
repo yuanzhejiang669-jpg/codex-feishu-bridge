@@ -420,7 +420,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const client = createClient({ command: config.claudeCli.command, cwd: config.workspace, home: config.claudeHome,
         provider: runtimeProvider, model, effort: selected.reasoning,
         disableMcp: true, tools: '', persistSession: false, permissionMode: selected.permissionMode,
-        totalTimeoutMs: 90_000, upstreamTimeoutMs: 60_000,
+        totalTimeoutMs: 90_000, upstreamTimeoutMs: 60_000, upstreamNoticeMs: 0,
         onStarted: (child) => {
           activeChildren.set(child.pid, { child, label: 'Claude model test' });
           activeJobs.set(event.chat_id, {
@@ -569,13 +569,21 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       }
       if (!state) return;
       if (item.type === 'api_retry') {
+        delete state.meta.upstreamSilent;
         state.meta.upstreamRetry = { statusCode: item.statusCode, attempt: item.attempt,
           maxRetries: item.maxRetries, delayMs: item.delayMs, at: Date.now(), provider: definition.name || selected.provider };
         markPhase(state, 'reconnecting', { connection: 'connected', retryAttempt: item.attempt, progress: false });
         log?.('WARN', 'Claude upstream request retry', { provider: selected.provider,
           statusCode: item.statusCode, attempt: item.attempt, maxRetries: item.maxRetries, delayMs: item.delayMs });
+      } else if (item.type === 'upstream_silent') {
+        state.meta.upstreamSilent = {
+          at: Date.now(),
+          silentMs: Math.max(0, Number(item.silentMs) || 0),
+          waitingSince: Number(item.waitingSince) || (Date.now() - Math.max(0, Number(item.silentMs) || 0)),
+        };
       } else if (item.type === 'model_progress') {
         delete state.meta.upstreamRetry;
+        delete state.meta.upstreamSilent;
         markPhase(state, 'model_thinking', { connection: 'connected' });
         if (state.activity) state.activity.lastModelEventAt = Date.now();
       } else if (item.type === 'initialized') {
@@ -590,14 +598,17 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         markPhase(state, 'model_thinking', { connection: 'connected' });
       } else if (item.type === 'text_delta') {
         delete state.meta.upstreamRetry;
+        delete state.meta.upstreamSilent;
         appendText(state, item.text);
         markPhase(state, 'model_streaming', { connection: 'connected' });
       } else if (item.type === 'tool_start') {
+        delete state.meta.upstreamSilent;
         reduceEvent(state, { type: 'item.started', item: { type: 'tool', id: item.id, name: item.name, input: item.input } });
       } else if (item.type === 'tool_update') {
         const tool = state.blocks.find((block) => block.tool?.id === item.id)?.tool;
         if (tool) tool.input = item.input;
       } else if (item.type === 'tool_end') {
+        delete state.meta.upstreamSilent;
         reduceEvent(state, { type: 'item.completed', item: { type: 'tool', id: item.id, name: item.name,
           output: item.output, status: item.error ? 'error' : 'completed' } });
       } else if (item.type === 'context') {
@@ -614,11 +625,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           state.meta.contextPeakUsage = session.lastContextPeakUsage;
         }
       } else if (item.type === 'compacting_started') {
+        delete state.meta.upstreamSilent;
         markPhase(state, 'compacting', { connection: 'connected' });
       } else if (item.type === 'compacted') {
+        delete state.meta.upstreamSilent;
         session.lastCompactedAt = item.at; state.meta.compactedAt = item.at;
         markPhase(state, 'model_thinking', { connection: 'connected' });
       } else if (item.type === 'result') {
+        delete state.meta.upstreamSilent;
         const usage = item.result.usage || {};
         state.meta.inputTokens = Number(usage.input_tokens || 0) + Number(usage.cache_read_input_tokens || 0)
           + Number(usage.cache_creation_input_tokens || 0);
@@ -689,6 +703,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           additionalDirectories: [config.claudeToolsRoot, workspace !== config.workspace ? config.workspace : ''].filter((dir) => dir && fs.existsSync(dir)),
           mcpConfigs: mcpConfigs.concat(config.larkCli ? [feishuMcpConfiguration({ ...config, workspace }, event)] : []),
           totalTimeoutMs: config.codexTimeoutMs, idleTimeoutMs: config.codexIdleTimeoutMs,
+          upstreamTimeoutMs: config.claudeUpstreamTimeoutMs ?? 0,
+          upstreamNoticeMs: config.claudeUpstreamNoticeMs ?? (3 * 60_000),
+          apiTimeoutMs: config.claudeApiTimeoutMs ?? (20 * 60_000),
           dispatchCommand,
           onSession: turnOnSession,
           onPermission: turnOnPermission,

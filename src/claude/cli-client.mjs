@@ -23,12 +23,19 @@ function extractUsageInputTokens(usage) {
   return Number.isFinite(total) && total > 0 ? total : null;
 }
 
-export function claudeEnvironment(environment, { home, provider, toolHome = home }) {
+export const DEFAULT_CLAUDE_API_TIMEOUT_MS = 20 * 60_000;
+export const DEFAULT_CLAUDE_UPSTREAM_NOTICE_MS = 3 * 60_000;
+
+export function claudeEnvironment(environment, { home, provider, toolHome = home, apiTimeoutMs = DEFAULT_CLAUDE_API_TIMEOUT_MS }) {
   const env = { ...environment };
   for (const key of Object.keys(env)) {
     if (/^(ANTHROPIC_|CLAUDE_PROVIDER_|CLAUDE_ACCOUNT_)/.test(key)
         || ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
           'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_EFFORT_LEVEL'].includes(key)) delete env[key];
+  }
+  const resolvedApiTimeoutMs = Number(apiTimeoutMs);
+  if (Number.isFinite(resolvedApiTimeoutMs) && resolvedApiTimeoutMs > 0) {
+    env.API_TIMEOUT_MS ??= String(Math.round(resolvedApiTimeoutMs));
   }
   if (provider?.authMode === 'official') {
     const oauthToken = String(provider.oauthToken || '').trim();
@@ -270,10 +277,11 @@ export class ClaudeCliClient {
     persistSession = true, dispatchCommand = false, keepAlive = false, maxLineBytes = undefined,
     onEvent = () => {}, onPermission = async () => false, onSession = () => {},
     onStarted = () => {}, onClosed = () => {}, totalTimeoutMs = 0, idleTimeoutMs = 60 * 60_000,
-    upstreamTimeoutMs = 4 * 60_000, compactionTimeoutMs = 10 * 60_000 }) {
+    upstreamTimeoutMs = 0, upstreamNoticeMs = DEFAULT_CLAUDE_UPSTREAM_NOTICE_MS,
+    compactionTimeoutMs = 10 * 60_000, apiTimeoutMs = DEFAULT_CLAUDE_API_TIMEOUT_MS }) {
     Object.assign(this, { command, cwd, home, toolHome, provider, sessionId, resume, model, effort, permissionMode,
       mcpConfigs, disableMcp, allowedTools, tools, additionalDirectories, environment, spawnProcess, persistSession, dispatchCommand, keepAlive, onEvent, onPermission,
-      onSession, onStarted, onClosed, totalTimeoutMs, idleTimeoutMs, upstreamTimeoutMs, compactionTimeoutMs });
+      onSession, onStarted, onClosed, totalTimeoutMs, idleTimeoutMs, upstreamTimeoutMs, upstreamNoticeMs, compactionTimeoutMs, apiTimeoutMs });
     this.maxLineBytes = resolveMaxLineBytes(maxLineBytes);
     this.pendingControls = new Set();
     this.seenTools = new Map();
@@ -289,9 +297,14 @@ export class ClaudeCliClient {
     this.idleTimer = null;
     this.totalTimer = null;
     this.closeTimer = null;
+    this.upstreamTimer = null;
+    this.upstreamNoticeTimer = null;
+    this.upstreamWaitStartedAt = 0;
     this.stderr = '';
     this.streamError = null;
     this.timedOut = '';
+    this.timedOutCode = '';
+    this.timedOutMs = 0;
     this.closedPromise = new Promise((resolve) => { this.resolveClosed = resolve; });
   }
 
@@ -306,28 +319,63 @@ export class ClaudeCliClient {
     try { this.child.kill?.(); } catch {}
   }
 
+  abortTurnWithTimeout() {
+    clearTimeout(this.idleTimer);
+    clearTimeout(this.totalTimer);
+    this.pauseUpstreamWait();
+    try { this.write({ type: 'control_request', request_id: crypto.randomUUID(), request: { subtype: 'interrupt' } }); }
+    catch {}
+    if (this.keepAlive && this.turnReject) {
+      const reject = this.turnReject;
+      this.turnResolve = null;
+      this.turnReject = null;
+      reject(this.buildTurnFailure(this.closeStatus));
+      void this.close();
+    }
+    this.killChildTree(true);
+  }
+
   waitForUpstream() {
     clearTimeout(this.upstreamTimer);
-    if (!(this.upstreamTimeoutMs > 0) || this.pendingTools.size || !this.turnActive) return;
+    clearTimeout(this.upstreamNoticeTimer);
+    this.upstreamTimer = null;
+    this.upstreamNoticeTimer = null;
+    if (this.pendingTools.size || !this.turnActive) return;
+    this.upstreamWaitStartedAt = Date.now();
+    if (this.upstreamNoticeMs > 0 && !this.compacting) {
+      const noticeMs = this.upstreamNoticeMs;
+      const startedAt = this.upstreamWaitStartedAt;
+      this.upstreamNoticeTimer = setTimeout(() => {
+        if (!this.turnActive || this.pendingTools.size || this.compacting || this.closed || this.stopped) return;
+        this.onEvent({ type: 'upstream_silent', silentMs: Math.max(noticeMs, Date.now() - startedAt), waitingSince: startedAt });
+      }, noticeMs);
+      this.upstreamNoticeTimer.unref?.();
+    }
+    if (!(this.upstreamTimeoutMs > 0)) return;
     const waitMs = this.compacting ? Math.max(this.compactionTimeoutMs, this.upstreamTimeoutMs) : this.upstreamTimeoutMs;
     this.upstreamTimer = setTimeout(() => {
       this.upstreamTimedOut = true;
       this.upstreamTimedOutMs = waitMs;
-      this.interrupt();
-      this.killChildTree(true);
+      this.abortTurnWithTimeout();
     }, waitMs);
     this.upstreamTimer.unref?.();
   }
 
-  pauseUpstreamWait() { clearTimeout(this.upstreamTimer); }
+  pauseUpstreamWait() {
+    clearTimeout(this.upstreamTimer);
+    clearTimeout(this.upstreamNoticeTimer);
+    this.upstreamTimer = null;
+    this.upstreamNoticeTimer = null;
+  }
 
   touchTurnIdle() {
     clearTimeout(this.idleTimer);
     if (this.idleTimeoutMs > 0 && this.turnActive) {
       this.idleTimer = setTimeout(() => {
-        this.timedOut = 'Claude Code idle timeout';
-        this.interrupt();
-        this.killChildTree(true);
+        this.timedOut = `Claude Code 空闲连续 ${Math.round(this.idleTimeoutMs / 1000)} 秒未收到新进展，本轮已自动中止。`;
+        this.timedOutCode = 'CLAUDE_IDLE_TIMEOUT';
+        this.timedOutMs = this.idleTimeoutMs;
+        this.abortTurnWithTimeout();
       }, this.idleTimeoutMs);
       this.idleTimer.unref?.();
     }
@@ -355,7 +403,9 @@ export class ClaudeCliClient {
   buildTurnFailure(status = null) {
     if (status?.error) return new Error(this.redact(status.error.message));
     if (this.streamError) return this.streamError;
-    if (this.timedOut) return new Error(this.timedOut);
+    if (this.timedOut) return Object.assign(
+      new Error(this.timedOut),
+      { ...(this.timedOutCode ? { code: this.timedOutCode } : {}), engine: 'claude', timeoutMs: this.timedOutMs });
     if (this.upstreamTimedOut) return Object.assign(
       new Error(`上游连续 ${Math.round(this.upstreamTimedOutMs / 1000)} 秒没有产生新响应，本轮等待已结束。`),
       { code: 'CLAUDE_UPSTREAM_TIMEOUT', engine: 'claude', statusCode: this.lastUpstreamError?.statusCode });
@@ -604,15 +654,18 @@ export class ClaudeCliClient {
     this.upstreamTimedOutMs = 0;
     this.compacting = false;
     this.timedOut = '';
+    this.timedOutCode = '';
+    this.timedOutMs = 0;
     this.stderr = '';
     this.ensureStarted();
     this.turnActive = true;
     this.touchTurnIdle();
     if (this.totalTimeoutMs > 0) {
       this.totalTimer = setTimeout(() => {
-        this.timedOut = 'Claude Code total timeout';
-        this.interrupt();
-        this.killChildTree(true);
+        this.timedOut = `Claude Code 总运行时长超过 ${Math.round(this.totalTimeoutMs / 1000)} 秒，本轮已自动中止。`;
+        this.timedOutCode = 'CLAUDE_TOTAL_TIMEOUT';
+        this.timedOutMs = this.totalTimeoutMs;
+        this.abortTurnWithTimeout();
       }, this.totalTimeoutMs);
       this.totalTimer.unref?.();
     }
@@ -677,9 +730,10 @@ export class ClaudeCliClient {
     this.touchTurnIdle();
     if (this.totalTimeoutMs > 0) {
       this.totalTimer = setTimeout(() => {
-        this.timedOut = 'Claude Code total timeout';
-        this.interrupt();
-        this.killChildTree(true);
+        this.timedOut = `Claude Code 总运行时长超过 ${Math.round(this.totalTimeoutMs / 1000)} 秒，本轮已自动中止。`;
+        this.timedOutCode = 'CLAUDE_TOTAL_TIMEOUT';
+        this.timedOutMs = this.totalTimeoutMs;
+        this.abortTurnWithTimeout();
       }, this.totalTimeoutMs);
       this.totalTimer.unref?.();
     }
@@ -695,10 +749,8 @@ export class ClaudeCliClient {
       await this.streamPromise;
       if (status.error) throw new Error(this.redact(status.error.message));
       if (this.streamError) throw this.streamError;
-      if (this.timedOut) throw new Error(this.timedOut);
-      if (this.upstreamTimedOut) throw Object.assign(
-        new Error(`上游连续 ${Math.round(this.upstreamTimedOutMs / 1000)} 秒没有产生新响应，本轮等待已结束。`),
-        { code: 'CLAUDE_UPSTREAM_TIMEOUT', engine: 'claude', statusCode: this.lastUpstreamError?.statusCode });
+      if (this.timedOut) throw this.buildTurnFailure(status);
+      if (this.upstreamTimedOut) throw this.buildTurnFailure(status);
       if (this.stopped) throw Object.assign(new Error('Claude Code 已停止'), { code: 'USER_STOP' });
       if (!this.result || this.result.is_error || status.code !== 0) {
         throw new Error(this.redact(this.result?.errors?.join('; ') || this.result?.result

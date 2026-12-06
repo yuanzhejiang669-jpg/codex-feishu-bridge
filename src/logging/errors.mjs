@@ -116,6 +116,18 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
       suggestion: '原会话和工作区已保留。服务恢复后可继续；本轮不会无限等待或自动重放已执行的工具。' };
   }
 
+  if (errorCode === 'CLAUDE_IDLE_TIMEOUT' || errorCode === 'CLAUDE_TOTAL_TIMEOUT' || errorCode === 'ANTIGRAVITY_TIMEOUT') {
+    const engineLabel = value?.engine === 'antigravity' ? 'Antigravity' : 'Claude Code';
+    const isTotal = errorCode === 'CLAUDE_TOTAL_TIMEOUT';
+    return {
+      ...base,
+      kind: 'timeout',
+      label: isTotal ? '任务运行总时长超时' : '长时间无进展已自动中止',
+      message: detail || `${engineLabel} 长时间未收到新进展，本轮已自动中止。`,
+      suggestion: '原会话和工作区已保留。可在桌面端“系统与诊断”调整或关闭空闲自动中止阈值后重试。',
+    };
+  }
+
   if (errorCode === 'ANTIGRAVITY_AUTH_401' || (value?.engine === 'antigravity' && (httpStatus === 401 || lower.includes('unauthenticated')))) {
     return {
       ...base,
