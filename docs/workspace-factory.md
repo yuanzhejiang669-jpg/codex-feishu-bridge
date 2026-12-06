@@ -1,47 +1,43 @@
-# 工作空间与 Bot 队列
+# 工作空间与批量 Bot 工厂
 
-桌面客户端的“工作空间”页用于批量创建垂类 Bot，例如写作、百科或画图空间。它把工作目录、隔离 Codex Home、Provider、推理档位、MCP / Skills 迁移和飞书扫码注册组织成可恢复的队列。
+点击桌面客户端右上角 **+ 新建 Bot** 即可打开统一创建向导，支持 **Codex CLI**、**Claude Code** 与 **Antigravity** 三引擎的**单个创建**及 **批量空间工厂 (1-16)**。批量空间工厂将工作目录、隔离空间 / 独立 Home、渠道与模型默认配置、MCP / Skills 迁移与飞书扫码注册组织成可恢复的持久化队列。
 
-![工作空间页面](assets/desktop/workspaces.png)
+![创建受管 Bot 与批量空间工厂](assets/desktop/workspaces.png)
 
 ## 推荐流程
 
-1. 打开客户端“工作空间”页，点击“新建空间 Bot”。
-2. 填写空间名称、slug、起始序号、数量和 Codex Home 名称。
-3. 选择空间默认 Provider、模型和推理档位。
-4. 选择是否复制工作空间 `AGENTS.md`，以及要迁移的 Skills 和 MCP。
-5. 先预览路径、配置来源和创建数量，再加入队列。
-6. 逐个 Bot 扫码创建飞书应用；队列保存进度，但不保存 App Secret、Token 或 API key。
-7. 创建完成后在“Bot”页检查并启动实例。
+1. 点击顶部 **+ 新建 Bot**，选择执行引擎（Codex / Claude Code / Antigravity），需要批量建号时切换到 **批量空间工厂 (1-16)** 标签。
+2. 填写空间名称、标识前缀（slug）、起始序号、数量（1–16）以及隔离配置归属（Codex 支持共享全局 `~/.codex` 或创建独立隔离 Codex Home）。
+3. 选择默认渠道、模型与推理档位（Codex / Claude / Antigravity 各自从对应已验证的渠道目录读取）。
+4. 按需选择是否复制工作空间模板（如 `AGENTS.md`）以及要同步/迁移的 Skills 与 MCP。
+5. 先点击 **预检路径** 确认目录归属与创建清单无冲突，再加入 **当前队列**。
+6. 在 **当前队列** 中逐个 Bot 扫码注册飞书应用；队列保存每项进度，但**绝不保存** App Secret、Token 或 API Key。
+7. 全部完成后在 **Bot 中心** 检查就绪状态并一键启动。
 
-每个队列项都有独立状态。某个 Bot 注册失败不会要求重做其他已完成项；取消扫码也不会把凭据写入残留文件。
+队列中的每一项都独立记录状态：单个 Bot 扫码超时或失败不会影响已完成项，重新生成二维码即可继续，取消操作也不会留下明文凭据残留。
 
-## Codex Home
+## 引擎配置目录与会话归属
 
-同一垂类空间的多个 Bot 通常共享一个隔离 Codex Home：
+- **Codex 隔离空间**：同一垂类空间（如写作、研发、运维）的多个 Codex Bot 可共享同一个隔离 Codex Home（例如 `<codexHomeRoot>/<space-slug>`），共享该空间的渠道、模型、Skills、MCP 与会话库，同时保留各自独立的飞书身份、workspace 与运行日志。不同 Codex Home 的会话彼此隔离。
+- **Claude Code**：每个 Bot 拥有独立 `<dataRoot>/claude-homes/<bot>` 与独立 workspace，但共享 `<dataRoot>/claude-tools` 工具库与 `<dataRoot>/claude-shared-sessions` 跨 Bot 会话目录。
+- **Antigravity**：每个 Bot 拥有独立 workspace，共享 `<dataRoot>/antigravity-home`、`<dataRoot>/antigravity-tools` 与 `<dataRoot>/antigravity-shared-sessions` 跨 Bot 会话目录。
 
-```text
-C:\Users\<you>\Documents\Codex\codex-homes\codex-space-writing
-```
+## MCP 与 Skills 迁移
 
-它们会共享该空间的 Provider、模型选择、Skills、MCP 和会话库，但保留各自的飞书身份、workspace 和 Bridge 运行数据。不同 Codex Home 的会话不会出现在彼此的 `/list` 中。
+批量创建后，随时可在 **工具与技能** 页查看跨引擎 MCP 统一健康矩阵，或将 Codex 的 MCP 与 Skills 选择性迁移到隔离 Codex Home、Claude（`claude-tools`）或 Antigravity（`antigravity-tools`）共享工具库。
 
-## MCP 与 Skills
+![工具与技能](assets/desktop/capabilities.png)
 
-创建前可以从全局 Codex Home 选择性迁移能力。创建后也可在“MCP / Skills”页重新预览源与目标库存，再补充迁移。
+迁移过程会自动校验并拦截内联明文凭据，保留环境变量引用，并对目标目录已有同名项做差异保护以避免静默覆盖。
 
-![MCP 与 Skills 迁移](assets/desktop/capabilities.png)
+## 渠道与默认模型
 
-迁移只处理已选择的配置或目录，不会把环境变量中的 API key 写入公开配置。目标空间已有内容会先参与差异检查，避免无提示覆盖。
+批量工厂引用的渠道均来自 **渠道与账号** 中已验证的渠道目录，真实密钥保存在系统安全凭据库（DPAPI / Keychain / Secret Service）中，不会写入队列文件。修改整个空间或引擎默认渠道时，客户端会避开在途任务并仅对空闲 Bot 执行安全滚动重载。
 
-## Provider
+## 安全删除
 
-空间默认 Provider 来自客户端可见的全局目录。实际密钥保存在操作系统凭据存储或环境变量中，不写入队列。改变整个空间的模型来源会生成预览，并在确认后清理会话级覆盖、重启空闲的客户端 Bot。
+在 **Bot 中心** 或 **系统与诊断 -> 受管隔离空间** 中删除单个 Bot 或整个空间前，客户端会展示受影响的 runtime、workspace、隔离空间及渠道引用；存在活动任务时会阻止删除。飞书开放平台后台的应用需由用户在飞书开发者后台自行清理。
 
-## 删除
+## 旧网页工厂（兼容层）
 
-删除单个 Bot 或整个空间前，客户端会展示将处理的 runtime、workspace、Codex Home 和 Provider 引用。活动任务会阻止破坏性操作。飞书开放平台中的应用仍需用户在飞书后台自行删除。
-
-## 旧网页工厂
-
-仓库中的旧网页控制面板仍保留工作空间工厂，供兼容脚本部署使用。新安装不需要先运行 `npm run panel`，也不需要手工安装 watchdog。
+仓库中的旧网页控制面板仍保留历史工作空间工厂，供旧脚本部署兼容使用；新安装用户直接在桌面客户端完成全部流程即可，无需启动 `npm run panel`。

@@ -1,78 +1,86 @@
 # 架构说明
 
-Codex 飞书 Bridge 分为桌面管理层和消息执行层。桌面客户端负责安装、配置、凭据、进程生命周期和更新；Bridge 引擎负责把飞书事件变成本机 Codex 任务，再把进度与结果回写飞书。
+Codex 飞书 Bridge 由 **桌面管理层（Electron 统一三引擎控制台）** 与 **Bridge 消息执行层（Node.js 多引擎运行内核）** 组成。桌面客户端负责安装运行时、管理三引擎受管 Bot、账号与渠道凭据、跨引擎 MCP / Skills、进程生命周期与应用内更新；Bridge 引擎负责将飞书消息事件分发给对应的本机 CLI 引擎，并将实时进度与结果回写飞书。
 
-## 进程关系
+## 整体进程架构
 
 ```text
-Codex Feishu Bridge Desktop
-  -> Bot / 工作空间 / Provider / MCP / Skills 配置
-  -> 客户端 supervisor 启停和恢复 Bot
+Codex Feishu Bridge Desktop (Electron)
+  ├── 5 大主视图（总览 / Bot 中心 / 渠道与账号 / 工具与技能 / 系统与诊断）
+  ├── 统一创建向导（单 Bot 创建 / 1-16 批量空间工厂队列）
+  ├── 多引擎凭据与账号服务（DPAPI / Keychain / Secret Service）
+  ├── 跨引擎 MCP 健康矩阵与探针 / Windows Store node_repl 自愈
+  └── Supervisor（启停 / 活动任务保护 / 空闲滚动重载 / 限频恢复 / 更新保护）
 
 飞书客户端
   -> 飞书开放平台 Bot
-  -> lark-cli profile / 事件通道
-  -> codex-feishu-bridge.mjs
-  -> codex app-server --listen stdio://
-  -> 本机 Codex Home / workspace / sessions
+  -> lark-cli profile / 实时事件通道
+  -> codex-feishu-bridge.mjs（单 Bot 独立进程）
+       ├── Codex 引擎        -> codex app-server --listen stdio://
+       ├── Claude Code 引擎  -> claude --output-format stream-json --resume
+       └── Antigravity 引擎  -> agy acp（原生 ACP 协议）
+  -> 本机工作空间 / 引擎会话库 / 共享工具库 / 内置 feishu_bridge MCP
+  -> Bridge 实时回写飞书进度卡片、公式与授权文件附件
 ```
 
-桌面客户端安装包内置 Node.js、lark-cli 和版本匹配的 Bridge 引擎。安装用户不需要从仓库启动脚本。仓库中的 PowerShell、watchdog 和网页控制面板仍可独立运行旧部署，但同一个 Bot 只能有一个生命周期管理者。
+桌面客户端安装包内置 Node.js、`lark-cli` 与版本匹配的 Bridge 引擎。普通安装用户无需手动运行仓库脚本；仓库中的 PowerShell、watchdog 和旧网页控制面板仍作为高级兼容层保留，但同一个 Bot 不能同时由两套管理器接管。
 
-## 数据边界
+## 数据与隔离边界
 
-每个客户端 Bot 有独立的：
+### 单 Bot 独立边界
 
-- 飞书应用与 lark-cli profile
-- Bridge runtime、PID、日志和恢复状态
-- workspace
-- 自动启动选择
+每个受管 Bot 拥有独立的：
 
-多个垂类 Bot 可以共享一个隔离 Codex Home，从而共享 Provider、模型、Skills、MCP 和会话库。不同 Codex Home 的会话与配置保持隔离。
+- 飞书应用身份与 `lark-cli` profile
+- 独立工作空间目录（`workspace`）
+- 独立 Bridge 运行目录（PID、单实例锁、运行日志、活动任务标记与恢复状态）
+- 独立浏览器反检测隔离目录（自动注入每 Bot 专属 `PLAYWRIGHT_MCP_USER_DATA_DIR`）
+- 独立的自动启动与默认权限策略配置
 
-客户端自身使用版本化数据 Schema 和原子迁移。Windows Provider key 由 DPAPI 保护，macOS 由 Keychain 支持的存储保护。Bridge 引擎只能通过配置的环境或凭据注入读取所需秘密。
+### 按引擎的目录与共享策略
 
-## 桌面管理层
+| 执行引擎 | 配置 / Home 边界 | 共享工具库 | 跨 Bot 共享会话 |
+| --- | --- | --- | --- |
+| **Codex** | 继承全局 `~/.codex` 或绑定受管隔离 `codex-homes/<space>` | 按 Codex Home 独立管理，支持差异预览与迁移 | 同 Codex Home 共享 `state_5.sqlite` / rollout / 共享目录 |
+| **Claude Code** | 每 Bot 独立 `<dataRoot>/claude-homes/<bot>`（隔离原生配置与会话文件） | 共享 `<dataRoot>/claude-tools`（`.mcp.json` 与 `.claude/skills`） | 共享 `<dataRoot>/claude-shared-sessions`，原 Home 原工作区续接 |
+| **Antigravity** | 共享 `<dataRoot>/antigravity-home`（第三方 Gemini API 渠道隔离独立应用数据目录） | 共享 `<dataRoot>/antigravity-tools`（`.mcp.json` 与 `.agents/skills`） | 共享 `<dataRoot>/antigravity-shared-sessions`，跨进程租约防并发 |
 
-- `apps/desktop/src/main/index.cjs`：Electron 主进程和 IPC 组合入口。
-- `apps/desktop/src/main/services/supervisor.cjs`：客户端 Bot 的启停、活动任务保护和状态恢复。
-- `apps/desktop/src/main/services/workspace-factory.cjs`：空间与 Bot 创建队列。
-- `apps/desktop/src/main/services/provider-manager.cjs`：Provider 目录、凭据和引用管理。
-- `apps/desktop/src/main/services/capability-migration.cjs`：MCP / Skills 源目标预览和迁移。
-- `apps/desktop/src/main/services/updater.cjs`：GitHub Release 检查、下载和安装保护。
-- `apps/desktop/src/main/services/data-migrations.cjs`：客户端数据 Schema 迁移与回滚。
-- `apps/desktop/src/renderer/`：总览、Bot、工作空间、Provider、MCP / Skills 和系统页面。
+### 主用户身份边界与安全凭据存储
 
-## Bridge 执行层
+- **跨 Bot 主用户归属**：支持通过首次私聊自动绑定或在 **系统与诊断** 中显式指定飞书 Union ID（`on_*`），统一界定三引擎受管 Bot 的主用户私聊共享权限。
+- **操作系统安全凭据存储**：第三方渠道 API Key 与官方账号加密快照按引擎分目录加密存储（`provider-credentials`、`claude-provider-credentials`、`antigravity-provider-credentials`），Windows 使用 DPAPI、macOS 使用 Keychain、Linux 使用 Secret Service（拒绝不安全的 `basic_text` 明文回退）。密钥仅在子进程启动时按需注入，不落盘明文。
 
-- `codex-feishu-bridge.mjs`：Bridge 组合入口和高层业务编排。
-- `src/codex/app-server-client.mjs`：Codex app-server stdio 传输、请求响应和通知队列。
-- `src/codex/app-server-protocol.mjs`：thread、turn 和 steer 参数构造。
-- `src/runtime/event-dispatcher.mjs`：飞书事件排队、并发限制、旧消息过滤和续调度。
-- `src/runtime/run-watchdog.mjs`：任务总时长和空闲超时。
-- `src/runtime/single-instance-lock.mjs`：Bridge 单实例锁和陈旧锁接管。
-- `register-codex-feishu-bot.mjs`：飞书 Bot 注册、profile 写入和二维码流程。
+## 桌面管理层核心模块
 
-旧部署还使用 `control-panel.mjs`、`control-panel/`、`start-codex-feishu-bridge.ps1` 和 Windows 计划任务 watchdog。它们是高级兼容层，不是新安装的前置条件。
+- `apps/desktop/src/main/index.cjs`：Electron 主进程、安全存储初始化、IPC 路由、无头截图模式与托盘生命周期。
+- `apps/desktop/src/main/services/supervisor.cjs`：三引擎受管 Bot 启停、活动任务感知、空闲滚动重启、每 Bot `cloakbrowser` 隔离目录注入、三引擎统一 `idleTimeoutMinutes` 下发与限频崩溃恢复。
+- `apps/desktop/src/main/services/desktop-settings.cjs`：客户端偏好（开机启动、关闭到托盘、主用户归属 ID、`idleTimeoutMinutes`）持久化与校验。
+- `apps/desktop/src/main/services/workspace-factory.cjs`：统一三引擎 `1-16` 批量空间工厂队列、预览、扫码注册与安全回滚。
+- `apps/desktop/src/main/services/provider-manager.cjs` / `openai-accounts.cjs` / `protocol-proxy.cjs`：Codex 渠道目录、OpenAI 官方多账号池及本机回环 Chat Completions -> Responses 转换代理（`mimo2codex`）。
+- `apps/desktop/src/main/services/claude-providers.cjs` / `claude-accounts.cjs` / `claude-reconfiguration.cjs`：Claude 渠道验证、OAuth 账号管理及繁忙 Bot 延迟重载队列。
+- `apps/desktop/src/main/services/antigravity.cjs`：Antigravity 运行时检测、官方登录快照、原生 Gemini API 渠道验证与隔离配置管理。
+- `apps/desktop/src/main/services/mcp-health.cjs` / `capability-migration.cjs` / `claude-capabilities.cjs`：跨引擎 MCP 健康矩阵、无副作用探针与跨引擎 MCP / Skills 选择性迁移。
+- `apps/desktop/src/main/services/windows-store-codex.cjs`：Windows Store `OpenAI.Codex` 缺包/权限导致的 `node_repl` 启动异常自动诊断与自愈。
+- `apps/desktop/src/main/services/updater.cjs` / `linux-release-updater.cjs` / `update-recovery.cjs`：Windows 与 Ubuntu GitHub Releases 检查、校验、在途任务保护安装及升级后受管 Bot 恢复。
+- `apps/desktop/src/renderer/`：5 大主视图（`overview.js`、`bots.js`、`providers.js`、`capabilities.js`、`system.js`）及统一创建向导、详情抽屉组件。
 
-## 会话数据
+## Bridge 执行层核心模块
 
-`/list` 合并以下来源：
+- `codex-feishu-bridge.mjs`：单 Bot 执行入口与高层编排，依据 `CODEX_FEISHU_ENGINE` 路由到对应引擎适配器。
+- `src/codex/app-server-client.mjs` & `app-server-protocol.mjs`：Codex `app-server` stdio 通信、线程/轮次/流式 `/steer` 构造与空闲热复用。
+- `src/claude/cli-client.mjs` & `src/claude/runtime.mjs`：Claude Code 原生 CLI 会话管理、流式输入 `/steer`、3 分钟上游静默非强杀提示、超时原因精准上报（不再被 `keepAlive` 中断掩盖为 `USER_STOP`）及跨 Bot 共享会话目录。
+- `src/antigravity/acp-client.mjs` & `src/antigravity/runtime.mjs`：Antigravity 原生 `agy acp` 协议桥接、官方账号锁与跨 Bot 共享会话租约。
+- `src/runtime/event-dispatcher.mjs`：飞书事件排队、并发门控、重启后旧消息宽限窗口过滤与续调度。
+- `src/runtime/run-watchdog.mjs` & `src/runtime/run-activity.mjs`：三引擎统一空闲无进展看门狗（默认 60 分钟，单轮总时长不限）、活动进度解析及卡片静默提示渲染。
+- `src/runtime/single-instance-lock.mjs`：单实例文件锁与陈旧僵尸锁安全接管。
+- `register-codex-feishu-bot.mjs`：飞书开放平台扫码创建应用、自动配置权限预设与写入本地 Profile。
 
-- 当前 Bot 的飞书 thread 绑定
-- 当前 Codex Home 的 `state_5.sqlite`
-- `sessions/**/rollout-*.jsonl`
-- `session_index.jsonl`
-- `.codex-global-state.json`
-- 同一 Codex Home 下其他 Bridge 实例的绑定
+## 会话管理与两步删除模型
 
-展示时会标注来源，让用户区分正常会话、仅残留文件、侧边栏索引和 Bridge 绑定。
+- **Codex 会话列表**：`/list` 合并当前 Bot 绑定、`state_5.sqlite`、`sessions/**/rollout-*.jsonl`、`session_index.jsonl`、`.codex-global-state.json` 及同一 Codex Home 下其他实例绑定，并标注来源。
+- **Claude / Antigravity 共享会话**：通过跨进程锁与单会话租约管理共享目录；跨 Bot `/switch` 会保留原始工作区与原生会话 ID，同时拒绝两台 Bot 并发操作同一会话。
+- **两步安全删除**：
+  1. `/delete <序号|范围>` 仅生成并锁定当前列表对应的目标会话快照预览。
+  2. `/confirm delete <序号>` 在有效期内二次核验活跃状态、会话归属与路径边界后执行清理（Claude 写入墓碑防旧缓存回流；Antigravity 仅解除共享 Bridge 绑定而不破坏原生历史）。
 
-## 删除模型
-
-删除分为快照和确认两步：
-
-1. `/delete <序号>` 保存当时列表对应的 threadId 快照。
-2. `/confirm delete <序号>` 按快照清理当前 Codex Home 中实际存在的记录。
-
-不会跨 Codex Home，也不会删除 Provider、密钥、日志、Bot 配置或飞书聊天消息。
+任何删除操作均不会删除工作区源代码、渠道密钥、运行日志或飞书聊天记录。

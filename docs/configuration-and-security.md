@@ -1,46 +1,64 @@
 # 配置与安全边界
 
-公开源码、桌面客户端数据和真实运行凭据必须分开。普通用户应在客户端内完成配置，不要把真实配置复制回仓库。
+公开源码、桌面客户端本机数据与真实运行凭据必须严格分离。日常使用应全部在桌面客户端内完成配置，不要把真实密钥、Profile 或本机配置复制回 Git 仓库。
 
-## 三类数据
+## 三类数据边界
 
-### 可以提交
+### 1. 可以提交到公开仓库
 
-- Bridge 与桌面客户端源码
-- PowerShell 启停、watchdog 和 doctor 脚本
-- `.env.example` 与 `bridge.instances.json` 示例
-- 不含真实身份、路径和凭据的公开截图与文档
+- Bridge 引擎与桌面客户端源码、测试脚本与打包配置
+- PowerShell 启停、watchdog 与 doctor 兼容脚本
+- `.env.example` 与 `bridge.instances.json` 示例模板
+- 不含任何真实用户路径、邮箱、域名、App ID、密钥或二维码的公开文档与示例截图
 
-### 仅保留在本机
+### 2. 仅保留在本机（严禁提交）
 
-- 客户端版本化状态、Bot 定义、工作空间队列和运行日志
-- `bridge.instances.local.json` 等旧脚本实例配置
-- `.lark-cli/`、`.codex/`、真实 `config.toml`
-- Codex 数据库、rollout、附件和真实 workspace 内容
+- 桌面客户端数据目录（`<dataRoot>` 下的 `managed-bots/`、`desktop-settings.json`、`workspace-factory.json`、`*-shared-sessions/`、`claude-tools/`、`antigravity-tools/`、`claude-providers.json` 等）
+- 旧脚本模式的 `bridge.instances.local.json`
+- `.lark-cli/`、`.codex/`、真实 `config.toml`、`claude-homes/`、`antigravity-home/`
+- 会话数据库、rollout / JSONL 对话记录、附件下载目录、运行日志与真实工作区文件
 
-### 必须作为秘密处理
+### 3. 必须作为秘密严格保护
 
-- API key、token、App Secret、cookie
-- 飞书授权二维码和授权页面
-- Provider 凭据、MCP token 和浏览器控制 token
+- 第三方 API Key、OAuth Token、Refresh Token、飞书 App Secret、Cookie
+- 飞书扫码授权二维码与临时授权网页
+- 浏览器扩展控制桥 Token（例如 `bridge-token.js`）与 MCP 鉴权环境变量
 
-## 桌面客户端凭据
+## 三引擎安全凭据存储
 
-客户端管理的第三方 Provider key 不以明文写入仓库。Windows 使用 DPAPI，macOS 使用 Keychain 支持的凭据存储。配置页和日志只显示 Provider ID、环境变量名或可用状态，不应回显完整密钥。
+桌面客户端通过 Electron `safeStorage` 对所有第三方渠道密钥与受管账号快照进行加密存储，并按引擎分目录管理：
 
-新增 Provider 时先执行客户端提供的最小真实 API 测试，成功后再保存和分配。删除 Provider 前会检查是否仍被 Bot、空间或其他配置引用。
+- Codex 渠道凭据：`provider-credentials/`
+- Claude Code 渠道凭据：`claude-provider-credentials/`
+- Antigravity 渠道凭据与官方账号快照：`antigravity-provider-credentials/`
 
-## 旧脚本实例配置
+各平台加密后端：
 
-公开仓库的 `bridge.instances.json` 只保留示例。真实配置放在：
+- **Windows**：Windows DPAPI
+- **macOS**：macOS Keychain
+- **Linux（Ubuntu）**：Secret Service（若系统未启用密钥环，客户端明确拒绝降级到 Electron 不安全的 `basic_text` 明文后端）
+
+安全规则：
+
+- 配置文件（JSON / TOML）只保存凭据引用（如 `envKey`），不写入明文 API Key。
+- 新增或更换渠道密钥前，客户端先执行真实的模型目录拉取与最小连通性测试；验证失败不会覆盖原有可用凭据。
+- 日志、诊断卡片与 UI 均不回显完整密钥；MCP 编辑器保存时会自动拦截内联明文 `sk-...`、`Bearer ...` 或 `secret`/`token` 字段，强制要求使用环境变量引用（`${ENV_VAR}`）。
+
+## 主用户身份边界与运行保护
+
+- **跨 Bot 主用户飞书归属**：在 **系统与诊断** 中配置 `on_` 开头的飞书 Union ID（或留空由首次私聊自动绑定），用于统一界定跨 Bot 私聊共享会话的合法归属者，防止非主用户误访问或误操作跨 Bot 会话。
+- **三引擎统一空闲超时策略**：在 **系统与诊断** 中设置 **空闲无进展自动中止**（默认 `60` 分钟，可选 `60` / `120` / `240` 分钟或 `0` 关闭）。单轮总执行时长不限，仅连续无进展超限时中止；修改后自动对空闲 Bot 滚动重载，不强行中断在途任务。
+- **浏览器自动化隔离**：桌面端启动受管 Bot 时，自动为每个 Bot 注入独立的 `PLAYWRIGHT_MCP_USER_DATA_DIR`，确保多 Bot 并发使用 `cloakbrowser` 时互不冲突且不污染用户主浏览器配置；需复用用户已登录态的站点操作则统一经由 `codex_browser_control`（本机 `:18795` 扩展桥）。
+
+## 旧脚本实例配置（兼容模式）
+
+公开仓库的 `bridge.instances.json` 只作为格式示例。维护历史脚本部署时，真实配置应写入已被 `.gitignore` 忽略的：
 
 ```text
 bridge.instances.local.json
 ```
 
-它已加入 `.gitignore`。旧网页控制面板和脚本优先读取该文件。不要让同一个 Bot 同时由旧 watchdog 和桌面客户端管理。
-
-旧 Provider 配置推荐只保存引用：
+同一 Bot 严禁同时由旧 Windows 计划任务 watchdog 与桌面客户端接管。旧脚本配置中同样只允许保存 `env_key` 引用：
 
 ```toml
 [model_providers.example]
@@ -50,29 +68,29 @@ wire_api = "responses"
 env_key = "EXAMPLE_API_KEY"
 ```
 
-真实 key 放入用户环境变量或客户端凭据存储，不写进 Git。旧 Bridge 进程需要重启才能读取新环境变量。
+## 公开文档截图隐私规则
 
-## 截图发布
+发布到 `docs/assets/` 的截图必须满足**零个人敏感信息**：
 
-文档截图必须使用不可逆实色覆盖，不能只模糊。至少遮挡：用户名、完整本地路径、真实 Bot/空间名称、PID、私有域名、环境变量、Provider ID 和二维码。
-
-本仓库用于当前公开截图的脚本：
+- **优先方式（推荐）**：使用客户端内置的隔离无头截图环境变量（`CFB_DESKTOP_CAPTURE_PATH`、`CFB_DESKTOP_CAPTURE_VIEW`、`CFB_DESKTOP_CAPTURE_DATA_ROOT`、`CFB_DESKTOP_CAPTURE_HOME`），在完全独立的虚拟目录中填充示例数据并清除宿主环境变量（如 `USERPROFILE`、`CODEX_FEISHU_*`、`*_API_KEY`）后生成截图，再逐张人工视觉核验。
+- **补充方式**：若需基于已有截图脱敏，必须使用不可逆实色覆盖（严禁仅做高斯模糊），至少遮挡用户名、真实路径、真实邮箱、真实 Bot/空间名、私有域名、PID、Provider ID 与二维码；可配合校验脚本：
 
 ```powershell
 node .\scripts\redact-documentation-screenshots.mjs <截图目录> .\docs\assets\desktop
 ```
 
-脚本不会把原始截图复制进仓库；它校验来源尺寸，并对输出遮挡区域做像素抽样检查。
+## 发布前自检清单
 
-## 发布前检查
+在提交或推送到公开仓库前执行：
 
 ```powershell
 npm run check
+npm --prefix apps/desktop run check
 git status --short
 git diff --cached --stat
 ```
 
-再搜索敏感内容：
+扫描暂存或工作区中是否误入敏感模式（示例占位符需人工复核确认）：
 
 ```powershell
 Get-ChildItem -Recurse -File |
@@ -80,4 +98,4 @@ Get-ChildItem -Recurse -File |
   Select-String -Pattern 'sk-[A-Za-z0-9_-]{8,}|fc-[A-Za-z0-9_-]{8,}|app_secret|C:\\Users\\<your-real-user>'
 ```
 
-示例关键字可能合法命中，必须人工复核；真实 key、二维码、profile secret 或本机路径一律不得提交。
+任何真实密钥、邮箱、私有中转域名、二维码、Profile Secret 或本机真实路径一律不得进入 Git 提交历史。

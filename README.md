@@ -1,132 +1,165 @@
 # Codex 飞书 Bridge
 
-把飞书 Bot 接到本机 Codex。桌面客户端负责安装运行环境、创建或接管 Bot、管理工作空间与 Provider，并把飞书消息交给本机 `codex app-server`；任务进度、工具调用和最终结果会回写到飞书。
+将飞书 Bot 统一接入本机 **Codex CLI**、**Claude Code CLI** 与 **Antigravity CLI（ACP）** 的桌面控制台与执行桥接器。桌面客户端负责运行环境检测、三引擎多 Bot 创建与接管、账号与渠道凭据加密管理、跨引擎 MCP / Skills 工具库与应用内更新；Bridge 引擎负责将飞书消息、图片与文件附件交给对应本机 Agent，并把实时进度卡片、工具调用、数学公式与最终交付物回写飞书。
 
-> 这是个人本机部署工具，不是云端托管服务。仓库只保存代码、示例配置和公开文档；真实密钥、飞书 profile、运行日志、二维码、会话状态和本机实例配置不会提交。
+> 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
 
 ## 推荐安装方式
 
-Windows 用户从 [GitHub Releases](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases) 下载最新的 `Codex Feishu Bridge Setup.exe` 并安装。客户端已内置 Node.js、lark-cli 和 Bridge 引擎，不需要先运行仓库里的 PowerShell 部署脚本。
+从 [GitHub Releases](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases) 下载匹配平台的安装包（内置 Node.js、`lark-cli` 与版本匹配的 Bridge 引擎，无需手动执行仓库部署脚本）：
 
-安装后：
+- **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
+- **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
+- **macOS**：Releases 提供未签名/未公证测试包，需要用户在系统设置中显式允许打开；应用内自动安装更新暂未开放。
 
-1. 打开 **Codex Feishu Bridge**。
-2. 在“系统”页确认 Codex、内置运行时和兼容性检查正常。
-3. 在“Bot”页新建 Bot，或接管已有脚本部署的 Bot。
-4. 需要多个垂类 Bot 时，在“工作空间”页创建队列并逐个扫码。
-5. 第三方模型在“Provider”页添加并实测，再分配给 Bot 或空间。
+安装后快速上手：
 
-客户端可在“系统 -> 客户端更新”检查 GitHub 稳定发行版。更新会后台下载，并在没有活动任务时安装；升级后会恢复原本启用的客户端 Bot。
-
-macOS 构建也在 Releases 提供，但当前测试包尚未签名和公证，需要用户明确允许打开；macOS 客户端内自动安装更新暂未开放。
+1. 打开 **Codex Feishu Bridge**，在 **总览** 确认三引擎 CLI 运行时（Codex / Claude Code / Antigravity）及 MCP 工具链状态。
+2. 在 **渠道与账号** 按引擎配置官方登录或第三方 Provider（所有第三方渠道在保存前执行真实模型目录与连通性验证，密钥存入系统安全凭据库）。
+3. 点击右上角 **+ 新建 Bot**，选择执行引擎，单个扫码创建或切换到 **批量空间工厂 (1-16)** 批量生成受管 Bot 队列；也可在 **Bot 中心** 接管已有旧脚本部署的 Bot。
+4. 在 **工具与技能** 查看跨引擎 MCP 统一健康矩阵、运行无副作用探针，并将 Codex 的 MCP / Skills 选择性迁移到 Claude Code 与 Antigravity 共享工具库。
+5. 在 **系统与诊断** 配置开机自启、关闭到托盘、三引擎统一**空闲无进展自动中止**时长与跨 Bot 主用户飞书 Union ID 归属边界。
 
 ## 客户端预览
 
-总览页集中显示 Codex 环境、在线 Bot 和活动任务。
+> 以下全部界面截图均由隔离示例环境无头生成，仅包含示例名称、示例邮箱与示例路径，不含任何真实凭据或本机个人信息。
+
+**总览**：集中展示受管 Bot 在线数、活动任务、默认完全授权一致率、MCP 健康计数，以及 Codex / Claude Code / Antigravity 三引擎实时状态卡片。
 
 ![桌面客户端总览](docs/assets/desktop/overview.png)
 
-Bot 页支持新建、接管、启停、检查和安全重启。公开截图中的名称与路径均已替换为示例。
+**Bot 中心**：按引擎与运行状态筛选全部受管 Bot，支持单个或批量启停、接管现有 Bot、查看详情抽屉及对空闲 Bot 执行安全滚动重启。
 
-![Bot 管理](docs/assets/desktop/bots.png)
+![Bot 中心](docs/assets/desktop/bots.png)
 
-工作空间页管理空间 Bot 创建队列，每个 Bot 独立扫码，凭据不会写入队列文件。
+**渠道与账号**：按引擎分标签管理 OpenAI 官方多账号池、本机协议转换代理（Chat Completions -> Responses）、Codex 隔离配置空间、Claude Code 渠道与 OAuth 账号、Antigravity 官方登录快照与原生 Gemini API 渠道。
 
-![工作空间](docs/assets/desktop/workspaces.png)
+![渠道与账号](docs/assets/desktop/providers.png)
 
-MCP / Skills 页可以预览全局 Codex Home 与目标空间的差异，再选择性迁移。
+**工具与技能**：展示跨引擎 MCP 统一健康矩阵与实时无副作用探针，支持直接编辑 Codex / Claude / Antigravity 工具库，并一键迁移 MCP 与 Skills。
 
-![MCP 与 Skills](docs/assets/desktop/capabilities.png)
+![工具与技能](docs/assets/desktop/capabilities.png)
 
-系统页提供更新、登录启动、托盘运行和运行时兼容性检查。
+**统一创建向导与批量空间工厂**：通过顶部 **+ 新建 Bot** 统一创建三引擎受管 Bot，或在 **批量空间工厂 (1-16)** 编排可恢复的批量扫码注册队列（队列文件不保存任何密钥）。
 
-![系统与更新](docs/assets/desktop/system.png)
+![创建受管 Bot 与批量空间工厂](docs/assets/desktop/workspaces.png)
 
-飞书对话卡片展示任务进度、工具调用折叠和最终结果，长任务结束后只保留最近 20 个调用明细。
+**系统与诊断**：集中管理客户端版本、应用内更新、安全凭据后端、开机后台启动、托盘驻留、三引擎统一空闲无进展中止阈值（默认 60 分钟，可设 120/240 分钟或关闭）与主用户 Union ID 归属边界。
+
+![系统与诊断](docs/assets/desktop/system.png)
+
+**飞书运行卡片**：实时展示任务状态、工具调用折叠明细、长任务静默提示与最终排版结果。
 
 ![飞书运行卡片](docs/assets/readme/feishu-run-card.png)
 
 ## 核心能力
 
-- 飞书消息到本机 Codex：普通对话、继续线程、任务补充、图片和文件附件。
-- 多 Bot 管理：每个 Bot 独立飞书身份、workspace、运行目录、日志和恢复策略。
-- 垂类空间：多个 Bot 可共享一个隔离 Codex Home，共用该空间的 Provider、Skills、MCP 和会话库。
-- Provider 管理：支持 OpenAI 登录、Responses Provider，以及通过内置 mimo2codex 适配的 Chat Completions Provider。
-- MCP / Skills 迁移：预览源与目标库存后选择性复制或链接，不自动暴露密钥。
-- 客户端更新：检查、后台下载、活动任务保护、安装后 Bot 恢复。
-- 安全会话管理：`/list`、`/switch`、`/new`、`/delete`、`/confirm delete`、`/rename`、`/steer`。
-- 公式混合渲染：简单 LaTeX 转可复制字符，复杂公式由本机 KaTeX 确定性渲染，失败时保留 Markdown。
-- 响应优化：飞书卡片创建与 Codex 启动并行，app-server 可在空闲窗口内热复用。
-- 旧消息保护：重启后跳过超过宽限窗口的积压事件，避免突然回复历史消息。
+- **三引擎统一接入**：同一桌面控制台并行管理 **Codex CLI（`app-server`）**、**Claude Code CLI（原生流式 JSON / `--resume`）** 与 **Antigravity CLI（`agy acp`）**，共享飞书消息/附件接入、队列调度、实时卡片、公式渲染、停止控制与内置 `feishu_bridge` MCP 文件回传。
+- **多 Bot 与批量空间工厂**：每个 Bot 拥有独立飞书应用身份、workspace、运行目录与日志；支持 `1-16` 批量空间工厂队列创建、垂类 Codex 隔离空间共享，以及避开在途任务的安全滚动重启。
+- **跨 Bot 共享私聊会话与主用户归属**：支持同引擎受管 Bot 之间按 `/list`、`/switch` 续接会话（通过跨进程会话租约防并发冲突），并支持以飞书 Union ID（`on_*`）统一声明跨 Bot 主用户私聊归属边界。
+- **多引擎官方账号与第三方渠道**：
+  - **Codex**：支持 OpenAI 官方多账号池、第三方 Responses API，以及通过内置 `mimo2codex` 本机回环协议代理接入 Chat Completions 接口。
+  - **Claude Code**：支持官方登录 / OAuth 账号与兼容 Anthropic Messages API 的第三方渠道，并支持 `/model list`、`/model test` 与无感更换密钥（空闲自动滚动生效）。
+  - **Antigravity**：支持共享本机官方登录（Windows 支持加密官方账号快照手动切换）与原生 Gemini API 渠道。
+  - 所有第三方密钥均由操作系统安全存储加密（Windows DPAPI / macOS Keychain / Linux Secret Service，拒绝明文回退）。
+- **跨引擎工具链治理与浏览器隔离**：内置跨引擎 MCP 统一健康矩阵与无副作用探针；为每个受管 Bot 自动隔离 `cloakbrowser` 的 `PLAYWRIGHT_MCP_USER_DATA_DIR`，避免多 Bot 并发抢锁；已登录浏览器自动化通过 `codex_browser_control`（Edge 扩展桥 `:18795`）协同；Windows 端内置 Windows Store `OpenAI.Codex` 的 `node_repl` 启动自愈。
+- **长任务超时与静默可观测性**：单轮任务总时长不设硬上限，三引擎统一通过 **空闲无进展自动中止**（默认 60 分钟，可调至 120 / 240 分钟或关闭）保护真正卡死的进程；Claude Code 在上游连续 3 分钟无新流式事件时仅在飞书卡片展示静默等待提醒，不再强制中断长思考或长工具调用。
+- **体验与安全护栏**：支持飞书卡片与引擎启动并行、空闲热复用、运行中 `/steer` 补充指令、LaTeX/KaTeX 混合公式渲染、重启后旧消息宽限窗口过滤，以及两步快照确认删除（`/delete` -> `/confirm delete`）。
 
 ## 工作方式
 
 ```text
-飞书用户
-  -> 飞书 Bot / lark-cli 事件
-  -> Codex Feishu Bridge 引擎
-  -> codex app-server --listen stdio://
-  -> 本机 Codex Home / workspace / sessions
-  -> Bridge 回写飞书卡片和文本
+飞书用户（私聊 / 群聊 / 图片与文件附件）
+  -> 飞书开放平台 Bot / lark-cli 事件通道
+  -> Codex Feishu Bridge 引擎（队列 / 租约 / 卡片 / 审批 / 配方 / feishu_bridge MCP）
+  -> 执行引擎进程：
+       ├─ Codex CLI        : codex app-server --listen stdio://
+       ├─ Claude Code CLI  : claude --output-format stream-json --resume
+       └─ Antigravity CLI  : agy acp
+  -> 本机工作空间 / 会话库 / 共享 MCP 与 Skills
+  -> Bridge 实时回写飞书进度卡片、文本与授权文件附件
 ```
 
-每个 Bot 都有独立运行进程。桌面客户端负责进程生命周期、托盘运行、登录启动和限频恢复；底层 Bridge 引擎仍可被高级用户通过脚本单独运行。
+每个受管 Bot 以独立进程运行，由桌面客户端的 `supervisor` 统一管理生命周期、托盘常驻、登录自启、限频崩溃恢复与应用内更新保护。
 
-## 飞书侧命令
+## 飞书侧常用命令
 
 ```text
+# 会话管理（同引擎受管 Bot 支持跨 Bot 共享列表与续接）
 /help
-/list
-/switch 3
-/new
-/rename 新标题
-/steer 补充当前任务遗漏的要求
-/delete 2
-/delete 2 4-6
-/confirm delete 1
-/provider list
-/model list
+/status  /now  /how  /context
+/list    /sessions
+/switch <序号|ID>
+/new     /reset
+/rename <新标题>
+/delete <序号|范围>        # 仅生成快照预览
+/confirm delete <序号>     # 二次确认后执行安全清理
+
+# 运行与队列控制
+/steer <补充说明>          # 向进行中任务补充要求（Codex / Claude 支持流式注入）
+/stop    /stop queue  /stop all  /stopall
+/queue   /clearqueue  /clearqueueall
+/compact [focus]           # 触发原生上下文压缩
+
+# 渠道、模型与权限
+/provider list | <id> | save <id> | clear
+/model list | refresh | capability | test <id> | <id> [effort] | save | clear
+/effort <low|medium|high|xhigh|max>
+/approve <TOKEN>           # 手动审批模式下放行单次工具请求
+/deny <TOKEN>
+/<skill-name> [参数]       # 触发原生 Skill / 引擎内置斜杠命令
 ```
 
-`/delete` 只生成 threadId 快照，`/confirm delete` 才执行清理。删除范围限制在当前 Codex Home，不会跨空间删除会话。
+- `/delete` 只在允许的当前配置目录或受管会话归属范围内操作，不会删除工作区源代码、渠道密钥或飞书历史聊天记录。
+- `/model list` 与 `/model refresh` 实时查询当前渠道或已选中官方账号的模型目录，查询失败时直接报错而不静默回退旧缓存。
+- 各引擎命令细节差异见 [Claude / Codex 命令对齐](docs/claude-command-parity.md) 与 [Antigravity 使用说明](docs/antigravity.md)。
 
-`/model list` 与 `/model refresh` 对已选中的 OpenAI 登录账号实时请求官方 Codex 模型目录，显示账号、查询时间和全部公开可选模型；查询失败直接报错，不用旧目录替代。第三方 Provider 查询其 `/models`。其他内置 Provider 的 app-server 目录会明确标注可能使用缓存。
+## 源码开发与旧脚本兼容模式
 
-## 高级与兼容模式
+普通安装用户不需要运行源码脚本或旧网页控制面板。仓库根目录脚本与本地网页控制面板保留给源码开发、自动化验证或维护历史脚本部署使用。
 
-仓库根目录的 PowerShell 脚本、本地网页控制面板和 Windows watchdog 用于源码开发、诊断或维护旧脚本部署。新用户不需要先运行它们。
-
-源码环境要求：Windows 10/11、Node.js 20+、可运行的 Codex CLI、已登录的 lark-cli，以及 PowerShell 5.1 或 7。
+源码环境要求：Node.js 20+、至少安装一个目标引擎 CLI（Codex / Claude Code / Antigravity），以及可运行的 `lark-cli`（桌面端打包已内置）。
 
 ```powershell
+# 根目录引擎测试与检查
 npm install
 npm run check
+
+# 桌面端检查、暂存引擎与打包
+npm --prefix apps/desktop install
+npm --prefix apps/desktop run check
+npm --prefix apps/desktop run stage:engine
+
+# 仅在维护旧脚本部署时启动旧网页控制面板（默认 http://127.0.0.1:8320/）
 npm run panel
 ```
 
-网页控制面板默认监听 `http://127.0.0.1:8320/`。单 Bot 的脚本启动方式和本机实例配置见 [控制与高级运维](docs/control-panel.md)。
+## 配置与安全边界
 
-## 配置与安全
+公开仓库中的 `bridge.instances.json` 仅为示例模板。桌面客户端使用独立的版本化本机数据目录与系统安全凭据库，绝不将真实密钥写入仓库或明文 JSON。
 
-公开仓库中的 `bridge.instances.json` 只是示例。旧脚本部署的真实设备配置应放在被忽略的 `bridge.instances.local.json`；桌面客户端使用自己的版本化数据目录和加密凭据存储。
+以下内容**严禁提交**到公开仓库：
 
-不会提交：
+- `.env`、API Key、OAuth Token、飞书 App Secret、Cookie 与浏览器控制 Token
+- `.lark-cli/`、`.codex/`、真实 `config.toml`、`claude-providers.json` 及加密凭据目录
+- `bridge.instances.local.json`、运行态 PID、日志、授权二维码与授权网页
+- 会话数据库、rollout 聊天记录、附件缓存与真实工作区文件
 
-- `.env`、API key、token、飞书 app secret、cookie
-- `.lark-cli/`、`.codex/`、真实 `config.toml`
-- `bridge.instances.local.json`
-- runtime state、日志、PID、二维码和授权页面
-- Codex 会话数据库、rollout、附件和真实 workspace 内容
+详细规范见 [配置与安全边界](docs/configuration-and-security.md)。
 
-## 文档
+## 文档导航
 
 - [桌面客户端与高级控制](docs/control-panel.md)
-- [工作空间与 Bot 队列](docs/workspace-factory.md)
-- [配置与安全边界](docs/configuration-and-security.md)
+- [工作空间与批量 Bot 工厂](docs/workspace-factory.md)
 - [架构说明](docs/architecture.md)
+- [配置与安全边界](docs/configuration-and-security.md)
 - [故障排查](docs/troubleshooting.md)
+- [Codex + Claude Code 双引擎说明](apps/desktop/docs/dual-engine.md)
+- [Claude / Codex 命令对齐](docs/claude-command-parity.md)
+- [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
+- [Antigravity Feishu Bots 说明](docs/antigravity.md)
 - [个人环境迁移](docs/personal-environment-migration.md)
-- [桌面端开发说明](apps/desktop/README.md)
+- [桌面端开发与打包说明](apps/desktop/README.md)
 
 ## 许可证
 
