@@ -27,7 +27,9 @@ Windows releases are currently unsigned and may trigger SmartScreen. macOS test 
 - Windows DPAPI, macOS Keychain, and Linux Secret Service-backed Provider credential encryption. Linux refuses Electron's insecure `basic_text` fallback.
 - Selective MCP and Skills source/target preview and migration.
 - Bundled Node.js, lark-cli, and version-matched Bridge engine.
-- Bot start, active-run-aware stop/restart, login startup, tray operation, and rate-limited crash recovery.
+- Unified direct no-window Bot spawning on Windows/macOS/Linux (zero extra PowerShell/`conhost.exe` console hosts), bounded-concurrency cold-start auto-start bootstrap, active-run-aware full tray quit (plus an explicit UI-only quit option), login startup, optional tray renderer release to save memory, and rate-limited crash recovery.
+- Whitelisted safe cache inspection and cleanup in the System view (updater and temp runtime caches only; never touches Bot configs, credentials, sessions, workspaces, or browser profiles).
+- Deduplicated packaging that ships `node` and `lark-cli` only under `resources/tools/` (verified by release checks).
 - GitHub Release checks, background download, active-task installation guard, and post-upgrade Bot restoration.
 - Versioned desktop data Schema with atomic migration and rollback.
 - Feishu permission guidance and per-Bot user OAuth verification.

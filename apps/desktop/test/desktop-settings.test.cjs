@@ -21,6 +21,7 @@ test("uses safe desktop settings defaults", () => {
     assert.deepEqual(readDesktopSettings(root), {
       launchAtLogin: false,
       closeToTray: true,
+      releaseWindowInTray: false,
       ownerOpenId: "",
       idleTimeoutMinutes: 60,
       error: "",
@@ -34,15 +35,17 @@ test("writes desktop settings atomically and preserves unspecified values", () =
   const root = tempRoot();
   try {
     writeDesktopSettings(root, { launchAtLogin: true });
-    const result = writeDesktopSettings(root, { closeToTray: false });
+    const result = writeDesktopSettings(root, { closeToTray: false, releaseWindowInTray: true });
     assert.deepEqual(result, {
       launchAtLogin: true,
       closeToTray: false,
+      releaseWindowInTray: true,
       ownerOpenId: "",
       idleTimeoutMinutes: 60,
       error: "",
     });
     assert.equal(JSON.parse(fs.readFileSync(settingsPath(root), "utf8")).launchAtLogin, true);
+    assert.equal(JSON.parse(fs.readFileSync(settingsPath(root), "utf8")).releaseWindowInTray, true);
     assert.equal(fs.readdirSync(root).some((name) => /\.(tmp|bak)$/.test(name)), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

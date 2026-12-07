@@ -58,6 +58,15 @@ try {
   if (!/x86-64|x86_64/i.test(nodeArchitecture) || !/x86-64|x86_64/i.test(larkArchitecture)) {
     throw new Error("Bundled Linux tool architecture mismatch");
   }
+  const unpackedModules = path.join(resources, "app.asar.unpacked", "node_modules");
+  for (const forbidden of [
+    path.join(unpackedModules, "node"),
+    path.join(unpackedModules, "@larksuite", "cli"),
+  ]) {
+    if (fs.existsSync(forbidden)) {
+      throw new Error(`Duplicate binary package leaked into Linux app.asar.unpacked: ${forbidden}`);
+    }
+  }
   verifyPackagedEngineDependencies({ engineRoot: path.join(resources, "engine"), nodeRuntime: nodePath });
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });

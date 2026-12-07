@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } = require("electron");
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -25,7 +25,15 @@ const {
   applyLegacyAdoption,
   previewLegacyAdoption,
   processPendingLegacyAdoptions,
+  readPendingNames,
 } = require("./services/legacy-adoption.cjs");
+const {
+  bootstrapAutoStartBots,
+  formatActiveQuitDetail,
+  planDesktopQuit,
+  stopAllManagedBotsOnQuit,
+} = require("./services/lifecycle-helpers.cjs");
+const { clearSafeCaches, inspectSafeCaches } = require("./services/safe-cache-cleaner.cjs");
 const { checkBotReadiness } = require("./services/bot-readiness.cjs");
 const { permissionImportJson, publicPermissionPolicy } = require("./services/permission-policy.cjs");
 const { createRecoverySupervisor } = require("./services/recovery-supervisor.cjs");
@@ -133,11 +141,16 @@ let activeLarkAuthorization = null;
 let startupError = "";
 let tray = null;
 let isQuitting = false;
+let quitMode = null;
+let quitInProgress = false;
+let quitCleanupDone = false;
+let trayWindowReleaseTimer = null;
+const TRAY_WINDOW_RELEASE_DELAY_MS = 3 * 60_000;
 let recoverySupervisor = null;
 let updaterService = null;
 let protocolProxyService = null;
 let proxyStoppedForQuit = false;
-let desktopSettings = { launchAtLogin: false, closeToTray: true, ownerOpenId: "", idleTimeoutMinutes: 60, error: "" };
+let desktopSettings = { launchAtLogin: false, closeToTray: true, releaseWindowInTray: false, ownerOpenId: "", idleTimeoutMinutes: 60, error: "" };
 const desktopStartup = createDesktopStartup(app);
 let providerCredentialStore = null;
 let claudeCredentialStore = null;
@@ -428,9 +441,88 @@ async function applyPendingAntigravityConfiguration() {
   });
 }
 
+function hasPendingProviderConfiguration() {
+  const root = managedDataRoot();
+  return (
+    Object.keys(readClaudePending(root).bots || {}).length > 0
+    || Object.keys(readClaudePending(root, "antigravity").bots || {}).length > 0
+    || Object.keys(readPendingCodexReload(root).bots || {}).length > 0
+  );
+}
+
+function stopProviderConfigurationTimer() {
+  if (!claudeConfigurationTimer) return;
+  clearInterval(claudeConfigurationTimer);
+  claudeConfigurationTimer = null;
+}
+
+function scheduleProviderConfigurationCheck({ runNow = false } = {}) {
+  if (isQuitting || startupError || capturePath) {
+    stopProviderConfigurationTimer();
+    return;
+  }
+  if (!hasPendingProviderConfiguration()) {
+    stopProviderConfigurationTimer();
+    return;
+  }
+  if (!claudeConfigurationTimer) {
+    claudeConfigurationTimer = setInterval(() => {
+      void applyPendingProviderConfiguration()
+        .catch((error) => console.error("Provider configuration update failed:", error.message))
+        .finally(() => {
+          if (!hasPendingProviderConfiguration()) stopProviderConfigurationTimer();
+        });
+    }, 10_000);
+    claudeConfigurationTimer.unref?.();
+  }
+  if (runNow) {
+    void applyPendingProviderConfiguration()
+      .catch((error) => console.error("Provider configuration update failed:", error.message))
+      .finally(() => {
+        if (!hasPendingProviderConfiguration()) stopProviderConfigurationTimer();
+      });
+  }
+}
+
+function hasPendingLegacyAdoption() {
+  return readPendingNames(managedDataRoot()).length > 0;
+}
+
+function stopLegacyAdoptionTimer() {
+  if (!legacyAdoptionTimer) return;
+  clearInterval(legacyAdoptionTimer);
+  legacyAdoptionTimer = null;
+}
+
+function scheduleLegacyAdoptionCheck({ runNow = false } = {}) {
+  if (isQuitting || startupError || capturePath || !app.isPackaged) {
+    stopLegacyAdoptionTimer();
+    return;
+  }
+  if (!hasPendingLegacyAdoption()) {
+    stopLegacyAdoptionTimer();
+    return;
+  }
+  if (!legacyAdoptionTimer) {
+    legacyAdoptionTimer = setInterval(() => {
+      void processPendingLegacyAdoptionQueue().finally(() => {
+        if (!hasPendingLegacyAdoption()) stopLegacyAdoptionTimer();
+      });
+    }, 15_000);
+    legacyAdoptionTimer.unref?.();
+  }
+  if (runNow) {
+    void processPendingLegacyAdoptionQueue().finally(() => {
+      if (!hasPendingLegacyAdoption()) stopLegacyAdoptionTimer();
+    });
+  }
+}
+
 function queueClaudeProviderUsers(providerId) {
   const names = readManagedBots(managedDataRoot()).filter((bot) => bot.engine === 'claude' && bot.provider?.id === providerId).map((bot) => bot.name);
-  return queueClaudeReconfiguration(managedDataRoot(), names);
+  const queued = queueClaudeReconfiguration(managedDataRoot(), names);
+  scheduleProviderConfigurationCheck();
+  return queued;
 }
 
 async function applyPendingClaudeConfiguration() {
@@ -460,7 +552,10 @@ async function applyPendingCodexConfiguration() {
 }
 function queueCodexProviderReload(result) {
   if (result.managedProxy || result.provider?.managedProxy) return result;
-  try { result.queuedManagedBots = queueCodexCredentialReload(managedDataRoot(), readManagedBots(managedDataRoot()), result.provider.envKey); }
+  try {
+    result.queuedManagedBots = queueCodexCredentialReload(managedDataRoot(), readManagedBots(managedDataRoot()), result.provider.envKey);
+    scheduleProviderConfigurationCheck();
+  }
   catch { result.reloadError = '已保存新密钥，但写入 Bot 空闲重载队列失败；请手动安全重启受影响的 Codex Bot。'; }
   return result;
 }
@@ -614,7 +709,9 @@ function createDesktopUpdater() {
         executablePath: process.execPath,
         logPath: path.join(managedDataRoot(), "logs", "linux-update.log"),
         quit: () => {
+          quitMode = "update";
           isQuitting = true;
+          quitCleanupDone = true;
           app.quit();
         },
       })
@@ -647,13 +744,27 @@ async function initializeDesktopRuntime(initialStatePromise) {
   updaterService = createDesktopUpdater();
   if (!startupError && app.isPackaged) {
     recoverySupervisor = createManagedRecoverySupervisor();
-    void restoreUpdateBots(managedDataRoot(), async (name) => {
-      await loadState();
-      await startManagedBot(name, supervisorOptions());
-    }).finally(() => recoverySupervisor?.start());
-    legacyAdoptionTimer = setInterval(() => { void processPendingLegacyAdoptionQueue(); }, 15_000);
-    legacyAdoptionTimer.unref?.();
-    void processPendingLegacyAdoptionQueue();
+    void (async () => {
+      try {
+        await restoreUpdateBots(managedDataRoot(), async (name) => {
+          await startManagedBot(name, supervisorOptions());
+        });
+        await bootstrapAutoStartBots({
+          inspectBots: () => inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData()),
+          startBot: (name) => startManagedBot(name, supervisorOptions()),
+          concurrency: 4,
+          shouldAbort: () => isQuitting || updateInstallPending,
+        });
+        if (!isQuitting && !updateInstallPending) {
+          await loadState({ force: false }).catch(() => {});
+        }
+      } catch (error) {
+        console.warn("Managed Bot startup bootstrap failed:", error?.message || error);
+      } finally {
+        if (!isQuitting && !updateInstallPending) recoverySupervisor?.start();
+      }
+    })();
+    scheduleLegacyAdoptionCheck({ runNow: true });
   }
   updaterService.start();
 }
@@ -788,8 +899,142 @@ async function loadState({ force = false } = {}) {
   return currentState;
 }
 
+function cancelTrayWindowReleaseTimer() {
+  if (!trayWindowReleaseTimer) return;
+  clearTimeout(trayWindowReleaseTimer);
+  trayWindowReleaseTimer = null;
+}
+
+function scheduleTrayWindowRelease() {
+  cancelTrayWindowReleaseTimer();
+  if (
+    isQuitting
+    || capturePath
+    || !tray
+    || !desktopSettings.closeToTray
+    || !desktopSettings.releaseWindowInTray
+  ) {
+    return;
+  }
+  trayWindowReleaseTimer = setTimeout(() => {
+    trayWindowReleaseTimer = null;
+    if (
+      !isQuitting
+      && desktopSettings.closeToTray
+      && desktopSettings.releaseWindowInTray
+      && mainWindow
+      && !mainWindow.isDestroyed()
+      && !mainWindow.isVisible()
+    ) {
+      mainWindow.destroy();
+    }
+  }, TRAY_WINDOW_RELEASE_DELAY_MS);
+  trayWindowReleaseTimer.unref?.();
+}
+
+async function requestDesktopQuit(requestedMode = "full") {
+  if (quitCleanupDone) {
+    app.quit();
+    return { mode: quitMode || requestedMode, alreadyDone: true };
+  }
+  if (quitInProgress) {
+    return { mode: quitMode || requestedMode, inProgress: true };
+  }
+  if (requestedMode === "update") {
+    quitMode = "update";
+    isQuitting = true;
+    quitCleanupDone = true;
+    app.quit();
+    return { mode: "update" };
+  }
+  if (requestedMode === "ui-only") {
+    quitMode = "ui-only";
+    isQuitting = true;
+    quitCleanupDone = true;
+    cancelTrayWindowReleaseTimer();
+    app.quit();
+    return { mode: "ui-only" };
+  }
+
+  quitInProgress = true;
+  try {
+    let forceStop = false;
+    if (!smokeTest && !capturePath && !startupError) {
+      let bots = [];
+      try {
+        bots = await inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData());
+      } catch {
+        bots = [];
+      }
+      const plan = planDesktopQuit(bots);
+      if (plan.hasActiveRuns) {
+        const parentWindow = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()
+          ? mainWindow
+          : undefined;
+        const response = await dialog.showMessageBox(parentWindow, {
+          type: "warning",
+          title: "有正在运行的 Bot 任务",
+          message: `当前有 ${plan.activeBots.length} 个受管 Bot 正在执行 ${plan.activeRunTotal} 个任务`,
+          detail: formatActiveQuitDetail(plan.activeBots),
+          buttons: [
+            "取消退出",
+            "仅退出界面（保持后台 Bot 运行）",
+            "强制停止所有任务并退出",
+          ],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        });
+        if (response.response === 0) {
+          quitMode = null;
+          isQuitting = false;
+          return { cancelled: true };
+        }
+        if (response.response === 1) {
+          quitMode = "ui-only";
+          isQuitting = true;
+          quitCleanupDone = true;
+          cancelTrayWindowReleaseTimer();
+          app.quit();
+          return { mode: "ui-only" };
+        }
+        forceStop = true;
+      }
+
+      cancelTrayWindowReleaseTimer();
+      stopLegacyAdoptionTimer();
+      stopProviderConfigurationTimer();
+      recoverySupervisor?.stop();
+      updaterService?.stop();
+      if (plan.onlineNames.length > 0) {
+        await stopAllManagedBotsOnQuit({
+          inspectBots: () => inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData()),
+          stopBot: (name, opts) => stopManagedBot(name, { ...supervisorOptions(), force: opts?.force === true }),
+          force: forceStop,
+          concurrency: 6,
+        });
+      }
+      if (protocolProxyService && !proxyStoppedForQuit) {
+        await protocolProxyService.stop().catch(() => {});
+        proxyStoppedForQuit = true;
+      }
+    }
+    quitMode = "full";
+    isQuitting = true;
+    quitCleanupDone = true;
+    app.quit();
+    return { mode: "full", force: forceStop };
+  } finally {
+    quitInProgress = false;
+  }
+}
+
 function revealMainWindow() {
-  if (!mainWindow) createWindow();
+  cancelTrayWindowReleaseTimer();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow({ showOnReady: true });
+    return;
+  }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -812,10 +1057,15 @@ function createTray() {
     { label: "打开 Codex 飞书 Bridge", click: showMainWindow },
     { type: "separator" },
     {
+      label: "仅退出界面（保持后台 Bot 运行）",
+      click: () => {
+        void requestDesktopQuit("ui-only");
+      },
+    },
+    {
       label: "退出客户端",
       click: () => {
-        isQuitting = true;
-        app.quit();
+        void requestDesktopQuit("full");
       },
     },
   ]));
@@ -837,7 +1087,7 @@ function createManagedRecoverySupervisor() {
   return supervisor;
 }
 
-function createWindow() {
+function createWindow({ showOnReady = false } = {}) {
   const captureWidth = capturePath ? Number(process.env.CFB_DESKTOP_CAPTURE_WIDTH || 0) : 0;
   const captureHeight = capturePath ? Number(process.env.CFB_DESKTOP_CAPTURE_HEIGHT || 0) : 0;
   mainWindow = new BrowserWindow({
@@ -858,7 +1108,13 @@ function createWindow() {
   mainWindow.removeMenu();
   mainWindow.loadFile(path.join(__dirname, "..", "renderer", "index.html"));
   mainWindow.once("ready-to-show", () => {
-    if (!capturePath && (!backgroundStart || !tray)) mainWindow.show();
+    if (!capturePath && (showOnReady || !backgroundStart || !tray)) {
+      cancelTrayWindowReleaseTimer();
+      mainWindow.show();
+      if (showOnReady) mainWindow.focus();
+    } else if (!capturePath && backgroundStart && tray) {
+      scheduleTrayWindowRelease();
+    }
   });
   if (capturePath) {
     mainWindow.webContents.once("did-finish-load", () => {
@@ -958,13 +1214,23 @@ function createWindow() {
     });
   }
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.on("show", () => {
+    cancelTrayWindowReleaseTimer();
+  });
   mainWindow.on("close", (event) => {
-    if (!isQuitting && desktopSettings.closeToTray && tray && !capturePath) {
-      event.preventDefault();
+    if (isQuitting || capturePath) return;
+    event.preventDefault();
+    if (desktopSettings.closeToTray && tray) {
       mainWindow.hide();
+      scheduleTrayWindowRelease();
+    } else {
+      void requestDesktopQuit("full");
     }
   });
-  mainWindow.on("closed", () => { mainWindow = null; });
+  mainWindow.on("closed", () => {
+    cancelTrayWindowReleaseTimer();
+    mainWindow = null;
+  });
 }
 
 if (!singleInstance) {
@@ -1033,6 +1299,7 @@ if (!singleInstance) {
       const result = await saveAntigravityProvider(input, antigravityOptions());
       const names = readManagedBots(managedDataRoot()).filter((bot) => bot.engine === 'antigravity').map((bot) => bot.name);
       result.queuedBots = queueClaudeReconfiguration(managedDataRoot(), names, 'antigravity');
+      scheduleProviderConfigurationCheck();
       await loadState({ force: true }); return result;
     });
     ipcMain.handle('desktop:antigravity-capture-account', async (_event, input) => {
@@ -1115,6 +1382,7 @@ if (!singleInstance) {
       assertStartupReady();
       const result = assignClaudeProvider(input, claudeOptions(), readManagedBots(managedDataRoot()));
       queueClaudeReconfiguration(managedDataRoot(), result.botNames);
+      scheduleProviderConfigurationCheck();
       await loadState(); return result;
     });
     ipcMain.handle('desktop:claude-save-mcp', async (_event, input) => {
@@ -1139,6 +1407,7 @@ if (!singleInstance) {
           Array.isArray(input?.names) ? input.names : [],
           legacyAdoptionOptions(),
         );
+        scheduleLegacyAdoptionCheck();
         await loadState({ force: true });
         return result;
       });
@@ -1365,11 +1634,19 @@ if (!singleInstance) {
       if (Object.prototype.hasOwnProperty.call(patch || {}, "closeToTray")) {
         next.closeToTray = patch.closeToTray === true;
       }
+      if (Object.prototype.hasOwnProperty.call(patch || {}, "releaseWindowInTray")) {
+        next.releaseWindowInTray = patch.releaseWindowInTray === true;
+      }
       const prevIdleTimeoutMinutes = readDesktopSettings(managedDataRoot()).idleTimeoutMinutes;
       if (Object.prototype.hasOwnProperty.call(patch || {}, "idleTimeoutMinutes")) {
         next.idleTimeoutMinutes = patch.idleTimeoutMinutes;
       }
       desktopSettings = writeDesktopSettings(managedDataRoot(), next);
+      if (!desktopSettings.closeToTray || !desktopSettings.releaseWindowInTray) {
+        cancelTrayWindowReleaseTimer();
+      } else if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+        scheduleTrayWindowRelease();
+      }
       const idleTimeoutChanged = Object.prototype.hasOwnProperty.call(next, "idleTimeoutMinutes")
         && desktopSettings.idleTimeoutMinutes !== prevIdleTimeoutMinutes;
       if (idleTimeoutChanged) {
@@ -1378,6 +1655,7 @@ if (!singleInstance) {
           queueClaude: queueClaudeReconfiguration,
           queueCodexBotReload,
         });
+        scheduleProviderConfigurationCheck();
       }
       await loadState({ force: idleTimeoutChanged });
       return currentState.settings;
@@ -1453,6 +1731,7 @@ if (!singleInstance) {
           queueClaude: queueClaudeReconfiguration,
           queueCodexBotReload,
         });
+        scheduleProviderConfigurationCheck();
         await loadState({ force: true });
         return result;
       });
@@ -1502,8 +1781,23 @@ if (!singleInstance) {
         queueCodexBotReload,
       });
       desktopSettings = result.settings;
+      scheduleProviderConfigurationCheck();
       await loadState({ force: true });
       return { ok: true, ownerOpenId: result.ownerOpenId, queuedBots: result.queuedBots };
+    });
+    ipcMain.handle("desktop:inspect-safe-cache", () => (
+      inspectSafeCaches({
+        dataRoot: managedDataRoot(),
+        runtimeLocalAppData: runtimeLocalAppData(),
+      })
+    ));
+    ipcMain.handle("desktop:clear-safe-cache", async (_event, input) => {
+      assertStartupReady();
+      return operationCoordinator.runExclusive("clear-safe-cache", () => clearSafeCaches({
+        dataRoot: managedDataRoot(),
+        runtimeLocalAppData: runtimeLocalAppData(),
+        ids: Array.isArray(input?.ids) ? input.ids : undefined,
+      }));
     });
     createWindow();
     windowReadiness.markReady();
@@ -1515,22 +1809,33 @@ if (!singleInstance) {
         startupStatePromise = null;
       }
       if (!startupError) {
-        claudeConfigurationTimer = setInterval(() => { void applyPendingProviderConfiguration().catch((error) => console.error('Provider configuration update failed:', error.message)); }, 10_000);
-        claudeConfigurationTimer.unref();
-        void applyPendingProviderConfiguration().catch((error) => console.error('Provider configuration update failed:', error.message));
+        scheduleProviderConfigurationCheck({ runNow: true });
         void refreshProviderCapacities(providerManagerOptions()).then(() => loadState()).catch(() => {});
       }
     }
   });
 
   app.on("before-quit", (event) => {
+    if (updateInstallPending) {
+      quitMode = "update";
+      isQuitting = true;
+      quitCleanupDone = true;
+    }
+    if (!quitCleanupDone && !smokeTest && !capturePath) {
+      event.preventDefault();
+      if (!quitInProgress) {
+        void requestDesktopQuit(quitMode || "full");
+      }
+      return;
+    }
     isQuitting = true;
+    cancelTrayWindowReleaseTimer();
     if (activeLarkAuthorization) {
       try { activeLarkAuthorization.controller.abort(); } catch {}
       activeLarkAuthorization = null;
     }
-    if (legacyAdoptionTimer) clearInterval(legacyAdoptionTimer);
-    if (claudeConfigurationTimer) clearInterval(claudeConfigurationTimer);
+    stopLegacyAdoptionTimer();
+    stopProviderConfigurationTimer();
     recoverySupervisor?.stop();
     updaterService?.stop();
     const proxyStatus = protocolProxyService?.snapshot().status;

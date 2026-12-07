@@ -52,9 +52,11 @@ Codex Feishu Bridge Desktop (Electron)
 
 ## 桌面管理层核心模块
 
-- `apps/desktop/src/main/index.cjs`：Electron 主进程、安全存储初始化、IPC 路由、无头截图模式与托盘生命周期。
-- `apps/desktop/src/main/services/supervisor.cjs`：三引擎受管 Bot 启停、活动任务感知、空闲滚动重启、每 Bot `cloakbrowser` 隔离目录注入、三引擎统一 `idleTimeoutMinutes` 下发与限频崩溃恢复。
-- `apps/desktop/src/main/services/desktop-settings.cjs`：客户端偏好（开机启动、关闭到托盘、主用户归属 ID、`idleTimeoutMinutes`）持久化与校验。
+- `apps/desktop/src/main/index.cjs`：Electron 主进程、安全存储初始化、IPC 路由、无头截图模式、托盘生命周期（含统一退出保护、冷启动并发自启恢复、可选托盘释放界面与按需后台轮询调度）。
+- `apps/desktop/src/main/services/supervisor.cjs`：三引擎受管 Bot 统一无黑窗直接启停（Windows 不再经由 PowerShell 包装脚本产生多余 `conhost.exe`）、活动任务感知、空闲滚动重启、每 Bot `cloakbrowser` 隔离目录注入、三引擎统一 `idleTimeoutMinutes` 下发与限频崩溃恢复。
+- `apps/desktop/src/main/services/lifecycle-helpers.cjs`：冷启动受控并发自启恢复（并发度 4）、托盘退出活动任务规划与优雅并发停机（并发度 6，不篡改 `autoStart`）。
+- `apps/desktop/src/main/services/safe-cache-cleaner.cjs`：严格白名单范围的安全缓存扫描与清理（仅覆盖更新器缓存与临时运行缓存，严禁触碰 Bot 配置、凭据、会话、工作区与浏览器目录）。
+- `apps/desktop/src/main/services/desktop-settings.cjs`：客户端偏好（开机启动、关闭到托盘、托盘隐藏 3 分钟后释放界面进程、主用户归属 ID、`idleTimeoutMinutes`）持久化与校验。
 - `apps/desktop/src/main/services/workspace-factory.cjs`：统一三引擎 `1-16` 批量空间工厂队列、预览、扫码注册与安全回滚。
 - `apps/desktop/src/main/services/provider-manager.cjs` / `openai-accounts.cjs` / `protocol-proxy.cjs`：Codex 渠道目录、OpenAI 官方多账号池及本机回环 Chat Completions -> Responses 转换代理（`mimo2codex`）。
 - `apps/desktop/src/main/services/claude-providers.cjs` / `claude-accounts.cjs` / `claude-reconfiguration.cjs`：Claude 渠道验证、OAuth 账号管理及繁忙 Bot 延迟重载队列。

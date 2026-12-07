@@ -8,6 +8,7 @@ const MAX_IDLE_TIMEOUT_MINUTES = 1440;
 const DEFAULT_SETTINGS = Object.freeze({
   launchAtLogin: false,
   closeToTray: true,
+  releaseWindowInTray: false,
   ownerOpenId: "",
   idleTimeoutMinutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
 });
@@ -37,6 +38,7 @@ function normalizeSettings(value = {}) {
   return {
     launchAtLogin: value.launchAtLogin === true,
     closeToTray: value.closeToTray !== false,
+    releaseWindowInTray: value.releaseWindowInTray === true,
     ownerOpenId: OWNER_OPEN_ID_PATTERN.test(ownerOpenId) ? ownerOpenId : "",
     idleTimeoutMinutes: normalizeIdleTimeoutMinutes(value.idleTimeoutMinutes, DEFAULT_IDLE_TIMEOUT_MINUTES),
   };

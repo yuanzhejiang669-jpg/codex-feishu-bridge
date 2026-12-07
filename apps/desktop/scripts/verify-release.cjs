@@ -65,6 +65,16 @@ if (!expectedProxyVersion || packagedProxyManifest.version !== expectedProxyVers
 if (String(packagedProxyManifest.license || "").toUpperCase() !== "MIT" || fs.statSync(proxyLicensePath).size === 0) {
   throw new Error("Packaged proxy license is missing or is not MIT");
 }
+const unpackedModules = path.join(packagedResources, "app.asar.unpacked", "node_modules");
+for (const forbidden of [
+  path.join(unpackedModules, "node"),
+  path.join(unpackedModules, "@larksuite", "cli"),
+]) {
+  if (fs.existsSync(forbidden)) {
+    throw new Error(`Duplicate binary package leaked into app.asar.unpacked: ${forbidden}`);
+  }
+}
+
 verifyPackagedEngineDependencies({
   engineRoot: packagedEngine,
   nodeRuntime: packagedNode,

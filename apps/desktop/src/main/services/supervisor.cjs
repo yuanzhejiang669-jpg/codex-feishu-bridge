@@ -390,10 +390,104 @@ function posixRuntimePaths(options, name) {
   };
 }
 
-function posixBridgeEnvironment(bot, codexHome, options, paths) {
-  return {
-    ...processEnvironment(options, bot),
-    ...macosProviderEnvironment(codexHome, bot, options),
+const WINDOWS_KNOWN_USER_ENV_KEYS = Object.freeze([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "all_proxy",
+  "OPENAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "SUB2API_API_KEY",
+  "MIMO2CODEX_KEY",
+  "CODEX_FEISHU_PROXY",
+  "NODE_EXTRA_CA_CERTS",
+]);
+
+function parseWindowsRegQueryOutput(output) {
+  const result = {};
+  for (const line of String(output || "").split(/\r?\n/)) {
+    const match = /^\s+([A-Za-z_][A-Za-z0-9_]*)\s+REG_(?:EXPAND_)?SZ\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const key = match[1];
+    const value = String(match[2] || "").trim();
+    if (value) result[key] = value;
+  }
+  return result;
+}
+
+function readWindowsUserEnvironment(options = {}) {
+  if ((options.platform || process.platform) !== "win32") return {};
+  const runSync = options.execFileSync || execFileSync;
+  try {
+    const output = runSync("reg.exe", ["query", "HKCU\\Environment"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5_000,
+      maxBuffer: 512 * 1024,
+    });
+    return parseWindowsRegQueryOutput(output);
+  } catch {
+    return {};
+  }
+}
+
+function windowsProviderEnvironment(codexHome, bot, options = {}) {
+  if ((options.platform || process.platform) !== "win32") return {};
+  const inheritedEnvironment = options.environment || process.env;
+  const candidateKeys = new Set(WINDOWS_KNOWN_USER_ENV_KEYS);
+  const engine = normalizeEngine(bot?.engine);
+  if (engine === "codex" && bot?.provider?.mode !== "custom") {
+    const inspect = options.inspectProviderCatalog || inspectProviderCatalog;
+    const homes = [...new Set([codexHome, options.defaultCodexHome].filter((dir) => dir && fs.existsSync(dir)))];
+    for (const dir of homes) {
+      try {
+        const catalog = inspect(dir, {});
+        if (catalog?.error) continue;
+        for (const provider of catalog.providers || []) {
+          const envKey = String(provider.envKey || "").trim();
+          if (ENV_NAME.test(envKey)) candidateKeys.add(envKey);
+        }
+      } catch {}
+    }
+  }
+  const missingKeys = [...candidateKeys].filter((key) => !String(inheritedEnvironment[key] || "").trim());
+  if (!missingKeys.length) return {};
+
+  const userEnv = (options.readWindowsUserEnvironment || readWindowsUserEnvironment)(options);
+  const byLower = new Map();
+  for (const [key, value] of Object.entries(userEnv || {})) {
+    const trimmed = String(value || "").trim();
+    if (trimmed) byLower.set(key.toLowerCase(), trimmed);
+  }
+  const resolved = {};
+  for (const key of missingKeys) {
+    const value = String(userEnv?.[key] || byLower.get(key.toLowerCase()) || "").trim();
+    if (value) resolved[key] = value;
+  }
+  return resolved;
+}
+
+function directBridgeEnvironment(bot, codexHome, options, paths) {
+  const platform = options.platform || process.platform;
+  const baseEnv = processEnvironment(options, bot);
+  const platformExtra = platform === "win32"
+    ? windowsProviderEnvironment(codexHome, bot, options)
+    : macosProviderEnvironment(codexHome, bot, options);
+  const merged = {
+    CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS: "3600000",
+    ...baseEnv,
+  };
+  for (const [key, value] of Object.entries(platformExtra || {})) {
+    if (value && !String(merged[key] || "").trim()) {
+      merged[key] = value;
+    }
+  }
+  return withNodeEnvProxy({
+    ...merged,
     CODEX_FEISHU_WORKSPACE: bot.workspace,
     CODEX_FEISHU_INSTANCE_NAME: bot.name,
     CODEX_HOME: codexHome,
@@ -403,7 +497,6 @@ function posixBridgeEnvironment(bot, codexHome, options, paths) {
     CODEX_FEISHU_EVENT_KEYS: "im.message.receive_v1",
     CODEX_FEISHU_REASONING: String(bot.provider?.reasoning || ""),
     CODEX_FEISHU_CODEX_TIMEOUT_MS: "0",
-    CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS: "3600000",
     CODEX_FEISHU_LIST_LIMIT: "100",
     CODEX_FEISHU_DISABLE_MCP: "0",
     CODEX_FEISHU_MAX_CONCURRENT: "1",
@@ -415,10 +508,10 @@ function posixBridgeEnvironment(bot, codexHome, options, paths) {
     CODEX_FEISHU_REPLY_IN_THREAD: "0",
     CODEX_FEISHU_STATE_DIR: paths.stateDir,
     CODEX_FEISHU_LOG_DIR: paths.logDir,
-  };
+  });
 }
 
-async function startManagedBotPosix(bot, codexHome, options) {
+async function startManagedBotDirect(bot, codexHome, options) {
   const paths = posixRuntimePaths(options, bot.name);
   fs.mkdirSync(bot.workspace, { recursive: true });
   fs.mkdirSync(codexHome, { recursive: true });
@@ -430,23 +523,24 @@ async function startManagedBotPosix(bot, codexHome, options) {
     workspace: bot.workspace,
     larkProfile: bot.profile,
     codexHome,
-    desktopCodexHome: "",
+    desktopCodexHome: options.defaultCodexHome || "",
     updatedAt: new Date().toISOString(),
   });
   const stdoutFd = fs.openSync(path.join(paths.logDir, "bridge.stdout.log"), "a");
   const stderrFd = fs.openSync(path.join(paths.logDir, "bridge.stderr.log"), "a");
+  const spawnProcess = options.spawnProcess || spawn;
   try {
     await new Promise((resolve, reject) => {
-      const child = require("node:child_process").spawn(options.nodePath, [options.bridgeEntry], {
+      const child = spawnProcess(options.nodePath, [options.bridgeEntry], {
         cwd: options.engineRoot,
         detached: true,
         windowsHide: true,
-        env: posixBridgeEnvironment(bot, codexHome, options, paths),
+        env: directBridgeEnvironment(bot, codexHome, options, paths),
         stdio: ["ignore", stdoutFd, stderrFd],
       });
       child.once("error", reject);
       child.once("spawn", () => {
-        child.unref();
+        child.unref?.();
         resolve();
       });
     });
@@ -456,7 +550,7 @@ async function startManagedBotPosix(bot, codexHome, options) {
   }
 }
 
-async function stopManagedBotPosix(current, options) {
+async function stopManagedBotDirect(current, options) {
   const paths = posixRuntimePaths(options, current.name);
   fs.mkdirSync(paths.stateDir, { recursive: true });
   fs.writeFileSync(path.join(paths.stateDir, "bridge.stop"), `${new Date().toISOString()}\n`, "utf8");
@@ -599,16 +693,9 @@ async function startManagedBotOnce(name, options) {
   }
   if (engine !== 'antigravity' && (engine === 'claude' ? !options.claudeAvailable : !options.codexAvailable)) throw new Error(`未检测到可用的 ${engine === 'claude' ? 'Claude Code CLI' : 'Codex 桌面运行时'}`);
   const codexHome = engine === 'antigravity' ? bot.antigravityHome : engine === 'claude' ? bot.claudeHome : bot.codexHome || options.defaultCodexHome;
-  if ((options.platform || process.platform) === "win32" && engine !== 'antigravity') {
-    const scriptPath = path.join(options.engineRoot, "start-codex-feishu-bridge.ps1");
-    if (!fs.existsSync(scriptPath)) throw new Error("客户端 Bridge 启动脚本缺失");
-    const startArgs = managedBotStartArguments(bot, codexHome);
-    await runPowerShell(scriptPath, startArgs, { env: processEnvironment(options, bot), timeoutMs: 60_000 });
-  } else {
-    if (!fs.existsSync(options.bridgeEntry || "")) throw new Error("客户端 Bridge 入口缺失");
-    if (engine === 'codex' && !options.codexPath) throw new Error("未检测到可用的 Codex 桌面运行时");
-    await startManagedBotPosix(bot, codexHome, options);
-  }
+  if (!fs.existsSync(options.bridgeEntry || "")) throw new Error("客户端 Bridge 入口缺失");
+  if (engine === 'codex' && !options.codexPath) throw new Error("未检测到可用的 Codex 桌面运行时");
+  await startManagedBotDirect(bot, codexHome, options);
 
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
@@ -629,16 +716,7 @@ async function stopManagedBot(name, options) {
     error.activeRunCount = current.activeRunCount;
     throw error;
   }
-  if ((options.platform || process.platform) === "win32" && bot.engine !== 'antigravity') {
-    const scriptPath = path.join(options.engineRoot, "stop-codex-feishu-bridge.ps1");
-    if (!fs.existsSync(scriptPath)) throw new Error("客户端 Bridge 停止脚本缺失");
-    await runPowerShell(scriptPath, managedBotStopArguments(name, options.force === true), {
-      env: processEnvironment(options),
-      timeoutMs: 30_000,
-    });
-  } else {
-    await stopManagedBotPosix(current, options);
-  }
+  await stopManagedBotDirect(current, options);
   return (await inspectManagedBotsAsync(options.dataRoot, options.localAppData)).find((item) => item.name === name);
 }
 
@@ -771,6 +849,7 @@ async function restartOnlineManagedBots(options) {
 }
 
 module.exports = {
+  directBridgeEnvironment,
   inspectManagedBots,
   inspectManagedBotsAsync,
   clearManagedBotActiveRuns,
@@ -778,16 +857,21 @@ module.exports = {
   managedBotStopArguments,
   managedRuntimeRoot,
   macosProviderEnvironment,
+  parseWindowsRegQueryOutput,
   waitForMacosProviderEnvironment,
-  posixBridgeEnvironment,
+  posixBridgeEnvironment: directBridgeEnvironment,
   posixRuntimePaths,
   processEnvironment,
+  readWindowsUserEnvironment,
   resolveLarkProfileHome,
   runPowerShell,
   restartOnlineManagedBots,
   restartSelectedManagedBots,
   setManagedBotAutoStart,
   startManagedBot,
+  startManagedBotDirect,
   stopManagedBot,
   stopManagedBotAndDisableAutoStart,
+  stopManagedBotDirect,
+  windowsProviderEnvironment,
 };

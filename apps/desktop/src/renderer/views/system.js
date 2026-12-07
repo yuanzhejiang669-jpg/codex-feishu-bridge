@@ -3,6 +3,42 @@ import { store } from "../state.js";
 import { openConfirmModal } from "../components/confirm-modal.js";
 import { showToast } from "../components/toast.js";
 
+let safeCacheSnapshot = null;
+
+function formatBytes(bytes) {
+  const value = Math.max(0, Number(bytes || 0));
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function renderSafeCacheBody(snapshot) {
+  if (!snapshot) {
+    return `<div class="field-hint">点击“扫描缓存”查看可安全清理的更新包与临时缓存体积。不会触碰 Bot 配置、登录凭据、会话记录、工作区与浏览器数据。</div>`;
+  }
+  const existing = (snapshot.items || []).filter((item) => item.exists);
+  if (!existing.length) {
+    return `<div class="field-hint">扫描完成：当前没有可清理的更新安装包或临时运行缓存（0 MB）。</div>`;
+  }
+  return `
+    <div class="field-hint">扫描完成：共发现 ${existing.length} 项可安全清理缓存，合计 <strong>${escapeHtml(formatBytes(snapshot.totalBytes))}</strong>（${snapshot.totalFiles} 个文件）。</div>
+    <div class="item-list">
+      ${existing.map((item) => `
+        <div class="item-row">
+          <div class="item-main">
+            <div class="item-title">
+              <span>${escapeHtml(item.label)}</span>
+              <span class="pill pill-neutral">${escapeHtml(formatBytes(item.bytes))}</span>
+            </div>
+            <div class="item-sub mono">${escapeHtml(item.path)}</div>
+          </div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
 function renderPathRow(label, filePath) {
   if (!filePath) return "";
   return `
@@ -105,7 +141,14 @@ export function renderSystemView(container, actions = {}) {
             <input type="checkbox" id="sys-close-to-tray" ${settings.closeToTray ? "checked" : ""} />
             <span>
               <strong>关闭主窗口时最小化到托盘</strong>
-              <div class="field-hint">保持受管 Bot 持续在线，可通过系统托盘随时恢复窗口。</div>
+              <div class="field-hint">保持受管 Bot 持续在线，可通过系统托盘随时恢复窗口；右键托盘选择“退出客户端”会统一关闭所有受管 Bot（有活动任务时先弹出保护确认）。</div>
+            </span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="sys-release-window-in-tray" ${settings.releaseWindowInTray ? "checked" : ""} ${settings.closeToTray ? "" : "disabled"} />
+            <span>
+              <strong>托盘隐藏 3 分钟后释放界面进程（省内存）</strong>
+              <div class="field-hint">默认关闭以保持托盘秒开体验；开启后隐藏到托盘满 3 分钟将释放约 150~250 MB 界面内存，再次打开需约 0.5 秒重新载入，不影响后台 Bot 运行。</div>
             </span>
           </label>
 
@@ -149,6 +192,22 @@ export function renderSystemView(container, actions = {}) {
         ${renderPathRow("工作空间根目录 (workspaceRoot)", setup.workspaceRoot)}
         ${renderPathRow("隔离 Codex Home 根目录", setup.codexHomeRoot)}
         ${renderPathRow("运行态数据目录 (runtimeLocalAppData)", setup.runtimeLocalAppData)}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">安全缓存维护</h2>
+          <div class="card-sub">仅清理白名单内的更新包与临时运行缓存，绝不触碰 Bot 配置、凭据、对话记录与工作区</div>
+        </div>
+        <div class="inline-actions">
+          <button class="btn btn-sm" type="button" id="btn-sys-inspect-cache">扫描缓存</button>
+          <button class="btn btn-sm" type="button" id="btn-sys-clear-cache" ${safeCacheSnapshot && safeCacheSnapshot.existingCount === 0 ? "disabled" : ""}>安全清理缓存</button>
+        </div>
+      </div>
+      <div class="card-body" id="sys-safe-cache-body">
+        ${renderSafeCacheBody(safeCacheSnapshot)}
       </div>
     </div>
 
@@ -236,6 +295,86 @@ export function renderSystemView(container, actions = {}) {
       showToast(formatIpcError(error), "error");
     } finally {
       input.disabled = false;
+    }
+  });
+
+  container.querySelector("#sys-release-window-in-tray")?.addEventListener("change", async (event) => {
+    const input = event.currentTarget;
+    input.disabled = true;
+    try {
+      await api.setSettings({ releaseWindowInTray: input.checked });
+      showToast(
+        input.checked
+          ? "已开启托盘 3 分钟后自动释放界面进程（省内存）"
+          : "已关闭自动释放界面进程（保持托盘秒开）",
+        "ok",
+      );
+      await actions.onRefresh?.({ force: false });
+    } catch (error) {
+      input.checked = !input.checked;
+      showToast(formatIpcError(error), "error");
+    } finally {
+      input.disabled = false;
+    }
+  });
+
+  container.querySelector("#btn-sys-inspect-cache")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "扫描中...";
+    try {
+      safeCacheSnapshot = await api.inspectSafeCache();
+      const body = container.querySelector("#sys-safe-cache-body");
+      if (body) body.innerHTML = renderSafeCacheBody(safeCacheSnapshot);
+      const clearBtn = container.querySelector("#btn-sys-clear-cache");
+      if (clearBtn) clearBtn.disabled = safeCacheSnapshot.existingCount === 0;
+      showToast(
+        safeCacheSnapshot.existingCount > 0
+          ? `扫描完成：可安全释放 ${formatBytes(safeCacheSnapshot.totalBytes)}`
+          : "扫描完成：当前没有可清理的缓存",
+        "info",
+      );
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "扫描缓存";
+    }
+  });
+
+  container.querySelector("#btn-sys-clear-cache")?.addEventListener("click", async () => {
+    try {
+      const preview = await api.inspectSafeCache();
+      safeCacheSnapshot = preview;
+      const body = container.querySelector("#sys-safe-cache-body");
+      if (body) body.innerHTML = renderSafeCacheBody(preview);
+      const existing = (preview.items || []).filter((item) => item.exists);
+      if (!existing.length) {
+        showToast("当前没有可清理的缓存", "info");
+        return;
+      }
+      openConfirmModal({
+        title: "安全清理缓存",
+        description: `将删除 ${existing.length} 项白名单缓存目录，预计释放 ${formatBytes(preview.totalBytes)}（${preview.totalFiles} 个文件）。不会影响 Bot 配置、凭据、对话记录、工作区与浏览器数据。`,
+        details: existing.map((item) => [`${item.label} (${formatBytes(item.bytes)})`, item.path]),
+        danger: false,
+        confirmLabel: "确认清理缓存",
+        onConfirm: async () => {
+          const result = await api.clearSafeCache({});
+          safeCacheSnapshot = result.remaining || null;
+          const nextBody = container.querySelector("#sys-safe-cache-body");
+          if (nextBody) nextBody.innerHTML = renderSafeCacheBody(safeCacheSnapshot);
+          const clearBtn = container.querySelector("#btn-sys-clear-cache");
+          if (clearBtn) clearBtn.disabled = !safeCacheSnapshot || safeCacheSnapshot.existingCount === 0;
+          if (Array.isArray(result.failed) && result.failed.length) {
+            showToast(`已释放 ${formatBytes(result.freedBytes)}，另有 ${result.failed.length} 项清理失败`, "warn");
+          } else {
+            showToast(`缓存清理完成，共释放 ${formatBytes(result.freedBytes)}`, "ok");
+          }
+        },
+      });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
     }
   });
 

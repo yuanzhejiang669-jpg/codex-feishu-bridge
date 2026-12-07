@@ -78,6 +78,8 @@ contextBridge.exposeInMainWorld("bridgeDesktop", Object.freeze({
   discardWorkspaceFactoryQueue: () => ipcRenderer.invoke("desktop:discard-workspace-factory-queue"),
   probeMcpHealth: () => ipcRenderer.invoke("desktop:probe-mcp-health"),
   setOwnerOpenId: (value) => ipcRenderer.invoke("desktop:set-owner-open-id", value),
+  inspectSafeCache: () => ipcRenderer.invoke("desktop:inspect-safe-cache"),
+  clearSafeCache: (value) => ipcRenderer.invoke("desktop:clear-safe-cache", value),
   onRegistrationProgress: (callback) => {
     const listener = (_event, value) => callback(value);
     ipcRenderer.on("desktop:registration-progress", listener);

@@ -44,6 +44,15 @@ for (const appRoot of unpackedRoots) {
   for (const required of [nodePath, larkPath, bridgePath, proxyLicense]) {
     if (!fs.existsSync(required)) throw new Error(`Packaged macOS item is missing: ${required}`);
   }
+  const unpackedModules = path.join(resources, "app.asar.unpacked", "node_modules");
+  for (const forbidden of [
+    path.join(unpackedModules, "node"),
+    path.join(unpackedModules, "@larksuite", "cli"),
+  ]) {
+    if (fs.existsSync(forbidden)) {
+      throw new Error(`Duplicate binary package leaked into macOS app.asar.unpacked: ${forbidden}`);
+    }
+  }
   verifyPackagedEngineDependencies({
     engineRoot: path.join(resources, "engine"),
     nodeRuntime: nodePath,

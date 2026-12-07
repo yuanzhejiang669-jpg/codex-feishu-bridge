@@ -643,34 +643,47 @@ test("starts and stops through the direct macOS launcher contract", async () => 
   }
 });
 
-test("starts through the packaged PowerShell contract and confirms a live PID", { skip: process.platform !== "win32" }, async () => {
+test("starts and stops directly on Windows without requiring PowerShell wrapper scripts", { skip: process.platform !== "win32" }, async () => {
   const value = fixture();
   try {
     const engineRoot = path.join(value.root, "engine");
     const toolsRoot = path.join(value.root, "tools");
-    const nodePath = path.join(toolsRoot, "node.exe");
     const larkCliPath = path.join(toolsRoot, "lark-cli.exe");
+    const bridgeEntry = path.join(engineRoot, "bridge-fixture.cjs");
     fs.mkdirSync(engineRoot, { recursive: true });
     fs.mkdirSync(toolsRoot, { recursive: true });
-    fs.writeFileSync(nodePath, "", "utf8");
-    fs.writeFileSync(larkCliPath, "", "utf8");
-    fs.writeFileSync(path.join(engineRoot, "start-codex-feishu-bridge.ps1"), [
-      "param([string]$Name, [string]$LarkProfile, [string]$Workspace, [string]$CodexHome)",
-      "$state = Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'CodexFeishuBridge') 'instances') (Join-Path $Name 'state')",
-      "New-Item -ItemType Directory -Force -Path $state | Out-Null",
-      `Set-Content -LiteralPath (Join-Path $state 'bridge.pid') -Value '${process.pid}' -Encoding ASCII`,
-    ].join("\r\n"), "utf8");
-    const result = await startManagedBot("assistant-1", {
+    fs.writeFileSync(larkCliPath, "fixture", "utf8");
+    fs.writeFileSync(bridgeEntry, [
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const state = process.env.CODEX_FEISHU_STATE_DIR;',
+      'fs.mkdirSync(state, { recursive: true });',
+      'fs.writeFileSync(path.join(state, "bridge.pid"), String(process.pid));',
+      'const timer = setInterval(() => {',
+      '  if (fs.existsSync(path.join(state, "bridge.stop"))) { clearInterval(timer); process.exit(0); }',
+      '}, 50);',
+    ].join("\n"), "utf8");
+    const options = {
       dataRoot: value.dataRoot,
       localAppData: value.localAppData,
       engineRoot,
-      nodePath,
+      bridgeEntry,
+      nodePath: process.execPath,
       larkCliPath,
+      codexPath: process.execPath,
       defaultCodexHome: path.join(value.root, "codex-home"),
       codexAvailable: true,
-    });
+      platform: "win32",
+      readWindowsUserEnvironment: () => ({}),
+    };
+    const result = await startManagedBot("assistant-1", options);
     assert.equal(result.online, true);
-    assert.equal(result.processId, process.pid);
+    assert.notEqual(result.processId, process.pid);
+    const launch = JSON.parse(fs.readFileSync(path.join(result.runtimeRoot, "state", "launch-config.json"), "utf8"));
+    assert.equal(launch.larkProfile, "assistant-1");
+    assert.equal(launch.desktopCodexHome, path.join(value.root, "codex-home"));
+    const stopped = await stopManagedBot("assistant-1", options);
+    assert.equal(stopped.online, false);
   } finally {
     fs.rmSync(value.root, { recursive: true, force: true });
   }
