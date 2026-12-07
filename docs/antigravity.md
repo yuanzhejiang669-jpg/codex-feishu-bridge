@@ -4,7 +4,7 @@ Antigravity Bots run the installed official `agy acp` process. Feishu is the mes
 
 ## Setup
 
-Install Antigravity CLI 1.5 or later and sign in using the native CLI. In the desktop client, open **Bot → 创建 Antigravity-1～5**, preview the five entries, then generate the queue. Open **工作空间** and scan each registration QR with the Feishu account that should own the applications. The registration uses the same SDK preset and permission policy as Codex Bots.
+Install Antigravity CLI 1.5 or later and sign in using the native CLI (or configure a native Gemini API channel in **渠道与账号 → Antigravity**). In the desktop client, click top-right **+ 新建 Bot**, choose **Antigravity**, switch to **批量空间工厂 (1-16)** to preview your batch (for example 1–10 Bots), and generate the queue. Then open the **当前队列** tab in the wizard and scan each registration QR with the Feishu account that should own the applications (or use **单个创建 → 已有 App ID / App Secret 手动创建** if you already created the Feishu apps). The registration uses the same SDK preset and permission policy as Codex Bots.
 
 Each Bot has a workspace. All Antigravity Bots share `antigravity-home`, `antigravity-tools` and `antigravity-shared-sessions` under the desktop data root. `/list` and `/switch` can select another Bot's session. The original workspace and native session ID remain unchanged. A cross-process lease prevents two Bots from executing the same session simultaneously.
 
@@ -12,7 +12,7 @@ Each Bot has a workspace. All Antigravity Bots share `antigravity-home`, `antigr
 
 On Windows, `--gemini-dir` does **not** isolate official authentication: the native CLI uses the shared Windows Credential Manager entry `gemini:antigravity`. The client saves opaque snapshots encrypted with Electron safeStorage. Snapshot data is never hydrated into environment variables or used to call private model endpoints.
 
-Use **Provider → Antigravity 账号与渠道** to save the current login with an alias. To add another login, close the native App/CLI, open the official login window, use the CLI's `/logout` and sign-in flow, close that window, and save another alias. Switching is manual and requires all Antigravity runs and native clients to be idle/closed. The login window also blocks official Bot runs while login is in progress. There is no automatic quota/account rotation. Other operating systems use their native current login; encrypted account switching in this version is Windows-only.
+Use **渠道与账号 → Antigravity** to save the current login with an alias. To add another login, close the native App/CLI, open the official login window, use the CLI's `/logout` and sign-in flow, close that window, and save another alias. Switching is manual and requires all Antigravity runs and native clients to be idle/closed. The login window also blocks official Bot runs while login is in progress. There is no automatic quota/account rotation. Other operating systems use their native current login; encrypted account switching in this version is Windows-only.
 
 Official ACP integration reference: https://antigravity.google/docs/ide/extensions/acp/
 

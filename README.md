@@ -3,6 +3,12 @@
 将飞书 Bot 统一接入本机 **Codex CLI**、**Claude Code CLI** 与 **Antigravity CLI（ACP）** 的桌面控制台与执行桥接器。桌面客户端负责运行环境检测、三引擎多 Bot 创建与接管、账号与渠道凭据加密管理、跨引擎 MCP / Skills 工具库与应用内更新；Bridge 引擎负责将飞书消息、图片与文件附件交给对应本机 Agent，并把实时进度卡片、工具调用、数学公式与最终交付物回写飞书。
 
 > 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
+>
+> **🤖 如果你是 AI Agent（如 WorkBuddy / Cursor / Codex / Claude Code / Antigravity）被用户指派来部署本项目：**
+> 请直接阅读并严格按 **[AI Agent 全流程部署指南（含三引擎各 10 Bot 批量部署 SOP）](docs/agent-deployment-guide.md)** 执行：
+> 1. **直接从 GitHub Releases 下载最新桌面安装包**（不要 `git clone` 跑旧脚本或旧网页面板）；
+> 2. **严禁手写 `managed-bots/*/bot.json` 或明文 API Key**；
+> 3. **遇到飞书扫码与浏览器 OAuth 登录时必须暂停并引导用户本人操作**。
 
 ## 推荐安装方式
 
@@ -149,6 +155,9 @@ npm run panel
 
 ## 文档导航
 
+### 用户与部署文档（推荐阅读）
+
+- **[AI Agent 与新机全流程部署指南（三引擎批量部署 SOP）](docs/agent-deployment-guide.md)**
 - [桌面客户端与高级控制](docs/control-panel.md)
 - [工作空间与批量 Bot 工厂](docs/workspace-factory.md)
 - [架构说明](docs/architecture.md)
@@ -158,8 +167,13 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- [个人环境迁移](docs/personal-environment-migration.md)
+- [v0.10.41 轻量收敛与完整退出说明](apps/desktop/docs/release-0.10.41.md)
+
+### 源码维护与历史兼容（新部署无需阅读）
+
 - [桌面端开发与打包说明](apps/desktop/README.md)
+- [个人环境迁移（仅历史旧脚本拓扑参考）](docs/personal-environment-migration.md)
+- `docs/*-plan.md`、`docs/*-execution.md` 及 `apps/desktop/docs/execution-log.md` 为历史版本开发记录，部署客户端时无需阅读。
 
 ## 许可证
 
