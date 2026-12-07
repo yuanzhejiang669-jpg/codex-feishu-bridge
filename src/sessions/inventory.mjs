@@ -452,13 +452,29 @@ export function createSessionInventory(deps = {}) {
     return Boolean(resumeInfoByThread.get(threadId)?.resumeable);
   }
 
+  function isEmptySessionExpired(session) {
+    const keepMs = Number(CONFIG.keepEmptySessionMs);
+    if (!Number.isFinite(keepMs) || keepMs <= 0) return false;
+    const anchor = Math.max(Number(session?.updatedAt || 0), Number(session?.createdAt || 0));
+    if (!Number.isFinite(anchor) || anchor <= 0) return false;
+    const ageMs = Date.now() - anchor;
+    return Number.isFinite(ageMs) && ageMs > keepMs;
+  }
+
   function shouldKeepEmptyCurrentSession(session, chatState) {
     if (!session || session.id !== chatState.currentSessionId) return false;
     if (String(session.codexThreadId || "").trim()) return false;
     if (Array.isArray(session.messages) && session.messages.length > 0) return true;
-    const createdAt = Number(session.createdAt || session.updatedAt || 0);
-    const ageMs = Date.now() - createdAt;
-    return Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= CONFIG.keepEmptySessionMs;
+    return !isEmptySessionExpired(session);
+  }
+
+  function shouldKeepLocalEmptySession(session, chatState) {
+    if (!session) return false;
+    if (String(session.codexThreadId || "").trim()) return false;
+    if (Array.isArray(session.messages) && session.messages.length > 0) return true;
+    const keepMs = Number(CONFIG.keepEmptySessionMs);
+    if (!Number.isFinite(keepMs) || keepMs <= 0) return true;
+    return session.id === chatState?.currentSessionId && !isEmptySessionExpired(session);
   }
 
   function ensureRunnableCurrentSession(chatId, chatState, resumeInfoByThread, reason = "sync") {
@@ -515,7 +531,7 @@ export function createSessionInventory(deps = {}) {
     chatState.sessions = normalized.filter((session) => {
       const threadId = String(session.codexThreadId || "").trim();
       if (threadId) return !isCodexThreadDeletedForBridge(threadId);
-      return keepEmptyCurrent && shouldKeepEmptyCurrentSession(session, chatState);
+      return keepEmptyCurrent && shouldKeepLocalEmptySession(session, chatState);
     });
 
     if (!chatState.sessions.some((session) => session.id === chatState.currentSessionId)) {
@@ -668,8 +684,10 @@ export function createSessionInventory(deps = {}) {
   function threadListGroup(entry) {
     if (entry?._isCurrent) return "current";
 
+    const threadId = String(entry?.codexThreadId || "").trim();
     const flags = threadSourceFlags(entry);
 
+    if (!threadId && flags.hasBridge) return "normal";
     if (flags.hasBridge && (!flags.hasPrimaryDb || !flags.hasPrimaryRollout)) return "broken";
     if (flags.hasPrimaryDb && !flags.hasPrimaryRollout) return "broken";
     if (flags.hasPrimaryDb && flags.hasPrimaryRollout) return "normal";
@@ -716,6 +734,7 @@ export function createSessionInventory(deps = {}) {
       return "当前";
     }
     if (group === "normal") {
+      if (!threadId && flags.hasBridge) return "待首条消息（尚未创建 Codex thread）";
       if (shouldMirrorDesktopCodexHome && !(flags.hasDesktopDb && flags.hasDesktopRollout)) return "正常：桌面镜像告警";
       return "正常";
     }
@@ -738,7 +757,11 @@ export function createSessionInventory(deps = {}) {
   }
 
   function threadDeleteStateText(entry) {
-    if (!entry?.codexThreadId) return "不可删除：无 threadId";
+    if (!entry?.codexThreadId) {
+      const flags = threadSourceFlags(entry);
+      if (flags.hasBridge && entry?.id) return "可删除（本地会话）";
+      return "不可删除：无 threadId";
+    }
     return entry?._deletable === false ? `不可删除：${entry._deleteBlockReason || "来源信息不足"}` : "可删除";
   }
 
@@ -991,7 +1014,7 @@ export function createSessionInventory(deps = {}) {
       for (const session of normalized) {
         const threadId = String(session.codexThreadId || "").trim();
         if (threadId && visibleThreadIds && !visibleThreadIds.has(threadId)) continue;
-        if (!threadId && !(sourceChatId === chatId && shouldKeepEmptyCurrentSession(session, chatState))) continue;
+        if (!threadId && !(sourceChatId === chatId && shouldKeepLocalEmptySession(session, chatState))) continue;
 
         const isCurrent = sourceChatId === chatId && session.id === chatState.currentSessionId;
         entries.push({
@@ -1471,6 +1494,7 @@ export function createSessionInventory(deps = {}) {
     markSessionResumeFailure,
     sessionHasRunnableCodexBinding,
     shouldKeepEmptyCurrentSession,
+    shouldKeepLocalEmptySession,
     ensureRunnableCurrentSession,
     syncChatSessionsWithCodex,
     titleFromCodexThread,

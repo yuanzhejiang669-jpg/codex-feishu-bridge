@@ -430,6 +430,53 @@ export function createCommandRouter(deps = {}) {
     }
   }
 
+  function forgetDeleteConfirmationsForSession(chatId, sessionId) {
+    const id = String(sessionId || "").trim();
+    if (!id) return;
+    for (const [key, pending] of pendingDeleteConfirmations) {
+      if (pending?.chatId !== chatId) continue;
+      if (
+        (!pending?.threadId && pending?.sessionId === id)
+        || (Array.isArray(pending?.items) && pending.items.some((item) => !item?.threadId && item?.sessionId === id))
+      ) {
+        pendingDeleteConfirmations.delete(key);
+      }
+    }
+  }
+
+  function activeJobUsesSession(sessionId) {
+    const id = String(sessionId || "").trim();
+    if (!id) return false;
+    for (const job of activeCodexJobs.values()) {
+      if (String(job?.sessionId || "").trim() === id) return true;
+    }
+    return false;
+  }
+
+  function isDeletableLocalEmptyEntry(chatId, entry) {
+    const threadId = String(entry?.codexThreadId || "").trim();
+    return !threadId && entry?._sourceChatId === chatId && Boolean(String(entry?.id || "").trim());
+  }
+
+  function removeLocalEmptySessionFromBridge(chatId, sessionId) {
+    const id = String(sessionId || "").trim();
+    const chatState = sessions.chats?.[chatId];
+    if (!id || !chatState || !Array.isArray(chatState.sessions)) return 0;
+    const target = chatState.sessions.find((session) => session.id === id);
+    if (!target) return 0;
+    if (String(target.codexThreadId || "").trim()) {
+      throw new Error(`会话 ${id} 已创建 Codex 原生 thread，请重新 /list 并 /delete 预览。`);
+    }
+    const before = chatState.sessions.length;
+    chatState.sessions = chatState.sessions.filter((session) => session.id !== id);
+    const removed = before - chatState.sessions.length;
+    if (!chatState.sessions.some((session) => session.id === chatState.currentSessionId)) {
+      chatState.currentSessionId = chatState.sessions[0]?.id || "";
+    }
+    if (removed > 0) saveSessions();
+    return removed;
+  }
+
   function activeJobUsesThread(threadId) {
     const id = String(threadId || "").trim();
     if (!id) return false;
@@ -501,12 +548,15 @@ export function createCommandRouter(deps = {}) {
 
   function deletePreviewMarkdown({ entry, record, index, expiresAt }) {
     const threadId = String(entry.codexThreadId || record.id || "").trim();
+    const isLocalEmpty = !threadId;
     const status = threadListStatusText(entry);
     const currentNote = entry._isCurrent ? "是。删除后会清理当前 Bridge 绑定，下一条普通消息会创建新会话。" : "否";
     return [
-      "**Codex 会话删除确认**",
+      `**${isLocalEmpty ? "Codex 本地空会话删除确认" : "Codex 会话删除确认"}**`,
       "",
-      "这会执行 Codex++ 等价的本地删除：删除 Codex 本地索引记录、清理关联表、删除 rollout 会话文件，并移除飞书绑定。",
+      isLocalEmpty
+        ? "这会仅移除飞书 Bridge 本地空会话记录（尚未创建 Codex 原生 thread，不影响 Codex 本地库与工作区文件）。"
+        : "这会执行 Codex++ 等价的本地删除：删除 Codex 本地索引记录、清理关联表、删除 rollout 会话文件，并移除飞书绑定。",
       "",
       `序号：${index}`,
       `标题：${entry.title || record.title || "未命名会话"}`,
@@ -515,7 +565,7 @@ export function createCommandRouter(deps = {}) {
       `状态：${status}`,
       `是否当前会话：${currentNote}`,
       `来源：${threadSourcesText(entry)}`,
-      `Rollout：\`${record.rollout_path || "未记录"}\``,
+      ...(isLocalEmpty ? [] : [`Rollout：\`${record.rollout_path || "未记录"}\``]),
       `确认有效期：${formatTime(expiresAt)}`,
       "",
       `确认删除请输入：\`/confirm delete ${index}\``,
@@ -535,7 +585,26 @@ export function createCommandRouter(deps = {}) {
       const entry = list[index - 1];
       const threadId = String(entry.codexThreadId || "").trim();
       if (!threadId) {
-        errors.push(`序号 ${index} 还没有 Codex 原生 thread。`);
+        if (!isDeletableLocalEmptyEntry(chatId, entry)) {
+          errors.push(`序号 ${index} 还没有 Codex 原生 thread。`);
+          continue;
+        }
+        if (activeJobUsesSession(entry.id)) {
+          errors.push(`序号 ${index} 正在运行中。`);
+          continue;
+        }
+        items.push({
+          index,
+          threadId: "",
+          localOnly: true,
+          sessionId: entry.id || "",
+          title: entry.title || "",
+          rolloutPath: "",
+          sources: Array.isArray(entry._sources) ? [...entry._sources] : [],
+          status: threadListStatusText(entry),
+          group: threadListGroup(entry),
+          isCurrent: Boolean(entry._isCurrent),
+        });
         continue;
       }
       if (entry._deletable === false) {
@@ -552,6 +621,7 @@ export function createCommandRouter(deps = {}) {
       items.push({
         index,
         threadId,
+        localOnly: false,
         sessionId: entry.id || "",
         title: entry.title || record?.title || "",
         rolloutPath: record?.rollout_path || entry._rolloutPath || "",
@@ -577,10 +647,13 @@ export function createCommandRouter(deps = {}) {
       })
       .filter(Boolean)
       .join("；");
+    const allLocalOnly = items.length > 0 && items.every((item) => item.localOnly && !item.threadId);
     const lines = [
       "**Codex 会话批量删除确认**",
       "",
-      "这会执行 Codex++ 等价的本地删除：删除 Codex 本地索引记录、清理关联表、删除 rollout 会话文件，并移除飞书绑定。",
+      allLocalOnly
+        ? "这会仅移除所选飞书 Bridge 本地空会话记录（均尚未创建 Codex 原生 thread，不影响 Codex 本地库与工作区文件）。"
+        : "这会执行 Codex++ 等价的本地删除：删除 Codex 本地索引记录、清理关联表、删除 rollout 会话文件，并移除飞书绑定（尚未创建原生 thread 的本地空会话仅移除飞书记录）。",
       "",
       `待删除：${items.length} 条`,
       summary ? `分类：${summary}` : "",
@@ -596,10 +669,11 @@ export function createCommandRouter(deps = {}) {
 
   function pendingDeleteItems(pending) {
     if (Array.isArray(pending?.items) && pending.items.length) return pending.items;
-    if (pending?.threadId) {
+    if (pending?.threadId || (pending?.localOnly && pending?.sessionId)) {
       return [{
         index: pending.index,
-        threadId: pending.threadId,
+        threadId: pending.threadId || "",
+        localOnly: Boolean(pending.localOnly || !pending.threadId),
         sessionId: pending.sessionId || "",
         title: pending.title || "",
         rolloutPath: pending.rolloutPath || "",
@@ -629,7 +703,24 @@ export function createCommandRouter(deps = {}) {
       return;
     }
 
-    if (selection.indexes) {
+    let singleTarget = selection.target || "";
+    if (selection.indexes && selection.indexes.length === 1 && !selection.isBatch) {
+      const candidate = String(target || "").trim();
+      const currentList = await listChatSessionsSynced(chatId);
+      if (
+        selection.indexes[0] > currentList.length
+        && currentList.some((item) => (
+          item.id === candidate
+          || item.id?.startsWith(candidate)
+          || item.codexThreadId === candidate
+          || item.codexThreadId?.startsWith(candidate)
+        ))
+      ) {
+        singleTarget = candidate;
+      }
+    }
+
+    if (selection.indexes && !singleTarget) {
       const { items, errors } = await resolveDeleteItemsByIndexes(chatId, selection.indexes);
       if (errors.length || items.length !== selection.indexes.length) {
         await sendMarkdown(
@@ -675,7 +766,7 @@ export function createCommandRouter(deps = {}) {
       return;
     }
 
-    const match = await findSessionEntry(chatId, selection.target);
+    const match = await findSessionEntry(chatId, singleTarget);
     if (!match) {
       await sendText(chatId, "没有找到这个会话。发送 /list 查看可删除的会话。", "delete-miss", messageId);
       return;
@@ -684,7 +775,37 @@ export function createCommandRouter(deps = {}) {
     const entry = match.entry;
     const threadId = String(entry.codexThreadId || "").trim();
     if (!threadId) {
-      await sendText(chatId, "这个条目还没有 Codex 原生 thread，不能执行 Codex++ 等价删除。", "delete-no-thread", messageId);
+      if (!isDeletableLocalEmptyEntry(chatId, entry)) {
+        await sendText(chatId, "这个条目还没有 Codex 原生 thread，不能执行 Codex++ 等价删除。", "delete-no-thread", messageId);
+        return;
+      }
+      if (activeJobUsesSession(entry.id)) {
+        await sendText(chatId, "这个会话正在运行中，先 /stop 或等待任务结束后再删除。", "delete-busy", messageId);
+        return;
+      }
+      cleanupPendingDeleteConfirmations();
+      const expiresAt = Date.now() + CONFIG.deleteConfirmTtlMs;
+      pendingDeleteConfirmations.set(deleteConfirmationKey(chatId, match.index), {
+        chatId,
+        threadId: "",
+        localOnly: true,
+        sessionId: entry.id || "",
+        index: match.index,
+        title: entry.title || "",
+        rolloutPath: "",
+        sources: Array.isArray(entry._sources) ? [...entry._sources] : [],
+        status: threadListStatusText(entry),
+        group: threadListGroup(entry),
+        isCurrent: Boolean(entry._isCurrent),
+        createdAt: Date.now(),
+        expiresAt,
+      });
+      await sendMarkdown(
+        chatId,
+        deletePreviewMarkdown({ entry, record: { id: "", title: entry.title || "", rollout_path: "" }, index: match.index, expiresAt }),
+        "delete-preview",
+        messageId,
+      );
       return;
     }
     if (entry._deletable === false) {
@@ -759,7 +880,9 @@ export function createCommandRouter(deps = {}) {
 
     const busy = [];
     for (const item of items) {
-      if (threadIsActiveAnywhere(item.threadId)) busy.push(item.index);
+      if ((item.threadId && threadIsActiveAnywhere(item.threadId)) || (item.sessionId && activeJobUsesSession(item.sessionId))) {
+        busy.push(item.index);
+      }
     }
     if (busy.length) {
       await sendText(chatId, `这些会话正在运行中，先 /stop 或等待任务结束后再删除：${busy.join("、")}`, "confirm-busy", messageId);
@@ -771,8 +894,24 @@ export function createCommandRouter(deps = {}) {
     let bridgeRemovedTotal = 0;
     for (const item of items) {
       try {
-        if (threadIsActiveAnywhere(item.threadId)) {
-          throw new Error(`会话已开始运行，已跳过删除：${item.threadId}`);
+        if ((item.threadId && threadIsActiveAnywhere(item.threadId)) || (item.sessionId && activeJobUsesSession(item.sessionId))) {
+          throw new Error(`会话已开始运行，已跳过删除：${item.threadId || item.sessionId}`);
+        }
+        if (!item.threadId && item.localOnly && item.sessionId) {
+          const bridgeRemoved = removeLocalEmptySessionFromBridge(chatId, item.sessionId);
+          bridgeRemovedTotal += bridgeRemoved;
+          forgetDeleteConfirmationsForSession(chatId, item.sessionId);
+          successes.push({
+            item,
+            result: { localOnly: true, title: item.title || "" },
+            bridgeRemoved,
+          });
+          log("INFO", "codex local empty session deleted", {
+            chatId,
+            sessionId: item.sessionId,
+            bridgeRemoved,
+          });
+          continue;
         }
         const result = await deleteCodexLocalThread(item.threadId);
         const registry = registeredCodexHomeRegistry();
@@ -815,7 +954,10 @@ export function createCommandRouter(deps = {}) {
     }
 
     const single = successes.length === 1 && failures.length === 0;
-    const status = single && successes[0].result.rolloutError
+    const singleLocalOnly = single && Boolean(successes[0].result.localOnly);
+    const status = singleLocalOnly
+      ? "Codex 本地空会话已删除"
+      : single && successes[0].result.rolloutError
       ? "Codex 会话已从本地库删除，但 rollout 文件删除失败"
       : single && successes[0].result.sidebarIndexError
         ? "Codex 会话已从本地库删除，但侧边栏辅助索引清理失败"
@@ -826,7 +968,17 @@ export function createCommandRouter(deps = {}) {
           : "Codex 会话批量删除完成";
     await sendMarkdown(
       chatId,
-      single
+      singleLocalOnly
+        ? [
+            `**${status}**`,
+            "",
+            `标题：${successes[0].item.title || "未命名会话"}`,
+            `本地会话：${successes[0].item.sessionId || ""}`,
+            `飞书绑定清理：${successes[0].bridgeRemoved} 条`,
+            successes[0].item.isCurrent ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
+            "说明：该会话尚未创建 Codex 原生 thread，未涉及本地原生文件。",
+          ].filter(Boolean).join("\n")
+        : single
         ? [
             `**${status}**`,
             "",
@@ -854,9 +1006,9 @@ export function createCommandRouter(deps = {}) {
             `侧边栏索引清理：session_index ${successes.filter(({ result }) => result.sidebarIndexChanged).length} 条；global-state ${successes.filter(({ result }) => result.globalStateChanged).length} 条`,
             `桌面端镜像清理：DB ${successes.filter(({ result }) => result.desktopMirror?.dbChanged).length} 条；session_index ${successes.filter(({ result }) => result.desktopMirror?.sessionIndexChanged).length} 条；global-state ${successes.filter(({ result }) => result.desktopMirror?.globalStateChanged).length} 条；rollout ${successes.filter(({ result }) => result.desktopMirror?.rolloutDeleted).length} 条`,
             "",
-            ...successes.map(({ item }) => `- 已删除 ${item.index}. ${item.title || "未命名会话"} · ${compactThreadId(item.threadId)}`),
+            ...successes.map(({ item }) => `- 已删除 ${item.index}. ${item.title || "未命名会话"} · ${item.threadId ? compactThreadId(item.threadId) : `本地空会话 (${item.sessionId})`}`),
             failures.length ? "" : "",
-            ...failures.map(({ item, error }) => `- 删除失败 ${item.index}. ${item.title || "未命名会话"} · ${compactThreadId(item.threadId)}：${String(error.message || error).slice(0, 300)}`),
+            ...failures.map(({ item, error }) => `- 删除失败 ${item.index}. ${item.title || "未命名会话"} · ${item.threadId ? compactThreadId(item.threadId) : `本地空会话 (${item.sessionId})`}：${String(error.message || error).slice(0, 300)}`),
           ].filter(Boolean).join("\n"),
       "delete-done",
       messageId,

@@ -1,0 +1,357 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { createSessionStore } from "../src/sessions/store.mjs";
+import { createSessionInventory } from "../src/sessions/inventory.mjs";
+import { createCommandRouter } from "../src/commands/router.mjs";
+import { createSharedClaudeSessionStore } from "../src/claude/shared-sessions.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CODEX_THREAD_ID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+function makeCodexHarness({ keepEmptySessionMs = 0 } = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "empty-session-codex-"));
+  const stateDir = path.join(tmpDir, "state");
+  const codexHome = path.join(tmpDir, "codex-home");
+  const workspace = path.join(tmpDir, "workspace");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "07");
+  for (const dir of [stateDir, codexHome, workspace, rolloutDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const sessionsPath = path.join(stateDir, "sessions.json");
+  const existingThreadId = "019a0000-0000-7000-8000-000000000001";
+  const existingRolloutPath = path.join(rolloutDir, `rollout-2026-12-07T00-00-00-${existingThreadId}.jsonl`);
+  fs.writeFileSync(existingRolloutPath, JSON.stringify({ id: existingThreadId, title: "旧任务线程" }) + "\n", "utf8");
+  const dbPath = path.join(codexHome, "state_5.sqlite");
+  fs.writeFileSync(dbPath, "", "utf8");
+
+  const CONFIG = {
+    engine: "codex",
+    workspace,
+    codexHome,
+    desktopCodexHome: "",
+    stateDir,
+    listLimit: 100,
+    syncSessionsFromCodex: true,
+    keepEmptySessionMs,
+    deleteConfirmTtlMs: 5 * 60_000,
+  };
+
+  const baseInv = createSessionInventory({ CONFIG });
+  const store = createSessionStore({
+    sessionsPath,
+    createSessionData: baseInv.createSessionData,
+    normalizeSessionData: baseInv.normalizeSessionData,
+    dedupeSessions: baseInv.dedupeSessions,
+    sessionListLimit: baseInv.sessionListLimit,
+    preserveSessionIdentity: true,
+    log: () => {},
+  });
+
+  const dbRows = new Map([
+    [existingThreadId, {
+      id: existingThreadId,
+      title: "旧任务线程",
+      first_user_message: "旧任务线程",
+      preview: "旧任务线程",
+      created_at_ms: Date.now() - 3 * 60 * 60_000,
+      updated_at_ms: Date.now() - 2 * 60 * 60_000,
+      cwd: workspace,
+      rollout_path: existingRolloutPath,
+      archived: 0,
+    }],
+  ]);
+  const deletedThreadCalls = [];
+  const deletedThreadIds = new Set();
+  const sent = [];
+
+  const deps = {
+    CONFIG,
+    ENGINE_LABEL: "Codex",
+    log: () => {},
+    codexStateDbPath: dbPath,
+    codexSessionIndexPath: path.join(codexHome, "session_index.jsonl"),
+    codexGlobalStatePath: path.join(codexHome, ".codex-global-state.json"),
+    codexSidebarLockPath: path.join(codexHome, ".codex-feishu-sidebar-sync.lock"),
+    desktopCodexStateDbPath: "",
+    desktopCodexSessionIndexPath: "",
+    desktopCodexGlobalStatePath: "",
+    desktopCodexSidebarLockPath: "",
+    shouldMirrorDesktopCodexHome: false,
+    CODEX_THREAD_ID_PATTERN,
+    getChatState: store.getChatState,
+    getSession: store.getSession,
+    resetSession: store.resetSession,
+    saveSessions: store.saveSessions,
+    sessions: store.sessions,
+    chatEventContexts: new Map(),
+    stats: { failuresByKind: {} },
+    isOwnerDm: () => true,
+    recordChatScope: () => null,
+    shorten: (text, max) => String(text || "").slice(0, max),
+    sqliteJson: async () => [...dbRows.values()].filter((row) => !deletedThreadIds.has(row.id)),
+    loadCodexThreadRecord: async (id) => (deletedThreadIds.has(id) ? null : (dbRows.get(id) || null)),
+    loadCodexThreadRecordFromDb: async (id) => (deletedThreadIds.has(id) ? null : (dbRows.get(id) || null)),
+    registeredCodexHomeRegistry: () => ({ homes: [], instances: [], stateDirs: [stateDir], instancesRoots: [] }),
+    loadDeletedThreadIds: () => new Set(deletedThreadIds),
+    isCodexThreadDeletedForBridge: (id) => deletedThreadIds.has(id),
+    normalizeSessionIdentity: (session) => baseInv.normalizeSessionData(session),
+    formatTime: () => "2026/12/07 20:30:00",
+    activeCodexJobs: new Map(),
+    activeGoalRuns: new Map(),
+    pendingDeleteConfirmations: new Map(),
+    stoppedJobs: new Set(),
+    sendText: async (_chatId, text, tag) => { sent.push({ kind: "text", tag, text }); },
+    sendMarkdown: async (_chatId, text, tag) => { sent.push({ kind: "markdown", tag, text }); },
+    readCodexSessionIndexTitle: () => "",
+    deleteCodexLocalThread: async (threadId) => {
+      deletedThreadCalls.push(threadId);
+      deletedThreadIds.add(threadId);
+      dbRows.delete(threadId);
+      return {
+        title: "旧任务线程",
+        rolloutDeleted: true,
+        rolloutMissing: false,
+        rolloutError: "",
+        sidebarIndexChanged: false,
+        globalStateChanged: false,
+        rolloutPath: existingRolloutPath,
+      };
+    },
+  };
+
+  const inventory = createSessionInventory(deps);
+  Object.assign(deps, inventory);
+  const router = createCommandRouter(deps);
+
+  const chatId = "oc_codex_empty_test";
+  const chatState = store.getChatState(chatId);
+  chatState.sessions[0].title = "旧任务线程";
+  chatState.sessions[0].codexThreadId = existingThreadId;
+  chatState.sessions[0].messages = [
+    { role: "user", content: "old", at: Date.now() - 2 * 60 * 60_000 },
+    { role: "assistant", content: "done", at: Date.now() - 2 * 60 * 60_000 },
+  ];
+  store.saveSessions();
+
+  return {
+    tmpDir,
+    chatId,
+    existingThreadId,
+    store,
+    inventory,
+    router,
+    sent,
+    deletedThreadCalls,
+    cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
+  };
+}
+
+test("codex-feishu-bridge.mjs defaults keepEmptySessionMs to 0 (disabled) via parseDurationMs", () => {
+  const source = fs.readFileSync(path.join(ROOT, "codex-feishu-bridge.mjs"), "utf8");
+  assert.match(
+    source,
+    /keepEmptySessionMs:\s*parseDurationMs\(process\.env\.CODEX_FEISHU_KEEP_EMPTY_SESSION_MS,\s*0\)/,
+  );
+});
+
+test("Codex /new empty session survives >10m idle, /switch away/back, and stays classified as normal (not broken)", async () => {
+  const h = makeCodexHarness({ keepEmptySessionMs: 0 });
+  try {
+    const oldSessionId = h.store.getSession(h.chatId).id;
+
+    // 1. /new creates an empty local session without sending any user message
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "m1" }, { name: "/new", rest: "待会儿再聊" });
+    const created = h.store.getSession(h.chatId);
+    assert.equal(created.title, "待会儿再聊");
+    assert.equal(created.codexThreadId, "");
+    created.modelOverride = "gpt-5.4";
+    // Simulate waiting 3 hours with zero ordinary messages
+    created.createdAt = Date.now() - 3 * 60 * 60_000;
+    created.updatedAt = Date.now() - 3 * 60 * 60_000;
+    h.store.saveSessions();
+
+    // 2. Sync (simulating message-preflight & /list) must NOT cancel or roll back to oldSessionId
+    await h.inventory.syncChatSessionsWithCodex(h.chatId, { ensureRunnableCurrent: false, reason: "message-preflight" });
+    const currentAfterWait = h.store.getSession(h.chatId);
+    assert.equal(currentAfterWait.id, created.id);
+    assert.equal(currentAfterWait.modelOverride, "gpt-5.4");
+    assert.notEqual(currentAfterWait.id, oldSessionId);
+
+    // 3. Switch away to old thread -> empty session must remain listed as normal & deletable (NOT broken)
+    const listBeforeSwitch = await h.inventory.listChatSessionsSynced(h.chatId);
+    const oldIdx = listBeforeSwitch.findIndex((entry) => entry.codexThreadId === h.existingThreadId) + 1;
+    assert.ok(oldIdx >= 1);
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "m2" }, { name: "/switch", rest: String(oldIdx) });
+    assert.equal(h.store.getSession(h.chatId).id, oldSessionId);
+
+    const listAfterSwitch = await h.inventory.listChatSessionsSynced(h.chatId);
+    const emptyEntry = listAfterSwitch.find((entry) => entry.id === created.id);
+    assert.ok(emptyEntry, "non-current empty session must remain in /list after switching away");
+    assert.equal(h.inventory.threadListGroup(emptyEntry), "normal");
+    assert.match(h.inventory.threadListStatusText(emptyEntry), /待首条消息/);
+    assert.match(h.inventory.threadDeleteStateText(emptyEntry), /可删除/);
+
+    // 4. Switch back to the empty session by ID -> preserves title & overrides
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "m3" }, { name: "/switch", rest: created.id });
+    const switchedBack = h.store.getSession(h.chatId);
+    assert.equal(switchedBack.id, created.id);
+    assert.equal(switchedBack.title, "待会儿再聊");
+    assert.equal(switchedBack.modelOverride, "gpt-5.4");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("Codex /delete + /confirm delete cleanly removes local empty sessions (single by index, by ID, and mixed batch)", async () => {
+  const h = makeCodexHarness({ keepEmptySessionMs: 0 });
+  try {
+    // Create two empty sessions
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "d1" }, { name: "/new", rest: "空会话甲" });
+    const emptyA = h.store.getSession(h.chatId);
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "d2" }, { name: "/new", rest: "空会话乙" });
+    const emptyB = h.store.getSession(h.chatId);
+
+    // Delete emptyA by session ID (non-current)
+    const list1 = await h.inventory.listChatSessionsSynced(h.chatId);
+    const idxA = list1.findIndex((entry) => entry.id === emptyA.id) + 1;
+    assert.ok(idxA >= 1);
+
+    h.sent.length = 0;
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "d3" }, { name: "/delete", rest: emptyA.id });
+    assert.equal(h.sent.at(-1)?.tag, "delete-preview");
+    assert.match(h.sent.at(-1)?.text || "", /Codex 本地空会话删除确认/);
+
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "d4" }, { name: "/confirm", rest: `delete ${idxA}` });
+    assert.equal(h.sent.at(-1)?.tag, "delete-done");
+    assert.match(h.sent.at(-1)?.text || "", /Codex 本地空会话已删除/);
+    assert.equal(h.deletedThreadCalls.length, 0, "deleting local empty session must not call deleteCodexLocalThread");
+    assert.equal(h.store.getChatState(h.chatId).sessions.some((s) => s.id === emptyA.id), false);
+
+    // Mixed batch delete: emptyB (local-only) + existing real thread
+    const list2 = await h.inventory.listChatSessionsSynced(h.chatId);
+    const idxB = list2.findIndex((entry) => entry.id === emptyB.id) + 1;
+    const idxReal = list2.findIndex((entry) => entry.codexThreadId === h.existingThreadId) + 1;
+    assert.ok(idxB >= 1 && idxReal >= 1);
+    const spec = [idxB, idxReal].sort((a, b) => a - b).join(" ");
+
+    h.sent.length = 0;
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "d5" }, { name: "/delete", rest: spec });
+    assert.equal(h.sent.at(-1)?.tag, "delete-preview");
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "d6" }, { name: "/confirm", rest: `delete ${spec}` });
+    assert.equal(h.sent.at(-1)?.tag, "delete-done");
+    assert.match(h.sent.at(-1)?.text || "", /成功：2 条/);
+    assert.deepEqual(h.deletedThreadCalls, [h.existingThreadId]);
+    assert.equal(h.store.getChatState(h.chatId).sessions.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("Codex local empty delete refuses if session gained a native codexThreadId before confirm", async () => {
+  const h = makeCodexHarness({ keepEmptySessionMs: 0 });
+  try {
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "r1" }, { name: "/new", rest: "竞态会话" });
+    const created = h.store.getSession(h.chatId);
+    const list = await h.inventory.listChatSessionsSynced(h.chatId);
+    const idx = list.findIndex((entry) => entry.id === created.id) + 1;
+
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "r2" }, { name: "/delete", rest: String(idx) });
+    assert.equal(h.sent.at(-1)?.tag, "delete-preview");
+
+    // Simulate a turn starting and binding a native thread before user confirms
+    const live = h.store.getSession(h.chatId);
+    assert.equal(live.id, created.id);
+    live.codexThreadId = "019a0000-0000-7000-8000-000000000099";
+    h.store.saveSessions();
+
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "r3" }, { name: "/confirm", rest: `delete ${idx}` });
+    assert.equal(h.sent.at(-1)?.tag, "delete-error");
+    assert.match(h.sent.at(-1)?.text || "", /已创建 Codex 原生 thread/);
+    assert.ok(h.store.getChatState(h.chatId).sessions.some((s) => s.id === created.id));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("Codex explicit positive keepEmptySessionMs respects updatedAt refresh and prunes truly stale empty sessions", async () => {
+  const h = makeCodexHarness({ keepEmptySessionMs: 10 * 60_000 });
+  try {
+    await h.router.handleCommand({ chat_id: h.chatId, message_id: "t1" }, { name: "/new", rest: "限时测试" });
+    const created = h.store.getSession(h.chatId);
+
+    // Created 30m ago, but updated 1m ago (e.g. /model or /rename) -> still kept
+    created.createdAt = Date.now() - 30 * 60_000;
+    created.updatedAt = Date.now() - 60_000;
+    h.store.saveSessions();
+    await h.inventory.syncChatSessionsWithCodex(h.chatId, { ensureRunnableCurrent: false });
+    assert.equal(h.store.getSession(h.chatId).id, created.id);
+
+    // Both createdAt and updatedAt 30m ago -> pruned under explicit positive TTL
+    const live = h.store.getSession(h.chatId);
+    assert.equal(live.id, created.id);
+    live.updatedAt = Date.now() - 30 * 60_000;
+    h.store.saveSessions();
+    await h.inventory.syncChatSessionsWithCodex(h.chatId, { ensureRunnableCurrent: false });
+    assert.notEqual(h.store.getSession(h.chatId).id, created.id);
+  } finally {
+    h.cleanup();
+  }
+});
+
+for (const engine of ["claude", "antigravity"]) {
+  test(`Parity (${engine}): /new empty session persists across idle age, switch, and restart without sending a turn`, () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `empty-session-${engine}-`));
+    try {
+      const sharedRoot = path.join(tmpDir, `${engine}-shared`);
+      const home = path.join(tmpDir, `${engine}-home`);
+      const ws = path.join(tmpDir, "ws");
+      const stateDir = path.join(tmpDir, "instances", `${engine}-1`, "state");
+      for (const dir of [sharedRoot, home, ws, stateDir]) fs.mkdirSync(dir, { recursive: true });
+      const sessionsPath = path.join(stateDir, "sessions.json");
+      const cfg = {
+        engine,
+        larkProfile: `${engine}-1`,
+        workspace: ws,
+        stateDir,
+        ...(engine === "antigravity"
+          ? { antigravityHome: home, antigravitySharedSessionsRoot: sharedRoot }
+          : { claudeHome: home, claudeSharedSessionsRoot: sharedRoot }),
+      };
+      const baseInv = createSessionInventory({ CONFIG: cfg });
+      const open = () => createSharedClaudeSessionStore({
+        config: cfg,
+        sessionsPath,
+        createSessionData: baseInv.createSessionData,
+        normalizeSessionData: baseInv.normalizeSessionData,
+        sources: [],
+      });
+      const ctx = { chatId: "oc_dm_1", chatType: "p2p", senderId: "ou_owner", senderUnionId: "on_owner" };
+
+      const store1 = open();
+      const first = store1.resetSession("oc_dm_1", "已有会话", ctx);
+      const empty = store1.resetSession("oc_dm_1", "只开不说话", ctx);
+      empty.createdAt = Date.now() - 24 * 60 * 60_000;
+      empty.updatedAt = Date.now() - 24 * 60 * 60_000;
+      store1.saveSessions();
+
+      // Switch away to first, reload store (simulating restart), verify empty session still exists and is switchable
+      const chat1 = store1.getChatState("oc_dm_1", ctx);
+      chat1.currentSessionId = first.id;
+      store1.saveSessions();
+
+      const store2 = open();
+      const chat2 = store2.getChatState("oc_dm_1", ctx);
+      assert.ok(chat2.sessions.some((s) => s.id === empty.id), `${engine} empty session must survive switch & restart`);
+      chat2.currentSessionId = empty.id;
+      store2.saveSessions();
+      assert.equal(store2.getSession("oc_dm_1", ctx).id, empty.id);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+}
