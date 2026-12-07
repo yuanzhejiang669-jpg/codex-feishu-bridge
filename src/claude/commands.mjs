@@ -59,7 +59,7 @@ export function claudeHelpMarkdown({ shared = false } = {}) {
 export function createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions,
   activeJobs, getChatState, getSession, queueSummary = () => '无', testModel,
   refreshModels = null, probeCapabilities = null, now = Date.now, sharedSessions, resolveSession, accessContextFor,
-  onConfigChange = null, onProviderSwitched = null, hasWarm = null }) {
+  onConfigChange = null, onProviderSwitched = null, hasWarm = null, hasBackground = null, backgroundTaskCount = null }) {
   const dataRoot = claudeDataRootFromConfig(config);
   function currentProvider(session) { return providers().find((p) => p.id === settings(session).provider); }
   function isProviderReady(p) {
@@ -209,7 +209,11 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
         ...(sharedSessions ? [`原生会话 Home：\`${sharedSessions.sessionHome(session)}\``, `会话工作区：\`${session.claudeWorkspace || config.workspace}\``] : []),
         `渠道：\`${selected.provider}\``, `模型：\`${selected.model}\``, `思考强度：\`${selected.reasoning}\``,
         `权限模式：${selected.permissionMode === 'bypassPermissions' ? '`完全授权（bypassPermissions）`' : `\`${selected.permissionMode}\``}`,
-        `任务：${job ? '运行中' : '空闲'}${!job && hasWarm?.(event.chat_id) ? '（温热保活就绪，下轮免冷启动）' : ''}`, `队列：${queueSummary(event.chat_id)}`,
+        `任务：${job
+          ? '运行中'
+          : (hasBackground?.(event.chat_id)
+            ? `后台保活中（${Math.max(1, Number(backgroundTaskCount?.(event.chat_id) || 0))} 个后台任务运行中，完成后会自动推送结果到本聊天；可发消息续问或 /stop 停止）`
+            : `空闲${hasWarm?.(event.chat_id) ? '（温热保活就绪，下轮免冷启动）' : ''}`)}`, `队列：${queueSummary(event.chat_id)}`,
         (() => {
           const cu = session.lastContextUsage;
           if (cu?.usedTokens != null && Number(cu?.contextWindow || 0) > 0) {

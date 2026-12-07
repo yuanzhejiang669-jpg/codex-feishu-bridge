@@ -1716,15 +1716,16 @@ export function createCommandRouter(deps = {}) {
     const cleared = clearQueuedWorkForChat(chatId, { all: true });
     const clearedTotal = cleared.removedQueued + cleared.cancelledPreflight + cleared.cancelledPendingSteers;
     const targets = [...activeCodexJobs.entries()];
-    if (CONFIG.engine === "claude") await claudeBridge?.retireWarm?.(chatId, { all: true });
     const stoppedBg = CONFIG.engine === "antigravity"
       ? Number((await antigravityBridge?.stopBackground?.(chatId, { all: true })) || 0)
-      : 0;
+      : (CONFIG.engine === "claude"
+        ? Number((await claudeBridge?.stopBackground?.(chatId, { all: true })) || 0)
+        : 0);
     if (!targets.length) {
       if (stoppedBg > 0) {
         await sendText(
           chatId,
-          `已停止 ${stoppedBg} 个后台保活等待唤醒的 Antigravity 会话。已清空全部等待队列：${cleared.removedQueued} 条，取消尚未提交的任务：${cleared.cancelledPreflight} 条，取消尚未发送的补充指令：${cleared.cancelledPendingSteers} 条。`,
+          `已停止 ${stoppedBg} 个后台保活等待唤醒的 ${ENGINE_LABEL} 会话。已清空全部等待队列：${cleared.removedQueued} 条，取消尚未提交的任务：${cleared.cancelledPreflight} 条，取消尚未发送的补充指令：${cleared.cancelledPendingSteers} 条。`,
           "stopall-bg",
           messageId,
         );
@@ -1794,6 +1795,16 @@ export function createCommandRouter(deps = {}) {
       : "";
     const job = activeCodexJobs.get(chatId);
     if (!job) {
+      if (CONFIG.engine === "claude" && claudeBridge?.hasBackground?.(chatId)) {
+        await claudeBridge.stopBackground(chatId);
+        await sendText(
+          chatId,
+          `已停止后台保活等待唤醒的 Claude 会话。${clearMode ? `已清理${clearedText}。` : ""}`,
+          "stop-bg",
+          messageId,
+        );
+        return;
+      }
       if (CONFIG.engine === "claude") await claudeBridge?.retireWarm?.(chatId);
       if (CONFIG.engine === "antigravity" && antigravityBridge?.hasBackground?.(chatId)) {
         await antigravityBridge.stopBackground(chatId);

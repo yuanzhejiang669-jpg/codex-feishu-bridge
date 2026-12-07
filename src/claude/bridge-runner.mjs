@@ -129,9 +129,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   const commandJobs = new Set();
   const listViews = new Map();
   const warmSessions = new Map();
+  const backgroundSessions = new Map();
   const IDLE_TTL_MS = config.claudeIdleTtlMs !== undefined
     ? Math.max(0, Number(config.claudeIdleTtlMs) || 0)
     : 10 * 60_000;
+  const BG_FLUSH_QUIET_MS = Math.max(100, Number(config.claudeBackgroundFlushQuietMs ?? 3_500) || 3_500);
+  const BG_RESULT_FLUSH_MS = Math.max(50, Number(config.claudeBackgroundResultFlushMs ?? 250) || 250);
+  const BG_EMPTY_SETTLE_MS = Math.max(200, Number(config.claudeBackgroundEmptySettleMs ?? 3_000) || 3_000);
+  const BG_MAX_MS = Math.max(5_000, Number(config.claudeBackgroundMaxMs ?? (4 * 60 * 60_000)) || (4 * 60 * 60_000));
 
   function claudeSessionFingerprint(session, selected, nativeHome, workspace, mcpConfigs) {
     return JSON.stringify([
@@ -190,7 +195,277 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     return warmSessions.has(chatId);
   }
 
-  function parkWarmSession({ chatId, session, client, fingerprint, nativeStamp }) {
+  function hasBackground(chatId) {
+    return backgroundSessions.has(chatId);
+  }
+
+  function backgroundTaskCount(chatId) {
+    const entry = backgroundSessions.get(chatId);
+    if (!entry || entry.retired) return 0;
+    return Number(entry.client?.backgroundTaskCount?.() || 0);
+  }
+
+  function clearBackgroundTimers(entry) {
+    if (!entry) return;
+    clearTimeout(entry.flushTimer);
+    clearTimeout(entry.settleTimer);
+    clearTimeout(entry.maxTimer);
+    entry.flushTimer = null;
+    entry.settleTimer = null;
+    entry.maxTimer = null;
+  }
+
+  function releaseBackgroundLease(entry) {
+    if (!entry || entry.leaseReleased) return;
+    entry.leaseReleased = true;
+    try { entry.releaseSession?.(); } catch {}
+  }
+
+  function flushBackgroundBuffer(entry) {
+    if (!entry) return Promise.resolve();
+    clearTimeout(entry.flushTimer);
+    entry.flushTimer = null;
+    const text = entry.outOfTurnText.trim();
+    if (!text) {
+      entry.outOfTurnText = '';
+      return entry.flushChain;
+    }
+    entry.outOfTurnText = '';
+    entry.flushSeq = (entry.flushSeq || 0) + 1;
+    const flushSeq = entry.flushSeq;
+    entry.flushChain = entry.flushChain.catch(() => {}).then(async () => {
+      try {
+        entry.session.messages ||= [];
+        entry.session.messages.push({ role: 'assistant', content: text, at: Date.now() });
+        entry.session.updatedAt = Date.now();
+        saveSessions();
+      } catch {}
+      try {
+        await sendMarkdown(
+          entry.chatId,
+          `**Claude 后台任务进展**\n\n${text}`,
+          `claude-background-wakeup-${flushSeq}`,
+          entry.replyMessageId,
+        );
+      } catch {}
+    });
+    return entry.flushChain;
+  }
+
+  async function retireBackgroundSession(chatId, _reason = 'retired', { interrupt = false, flush = true } = {}) {
+    const entry = backgroundSessions.get(chatId);
+    if (!entry) return false;
+    backgroundSessions.delete(chatId);
+    entry.retired = true;
+    clearBackgroundTimers(entry);
+    if (flush) await flushBackgroundBuffer(entry);
+    else entry.outOfTurnText = '';
+    if (interrupt && !entry.client.closed) {
+      try { entry.client.interrupt?.(); } catch {}
+    }
+    try { await entry.client.close?.(); } catch {}
+    releaseBackgroundLease(entry);
+    return true;
+  }
+
+  async function demoteBackgroundToWarm(chatId, entry) {
+    if (!entry || entry.retired || backgroundSessions.get(chatId) !== entry) return false;
+    backgroundSessions.delete(chatId);
+    entry.retired = true;
+    clearBackgroundTimers(entry);
+    await flushBackgroundBuffer(entry);
+    releaseBackgroundLease(entry);
+    if (IDLE_TTL_MS > 0 && !entry.client.closed && !entry.client.stopped && entry.session.claudeSessionId) {
+      parkWarmSession({
+        chatId,
+        session: entry.session,
+        client: entry.client,
+        fingerprint: entry.fingerprint,
+        nativeHome: entry.nativeHome,
+        nativeStamp: nativeClaudeTranscriptStamp(entry.nativeHome, entry.session.claudeSessionId),
+      });
+    } else {
+      try { await entry.client.close?.(); } catch {}
+    }
+    return true;
+  }
+
+  async function stopBackground(chatId, { all = false } = {}) {
+    await retireWarm(chatId, { all });
+    if (all) {
+      const ids = [...backgroundSessions.keys()];
+      let count = 0;
+      for (const id of ids) {
+        if (await retireBackgroundSession(id, 'stop-all', { interrupt: true, flush: true })) count += 1;
+      }
+      return count;
+    }
+    return (await retireBackgroundSession(chatId, 'user-stop', { interrupt: true, flush: true })) ? 1 : 0;
+  }
+
+  function parkBackgroundSession({ chatId, session, client, selected, nativeHome, fingerprint, releaseSession, replyMessageId, event }) {
+    const existing = backgroundSessions.get(chatId);
+    if (existing && existing.client !== client) {
+      void retireBackgroundSession(chatId, 'replaced', { interrupt: true, flush: true });
+    }
+    const entry = {
+      chatId,
+      session,
+      sessionId: session.id,
+      nativeSessionId: session.claudeSessionId,
+      nativeHome,
+      selected,
+      fingerprint,
+      client,
+      releaseSession,
+      replyMessageId,
+      event,
+      outOfTurnText: '',
+      flushSeq: 0,
+      flushChain: Promise.resolve(),
+      flushTimer: null,
+      settleTimer: null,
+      maxTimer: null,
+      inWakeupTurn: false,
+      lastEventAt: Date.now(),
+      retired: false,
+      leaseReleased: false,
+    };
+    backgroundSessions.set(chatId, entry);
+
+    const scheduleOutOfTurnFlush = (delayMs, { demoteIfIdle = false } = {}) => {
+      if (entry.retired) return;
+      clearTimeout(entry.flushTimer);
+      entry.flushTimer = setTimeout(() => {
+        void flushBackgroundBuffer(entry).then(() => {
+          if (demoteIfIdle && !entry.retired && backgroundSessions.get(chatId) === entry
+            && !entry.inWakeupTurn && !client.hasBackgroundTasks?.()) {
+            void demoteBackgroundToWarm(chatId, entry);
+          }
+        });
+      }, delayMs);
+      entry.flushTimer?.unref?.();
+    };
+
+    const scheduleIdleDemoteCheck = () => {
+      clearTimeout(entry.settleTimer);
+      if (entry.retired || entry.inWakeupTurn || client.hasBackgroundTasks?.()) return;
+      entry.settleTimer = setTimeout(() => {
+        if (entry.retired || backgroundSessions.get(chatId) !== entry) return;
+        if (!entry.inWakeupTurn && !client.hasBackgroundTasks?.()) {
+          void demoteBackgroundToWarm(chatId, entry);
+        }
+      }, BG_EMPTY_SETTLE_MS);
+      entry.settleTimer?.unref?.();
+    };
+
+    client.onPermission = (request) => (selected.permissionMode === 'bypassPermissions' ? true : requestPermission(event, request));
+    client.onEvent = (item) => {
+      if (entry.retired || backgroundSessions.get(chatId) !== entry) return;
+      entry.lastEventAt = Date.now();
+      if (item.type === 'permission_cancelled') {
+        for (const [token, pending] of permissions) if (pending.id === item.id) { pending.resolve(false); permissions.delete(token); }
+        return;
+      }
+      if (item.type === 'compacted') {
+        session.lastCompactedAt = item.at;
+        session.lastContextUsage = null;
+        session.lastContextPeakUsage = null;
+        saveSessions();
+        return;
+      }
+      if (item.type === 'context') {
+        const used = Number(item.usedTokens);
+        if (Number.isFinite(used) && used > 0) {
+          const existingWindow = Number(session.lastContextUsage?.contextWindow || 0) || null;
+          const percent = existingWindow ? Math.min(100, Math.round((used / existingWindow) * 1000) / 10) : null;
+          session.lastContextUsage = { usedTokens: used, contextWindow: existingWindow, percent, updatedAt: Date.now() };
+          session.lastContextPeakUsage = higherContextUsage(session.lastContextPeakUsage, session.lastContextUsage);
+          saveSessions();
+        }
+        return;
+      }
+      if (item.type === 'model_progress' || item.type === 'tool_start' || item.type === 'tool_end') {
+        entry.inWakeupTurn = true;
+        clearTimeout(entry.settleTimer);
+        entry.settleTimer = null;
+        return;
+      }
+      if (item.type === 'text_delta' && item.text) {
+        entry.inWakeupTurn = true;
+        clearTimeout(entry.settleTimer);
+        entry.settleTimer = null;
+        entry.outOfTurnText += item.text;
+        scheduleOutOfTurnFlush(BG_FLUSH_QUIET_MS);
+        return;
+      }
+      if (item.type === 'background_result') {
+        entry.inWakeupTurn = false;
+        const msg = item.result || {};
+        const usage = msg.usage || {};
+        const inputTokens = Number(usage.input_tokens || 0) + Number(usage.cache_read_input_tokens || 0)
+          + Number(usage.cache_creation_input_tokens || 0);
+        const outputTokens = Number(usage.output_tokens || 0);
+        const contextWindow = extractClaudeContextWindow(msg, selected.model);
+        const usedTokens = inputTokens > 0 ? inputTokens : (session.lastContextUsage?.usedTokens ?? null);
+        if (usedTokens !== null || contextWindow !== null) {
+          const percent = contextWindow && usedTokens !== null
+            ? Math.min(100, Math.round((usedTokens / contextWindow) * 1000) / 10)
+            : null;
+          session.lastContextUsage = { usedTokens, contextWindow, percent, updatedAt: Date.now() };
+          session.lastContextPeakUsage = higherContextUsage(session.lastContextPeakUsage, session.lastContextUsage);
+        }
+        if (inputTokens > 0 || outputTokens > 0) {
+          session.lastTokenUsage = {
+            total: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
+            last: { inputTokens: usedTokens || 0 },
+            modelContextWindow: contextWindow,
+          };
+        }
+        session.updatedAt = Date.now();
+        saveSessions();
+        const fallbackText = String(msg.result || '').trim();
+        if (!entry.outOfTurnText.trim() && fallbackText) entry.outOfTurnText = fallbackText;
+        scheduleOutOfTurnFlush(BG_RESULT_FLUSH_MS, { demoteIfIdle: !client.hasBackgroundTasks?.() });
+        if (!client.hasBackgroundTasks?.()) scheduleIdleDemoteCheck();
+        return;
+      }
+      if (item.type === 'background_tasks') {
+        if (!client.hasBackgroundTasks?.() && !entry.inWakeupTurn) {
+          scheduleIdleDemoteCheck();
+        } else {
+          clearTimeout(entry.settleTimer);
+          entry.settleTimer = null;
+        }
+      }
+    };
+
+    entry.maxTimer = setTimeout(() => {
+      if (backgroundSessions.get(chatId) === entry) {
+        void retireBackgroundSession(chatId, 'background-timeout', { interrupt: true, flush: true });
+      }
+    }, BG_MAX_MS);
+    entry.maxTimer?.unref?.();
+
+    client.closedPromise?.then(() => {
+      if (backgroundSessions.get(chatId) === entry) {
+        void retireBackgroundSession(chatId, 'process-exited', { interrupt: false, flush: true });
+      }
+    });
+    return entry;
+  }
+
+  function syncWarmSessionStamp(chatId, session) {
+    const entry = warmSessions.get(chatId);
+    if (!entry || !session || entry.sessionId !== session.id) return false;
+    entry.sessionUpdatedAt = session.updatedAt ?? null;
+    if (entry.nativeHome && entry.nativeSessionId) {
+      entry.nativeStamp = nativeClaudeTranscriptStamp(entry.nativeHome, entry.nativeSessionId);
+    }
+    return true;
+  }
+
+  function parkWarmSession({ chatId, session, client, fingerprint, nativeHome = '', nativeStamp }) {
     const existing = warmSessions.get(chatId);
     if (existing && existing.client !== client) {
       void retireWarmSession(chatId, 'replaced');
@@ -201,6 +476,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       chatId,
       sessionId: session.id,
       nativeSessionId: session.claudeSessionId,
+      nativeHome,
       sessionUpdatedAt: session.updatedAt ?? null,
       nativeStamp,
       fingerprint,
@@ -335,6 +611,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         await retireWarmSession(chatId, 'session-deleted');
       }
     }
+    for (const [chatId, entry] of [...backgroundSessions.entries()]) {
+      if ((entry.sessionId && sessionSet.has(entry.sessionId))
+        || (entry.nativeSessionId && nativeSet.has(entry.nativeSessionId))) {
+        await retireBackgroundSession(chatId, 'session-deleted', { interrupt: true, flush: false });
+      }
+    }
   }
   const sessionDeletion = createClaudeSessionDeletion({
     config,
@@ -409,8 +691,11 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   const commands = createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions,
     activeJobs, getChatState, getSession, queueSummary, refreshModels, sharedSessions, resolveSession, accessContextFor,
-    hasWarm, probeCapabilities,
-    onConfigChange: (chatId, reason) => retireWarmSession(chatId, reason),
+    hasWarm, hasBackground, backgroundTaskCount, probeCapabilities,
+    onConfigChange: async (chatId, reason) => {
+      await retireWarmSession(chatId, reason);
+      await retireBackgroundSession(chatId, reason, { interrupt: true, flush: true });
+    },
     onProviderSwitched: (session, nextProvider, prevProvider) => prepareClaudeCrossProviderHandoff(session, nextProvider, prevProvider),
     testModel: async (event, session, model) => {
       const selected = settings(session);
@@ -496,9 +781,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function run(event, session, state, onState, contentOverride) {
+  async function run(event, session, state, onState, contentOverride, options = {}) {
     try {
-      return await runInternal(event, session, state, onState, contentOverride);
+      return await runInternal(event, session, state, onState, contentOverride, options);
     } catch (error) {
       if (error && typeof error === 'object' && !error.engine) error.engine = 'claude';
       throw error;
@@ -513,6 +798,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const handoffPrepared = prepareClaudeCrossProviderHandoff(session, selected.provider);
     if (handoffPrepared !== 'unchanged') {
       await retireWarmSession(event.chat_id, 'provider-change');
+      await retireBackgroundSession(event.chat_id, 'provider-change', { interrupt: true, flush: true });
       saveSessions();
     }
     const startedAt = Date.now();
@@ -532,9 +818,6 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const sharedMcpFile = config.claudeToolsRoot ? path.join(config.claudeToolsRoot, '.mcp.json') : '';
     const mcpConfigs = [...new Set([sharedMcpFile, path.join(config.claudeHome, '.mcp.json'), path.join(workspace, '.mcp.json')].filter(Boolean))]
       .map((file) => prepareClaudeMcpConfig(file, config)).filter(Boolean);
-    const releaseSession = sharedSessions
-      ? (sharedSessions.acquireAsync ? await sharedSessions.acquireAsync(session) : sharedSessions.acquire(session))
-      : null;
     if (config.larkCli && event) {
       updateFeishuToolContext({ ...config, workspace }, event);
     }
@@ -545,6 +828,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const desiredFingerprint = claudeSessionFingerprint(session, selected, nativeHome, workspace, mcpConfigs);
     let client;
     let reusedWarm = false;
+    let releaseSession = null;
 
     const turnOnSession = (id) => {
       session.engine = 'claude';
@@ -666,23 +950,22 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     };
 
     try {
-      const warm = warmSessions.get(event.chat_id);
-      if (warm) {
-        const currentStamp = nativeClaudeTranscriptStamp(nativeHome, session.claudeSessionId);
-        const warmValid = !isCompactCommand
-          && warm.fingerprint === desiredFingerprint
-          && warm.sessionId === session.id
-          && warm.nativeSessionId === session.claudeSessionId
-          && warm.sessionUpdatedAt === (session.updatedAt ?? null)
-          && warm.nativeStamp === currentStamp
-          && !warm.client.closed
-          && !warm.client.stopped;
-        if (warmValid) {
-          warmSessions.delete(event.chat_id);
-          warm.retired = true;
-          clearTimeout(warm.timer);
-          warm.timer = null;
-          client = warm.client;
+      const parkedBg = backgroundSessions.get(event.chat_id);
+      if (parkedBg) {
+        const bgValid = !isCompactCommand
+          && parkedBg.fingerprint === desiredFingerprint
+          && parkedBg.sessionId === session.id
+          && parkedBg.nativeSessionId === session.claudeSessionId
+          && !parkedBg.client.closed
+          && !parkedBg.client.stopped;
+        if (bgValid) {
+          backgroundSessions.delete(event.chat_id);
+          parkedBg.retired = true;
+          clearBackgroundTimers(parkedBg);
+          await flushBackgroundBuffer(parkedBg);
+          client = parkedBg.client;
+          releaseSession = parkedBg.releaseSession;
+          parkedBg.leaseReleased = true;
           reusedWarm = true;
           activeJobs.set(event.chat_id, {
             pid: client.child?.pid, mode: 'claude', client, startedAt, finished,
@@ -690,7 +973,50 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
             clearGeneration: 0, pendingSteerEntries: [], steerInFlight: null,
           });
         } else {
-          await retireWarmSession(event.chat_id, 'stale-or-replaced');
+          await retireBackgroundSession(event.chat_id, 'session-replaced', { interrupt: true, flush: true });
+        }
+      }
+
+      if (!reusedWarm) {
+        releaseSession = sharedSessions
+          ? (sharedSessions.acquireAsync ? await sharedSessions.acquireAsync(session) : sharedSessions.acquire(session))
+          : null;
+        const warm = warmSessions.get(event.chat_id);
+        if (warm) {
+          const currentStamp = nativeClaudeTranscriptStamp(nativeHome, session.claudeSessionId);
+          const expectedUpdatedAt = options.sessionUpdatedAtBeforeTurn !== undefined
+            ? options.sessionUpdatedAtBeforeTurn
+            : (session.updatedAt ?? null);
+          const mismatches = [];
+          if (isCompactCommand) mismatches.push('compact');
+          if (warm.fingerprint !== desiredFingerprint) mismatches.push('fingerprint');
+          if (warm.sessionId !== session.id) mismatches.push('sessionId');
+          if (warm.nativeSessionId !== session.claudeSessionId) mismatches.push('nativeSessionId');
+          if (warm.sessionUpdatedAt !== expectedUpdatedAt) mismatches.push('sessionUpdatedAt');
+          if (warm.nativeStamp !== currentStamp) mismatches.push('nativeStamp');
+          if (warm.client.closed) mismatches.push('closed');
+          if (warm.client.stopped) mismatches.push('stopped');
+          const warmValid = mismatches.length === 0;
+          if (warmValid) {
+            warmSessions.delete(event.chat_id);
+            warm.retired = true;
+            clearTimeout(warm.timer);
+            warm.timer = null;
+            client = warm.client;
+            reusedWarm = true;
+            activeJobs.set(event.chat_id, {
+              pid: client.child?.pid, mode: 'claude', client, startedAt, finished,
+              messageId: event.message_id || event.id, sessionId: session.id,
+              clearGeneration: 0, pendingSteerEntries: [], steerInFlight: null,
+            });
+          } else {
+            log?.('INFO', 'retiring stale Claude warm session', {
+              chatId: event.chat_id,
+              sessionId: session.id,
+              mismatches,
+            });
+            await retireWarmSession(event.chat_id, 'stale-or-replaced');
+          }
         }
       }
 
@@ -798,21 +1124,38 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       clearTimeout(flushTimer);
       if (activeJobs.get(event.chat_id)?.client === client) activeJobs.delete(event.chat_id);
       resolveFinished?.();
-      // Release cross-Bot session lease immediately before parking warm!
-      releaseSession?.();
       for (const [token, pending] of permissions) if (pending.sessionId === sessionId) {
         permissions.delete(token); pending.resolve(false);
       }
-      if (runSucceeded && supportsWarm && !isCompactCommand && !client.closed && !client.stopped && session.claudeSessionId) {
+      const hasBgTasks = Boolean(client?.hasBackgroundTasks?.());
+      if (runSucceeded && supportsWarm && !isCompactCommand && !client.closed && !client.stopped && session.claudeSessionId && hasBgTasks) {
+        parkBackgroundSession({
+          chatId: event.chat_id,
+          session,
+          client,
+          selected,
+          nativeHome,
+          fingerprint: claudeSessionFingerprint(session, selected, nativeHome, workspace, mcpConfigs),
+          releaseSession,
+          replyMessageId: event.message_id || event.id,
+          event,
+        });
+      } else if (runSucceeded && supportsWarm && !isCompactCommand && !client.closed && !client.stopped && session.claudeSessionId) {
+        // Release cross-Bot session lease immediately before parking warm!
+        releaseSession?.();
         parkWarmSession({
           chatId: event.chat_id,
           session,
           client,
           fingerprint: claudeSessionFingerprint(session, selected, nativeHome, workspace, mcpConfigs),
+          nativeHome,
           nativeStamp: nativeClaudeTranscriptStamp(nativeHome, session.claudeSessionId),
         });
-      } else if (supportsWarm && !client.closed) {
-        await client.close();
+      } else {
+        releaseSession?.();
+        if (supportsWarm && !client.closed) {
+          await client.close();
+        }
       }
     }
     if (shouldRetryCrossProvider) {
@@ -829,7 +1172,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const accessCtx = accessContextFor(event);
     const reply = (text) => sendMarkdown(chatId, text, `claude-${command.name.slice(1)}`, messageId);
     const chat = getChatState(chatId, accessCtx);
-    if (command.name === '/confirm') await retireWarm(chatId, { all: true });
+    if (command.name === '/confirm') await stopBackground(chatId, { all: true });
     if (await sessionDeletion.handle(event, command, reply)) return true;
     if (await commands.handle(event, command, reply)) return true;
     if (['/approve', '/deny'].includes(command.name)) {
@@ -841,7 +1184,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
     if (command.name === '/new') {
       if (activeJobs.has(chatId)) { await reply('当前会话正在执行任务，请等待完成或先发送 /stop 后再执行 /new。'); return true; }
-      await retireWarmSession(chatId, 'new-session');
+      await stopBackground(chatId);
       const next = resetSession(chatId, command.rest || '新会话', accessCtx);
       await reply(`已创建 Claude 会话：${next.title} (${next.id})`);
       return true;
@@ -890,7 +1233,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       if (activeJobs.has(chatId)) throw new Error('请在当前任务结束后切换会话');
       const resolved = resolveBridgeOrNativeTarget(event, command.rest.trim());
       if (!resolved) throw new Error(`未找到可访问的会话：${command.rest.trim()}，请先发送 /list 或 /list all 查看可用序号。`);
-      await retireWarmSession(chatId, 'switch-session');
+      await stopBackground(chatId);
       if (resolved.kind === 'native') {
         const native = resolved.native;
         const seed = {
@@ -918,7 +1261,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
     if (command.name === '/reset') {
       if (activeJobs.has(chatId)) throw new Error('请先停止当前任务');
-      await retireWarmSession(chatId, 'reset-session');
+      await stopBackground(chatId);
       const session = getSession(chatId, accessCtx);
       const release = sharedSessions
         ? (sharedSessions.acquireAsync ? await sharedSessions.acquireAsync(session, 'reset') : sharedSessions.acquire(session, 'reset'))
@@ -932,7 +1275,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       await reply(`已清空当前 Claude ${sharedSessions ? '共享' : ''}会话上下文。下一条普通消息从空白上下文开始。`); return true;
     }
     if (command.name === '/compact') {
-      if (activeJobs.has(chatId) || commandJobs.has(chatId)) throw new Error('当前 Claude 任务还在运行，请等这一轮结束或先 /stop，再 /compact');
+      if (activeJobs.has(chatId) || commandJobs.has(chatId) || backgroundSessions.has(chatId)) {
+        throw new Error('当前 Claude 任务或后台保活还在运行，请等这一轮结束或先 /stop，再 /compact');
+      }
       const session = getSession(chatId, accessCtx);
       if (!session.claudeSessionId) { await reply('当前会话尚无 Claude 原生聊天记录，先发送一条普通消息再 /compact。'); return true; }
       sharedSessions?.assertIdle(session);
@@ -1066,6 +1411,13 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   }
 
   function close() {
+    for (const entry of backgroundSessions.values()) {
+      entry.retired = true;
+      clearBackgroundTimers(entry);
+      try { entry.client.close?.(); } catch {}
+      releaseBackgroundLease(entry);
+    }
+    backgroundSessions.clear();
     for (const entry of warmSessions.values()) {
       entry.retired = true;
       clearTimeout(entry.timer);
@@ -1079,5 +1431,5 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     permissions.clear();
     for (const timer of permissionTimers) clearTimeout(timer);
   }
-  return { run, settings, handleCommand, retireWarm, hasWarm, close };
+  return { run, settings, handleCommand, stopBackground, hasBackground, backgroundTaskCount, retireWarm, hasWarm, syncWarmSessionStamp, close };
 }

@@ -262,3 +262,106 @@ test('provider errors redact credentials and child startup failures settle clean
   };
   await assert.rejects(missing.run('message'), /ENOENT/);
 });
+
+test('v0.10.39: normal turn ignores orphan task-notification empty result and waits for matching user_message_uuid', async () => {
+  const events = [];
+  const instance = client((message, child) => {
+    if (message.type !== 'user') return;
+    child.send({ type: 'system', subtype: 'init', session_id: sessionId, model: provider.model });
+    // Orphan unfinished_at_resume notification emits an empty zero-turn result ahead of our user prompt
+    child.send({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bn85z3p2v',
+      reason: 'unfinished_at_resume',
+      status: 'stopped',
+    });
+    child.send({
+      type: 'result',
+      is_error: false,
+      result: '',
+      num_turns: 0,
+      queued_turn_count: 1,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    });
+    setTimeout(() => {
+      child.send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '真实进度：9/21' } } });
+      child.send({
+        type: 'result',
+        is_error: false,
+        result: '真实进度：9/21',
+        num_turns: 1,
+        queued_turn_count: 0,
+        user_message_uuids: [message.uuid],
+        usage: { input_tokens: 100, cache_read_input_tokens: 200, output_tokens: 30 },
+        modelUsage: { [provider.model]: { contextWindow: 1_000_000 } },
+      });
+    }, 10);
+  }, { keepAlive: true, onEvent: (e) => events.push(e) });
+  try {
+    const result = await instance.runTurn([{ type: 'text', text: '好了没' }]);
+    assert.equal(result.result, '真实进度：9/21');
+    assert.equal(instance.pendingInputs.size, 0);
+    assert.equal(events.filter((e) => e.type === 'result').length, 1);
+  } finally {
+    await instance.close();
+  }
+});
+
+test('v0.10.39: ignores empty zero-turn unattributed result even without queued_turn_count and waits for queued wakeup turns', async () => {
+  const instance = client((message, child) => {
+    if (message.type !== 'user') return;
+    // 1) Empty unattributed zero-turn result without queued_turn_count
+    child.send({ type: 'result', is_error: false, result: '', num_turns: 0, usage: { input_tokens: 0, output_tokens: 0 } });
+    // 2) Preceding background-wakeup turn finished with non-empty text, but our user turn is still queued
+    setTimeout(() => {
+      child.send({ type: 'result', is_error: false, result: '后台任务刚跑完', num_turns: 1, queued_turn_count: 1, usage: { input_tokens: 10, output_tokens: 5 } });
+    }, 5);
+    // 3) Actual answer to our user message
+    setTimeout(() => {
+      child.send({ type: 'result', is_error: false, result: '回答你的问题', num_turns: 1, queued_turn_count: 0, user_message_uuids: [message.uuid] });
+    }, 15);
+  }, { keepAlive: true });
+  try {
+    const result = await instance.runTurn([{ type: 'text', text: '好了没' }]);
+    assert.equal(result.result, '回答你的问题');
+    assert.equal(instance.pendingInputs.size, 0);
+  } finally {
+    await instance.close();
+  }
+});
+
+test('v0.10.39: tracks background_tasks_changed, task_started, and task_notification accurately', async () => {
+  const bgEvents = [];
+  const instance = client((message, child) => {
+    if (message.type !== 'user') return;
+    child.send({ type: 'system', subtype: 'task_started', task_id: 't1', task_type: 'local_bash', description: 'run semisup' });
+    child.send({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [{ task_id: 't1', run_id: 'r1', task_type: 'local_bash', description: 'run semisup' }],
+    });
+    child.send({ type: 'result', is_error: false, result: 'Waiting in background', user_message_uuids: [message.uuid] });
+  }, {
+    keepAlive: true,
+    onEvent: (e) => {
+      if (e.type === 'background_tasks' || e.type === 'background_result') bgEvents.push(e);
+    },
+  });
+  try {
+    const r = await instance.runTurn([{ type: 'text', text: 'start job' }]);
+    assert.equal(r.result, 'Waiting in background');
+    assert.equal(instance.hasBackgroundTasks(), true);
+    assert.equal(instance.backgroundTaskCount(), 1);
+    // Simulate out-of-turn background completion
+    instance.child.send({ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' });
+    instance.child.send({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+    instance.child.send({ type: 'result', is_error: false, result: 'All done!' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(instance.hasBackgroundTasks(), false);
+    assert.equal(instance.backgroundTaskCount(), 0);
+    assert.equal(bgEvents.some((e) => e.type === 'background_result' && e.result?.result === 'All done!'), true);
+  } finally {
+    await instance.close();
+  }
+});

@@ -795,7 +795,7 @@ const antigravityBridge = CONFIG.engine === 'antigravity' ? createAntigravityBri
   config: CONFIG, getSession, getChatState, getChats: () => sessions.chats, resetSession, saveSessions, userText: userTextFromContent,
   sendMarkdown, activeChildren, activeJobs: activeCodexJobs, appendText: appendRunText,
   reduceEvent: reduceCodexJsonEvent, markPhase: markRunPhase, ensureDone: ensureRunDone,
-  markInterrupted: markRunInterrupted, markError: markRunError, queueSummary, sharedSessions: sessionStore.shared,
+  markInterrupted: markRunInterrupted, markError: markRunError, queueSummary, sharedSessions: sessionStore.shared, log,
   pendingAttachments: pendingAttachmentStore,
   cleanupClearedDownloads,
 }) : null;
@@ -1348,10 +1348,12 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   };
 
   try {
+    const sessionUpdatedAtBeforeTurn = session.updatedAt ?? null;
     appendHistory(session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`);
-    const result = await runCodex(event, session, cardState, updateCard);
+    const result = await runCodex(event, session, cardState, updateCard, { sessionUpdatedAtBeforeTurn });
     await awaitCardOpenBounded();
     appendHistory(session, "assistant", result.text);
+    codexRunner.syncWarmSessionStamp?.(chatId, session);
     stats.answered += 1;
     if (!card || !finalCardFlushOk) {
       const formatted = formatAnswer(result, session);

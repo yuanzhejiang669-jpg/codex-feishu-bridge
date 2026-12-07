@@ -1643,9 +1643,15 @@ export function createCodexRunner(deps = {}) {
     return true;
   }
 
-  async function runCodex(event, session, state = null, onState = null) {
-    if (CONFIG.engine === 'antigravity') return antigravityBridge.run(event, session, state, onState);
-    if (CONFIG.engine === 'claude') return claudeBridge.run(event, session, state, onState);
+  function syncWarmSessionStamp(chatId, session) {
+    if (CONFIG.engine === 'antigravity') return antigravityBridge?.syncWarmSessionStamp?.(chatId, session) || false;
+    if (CONFIG.engine === 'claude') return claudeBridge?.syncWarmSessionStamp?.(chatId, session) || false;
+    return false;
+  }
+
+  async function runCodex(event, session, state = null, onState = null, options = {}) {
+    if (CONFIG.engine === 'antigravity') return antigravityBridge.run(event, session, state, onState, undefined, options);
+    if (CONFIG.engine === 'claude') return claudeBridge.run(event, session, state, onState, undefined, options);
     await providerSwitcher.recover(session);
     receiveNativeInput(session, event.message_id || event.id, userTextFromContent(event.content), event.attachments || []);
     saveSessions();
@@ -1941,6 +1947,7 @@ export function createCodexRunner(deps = {}) {
     appServerNotificationTurnId,
     appServerNotificationMatchesRun,
     runCodex,
+    syncWarmSessionStamp,
     extractFinalTextFromJsonl,
   };
 }

@@ -288,6 +288,8 @@ export class ClaudeCliClient {
     this.pendingTools = new Set();
     this.streamedMessages = new Set();
     this.pendingInputs = new Set();
+    this.backgroundTasks = new Map();
+    this.turnHasModelOutput = false;
     this.messageId = '';
     this.stopped = false;
     this.closed = false;
@@ -306,6 +308,14 @@ export class ClaudeCliClient {
     this.timedOutCode = '';
     this.timedOutMs = 0;
     this.closedPromise = new Promise((resolve) => { this.resolveClosed = resolve; });
+  }
+
+  hasBackgroundTasks() {
+    return this.backgroundTasks.size > 0;
+  }
+
+  backgroundTaskCount() {
+    return this.backgroundTasks.size;
   }
 
   redact(text) {
@@ -487,6 +497,42 @@ export class ClaudeCliClient {
       }
       return;
     }
+    if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
+      this.backgroundTasks.clear();
+      for (const task of Array.isArray(message.tasks) ? message.tasks : []) {
+        const taskId = String(task?.task_id || task?.taskId || '').trim();
+        if (!taskId) continue;
+        this.backgroundTasks.set(taskId, {
+          taskId,
+          runId: String(task?.run_id || task?.runId || ''),
+          taskType: String(task?.task_type || task?.taskType || ''),
+          description: String(task?.description || ''),
+        });
+      }
+      this.onEvent({ type: 'background_tasks', tasks: [...this.backgroundTasks.values()] });
+      return;
+    }
+    if (message.type === 'system' && message.subtype === 'task_started') {
+      const taskId = String(message.task_id || message.taskId || '').trim();
+      if (taskId) {
+        this.backgroundTasks.set(taskId, {
+          taskId,
+          runId: String(message.run_id || message.runId || ''),
+          taskType: String(message.task_type || message.taskType || ''),
+          description: String(message.description || ''),
+        });
+        this.onEvent({ type: 'background_tasks', tasks: [...this.backgroundTasks.values()] });
+      }
+      return;
+    }
+    if (message.type === 'system' && message.subtype === 'task_notification') {
+      const taskId = String(message.task_id || message.taskId || '').trim();
+      if (taskId && message.reason !== 'unfinished_at_resume') {
+        this.backgroundTasks.delete(taskId);
+        this.onEvent({ type: 'background_tasks', tasks: [...this.backgroundTasks.values()] });
+      }
+      return;
+    }
     if (message.type === 'system' && message.subtype === 'init') {
       this.initialized = true;
       if (message.session_id) this.sessionId = message.session_id;
@@ -507,6 +553,7 @@ export class ClaudeCliClient {
         const usedTokens = extractUsageInputTokens(event.message?.usage);
         if (usedTokens !== null) this.onEvent({ type: 'context', usedTokens });
       } else if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta') {
+        if (this.turnActive && event.delta.text) this.turnHasModelOutput = true;
         this.waitForUpstream();
         this.streamedMessages.add(this.messageId);
         this.onEvent({ type: 'text_delta', text: event.delta.text || '' });
@@ -515,6 +562,7 @@ export class ClaudeCliClient {
         this.waitForUpstream();
         this.onEvent({ type: 'model_progress' });
       } else if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
+        if (this.turnActive) this.turnHasModelOutput = true;
         const tool = event.content_block;
         if (!this.seenTools.has(tool.id)) {
           this.seenTools.set(tool.id, tool.name);
@@ -532,8 +580,10 @@ export class ClaudeCliClient {
       if (assistantUsedTokens !== null) this.onEvent({ type: 'context', usedTokens: assistantUsedTokens });
       for (const block of message.message?.content || []) {
         if (block.type === 'text' && !this.streamedMessages.has(message.message?.id)) {
+          if (this.turnActive && block.text) this.turnHasModelOutput = true;
           this.onEvent({ type: 'text_delta', text: block.text || '' });
         } else if (block.type === 'tool_use') {
+          if (this.turnActive) this.turnHasModelOutput = true;
           this.pendingTools.add(block.id);
           this.pauseUpstreamWait();
           const exists = this.seenTools.has(block.id);
@@ -552,12 +602,34 @@ export class ClaudeCliClient {
         }
       }
     } else if (message.type === 'result') {
-      const answered = message.user_message_uuids || (message.user_message_uuid ? [message.user_message_uuid] : []);
+      if (!this.turnActive) {
+        this.streamedMessages.clear();
+        this.seenTools.clear();
+        this.pendingTools.clear();
+        this.onEvent({ type: 'background_result', result: message });
+        return;
+      }
+      const rawAnswered = Array.isArray(message.user_message_uuids)
+        ? message.user_message_uuids
+        : (message.user_message_uuid ? [message.user_message_uuid] : []);
+      const answered = rawAnswered.map((uuid) => String(uuid || '').trim()).filter(Boolean);
       if (this.hasSteered && !answered.length && !message.is_error) {
         throw new Error('Claude CLI 未返回补充消息的处理标识，无法确认补充指令已处理；请更新 CLI 后重试');
       }
       for (const uuid of answered) this.pendingInputs.delete(uuid);
-      if (this.hasSteered && this.pendingInputs.size && !message.is_error) {
+      const queuedTurns = Number(message.queued_turn_count || 0);
+      const emptyUnattributedResult = !answered.length
+        && !message.is_error
+        && !String(message.result || '').trim()
+        && Number(message.num_turns || 0) === 0
+        && extractUsageInputTokens(message.usage) === null
+        && Number(message.usage?.output_tokens || 0) === 0
+        && !this.turnHasModelOutput;
+      if (!message.is_error && this.pendingInputs.size > 0 && (
+        answered.length > 0
+        || queuedTurns > 0
+        || emptyUnattributedResult
+      )) {
         this.waitForUpstream();
         return;
       }
@@ -623,6 +695,7 @@ export class ClaudeCliClient {
       try { this.lines?.close(); } catch {}
       this.pendingControls.clear();
       this.pendingTools.clear();
+      this.backgroundTasks.clear();
       if (this.turnReject) {
         const reject = this.turnReject;
         this.turnResolve = null;
@@ -645,6 +718,7 @@ export class ClaudeCliClient {
     if (onSession) this.onSession = onSession;
     this.result = null;
     this.hasSteered = false;
+    this.turnHasModelOutput = false;
     this.pendingInputs.clear();
     this.seenTools.clear();
     this.pendingTools.clear();
@@ -707,6 +781,7 @@ export class ClaudeCliClient {
     this.pauseUpstreamWait();
     this.pendingControls.clear();
     this.pendingTools.clear();
+    this.backgroundTasks.clear();
     if (!this.child) {
       this.closed = true;
       this.resolveClosed({ code: 0, signal: null });
@@ -725,6 +800,7 @@ export class ClaudeCliClient {
 
   async run(content) {
     this.keepAlive = false;
+    this.turnHasModelOutput = false;
     this.ensureStarted();
     this.turnActive = true;
     this.touchTurnIdle();
@@ -766,6 +842,7 @@ export class ClaudeCliClient {
       this.lines?.close();
       this.pendingControls.clear();
       this.pendingTools.clear();
+      this.backgroundTasks.clear();
     }
   }
 }

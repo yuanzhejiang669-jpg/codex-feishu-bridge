@@ -362,7 +362,16 @@ test('Antigravity warm idle pool reuses live ACP worker, releases shared leases 
   t.after(() => bridgeA.close());
 
   const sessionA = storeA.getSession('chat-1');
-  const r1 = await bridgeA.run({ chat_id: 'chat-1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'm1', content: 'turn1' }, sessionA);
+  const appendHistory = (session, role, content) => {
+    session.messages.push({ role, content, at: Date.now() });
+    session.updatedAt = Date.now() + 1;
+    storeA.saveSessions();
+  };
+  const preTurn1 = sessionA.updatedAt ?? null;
+  appendHistory(sessionA, 'user', 'turn1');
+  const r1 = await bridgeA.run({ chat_id: 'chat-1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'm1', content: 'turn1' }, sessionA, null, null, undefined, { sessionUpdatedAtBeforeTurn: preTurn1 });
+  appendHistory(sessionA, 'assistant', r1.text);
+  bridgeA.syncWarmSessionStamp('chat-1', sessionA);
   assert.equal(r1.text, 'ECHO:turn1');
   assert.equal(fixtures.length, 1);
   assert.equal(bridgeA.hasWarm('chat-1'), true);
@@ -373,8 +382,12 @@ test('Antigravity warm idle pool reuses live ACP worker, releases shared leases 
   leaseB();
   assert.equal(fs.readdirSync(path.join(root, 'antigravity-account-usage')).length, 0);
 
-  // Turn 2 on Bot A reuses exact same live ACP process (ZERO new spawn, ZERO extra openSession!)
-  const r2 = await bridgeA.run({ chat_id: 'chat-1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'm2', content: 'turn2' }, sessionA);
+  // Turn 2 on Bot A reuses exact same live ACP process even when appendHistory updates session.updatedAt before & after each turn!
+  const preTurn2 = sessionA.updatedAt ?? null;
+  appendHistory(sessionA, 'user', 'turn2');
+  const r2 = await bridgeA.run({ chat_id: 'chat-1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'm2', content: 'turn2' }, sessionA, null, null, undefined, { sessionUpdatedAtBeforeTurn: preTurn2 });
+  appendHistory(sessionA, 'assistant', r2.text);
+  bridgeA.syncWarmSessionStamp('chat-1', sessionA);
   assert.equal(r2.text, 'ECHO:turn2');
   assert.equal(fixtures.length, 1);
   assert.equal(fixtures[0].requests.filter((r) => r.method === 'session/new' || r.method === 'session/resume').length, 1);
@@ -386,7 +399,9 @@ test('Antigravity warm idle pool reuses live ACP worker, releases shared leases 
 
   // Turn 3 on Bot A reloads updatedAt, retires stale client #1, and spawns fresh client #2!
   const refreshedA = storeA.getSession('chat-1');
-  const r3 = await bridgeA.run({ chat_id: 'chat-1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'm3', content: 'turn3' }, refreshedA);
+  const preTurn3 = refreshedA.updatedAt ?? null;
+  appendHistory(refreshedA, 'user', 'turn3');
+  const r3 = await bridgeA.run({ chat_id: 'chat-1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'm3', content: 'turn3' }, refreshedA, null, null, undefined, { sessionUpdatedAtBeforeTurn: preTurn3 });
   assert.equal(r3.text, 'ECHO:turn3');
   assert.equal(fixtures.length, 2);
   assert.equal(fixtures[0].client.closed, true);
@@ -483,7 +498,16 @@ test('Claude warm idle pool reuses persistent stream-json client, updates feishu
   const mcpCtx = JSON.parse(mcpCfg.mcpServers.feishu_bridge.env.CFB_FEISHU_TOOL_CONTEXT);
 
   const sessionA = storeA.getSession('oc_chat1');
-  const r1 = await bridgeA.run({ chat_id: 'oc_chat1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'om_turn1', content: 'first' }, sessionA, null);
+  const appendHistory = (session, role, content) => {
+    session.messages.push({ role, content, at: Date.now() });
+    session.updatedAt = Date.now() + 1;
+    storeA.saveSessions();
+  };
+  const preTurn1 = sessionA.updatedAt ?? null;
+  appendHistory(sessionA, 'user', 'first');
+  const r1 = await bridgeA.run({ chat_id: 'oc_chat1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'om_turn1', content: 'first' }, sessionA, null, null, undefined, { sessionUpdatedAtBeforeTurn: preTurn1 });
+  appendHistory(sessionA, 'assistant', r1.text);
+  bridgeA.syncWarmSessionStamp('oc_chat1', sessionA);
   assert.equal(r1.text, 'CLD:first');
   assert.equal(spawnedClients.length, 1);
   assert.equal(bridgeA.hasWarm('oc_chat1'), true);
@@ -493,8 +517,12 @@ test('Claude warm idle pool reuses persistent stream-json client, updates feishu
   const leaseB = storeB.shared.acquire(storeB.getSession('oc_chat1'));
   leaseB();
 
-  // Turn 2 reuses the exact same warm ClaudeCliClient AND updates dynamic feishu_bridge context!
-  const r2 = await bridgeA.run({ chat_id: 'oc_chat1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'om_turn2', content: 'second' }, sessionA, null);
+  // Turn 2 reuses the exact same warm ClaudeCliClient even with production appendHistory timestamps AND updates dynamic feishu_bridge context!
+  const preTurn2 = sessionA.updatedAt ?? null;
+  appendHistory(sessionA, 'user', 'second');
+  const r2 = await bridgeA.run({ chat_id: 'oc_chat1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'om_turn2', content: 'second' }, sessionA, null, null, undefined, { sessionUpdatedAtBeforeTurn: preTurn2 });
+  appendHistory(sessionA, 'assistant', r2.text);
+  bridgeA.syncWarmSessionStamp('oc_chat1', sessionA);
   assert.equal(r2.text, 'CLD:second');
   assert.equal(spawnedClients.length, 1);
   const liveConv = await callFeishuTool('current_conversation', {}, mcpCtx);
@@ -505,7 +533,10 @@ test('Claude warm idle pool reuses persistent stream-json client, updates feishu
   sessionB.updatedAt = Date.now() + 5000;
   storeB.saveSessions();
 
-  const r3 = await bridgeA.run({ chat_id: 'oc_chat1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'om_turn3', content: 'third' }, storeA.getSession('oc_chat1'), null);
+  const refreshedA = storeA.getSession('oc_chat1');
+  const preTurn3 = refreshedA.updatedAt ?? null;
+  appendHistory(refreshedA, 'user', 'third');
+  const r3 = await bridgeA.run({ chat_id: 'oc_chat1', chat_type: 'p2p', sender_id: 'ou_owner1', message_id: 'om_turn3', content: 'third' }, refreshedA, null, null, undefined, { sessionUpdatedAtBeforeTurn: preTurn3 });
   assert.equal(r3.text, 'CLD:third');
   assert.equal(spawnedClients.length, 2);
   assert.equal(spawnedClients[0].closed, true);

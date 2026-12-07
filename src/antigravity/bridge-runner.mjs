@@ -205,7 +205,7 @@ export function nativeMcpServers(config, event, environment = process.env) {
 
 export function createAntigravityBridge({ config, getSession, getChatState, getChats, resetSession, saveSessions,
   userText, sendMarkdown, activeChildren, activeJobs, appendText, reduceEvent, markPhase,
-  ensureDone, markInterrupted, markError, queueSummary, sharedSessions,
+  ensureDone, markInterrupted, markError, queueSummary, sharedSessions, log = null,
   pendingAttachments = null, cleanupClearedDownloads = null,
   createClient = (options) => new AntigravityAcpClient(options) }) {
   const withAttachmentLock = (chatId, fn) => (
@@ -745,7 +745,17 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return count;
   }
 
-  function parkWarmSession({ chatId, session, client, fingerprint, nativeStamp }) {
+  function syncWarmSessionStamp(chatId, session) {
+    const entry = warmSessions.get(chatId);
+    if (!entry || !session || entry.sessionId !== session.id) return false;
+    entry.sessionUpdatedAt = session.updatedAt ?? null;
+    if (entry.target && entry.nativeSessionId) {
+      entry.nativeStamp = nativeConversationStamp(entry.target, entry.nativeSessionId);
+    }
+    return true;
+  }
+
+  function parkWarmSession({ chatId, session, client, target = null, fingerprint, nativeStamp }) {
     const existing = warmSessions.get(chatId);
     if (existing && existing.client !== client) {
       void retireWarmSession(chatId, 'replaced');
@@ -756,6 +766,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       chatId,
       sessionId: session.id,
       nativeSessionId: session.antigravitySessionId,
+      target,
       sessionUpdatedAt: session.updatedAt ?? null,
       nativeStamp,
       fingerprint,
@@ -799,9 +810,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return warmSessions.has(chatId);
   }
 
-  async function run(event, session, state, onState, contentOverride) {
+  async function run(event, session, state, onState, contentOverride, options = {}) {
     try {
-      return await runInternal(event, session, state, onState, contentOverride);
+      return await runInternal(event, session, state, onState, contentOverride, options);
     } catch (error) {
       if (error && typeof error === 'object' && !error.engine) error.engine = 'antigravity';
       throw error;
@@ -879,7 +890,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return 'clean-handoff';
   }
 
-  async function runInternal(event, session, state, onState, contentOverride) {
+  async function runInternal(event, session, state, onState, contentOverride, options = {}) {
     if (session.engine && session.engine !== 'antigravity') throw new Error('此会话属于其他内核，请 /new 创建 Antigravity 会话');
     const selected = settings(session); const startedAt = Date.now();
     const provider = selectProvider(catalogRoot, selected.provider);
@@ -935,13 +946,18 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const warm = warmSessions.get(event.chat_id);
       if (warm) {
         const currentStamp = nativeConversationStamp(target, session.antigravitySessionId);
-        const warmValid = warm.fingerprint === desiredFingerprint
-          && warm.sessionId === session.id
-          && warm.nativeSessionId === session.antigravitySessionId
-          && warm.sessionUpdatedAt === (session.updatedAt ?? null)
-          && warm.nativeStamp === currentStamp
-          && !warm.client.closed
-          && !warm.client.stopped;
+        const expectedUpdatedAt = options.sessionUpdatedAtBeforeTurn !== undefined
+          ? options.sessionUpdatedAtBeforeTurn
+          : (session.updatedAt ?? null);
+        const mismatches = [];
+        if (warm.fingerprint !== desiredFingerprint) mismatches.push('fingerprint');
+        if (warm.sessionId !== session.id) mismatches.push('sessionId');
+        if (warm.nativeSessionId !== session.antigravitySessionId) mismatches.push('nativeSessionId');
+        if (warm.sessionUpdatedAt !== expectedUpdatedAt) mismatches.push('sessionUpdatedAt');
+        if (warm.nativeStamp !== currentStamp) mismatches.push('nativeStamp');
+        if (warm.client.closed) mismatches.push('closed');
+        if (warm.client.stopped) mismatches.push('stopped');
+        const warmValid = mismatches.length === 0;
         if (warmValid) {
           warmSessions.delete(event.chat_id);
           warm.retired = true;
@@ -950,6 +966,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           client = warm.client;
           reusedClient = true;
         } else {
+          log?.('INFO', 'retiring stale Antigravity warm session', {
+            chatId: event.chat_id,
+            sessionId: session.id,
+            mismatches,
+          });
           await retireWarmSession(event.chat_id, 'stale-or-replaced');
         }
       }
@@ -1275,6 +1296,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           chatId: event.chat_id,
           session,
           client,
+          target,
           fingerprint: sessionFingerprint(session, selected, target),
           nativeStamp: nativeConversationStamp(target, session.antigravitySessionId),
         });
@@ -2211,5 +2233,5 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     for (const pending of permissions.values()) { clearTimeout(pending.timer); pending.resolve(false); }
     clients.clear(); permissions.clear();
   }
-  return { run, handleCommand, settings, stopBackground, hasBackground, retireWarm, hasWarm, close };
+  return { run, handleCommand, settings, stopBackground, hasBackground, retireWarm, hasWarm, syncWarmSessionStamp, close };
 }
