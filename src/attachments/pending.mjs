@@ -4,6 +4,8 @@ export function createPendingAttachmentStore({
 } = {}) {
   const pendingAttachmentsByChat = new Map();
   const chatLocks = new Map();
+  const inFlightByChat = new Map();
+  const cancelledDownloadMessageIds = new Set();
 
   function attachmentIdentity(item) {
     return [
@@ -36,7 +38,12 @@ export function createPendingAttachmentStore({
       byIdentity.set(attachmentIdentity(item), item);
     }
     const sorted = [...byIdentity.values()]
-      .sort((a, b) => Number(a?.receivedAt || 0) - Number(b?.receivedAt || 0));
+      .sort((a, b) => {
+        const seqA = Number(a?.enqueueSeq || 0);
+        const seqB = Number(b?.enqueueSeq || 0);
+        if (seqA && seqB && seqA !== seqB) return seqA - seqB;
+        return Number(a?.receivedAt || 0) - Number(b?.receivedAt || 0);
+      });
     const droppedCount = Math.max(0, sorted.length - maxPendingAttachments);
     const droppedItems = droppedCount > 0 ? sorted.slice(0, droppedCount) : [];
     const next = droppedCount > 0 ? sorted.slice(-maxPendingAttachments) : sorted;
@@ -54,10 +61,23 @@ export function createPendingAttachmentStore({
     return next;
   }
 
-  function take(chatId) {
+  function take(chatId, options = {}) {
     const current = cleanup(chatId);
-    pendingAttachmentsByChat.delete(chatId);
-    return current;
+    const maxSeq = Number(options?.maxSeq);
+    if (!Number.isFinite(maxSeq) || maxSeq <= 0) {
+      pendingAttachmentsByChat.delete(chatId);
+      return current;
+    }
+    const taken = [];
+    const remaining = [];
+    for (const item of current) {
+      const seq = Number(item?.enqueueSeq || 0);
+      if (seq <= 0 || seq <= maxSeq) taken.push(item);
+      else remaining.push(item);
+    }
+    if (remaining.length) pendingAttachmentsByChat.set(chatId, remaining);
+    else pendingAttachmentsByChat.delete(chatId);
+    return taken;
   }
 
   function restore(chatId, attachments) {
@@ -85,8 +105,84 @@ export function createPendingAttachmentStore({
     return dropItemsForMessage(messageId, chatId).length;
   }
 
-  async function takePendingAttachments(chatId) {
-    return withAttachmentLock(chatId, () => take(chatId));
+  function beginDownload(chatId, { messageId = "", enqueueSeq = 0 } = {}) {
+    const key = String(chatId || "__global__");
+    const msgId = String(messageId || "").trim();
+    let resolveDone;
+    const done = new Promise((resolve) => { resolveDone = resolve; });
+    const entry = {
+      chatId: key,
+      messageId: msgId,
+      enqueueSeq: Number(enqueueSeq || 0),
+      done,
+      settled: false,
+      finish: () => {
+        if (entry.settled) return;
+        entry.settled = true;
+        const set = inFlightByChat.get(key);
+        if (set) {
+          set.delete(entry);
+          if (!set.size) inFlightByChat.delete(key);
+        }
+        if (msgId) cancelledDownloadMessageIds.delete(msgId);
+        resolveDone();
+      },
+    };
+    if (!inFlightByChat.has(key)) inFlightByChat.set(key, new Set());
+    inFlightByChat.get(key).add(entry);
+    return entry;
+  }
+
+  function endDownload(handle) {
+    handle?.finish?.();
+  }
+
+  function hasInFlightDownloads(chatId, options = {}) {
+    const set = inFlightByChat.get(String(chatId || "__global__"));
+    if (!set || !set.size) return false;
+    const maxSeq = Number(options?.maxSeq);
+    if (!Number.isFinite(maxSeq) || maxSeq <= 0) return true;
+    for (const entry of set) {
+      if (entry.enqueueSeq <= 0 || entry.enqueueSeq <= maxSeq) return true;
+    }
+    return false;
+  }
+
+  async function waitForDownloads(chatId, options = {}) {
+    const key = String(chatId || "__global__");
+    const maxSeq = Number(options?.maxSeq);
+    const hasCap = Number.isFinite(maxSeq) && maxSeq > 0;
+    while (true) {
+      const set = inFlightByChat.get(key);
+      if (!set || !set.size) return;
+      const matching = [...set].filter((entry) => !hasCap || entry.enqueueSeq <= 0 || entry.enqueueSeq <= maxSeq);
+      if (!matching.length) return;
+      await Promise.all(matching.map((entry) => entry.done));
+    }
+  }
+
+  function cancelDownloadByMessageId(messageId) {
+    const target = String(messageId || "").trim();
+    if (!target) return false;
+    let found = false;
+    for (const set of inFlightByChat.values()) {
+      for (const entry of set) {
+        if (entry.messageId === target) {
+          found = true;
+          cancelledDownloadMessageIds.add(target);
+        }
+      }
+    }
+    return found;
+  }
+
+  function isDownloadCancelled(messageId) {
+    const target = String(messageId || "").trim();
+    return Boolean(target && cancelledDownloadMessageIds.has(target));
+  }
+
+  async function takePendingAttachments(chatId, options = {}) {
+    return withAttachmentLock(chatId, () => take(chatId, options));
   }
 
   async function restorePendingAttachments(chatId, attachments) {
@@ -97,6 +193,7 @@ export function createPendingAttachmentStore({
   }
 
   async function dropByMessageId(messageId, chatId = "", onRemoved = null) {
+    cancelDownloadByMessageId(messageId);
     const targetChat = String(chatId || "").trim();
     if (targetChat) {
       return withAttachmentLock(targetChat, () => {
@@ -120,15 +217,21 @@ export function createPendingAttachmentStore({
 
   return {
     add,
+    beginDownload,
+    cancelDownloadByMessageId,
     cleanup,
     dropByMessageId,
     dropForMessage,
     dropItemsForMessage,
+    endDownload,
+    hasInFlightDownloads,
+    isDownloadCancelled,
     pendingAttachmentsByChat,
     restore,
     restorePendingAttachments,
     take,
     takePendingAttachments,
+    waitForDownloads,
     withAttachmentLock,
   };
 }

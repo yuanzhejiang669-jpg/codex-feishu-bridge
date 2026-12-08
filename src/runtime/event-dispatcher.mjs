@@ -9,10 +9,12 @@ export function createEventDispatcher({
   isMessageRecalled = () => false,
   parseCommand = () => null,
   isOutOfBandCommand = () => false,
+  isAttachmentOnlyEvent = () => false,
   onOutOfBandEnqueued = null,
   onCommandEnqueued = null,
   handleRecallEvent = () => {},
   handleOutOfBandCommand = async () => {},
+  handleAttachmentOnlyEvent = null,
   handleEvent = async () => {},
   acknowledgeQueued = async () => {},
   isShuttingDown = () => false,
@@ -26,6 +28,7 @@ export function createEventDispatcher({
   const concurrency = Math.max(1, Number(maxConcurrent) || 1);
   const inFlight = new Set();
   let activeJobs = 0;
+  let nextEnqueueSeq = 0;
 
   function enqueue(event) {
     if (isRecallEvent(event)) {
@@ -42,22 +45,35 @@ export function createEventDispatcher({
       return;
     }
 
-    const command = parseCommand(event);
-    if (isOutOfBandCommand(command, event)) {
+    const enqueueSeq = ++nextEnqueueSeq;
+    const stampedEvent = { ...event, enqueueSeq };
+
+    const command = parseCommand(stampedEvent);
+    if (isOutOfBandCommand(command, stampedEvent)) {
       const hook = onOutOfBandEnqueued || onCommandEnqueued;
-      if (typeof hook === "function") hook(event, command);
-      void handleOutOfBandCommand(event, command)
+      if (typeof hook === "function") hook(stampedEvent, command);
+      void handleOutOfBandCommand(stampedEvent, command)
         .catch((error) => log("ERROR", "out-of-band command handling failed", {
           error: String(error?.stack || error),
         }));
       return;
     }
 
-    const chatId = chatIdOf(event);
+    if (typeof handleAttachmentOnlyEvent === "function" && isAttachmentOnlyEvent(stampedEvent)) {
+      void Promise.resolve(handleAttachmentOnlyEvent(stampedEvent))
+        .catch((error) => log("ERROR", "attachment-only event handling failed", {
+          messageId,
+          chatId: chatIdOf(stampedEvent),
+          error: String(error?.stack || error),
+        }));
+      return;
+    }
+
+    const chatId = chatIdOf(stampedEvent);
     const chatBusy = Boolean(chatId) && [...inFlight].some((state) => chatIdOf(state.event) === chatId);
     const wasQueued = activeJobs >= concurrency || chatBusy || queue.countForChat(chatId) > 0;
     if (wasQueued) {
-      void acknowledgeQueued(event, queue.length + activeJobs)
+      void acknowledgeQueued(stampedEvent, queue.length + activeJobs)
         .catch((error) => log("WARN", "queue ack failed", {
           messageId,
           chatId,
@@ -65,7 +81,7 @@ export function createEventDispatcher({
         }));
     }
     queue.enqueue({
-      event: { ...event, queuedAt: now() },
+      event: { ...stampedEvent, queuedAt: now() },
       wasQueued,
     });
     drain();

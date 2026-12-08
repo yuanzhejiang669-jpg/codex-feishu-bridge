@@ -9,6 +9,27 @@ export const VISION_IMAGE_MIME_TYPES = Object.freeze({
   ".gif": "image/gif",
 });
 
+export const MEDIA_VIDEO_MIME_TYPES = Object.freeze({
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".m4v": "video/x-m4v",
+  ".3gp": "video/3gpp",
+});
+
+export const MEDIA_AUDIO_MIME_TYPES = Object.freeze({
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".amr": "audio/amr",
+});
+
 export const DEFAULT_MAX_INLINE_VISION_IMAGES = 10;
 export const DEFAULT_MAX_SINGLE_VISION_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_MAX_TOTAL_VISION_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -21,6 +42,18 @@ function positiveInt(raw, fallback) {
 export function visionImageMimeType(filePathOrName = "") {
   const ext = path.extname(String(filePathOrName || "")).toLowerCase();
   return VISION_IMAGE_MIME_TYPES[ext] || "";
+}
+
+export function mediaMimeType(filePathOrName = "") {
+  const ext = path.extname(String(filePathOrName || "")).toLowerCase();
+  return MEDIA_VIDEO_MIME_TYPES[ext] || MEDIA_AUDIO_MIME_TYPES[ext] || "";
+}
+
+export function mediaKindFromFile(filePathOrName = "") {
+  const ext = path.extname(String(filePathOrName || "")).toLowerCase();
+  if (MEDIA_VIDEO_MIME_TYPES[ext]) return "video";
+  if (MEDIA_AUDIO_MIME_TYPES[ext]) return "audio";
+  return "";
 }
 
 export function isPromotableImageFile(filePathOrName = "", sizeBytes = 0, maxBytes = DEFAULT_MAX_SINGLE_VISION_IMAGE_BYTES) {
@@ -109,9 +142,19 @@ export function formatDemotedVisionNotice(demotedImages = [], limits = {}) {
 
 export function formatAttachmentFailurePromptNote(failures = [], maxFileBytes = 50 * 1024 * 1024) {
   if (!Array.isArray(failures) || !failures.length) return "";
-  const maxMb = (Number(maxFileBytes || 50 * 1024 * 1024) / (1024 * 1024)).toFixed(0);
+  const fallbackMaxBytes = Number(maxFileBytes || 50 * 1024 * 1024);
+  const kindFallback = (kind) => (
+    kind === "image"
+      ? "图片附件"
+      : kind === "video"
+        ? "视频附件"
+        : kind === "audio"
+          ? "语音附件"
+          : "文件附件"
+  );
   const lines = failures.map((item, idx) => {
-    const name = item.fileName || item.fileKey || (item.kind === "image" ? "图片附件" : "文件附件");
+    const name = item.fileName || item.fileKey || kindFallback(item.kind);
+    const maxMb = (Number(item.maxBytes || fallbackMaxBytes) / (1024 * 1024)).toFixed(0);
     const reason = item.reason === "too_large"
       ? `超过 ${maxMb}MB 大小限制`
       : item.reason === "missing_file"

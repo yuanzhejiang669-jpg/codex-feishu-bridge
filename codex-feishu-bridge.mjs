@@ -39,6 +39,7 @@ import {
   wrapCodeBlock,
 } from "./src/feishu/cards/primitives.mjs";
 import { createPendingAttachmentStore } from "./src/attachments/pending.mjs";
+import { createAttachmentIntake } from "./src/attachments/intake.mjs";
 import { createLogger } from "./src/logging/logger.mjs";
 import { createServiceTierPolicy } from "./src/config/service-tier.mjs";
 import openaiAccounts from "./src/codex/openai-accounts.cjs";
@@ -194,6 +195,8 @@ const CONFIG = {
   attachmentPendingTtlMs: Number(process.env.CODEX_FEISHU_ATTACHMENT_PENDING_TTL_MS || `${30 * 60_000}`),
   maxPendingAttachments: Number(process.env.CODEX_FEISHU_MAX_PENDING_ATTACHMENTS || "50"),
   maxFileAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_FILE_ATTACHMENT_BYTES || `${50 * 1024 * 1024}`),
+  maxMediaAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_MEDIA_ATTACHMENT_BYTES || `${100 * 1024 * 1024}`),
+  attachmentAckDebounceMs: Number(process.env.CODEX_FEISHU_ATTACHMENT_ACK_DEBOUNCE_MS || "1500"),
   attachmentDownloadConcurrency: Number(process.env.CODEX_FEISHU_ATTACHMENT_DOWNLOAD_CONCURRENCY || "6"),
   recalledMessageTtlMs: parseDurationMs(process.env.CODEX_FEISHU_RECALLED_MESSAGE_TTL_MS, 24 * 60 * 60_000),
   eventReplayGraceMs: parseDurationMs(process.env.CODEX_FEISHU_EVENT_REPLAY_GRACE_MS, 2 * 60_000),
@@ -660,6 +663,7 @@ const eventDispatcher = createEventDispatcher({
   isMessageRecalled,
   parseCommand: (event) => parseEventCommand(event, (content) => bridgeRuntime.parseCommand(content)),
   isOutOfBandCommand,
+  isAttachmentOnlyEvent: (event) => Boolean(bridgeRuntime.attachmentIntake?.isAttachmentOnlyEvent(event)),
   onOutOfBandEnqueued: (event, command) => registerPendingSteerOnEnqueue({
     event,
     command,
@@ -669,6 +673,7 @@ const eventDispatcher = createEventDispatcher({
   }),
   handleRecallEvent,
   handleOutOfBandCommand,
+  handleAttachmentOnlyEvent: (event) => bridgeRuntime.attachmentIntake?.ingestAttachmentEvent(event),
   handleEvent,
   acknowledgeQueued: (event, ahead) => sendText(
     chatIdOf(event),
@@ -720,6 +725,14 @@ const {
   enrichEvent, userTextFromContent, downloadImageAttachments, downloadFileAttachments, downloadAllAttachments,
   formatAttachmentCounts, formatAttachmentFailureNotice, prepareCommandAttachments, formatBytes, parseCommand, attachmentPromptBlock,
 } = attachments;
+const attachmentIntake = createAttachmentIntake({
+  CONFIG, log, pendingAttachmentStore, enrichEvent, downloadAllAttachments, userTextFromContent,
+  formatAttachmentCounts, formatAttachmentFailureNotice, formatBytes, sendText,
+  rememberEvent, isMessageRecalled, rememberRecalledMessage, cleanupClearedDownloads, stats,
+  onTextFallback: (event) => handleEvent(event, { wasQueued: false }),
+});
+bridgeRuntime.attachmentIntake = attachmentIntake;
+shutdownCallbacks.add(() => attachmentIntake.dispose());
 
 const sidebarSync = createCodexSidebarSync(bridgeRuntime);
 Object.assign(bridgeRuntime, sidebarSync);
@@ -942,6 +955,7 @@ async function handleOutOfBandCommand(rawEvent, command) {
   });
   const executeCommand = async () => {
     try {
+      if (command?.name === "/steer") attachmentIntake.cancelPendingAck(chatId);
       await prepareCommandAttachments(event, command);
       await handleCommand(event, command);
     } catch (error) {
@@ -1004,7 +1018,8 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   }
   event = await attachSenderUnionId(event);
 
-  const userContent = userTextFromContent(event.content);
+  const msgType = String(event?.message_type || event?.msg_type || "").trim().toLowerCase();
+  const userContent = userTextFromContent(event.content, msgType);
   const command = parseEventCommand(event, parseCommand);
   if (command) {
     if (dispatchControl.commit && !dispatchControl.commit()) {
@@ -1062,61 +1077,17 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     contentPreview: userContent.slice(0, 120),
   });
 
-  const formatPendingAck = (total, droppedCount, failures = []) => {
-    const parts = [`已收到 ${formatAttachmentCounts(total)}`];
-    if (droppedCount > 0) {
-      parts.push(`（超出暂存上限 ${CONFIG.maxPendingAttachments} 个，已丢弃最早的 ${droppedCount} 个）`);
-    }
-    parts.push("，请继续发送文字消息来触发处理。");
-    const failureLine = formatAttachmentFailureNotice(failures, { partial: total.length > 0 });
-    return failureLine ? `${parts.join("")}\n${failureLine}` : parts.join("");
-  };
-
-  if (event.message_type === "image" && !userContent) {
-    const imageAttachments = downloadedAttachments.filter((item) => item?.type === "image");
-    if (!imageAttachments.length) {
-      await sendText(
-        chatId,
-        formatAttachmentFailureNotice(attachmentFailures) || "收到图片消息，但图片下载失败；我还拿不到图片本体。",
-        "image-download-failed",
-        messageId,
-      );
-      return;
-    }
-    const { total, droppedCount } = await withAttachmentLock(chatId, () => {
-      const added = addPendingAttachments(chatId, downloadedAttachments);
-      return { total: cleanupPendingAttachments(chatId), droppedCount: added?.droppedCount || 0 };
-    });
-    await sendText(chatId, formatPendingAck(total, droppedCount, attachmentFailures), "attachment-received", messageId);
-    return;
-  }
-
-  if (event.message_type === "file" && !userContent) {
-    const fileAttachments = downloadedAttachments.filter((item) => item?.sourceKind === "file" || item?.type === "file");
-    if (!fileAttachments.length) {
-      await sendText(
-        chatId,
-        formatAttachmentFailureNotice(attachmentFailures)
-          || `收到文件消息，但文件下载失败或超过 ${formatBytes(CONFIG.maxFileAttachmentBytes)} 限制；我还拿不到文件本体。`,
-        "file-download-failed",
-        messageId,
-      );
-      return;
-    }
-    const { total, droppedCount } = await withAttachmentLock(chatId, () => {
-      const added = addPendingAttachments(chatId, downloadedAttachments);
-      return { total: cleanupPendingAttachments(chatId), droppedCount: added?.droppedCount || 0 };
-    });
-    await sendText(chatId, formatPendingAck(total, droppedCount, attachmentFailures), "attachment-received", messageId);
-    return;
-  }
-
-  if ((downloadedAttachments.length || attachmentFailures.length) && !userContent) {
+  if (!userContent && (["image", "file", "media", "audio"].includes(msgType) || downloadedAttachments.length || attachmentFailures.length)) {
+    const formatAck = (total, droppedCount, failures) => (
+      typeof attachmentIntake !== "undefined"
+        ? attachmentIntake.formatPendingAckMessage(total, droppedCount, failures, msgType)
+        : (total.length ? `已收到 ${formatAttachmentCounts(total)}，请继续发送文字消息来触发处理。` : "收到附件消息，但附件下载失败；请稍后重发。")
+    );
     if (!downloadedAttachments.length) {
       await sendText(
         chatId,
-        formatAttachmentFailureNotice(attachmentFailures) || "收到附件消息，但附件下载失败；请稍后重发。",
-        "attachment-download-failed",
+        formatAck([], 0, attachmentFailures),
+        msgType === "image" ? "image-download-failed" : msgType === "file" ? "file-download-failed" : "attachment-download-failed",
         messageId,
       );
       return;
@@ -1125,15 +1096,28 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
       const added = addPendingAttachments(chatId, downloadedAttachments);
       return { total: cleanupPendingAttachments(chatId), droppedCount: added?.droppedCount || 0 };
     });
-    await sendText(chatId, formatPendingAck(total, droppedCount, attachmentFailures), "attachment-received", messageId);
+    await sendText(chatId, formatAck(total, droppedCount, attachmentFailures), "attachment-received", messageId);
     return;
   }
+
+  if (typeof pendingAttachmentStore !== "undefined" && typeof pendingAttachmentStore.waitForDownloads === "function") {
+    await pendingAttachmentStore.waitForDownloads(chatId, { maxSeq: event.enqueueSeq });
+  }
+  const pendingAttachments = await withAttachmentLock(chatId, () => (
+    event.enqueueSeq ? takePendingAttachments(chatId, { maxSeq: event.enqueueSeq }) : takePendingAttachments(chatId)
+  ));
+  const consumedAck = typeof attachmentIntake !== "undefined" ? attachmentIntake.consumePendingAck(chatId) : { failures: [] };
+  if (consumedAck.failures.length) {
+    attachmentFailures.push(...consumedAck.failures);
+    event.attachmentFailures = attachmentFailures;
+  }
+  event.attachments = [...pendingAttachments, ...downloadedAttachments];
 
   if (attachmentFailures.length && userContent) {
     await sendText(
       chatId,
       formatAttachmentFailureNotice(attachmentFailures, {
-        partial: downloadedAttachments.length > 0,
+        partial: event.attachments.length > 0,
         withText: true,
       }),
       "attachment-failure-notice",
@@ -1146,9 +1130,6 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
       });
     });
   }
-
-  const pendingAttachments = await withAttachmentLock(chatId, () => takePendingAttachments(chatId));
-  event.attachments = [...pendingAttachments, ...downloadedAttachments];
 
   if (event.message_type && event.message_type !== "text" && event.message_type !== "post" && !event.cardReadable && !event.attachments.length) {
     await sendText(chatId, `我收到了 ${event.message_type} 消息，但当前桥接版本还不能处理这种类型。`, "unsupported", messageId);

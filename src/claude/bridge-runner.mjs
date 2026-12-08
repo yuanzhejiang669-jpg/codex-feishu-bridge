@@ -94,6 +94,8 @@ export function claudeContent(text, attachments = [], options = {}) {
       name: item.fileName || item.name || item.file_name || path.basename(item.path || ''),
       type: demotedReason ? 'file' : item.type,
       path: item.path,
+      ...(item.duration ? { duration: item.duration } : {}),
+      ...(item.mimeType ? { mimeType: item.mimeType } : {}),
       ...(demotedReason ? { inlineVision: false, demotedReason } : {}),
     };
   }), null, 2) });
@@ -117,7 +119,10 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       ? pendingAttachments.withAttachmentLock(chatId, fn)
       : Promise.resolve().then(fn)
   );
-  const takePendingForChat = (chatId) => (pendingAttachments?.take ? pendingAttachments.take(chatId) : []);
+  const takePendingForChat = (chatId, options) => (pendingAttachments?.take ? pendingAttachments.take(chatId, options) : []);
+  const waitForDownloadsForChat = (chatId, options) => (
+    pendingAttachments?.waitForDownloads ? pendingAttachments.waitForDownloads(chatId, options) : Promise.resolve()
+  );
   const restorePendingForChat = (chatId, items) => {
     if (!items?.length) return;
     if (pendingAttachments?.restore) pendingAttachments.restore(chatId, items);
@@ -1351,8 +1356,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           }
           return;
         }
+        await waitForDownloadsForChat(chatId, { maxSeq: event?.enqueueSeq });
         takenAttachments = await withAttachmentLock(chatId, () => [
-          ...takePendingForChat(chatId),
+          ...takePendingForChat(chatId, { maxSeq: event?.enqueueSeq }),
           ...directAttachments,
         ]);
         const payload = claudeContent(command.rest, takenAttachments);

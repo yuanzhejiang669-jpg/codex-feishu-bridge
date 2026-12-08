@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import configuration from './configuration.cjs';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
-import { formatDemotedVisionNotice, partitionVisionAttachments } from '../attachments/vision-guard.mjs';
+import { formatDemotedVisionNotice, mediaMimeType, partitionVisionAttachments } from '../attachments/vision-guard.mjs';
 
 export const DEFAULT_MAX_LINE_BYTES = 128 * 1024 * 1024;
 export const MAX_ALLOWED_LINE_BYTES = 450 * 1024 * 1024;
@@ -37,17 +37,43 @@ export function antigravityEnvironment(environment, provider = {}) {
   return env;
 }
 
+function formatAntigravityMediaNotice(files = []) {
+  const mediaEntries = files.filter(({ attachment }) => (
+    attachment?.path && (attachment.type === 'video' || attachment.type === 'audio')
+  ));
+  if (!mediaEntries.length) return '';
+  const lines = mediaEntries.map(({ attachment }, index) => {
+    const filename = attachment.fileName || attachment.name || path.basename(attachment.path);
+    const sizeMb = Number(attachment.sizeBytes || 0) > 0
+      ? `${(Number(attachment.sizeBytes) / (1024 * 1024)).toFixed(1)} MB`
+      : '';
+    const meta = [attachment.type, attachment.duration || '', sizeMb].filter(Boolean).join(', ');
+    return `${index + 1}. ${filename}: ${attachment.path}${meta ? ` (${meta})` : ''}`;
+  });
+  return [
+    '[本地媒体附件] 以下视频/音频已完整下载到本地，可直接调用 read_file 读取其内容：',
+    ...lines,
+  ].join('\n');
+}
+
 export function antigravityContent(text, attachments = [], options = {}) {
   const { inlineImages, demotedImages, files, limits } = partitionVisionAttachments(attachments, options);
   const demotedNotice = formatDemotedVisionNotice(demotedImages, limits);
-  const combinedText = [text, demotedNotice].filter(Boolean).join('\n\n');
+  const mediaNotice = formatAntigravityMediaNotice(files);
+  const combinedText = [text, mediaNotice, demotedNotice].filter(Boolean).join('\n\n');
   const content = combinedText ? [{ type: 'text', text: combinedText }] : [];
   for (const { attachment, mimeType } of inlineImages) {
     content.push({ type: 'image', mimeType, data: fs.readFileSync(attachment.path).toString('base64') });
   }
   for (const { attachment } of files) {
     const filename = attachment.fileName || attachment.name || path.basename(attachment.path);
-    content.push({ type: 'resource_link', uri: pathToFileURL(path.resolve(attachment.path)).href, name: filename });
+    const mimeType = attachment.mimeType || mediaMimeType(attachment.path) || mediaMimeType(filename);
+    content.push({
+      type: 'resource_link',
+      uri: pathToFileURL(path.resolve(attachment.path)).href,
+      name: filename,
+      ...(mimeType ? { mimeType } : {}),
+    });
   }
   return content.length ? content : [{ type: 'text', text: '(attachment only)' }];
 }

@@ -167,6 +167,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- [v0.10.42 飞书视频/语音支持与批量附件静默暂存说明](apps/desktop/docs/release-0.10.42.md)
 - [v0.10.41 轻量收敛与完整退出说明](apps/desktop/docs/release-0.10.41.md)
 
 ### 源码维护与历史兼容（新部署无需阅读）

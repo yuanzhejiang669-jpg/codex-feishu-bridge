@@ -213,7 +213,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       ? pendingAttachments.withAttachmentLock(chatId, fn)
       : Promise.resolve().then(fn)
   );
-  const takePendingForChat = (chatId) => (pendingAttachments?.take ? pendingAttachments.take(chatId) : []);
+  const takePendingForChat = (chatId, options) => (pendingAttachments?.take ? pendingAttachments.take(chatId, options) : []);
+  const waitForDownloadsForChat = (chatId, options) => (
+    pendingAttachments?.waitForDownloads ? pendingAttachments.waitForDownloads(chatId, options) : Promise.resolve()
+  );
   const restorePendingForChat = (chatId, items) => {
     if (!items?.length) return;
     if (pendingAttachments?.restore) pendingAttachments.restore(chatId, items);
@@ -1416,7 +1419,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           if (directAttachments.length) await withAttachmentLock(chatId, () => restorePendingForChat(chatId, directAttachments));
           return;
         }
-        takenAttachments = await withAttachmentLock(chatId, () => [...takePendingForChat(chatId), ...directAttachments]);
+        await waitForDownloadsForChat(chatId, { maxSeq: event?.enqueueSeq });
+        takenAttachments = await withAttachmentLock(chatId, () => [
+          ...takePendingForChat(chatId, { maxSeq: event?.enqueueSeq }),
+          ...directAttachments,
+        ]);
         const payload = antigravityContent(userContent, takenAttachments);
         if (entry && isSteerEntryCancelled(liveJob, entry)) {
           outcome = 'cancelled';

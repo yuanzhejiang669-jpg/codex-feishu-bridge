@@ -59,6 +59,7 @@ export function createCommandRouter(deps = {}) {
     log,
     addPendingAttachments,
     cleanupPendingAttachments,
+    pendingAttachmentStore,
     takePendingAttachments,
     withAttachmentLock,
     activeCodexJobs,
@@ -2116,7 +2117,10 @@ export function createCommandRouter(deps = {}) {
         return;
       }
 
-      const pendingTaken = await withAttachmentLock(chatId, () => takePendingAttachments(chatId));
+      await pendingAttachmentStore?.waitForDownloads?.(chatId, { maxSeq: event?.enqueueSeq });
+      const pendingTaken = await withAttachmentLock(chatId, () => (
+        event?.enqueueSeq ? takePendingAttachments(chatId, { maxSeq: event.enqueueSeq }) : takePendingAttachments(chatId)
+      ));
       steerAttachments = [...pendingTaken, ...directAttachments];
       event.attachments = steerAttachments;
 

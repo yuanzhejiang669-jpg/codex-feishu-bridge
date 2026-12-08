@@ -44,6 +44,26 @@ export function chatIdOf(event) {
   ).trim();
 }
 
+export function messageTypeOf(event) {
+  return String(
+    event?.message_type
+      || event?.msg_type
+      || event?.event?.message?.message_type
+      || event?.event?.message?.msg_type
+      || event?.message?.message_type
+      || event?.message?.msg_type
+      || "",
+  ).trim().toLowerCase();
+}
+
+export function messageContentOf(event) {
+  const value = event?.content
+    ?? event?.event?.message?.content
+    ?? event?.message?.content
+    ?? "";
+  return value == null ? "" : value;
+}
+
 export function isRecallEvent(event) {
   const type = eventTypeOf(event);
   return type === "im.message.recalled_v1" || Boolean(event?.recall_time || event?.event?.recall_time);
