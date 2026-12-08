@@ -20,6 +20,7 @@ import {
 import {
   antigravityNativeArtifacts,
   deleteAntigravityNativeConversation,
+  getAntigravityConversationStamp,
   getAntigravityConversationState,
   getAntigravityLastCompactedAt,
   isAntigravityConversationBusy,
@@ -699,16 +700,12 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   }
 
   function nativeConversationStamp(target, conversationId) {
-    if (!target?.geminiDir || !target?.appDataDir || !conversationId) return 0;
-    let maxMtime = 0;
-    const convDir = path.join(target.geminiDir, target.appDataDir, 'conversations');
-    for (const ext of ['.db', '.pb']) {
-      try {
-        const stat = fs.statSync(path.join(convDir, `${conversationId}${ext}`));
-        if (stat.mtimeMs > maxMtime) maxMtime = stat.mtimeMs;
-      } catch {}
-    }
-    return maxMtime;
+    if (!target?.geminiDir || !target?.appDataDir || !conversationId) return '';
+    return getAntigravityConversationStamp({
+      geminiDir: target.geminiDir,
+      appDataDir: target.appDataDir,
+      conversationId,
+    });
   }
 
   async function retireWarmSession(chatId, _reason = 'retired') {

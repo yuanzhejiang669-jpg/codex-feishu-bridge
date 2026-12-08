@@ -198,7 +198,7 @@ function isInsideRoot(root, target) {
 }
 
 export function getAntigravityConversationState({ geminiDir, appDataDir = 'antigravity', conversationId } = {}) {
-  const empty = { exists: false, status: '', running: false, notFullyIdle: false, updatedAt: 0 };
+  const empty = { exists: false, status: '', running: false, notFullyIdle: false, stepCount: 0, updatedAt: 0 };
   if (!geminiDir || !conversationId) return empty;
   const dbPath = path.join(path.resolve(geminiDir), appDataDir, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) return empty;
@@ -207,7 +207,7 @@ export function getAntigravityConversationState({ geminiDir, appDataDir = 'antig
     db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 2000;');
     const row = db.prepare(
-      'SELECT status, not_fully_idle, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
+      'SELECT status, not_fully_idle, step_count, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
     ).get(String(conversationId));
     if (!row) return empty;
     const status = String(row.status || '').trim();
@@ -221,6 +221,7 @@ export function getAntigravityConversationState({ geminiDir, appDataDir = 'antig
       status,
       running,
       notFullyIdle,
+      stepCount: Number(row.step_count || 0),
       updatedAt: parseTimestamp(row.last_modified_time),
     };
   } catch {
@@ -228,6 +229,31 @@ export function getAntigravityConversationState({ geminiDir, appDataDir = 'antig
   } finally {
     try { db?.close(); } catch {}
   }
+}
+
+export function getAntigravityConversationStamp({ geminiDir, appDataDir = 'antigravity', conversationId } = {}) {
+  const id = String(conversationId || '').trim();
+  if (!geminiDir || !appDataDir || !id || /[\\/]/.test(id) || id === '.' || id === '..') return '';
+  const baseDir = path.join(path.resolve(geminiDir), appDataDir);
+  // Modern Antigravity stores conversations in SQLite WAL mode (`conversations/<id>.db`),
+  // whose `.db` mtime is bumped ~30s after every idle turn by an automatic WAL checkpoint
+  // without any new user/assistant turn. Track `transcript.jsonl` first so real external
+  // IDE/CLI turns invalidate immediately while idle WAL checkpoints never evict warm workers.
+  const transcriptPath = path.join(baseDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  try {
+    const stat = fs.statSync(transcriptPath);
+    if (stat.isFile()) return `transcript:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+  } catch {}
+  // Legacy non-WAL protobuf conversation files (`conversations/<id>.pb`).
+  const pbPath = path.join(baseDir, 'conversations', `${id}.pb`);
+  try {
+    const stat = fs.statSync(pbPath);
+    if (stat.isFile()) return `pb:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+  } catch {}
+  // Fallback to `conversation_summaries.db` (also unaffected by per-conversation `.db` WAL checkpoints).
+  const state = getAntigravityConversationState({ geminiDir, appDataDir, conversationId: id });
+  if (state.exists) return `summary:${state.stepCount}:${state.updatedAt}`;
+  return '';
 }
 
 export function isAntigravityConversationBusy({ geminiDir, appDataDir = 'antigravity', conversationId } = {}) {
