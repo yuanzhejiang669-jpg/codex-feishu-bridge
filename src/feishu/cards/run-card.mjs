@@ -11,6 +11,7 @@ import {
   truncateWithOverflowByBytes,
   wrapCodeBlock,
 } from "./primitives.mjs";
+import { runCardButtonElements } from "./run-card-buttons.mjs";
 import {
   appServerToolStatus,
   createRunActivity,
@@ -591,6 +592,7 @@ export function createRunCardRenderer(deps = {}) {
       elements.push(noteMd(renderDoneMeta(state)));
     }
 
+    elements.push(...runCardButtonElements(state, CONFIG));
     state.cardOverflowText = "";
     return fitCardToByteBudget({
       schema: "2.0",

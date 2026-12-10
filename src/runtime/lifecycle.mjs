@@ -9,6 +9,20 @@ import {
   messageIdOf,
 } from "../feishu/events.mjs";
 import { waitForActiveChildrenShutdown } from "./process-runner.mjs";
+import { isFeatureEventKey, needsGracefulStop } from "./features.mjs";
+
+// Resolves true when the child closes, false after timeoutMs.
+function waitForChildClose(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    timer.unref?.();
+    child.once("close", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
 
 export function createBridgeLifecycle(deps = {}) {
   const {
@@ -129,10 +143,11 @@ export function createBridgeLifecycle(deps = {}) {
     });
     activeChildren.set(child.pid, { child, label: `${CONFIG.larkCli.command} ${eventArgs.join(" ")}` });
 
-    shutdownCallbacks.add(() => {
+    shutdownCallbacks.add(async () => {
       try {
         child.stdin.end();
       } catch {}
+      if (needsGracefulStop(eventKey)) await waitForChildClose(child, 4000);
       try {
         child.kill("SIGTERM");
       } catch {}
@@ -170,6 +185,11 @@ export function createBridgeLifecycle(deps = {}) {
             }
             event._alreadyRemembered = true;
           }
+        }
+        if (isFeatureEventKey(eventKey)) {
+          if (typeof deps.routeSideEvent === "function") deps.routeSideEvent(eventKey, event);
+          else log("WARN", "feature event dropped: no side-event router", { eventKey });
+          return;
         }
         eventDispatcher.enqueue(event);
       } catch (error) {

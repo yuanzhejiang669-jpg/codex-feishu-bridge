@@ -1,0 +1,53 @@
+import { idempotencyKey } from "../feishu/cards/primitives.mjs";
+import { findDeepKey } from "../utils/json.mjs";
+
+export const SYNTHETIC_SOURCES = Object.freeze(["card", "cron", "doc_comment", "menu"]);
+
+// Every synthetic run needs a REAL Feishu message as its anchor: handleEvent, ManagedCard,
+// dedupe locks, active-runs.json and replies are all keyed by message_id.
+// receiveIdType "chat_id" posts into an existing chat; "open_id" posts into the bot's DM with that user.
+export async function sendAnchorMessage(larkJsonWithData, { receiveIdType, receiveId, text, dedupeKey = "" } = {}) {
+  if (!["chat_id", "open_id"].includes(receiveIdType)) throw new Error(`unsupported receive_id_type: ${receiveIdType}`);
+  const target = String(receiveId || "").trim();
+  if (!target) throw new Error("anchor receiveId is empty");
+  const body = String(text || "").trim().slice(0, 500) || "…";
+  const result = await larkJsonWithData(
+    ["api", "POST", "/open-apis/im/v1/messages", "--as", "bot", "--params", JSON.stringify({ receive_id_type: receiveIdType })],
+    {
+      receive_id: target,
+      msg_type: "text",
+      content: JSON.stringify({ text: body }),
+      uuid: idempotencyKey(String(dedupeKey || `${receiveIdType}:${target}:${Date.now()}`), "synthetic-anchor"),
+    },
+  );
+  const messageId = String(findDeepKey(result, "message_id") || "").trim();
+  const chatId = String(findDeepKey(result, "chat_id") || "").trim();
+  if (!messageId.startsWith("om_")) throw new Error(`anchor message_id missing: ${JSON.stringify(result).slice(0, 300)}`);
+  if (!chatId.startsWith("oc_")) throw new Error(`anchor chat_id missing: ${JSON.stringify(result).slice(0, 300)}`);
+  return { messageId, chatId };
+}
+
+// The returned object looks like a plain-text im.message.receive_v1 event from the owner.
+// `synthetic: true` makes handleEvent skip enrichEvent (which would overwrite content with the anchor text).
+export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, senderUnionId = "", text } = {}) {
+  if (!SYNTHETIC_SOURCES.includes(source)) throw new Error(`unknown synthetic source: ${source}`);
+  if (!anchor?.messageId || !anchor?.chatId) throw new Error("synthetic event needs a real anchor message");
+  if (!["p2p", "group"].includes(chatType)) throw new Error(`synthetic chat_type must be p2p or group, got: ${chatType}`);
+  const sender = String(senderOpenId || "").trim();
+  if (!sender) throw new Error("synthetic event needs the owner's open_id as sender");
+  const content = String(text || "").trim();
+  if (!content) throw new Error("synthetic event text is empty");
+  return {
+    synthetic: true,
+    synthetic_source: source,
+    event_id: `synthetic_${source}_${anchor.messageId}`,
+    message_id: anchor.messageId,
+    chat_id: anchor.chatId,
+    chat_type: chatType,
+    sender_id: sender,
+    sender_union_id: String(senderUnionId || "").trim(),
+    message_type: "text",
+    content: JSON.stringify({ text: content }),
+    create_time: String(Date.now()),
+  };
+}

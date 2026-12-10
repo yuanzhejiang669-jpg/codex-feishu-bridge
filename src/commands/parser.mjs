@@ -8,15 +8,15 @@ const CODEX_BRIDGE_COMMANDS = new Set([
   '/help', '/status', '/new', '/how', '/now', '/context', '/goal', '/provider',
   '/model', '/effort', '/fast', '/compact', '/steer', '/stop', '/stopall',
   '/queue', '/clearqueue', '/clearqueueall', '/sessions', '/list',
-  '/delete', '/del', '/rm', '/confirm', '/switch', '/rename', '/reset',
+  '/delete', '/del', '/rm', '/confirm', '/switch', '/rename', '/reset', '/cron',
 ]);
 const CLAUDE_BRIDGE_COMMANDS = new Set(['/help', '/new', '/list', '/sessions', '/switch', '/rename', '/reset',
   '/status', '/context', '/how', '/now', '/provider', '/model', '/effort', '/stop', '/stopall', '/queue',
-  '/clearqueue', '/clearqueueall', '/approve', '/deny', '/goal', '/fast', '/compact', '/delete', '/del', '/rm', '/confirm', '/steer']);
+  '/clearqueue', '/clearqueueall', '/approve', '/deny', '/goal', '/fast', '/compact', '/delete', '/del', '/rm', '/confirm', '/steer', '/cron']);
 const ANTIGRAVITY_BRIDGE_COMMANDS = new Set(['/help', '/new', '/list', '/sessions', '/switch', '/rename', '/reset',
   '/status', '/context', '/how', '/now', '/provider', '/model', '/effort', '/mode', '/stop', '/stopall', '/queue',
   '/clearqueue', '/clearqueueall', '/approve', '/deny', '/delete', '/del', '/rm', '/confirm',
-  '/steer', '/fast']);
+  '/steer', '/fast', '/cron']);
 
 export function parseCommand(content, { extractText = null, engine = 'codex' } = {}) {
   const text = (typeof extractText === "function" ? extractText(content) : "") || normalizeUserContent(content);

@@ -156,6 +156,10 @@ export function createCommandRouter(deps = {}) {
     const messageId = event.message_id || event.id || chatId;
     try {
       const accessCtx = recordChatScope(chatId, event);
+      if (command.name === "/cron") {
+        await deps.handleCronCommand(event, command);
+        return;
+      }
       if (CONFIG.engine === 'antigravity' && await antigravityBridge.handleCommand(event, command)) return;
       log("INFO", "command received", { messageId, chatId, command: command.name });
       if (CONFIG.engine === 'claude' && await claudeBridge.handleCommand(event, command)) return;
@@ -2292,6 +2296,7 @@ export function createCommandRouter(deps = {}) {
       "`/stop all` / `/stopall` — 停止当前任务，并清空本 Bot 全部等待队列",
       "`/queue` — 查看等待队列",
       "`/clearqueue [all]` / `/clearqueueall` — 清空当前聊天或全部等待队列",
+      "`/cron help` — 定时任务：例如 `/cron add 每天 09:00 <提示词>`、`/cron list`、`/cron del <编号>`",
       "`/list` — 同 `/sessions`",
       "",
       "直接发送文本会进入当前会话。群聊里可以 @codex助手 后发送文本。",

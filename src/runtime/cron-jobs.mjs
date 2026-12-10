@@ -1,0 +1,295 @@
+import { readJsonFile, writeJsonFileAtomicSync } from "../utils/json.mjs";
+
+export const CRON_LIMITS = Object.freeze({
+  maxJobs: 20,
+  minIntervalMinutes: 10,
+  maxIntervalMinutes: 7 * 24 * 60,
+  maxPromptChars: 2000,
+  catchUpMs: 6 * 60 * 60 * 1000,
+  tickMs: 20_000,
+  maxFiresPerTick: 3,
+});
+
+const SCHEDULE_KINDS = Object.freeze(["daily", "weekdays", "weekly", "interval", "once"]);
+const WEEKDAY_BY_CHAR = Object.freeze({
+  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0,
+  1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 0,
+});
+const WEEKDAY_LABEL = Object.freeze(["日", "一", "二", "三", "四", "五", "六"]);
+const TIME = String.raw`(\d{1,2})[:：](\d{2})`;
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function parseTime(hourText, minuteText) {
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return { hour, minute };
+}
+
+export function formatLocalTime(ms) {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())} 周${WEEKDAY_LABEL[d.getDay()]}`;
+}
+
+export function describeSchedule(schedule) {
+  const hm = `${pad2(schedule?.hour)}:${pad2(schedule?.minute)}`;
+  switch (schedule?.kind) {
+    case "daily": return `每天 ${hm}`;
+    case "weekdays": return `工作日 ${hm}`;
+    case "weekly": return `每周${WEEKDAY_LABEL[schedule.weekday]} ${hm}`;
+    case "interval": return schedule.minutes % 60 === 0 ? `每 ${schedule.minutes / 60} 小时` : `每 ${schedule.minutes} 分钟`;
+    case "once": return `一次性 ${formatLocalTime(schedule.at)}`;
+    default: return "未知计划";
+  }
+}
+
+function finish(schedule, rawPrompt) {
+  const prompt = String(rawPrompt || "").trim();
+  if (!prompt) return { error: "缺少要执行的提示词" };
+  if (prompt.length > CRON_LIMITS.maxPromptChars) return { error: `提示词过长（最多 ${CRON_LIMITS.maxPromptChars} 字）` };
+  return { schedule, scheduleText: describeSchedule(schedule), prompt };
+}
+
+// Input is everything after "/cron add". Returns { schedule, scheduleText, prompt } or { error }.
+export function parseCronAdd(input, nowMs = Date.now()) {
+  const text = String(input || "").trim();
+  if (!text) return { error: "缺少时间和提示词" };
+  let m = text.match(new RegExp(String.raw`^(?:每天|每日)\s*${TIME}\s+([\s\S]+)$`));
+  if (m) {
+    const time = parseTime(m[1], m[2]);
+    return time ? finish({ kind: "daily", ...time }, m[3]) : { error: "时间无效，请用 00:00–23:59" };
+  }
+  m = text.match(new RegExp(String.raw`^(?:工作日|每个工作日|每工作日)\s*${TIME}\s+([\s\S]+)$`));
+  if (m) {
+    const time = parseTime(m[1], m[2]);
+    return time ? finish({ kind: "weekdays", ...time }, m[3]) : { error: "时间无效，请用 00:00–23:59" };
+  }
+  m = text.match(new RegExp(String.raw`^(?:每周|每星期|每礼拜)([一二三四五六日天1-7])\s*${TIME}\s+([\s\S]+)$`));
+  if (m) {
+    const time = parseTime(m[2], m[3]);
+    return time ? finish({ kind: "weekly", weekday: WEEKDAY_BY_CHAR[m[1]], ...time }, m[4]) : { error: "时间无效，请用 00:00–23:59" };
+  }
+  m = text.match(/^每\s*(\d{1,4})?\s*(分钟|小时)\s+([\s\S]+)$/);
+  if (m) {
+    const count = m[1] ? Number(m[1]) : 1;
+    const minutes = m[2] === "小时" ? count * 60 : count;
+    if (minutes < CRON_LIMITS.minIntervalMinutes) return { error: `间隔太短，最短 ${CRON_LIMITS.minIntervalMinutes} 分钟` };
+    if (minutes > CRON_LIMITS.maxIntervalMinutes) return { error: "间隔太长，最长 7 天" };
+    return finish({ kind: "interval", minutes }, m[3]);
+  }
+  m = text.match(new RegExp(String.raw`^(今天|明天|后天)\s*${TIME}\s+([\s\S]+)$`));
+  if (m) {
+    const time = parseTime(m[2], m[3]);
+    if (!time) return { error: "时间无效，请用 00:00–23:59" };
+    const base = new Date(nowMs);
+    const dayOffset = { 今天: 0, 明天: 1, 后天: 2 }[m[1]];
+    const at = new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, time.hour, time.minute, 0, 0).getTime();
+    if (at <= nowMs) return { error: "这个时间已经过去了" };
+    return finish({ kind: "once", at }, m[4]);
+  }
+  m = text.match(new RegExp(String.raw`^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+${TIME}\s+([\s\S]+)$`));
+  if (m) {
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const time = parseTime(m[4], m[5]);
+    if (!time) return { error: "时间无效，请用 00:00–23:59" };
+    const date = new Date(year, month - 1, day, time.hour, time.minute, 0, 0);
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return { error: "日期无效" };
+    if (date.getTime() <= nowMs) return { error: "这个时间已经过去了" };
+    return finish({ kind: "once", at: date.getTime() }, m[6]);
+  }
+  return { error: "无法识别时间格式" };
+}
+
+// Next fire time strictly after afterMs, or null when the schedule will never fire again.
+export function nextRunAfter(schedule, afterMs) {
+  switch (schedule?.kind) {
+    case "once":
+      return Number(schedule.at) > afterMs ? Number(schedule.at) : null;
+    case "interval":
+      return afterMs + Number(schedule.minutes) * 60_000;
+    case "daily":
+    case "weekdays":
+    case "weekly": {
+      const after = new Date(afterMs);
+      for (let offset = 0; offset <= 8; offset += 1) {
+        const candidate = new Date(after.getFullYear(), after.getMonth(), after.getDate() + offset, schedule.hour, schedule.minute, 0, 0);
+        if (candidate.getTime() <= afterMs) continue;
+        const weekday = candidate.getDay();
+        if (schedule.kind === "weekdays" && (weekday === 0 || weekday === 6)) continue;
+        if (schedule.kind === "weekly" && weekday !== schedule.weekday) continue;
+        return candidate.getTime();
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+function isValidJob(job) {
+  return Boolean(
+    job
+      && Number.isInteger(job.id) && job.id > 0
+      && typeof job.chatId === "string" && job.chatId
+      && ["p2p", "group"].includes(job.chatType)
+      && typeof job.prompt === "string" && job.prompt
+      && job.schedule && SCHEDULE_KINDS.includes(job.schedule.kind),
+  );
+}
+
+// File-backed job store. Every mutation is synchronous (read -> change -> atomic write),
+// so the scheduler tick and /cron commands can never interleave inside one update.
+export function createCronJobs({ file, now = () => Date.now() } = {}) {
+  if (!file) throw new Error("cron store file is required");
+
+  function read() {
+    const data = readJsonFile(file);
+    const jobs = Array.isArray(data?.jobs) ? data.jobs.filter(isValidJob) : [];
+    const maxId = jobs.reduce((max, job) => Math.max(max, job.id), 0);
+    const nextId = Math.max(Number(data?.nextId) || 1, maxId + 1);
+    return { version: 1, nextId, jobs };
+  }
+
+  function write(data) {
+    writeJsonFileAtomicSync(file, data);
+  }
+
+  function list(chatId = "") {
+    const { jobs } = read();
+    return chatId ? jobs.filter((job) => job.chatId === chatId) : jobs;
+  }
+
+  function get(chatId, id) {
+    return list(chatId).find((job) => job.id === Number(id)) || null;
+  }
+
+  function add({ chatId, chatType, creatorOpenId, creatorUnionId = "", schedule, prompt }) {
+    const data = read();
+    if (data.jobs.length >= CRON_LIMITS.maxJobs) {
+      throw new Error(`定时任务已达上限（${CRON_LIMITS.maxJobs} 个），请先用 /cron del <编号> 删除不用的任务`);
+    }
+    const createdAt = now();
+    const nextRunAt = nextRunAfter(schedule, createdAt);
+    if (!nextRunAt) throw new Error("这个时间已经过去了");
+    const job = {
+      id: data.nextId,
+      chatId,
+      chatType,
+      creatorOpenId,
+      creatorUnionId,
+      schedule,
+      scheduleText: describeSchedule(schedule),
+      prompt,
+      enabled: true,
+      createdAt,
+      nextRunAt,
+      lastRunAt: 0,
+      lastStatus: "",
+      runCount: 0,
+    };
+    data.jobs.push(job);
+    data.nextId += 1;
+    write(data);
+    return job;
+  }
+
+  function remove(chatId, id) {
+    const data = read();
+    const before = data.jobs.length;
+    data.jobs = data.jobs.filter((job) => !(job.chatId === chatId && job.id === Number(id)));
+    if (data.jobs.length === before) return false;
+    write(data);
+    return true;
+  }
+
+  function setEnabled(chatId, id, enabled) {
+    const data = read();
+    const job = data.jobs.find((item) => item.chatId === chatId && item.id === Number(id));
+    if (!job) return null;
+    job.enabled = Boolean(enabled);
+    if (job.enabled) {
+      const next = nextRunAfter(job.schedule, now());
+      job.nextRunAt = next || 0;
+      if (!next) job.enabled = false;
+    }
+    write(data);
+    return job;
+  }
+
+  function markResult(id, status) {
+    const data = read();
+    const job = data.jobs.find((item) => item.id === Number(id));
+    if (!job) return;
+    job.lastStatus = String(status || "").slice(0, 300);
+    write(data);
+  }
+
+  // Claims due jobs and persists their NEXT run time before returning them,
+  // so a crash right after this call can never fire the same occurrence twice.
+  function takeDue() {
+    const data = read();
+    const t = now();
+    const due = [];
+    let changed = false;
+    for (const job of data.jobs) {
+      if (!job.enabled || !Number(job.nextRunAt) || job.nextRunAt > t) continue;
+      if (due.length >= CRON_LIMITS.maxFiresPerTick) break;
+      const scheduledAt = job.nextRunAt;
+      const missed = t - scheduledAt > CRON_LIMITS.catchUpMs;
+      const next = nextRunAfter(job.schedule, t);
+      job.nextRunAt = next || 0;
+      if (job.schedule.kind === "once" || !next) job.enabled = false;
+      changed = true;
+      if (missed) {
+        job.lastStatus = `missed ${formatLocalTime(scheduledAt)}`;
+        continue;
+      }
+      job.lastRunAt = t;
+      job.runCount = Number(job.runCount || 0) + 1;
+      job.lastStatus = "firing";
+      due.push({ ...job, scheduledAt });
+    }
+    if (changed) write(data);
+    return due;
+  }
+
+  return { file, list, get, add, remove, setEnabled, markResult, takeDue };
+}
+
+export function startCronScheduler({ cronJobs, fire, tickMs = CRON_LIMITS.tickMs, isShuttingDown = () => false, log = () => {} } = {}) {
+  let running = false;
+
+  async function tick() {
+    if (running || isShuttingDown()) return 0;
+    running = true;
+    let fired = 0;
+    try {
+      for (const job of cronJobs.takeDue()) {
+        try {
+          await fire(job);
+          cronJobs.markResult(job.id, "fired");
+          fired += 1;
+        } catch (error) {
+          const message = String(error?.message || error).slice(0, 200);
+          cronJobs.markResult(job.id, `failed: ${message}`);
+          log("WARN", "cron job fire failed", { jobId: job.id, chatId: job.chatId, error: message });
+        }
+      }
+    } catch (error) {
+      log("ERROR", "cron scheduler tick failed", { error: String(error?.stack || error) });
+    } finally {
+      running = false;
+    }
+    return fired;
+  }
+
+  const timer = setInterval(() => { void tick(); }, Math.max(1000, Number(tickMs) || CRON_LIMITS.tickMs));
+  timer.unref?.();
+  return { tick, stop: () => clearInterval(timer) };
+}

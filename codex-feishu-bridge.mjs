@@ -86,6 +86,7 @@ import { createRunCardRenderer } from "./src/feishu/cards/run-card.mjs";
 import { createCodexRunner } from "./src/codex/runner.mjs";
 import { createCommandRouter } from "./src/commands/router.mjs";
 import { createBridgeLifecycle } from "./src/runtime/lifecycle.mjs";
+import { applyFeatureConfig, createInteractionFeatures } from "./src/runtime/interaction-features.mjs";
 
 function safeRelativePath(value, fallback) {
   const raw = String(value || "").trim().replace(/\\/g, "/");
@@ -216,6 +217,7 @@ const CONFIG = {
   codexHome: CODEX_HOME_PATH,
   desktopCodexHome: DESKTOP_CODEX_HOME_PATH,
 };
+applyFeatureConfig(CONFIG, { dataRoot: DEFAULT_DATA_ROOT });
 
 const { engineDisplayName } = agentEngine;
 const ENGINE_LABEL = engineDisplayName(CONFIG.engine);
@@ -716,7 +718,7 @@ const bridgeRuntime = {
   stats, eventReplayGuard, chatCommandQueue, LEVEL_A_COMMANDS, eventDispatcher,
   safeRelativePath, parseTokens, safeFilePart, removePendingEventsByMessageId, clearPendingEventsForChat,
   pendingEventsForChat, cancelQueuedExecution, queueSummary, handleRecallEvent, isLevelCCommand,
-  isOutOfBandCommand, handleOutOfBandCommand, handleEvent, cleanupClearedDownloads,
+  isOutOfBandCommand, handleOutOfBandCommand, handleEvent, cleanupClearedDownloads, activeOwnerFile, routeSideEvent, handleCronCommand,
 };
 
 const attachments = createAttachmentManager(bridgeRuntime);
@@ -833,6 +835,7 @@ const { handleCommand, formatAnswer, maybeSendThreadHealthReminder } = commandRo
 const lifecycle = createBridgeLifecycle(bridgeRuntime);
 Object.assign(bridgeRuntime, lifecycle);
 const { startConsumer, shutdown } = lifecycle;
+bridgeRuntime.interactionFeatures = createInteractionFeatures(bridgeRuntime);
 
 function parseTokens(stdout) {
   const match = String(stdout || "").match(/tokens used\s*\n?\s*([0-9,]+)/i);
@@ -909,6 +912,9 @@ function isLevelCCommand(command) {
   }
   return false;
 }
+
+function routeSideEvent(eventKey, event) { return bridgeRuntime.interactionFeatures?.routeSideEvent(eventKey, event) ?? false; }
+function handleCronCommand(event, command) { return bridgeRuntime.interactionFeatures?.handleCronCommand(event, command); }
 
 function isOutOfBandCommand(command, event = null) {
   if (!command?.name) return false;
@@ -994,7 +1000,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
 
   // Fast path: fresh unqueued plain-text messages already carry full chat/sender/content payload;
   // skipping the redundant `im +messages-mget` subprocess saves ~1.5-2.5s on every idle turn.
-  const canSkipEnrich = !dispatchControl.wasQueued
+  const canSkipEnrich = rawEvent?.synthetic === true || !dispatchControl.wasQueued
     && rawEvent?.message_type === "text"
     && Boolean(rawEvent?.chat_id && rawEvent?.chat_type && rawEvent?.sender_id)
     && typeof rawEvent?.content === "string"
@@ -1336,6 +1342,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     appendHistory(session, "assistant", result.text);
     codexRunner.syncWarmSessionStamp?.(chatId, session);
     stats.answered += 1;
+    bridgeRuntime.interactionFeatures?.onRunAnswered({ messageId, chatId, text: result.text });
     if (!card || !finalCardFlushOk) {
       const formatted = formatAnswer(result, session);
       await sendMarkdown(
@@ -1462,4 +1469,5 @@ repairStaleActiveRunsOnStartup()
       log("WARN", "owner union_id startup hydration failed", { error: String(error?.stack || error) });
     });
     startConsumer();
+    bridgeRuntime.interactionFeatures?.start();
   });
