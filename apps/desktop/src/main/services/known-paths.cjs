@@ -49,6 +49,7 @@ function collectKnownPaths(state) {
     add(bot.configPath);
     add(bot.runtimeRoot);
     add(bot.logDir);
+    add(bot.featureFilePath);
     if (bot.codexHome) {
       add(path.join(bot.codexHome, "config.toml"));
       add(path.join(bot.codexHome, "skills"));

@@ -106,6 +106,31 @@ function renderPathRow(label, filePath, extraHint = "") {
   `;
 }
 
+function resolveDrawerFeatures(bot) {
+  return {
+    cronJobs: bot?.features?.cronJobs !== false,
+    cardButtons: bot?.features?.cardButtons === true,
+    docComments: bot?.features?.docComments === true,
+    botMenu: bot?.features?.botMenu === true,
+  };
+}
+
+function formatFeatureResourceSummary(features) {
+  const extraCount = [features.cardButtons, features.docComments, features.botMenu].filter(Boolean).length;
+  if (extraCount === 0) {
+    return {
+      pillClass: "pill-ok",
+      pillText: "0 额外进程",
+      hintText: "当前不增加额外 lark-cli 常驻进程（0 MB 额外内存）。",
+    };
+  }
+  return {
+    pillClass: "pill-busy",
+    pillText: `+${extraCount} 个 lark-cli`,
+    hintText: `已勾选 ${extraCount} 项额外监听，将为该 Bot 多常驻 ${extraCount} 个 lark-cli 进程（约 +${extraCount * 15} ~ ${extraCount * 30} MB）；点击底部“保存配置”生效。`,
+  };
+}
+
 function renderConfigTab(bot, state) {
   const engine = normalizeEngine(bot.engine);
   const efforts = ["low", "medium", "high", "xhigh", "max"];
@@ -265,6 +290,10 @@ function renderConfigTab(bot, state) {
     `;
   }
 
+  const features = resolveDrawerFeatures(bot);
+  const featureSummary = formatFeatureResourceSummary(features);
+  const envOverrides = Array.isArray(bot.featureEnvOverrides) ? bot.featureEnvOverrides : [];
+
   return `
     <form id="drawer-config-form" class="item-list">
       <div class="field">
@@ -280,6 +309,52 @@ function renderConfigTab(bot, state) {
           <div class="field-hint">桌面端启动后自动拉起并在异常退出时按退避策略恢复此 Bot。</div>
         </span>
       </label>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">飞书交互能力开关</h3>
+            <div class="card-sub" id="cfg-features-summary-hint">${escapeHtml(featureSummary.hintText)}</div>
+          </div>
+          <span class="pill ${featureSummary.pillClass}" id="cfg-features-summary-pill">${escapeHtml(featureSummary.pillText)}</span>
+        </div>
+        <div class="card-body item-list">
+          <label class="checkbox-row">
+            <input type="checkbox" class="cfg-feature-toggle" id="cfg-feature-cron" ${features.cronJobs ? "checked" : ""} />
+            <span>
+              <strong>定时任务（<code>/cron</code>）</strong>
+              <div class="field-hint">不增加常驻进程（0 MB），无需配置飞书后台；在聊天里发 <code>/cron add 每天 09:00 &lt;提示词&gt;</code> 即可使用。</div>
+            </span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" class="cfg-feature-toggle" id="cfg-feature-card-buttons" ${features.cardButtons ? "checked" : ""} />
+            <span>
+              <strong>运行卡片交互按钮（停止 / 清空队列 / 删除确认）</strong>
+              <div class="field-hint">需多常驻 1 个 lark-cli 进程；在飞书后台“事件与回调”开启长连接卡片回调（<code>card.action.trigger</code>）后即可点击生效。</div>
+            </span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" class="cfg-feature-toggle" id="cfg-feature-doc-comments" ${features.docComments ? "checked" : ""} />
+            <span>
+              <strong>云文档评论 @机器人</strong>
+              <div class="field-hint">需多常驻 1 个 lark-cli 进程；需在飞书后台订阅 <code>drive.notice.comment_add_v1</code> 事件。</div>
+            </span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" class="cfg-feature-toggle" id="cfg-feature-bot-menu" ${features.botMenu ? "checked" : ""} />
+            <span>
+              <strong>底部固定菜单（快捷操作栏）</strong>
+              <div class="field-hint">需多常驻 1 个 lark-cli 进程；需在飞书后台“机器人”配置自定义菜单并订阅 <code>application.bot.menu_v6</code>。</div>
+            </span>
+          </label>
+          ${envOverrides.length ? `<div class="field-hint text-warn">注意：当前进程环境变量覆盖了以下开关：${escapeHtml(envOverrides.join("、"))}。</div>` : ""}
+          <div class="inline-actions">
+            <button class="btn btn-sm" type="button" id="btn-cfg-console-event">打开事件与回调</button>
+            <button class="btn btn-sm" type="button" id="btn-cfg-console-bot">打开机器人菜单</button>
+            <button class="btn btn-sm" type="button" id="btn-cfg-console-perm">打开权限管理</button>
+          </div>
+        </div>
+      </div>
     </form>
 
     <div class="card">
@@ -295,6 +370,7 @@ function renderConfigTab(bot, state) {
         ${engine === "claude" ? renderPathRow("Claude Home", bot.claudeHome) : ""}
         ${engine === "antigravity" ? renderPathRow("Antigravity Home", bot.antigravityHome || state?.antigravityConfiguration?.home, "全 Antigravity 共享登录目录") : ""}
         ${renderPathRow("运行态目录", bot.runtimeRoot)}
+        ${bot.featureFilePath && bot.featureFileExists ? renderPathRow("能力开关文件", bot.featureFilePath, "与桥接引擎共用 state/features.json") : ""}
       </div>
     </div>
   `;
@@ -639,6 +715,46 @@ export function renderBotDrawer() {
     });
   }
 
+  const updateFeatureSummaryUi = () => {
+    const summary = formatFeatureResourceSummary({
+      cronJobs: Boolean(backdrop.querySelector("#cfg-feature-cron")?.checked),
+      cardButtons: Boolean(backdrop.querySelector("#cfg-feature-card-buttons")?.checked),
+      docComments: Boolean(backdrop.querySelector("#cfg-feature-doc-comments")?.checked),
+      botMenu: Boolean(backdrop.querySelector("#cfg-feature-bot-menu")?.checked),
+    });
+    const pillEl = backdrop.querySelector("#cfg-features-summary-pill");
+    const hintEl = backdrop.querySelector("#cfg-features-summary-hint");
+    if (pillEl) {
+      pillEl.className = `pill ${summary.pillClass}`;
+      pillEl.textContent = summary.pillText;
+    }
+    if (hintEl) hintEl.textContent = summary.hintText;
+  };
+  backdrop.querySelectorAll(".cfg-feature-toggle").forEach((checkbox) => {
+    checkbox.addEventListener("change", updateFeatureSummaryUi);
+  });
+  backdrop.querySelector("#btn-cfg-console-event")?.addEventListener("click", async () => {
+    try {
+      await api.openFeishuConsole({ name: bot.name, section: "event" });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    }
+  });
+  backdrop.querySelector("#btn-cfg-console-bot")?.addEventListener("click", async () => {
+    try {
+      await api.openFeishuConsole({ name: bot.name, section: "bot" });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    }
+  });
+  backdrop.querySelector("#btn-cfg-console-perm")?.addEventListener("click", async () => {
+    try {
+      await api.openFeishuConsole({ name: bot.name, section: "permission" });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    }
+  });
+
   const saveBtn = backdrop.querySelector("#btn-drawer-save");
   saveBtn?.addEventListener("click", async () => {
     const form = backdrop.querySelector("#drawer-config-form");
@@ -660,6 +776,18 @@ export function renderBotDrawer() {
       const reasoning = form.querySelector("#cfg-reasoning");
       if (model) payload.model = model.value.trim();
       if (reasoning) payload.reasoning = reasoning.value;
+    }
+    const cronInput = form.querySelector("#cfg-feature-cron");
+    const cardButtonsInput = form.querySelector("#cfg-feature-card-buttons");
+    const docCommentsInput = form.querySelector("#cfg-feature-doc-comments");
+    const botMenuInput = form.querySelector("#cfg-feature-bot-menu");
+    if (cronInput || cardButtonsInput || docCommentsInput || botMenuInput) {
+      payload.features = {
+        cronJobs: cronInput ? Boolean(cronInput.checked) : true,
+        cardButtons: cardButtonsInput ? Boolean(cardButtonsInput.checked) : false,
+        docComments: docCommentsInput ? Boolean(docCommentsInput.checked) : false,
+        botMenu: botMenuInput ? Boolean(botMenuInput.checked) : false,
+      };
     }
     saveBtn.disabled = true;
     saveBtn.textContent = "处理中...";

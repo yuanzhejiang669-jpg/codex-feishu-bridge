@@ -176,6 +176,11 @@ export function renderBotsView(container, actions = {}) {
                 : `<span class="pill pill-neutral">离线</span>`;
               const providerId = bot.provider?.id || (engine === "codex" ? (bot.openaiAccount || "全局配置") : "official");
               const modelName = bot.provider?.model || (engine === "antigravity" ? "原生默认" : "");
+              const enabledFeatureTags = [
+                bot.features?.cardButtons ? "卡片按钮" : "",
+                bot.features?.docComments ? "文档评论" : "",
+                bot.features?.botMenu ? "底部菜单" : "",
+              ].filter(Boolean);
               return `
                 <tr data-bot-row="${escapeHtml(bot.name)}">
                   <td class="col-check" data-stop-row-click="1">
@@ -199,7 +204,7 @@ export function renderBotsView(container, actions = {}) {
                   <td class="col-provider">
                     <div class="cell-stack">
                       <span class="truncate" title="${escapeHtml(`${providerId}${modelName ? ` / ${modelName}` : ""}`)}">${escapeHtml(providerId)}${modelName ? ` · <span class="mono">${escapeHtml(modelName)}</span>` : ""}</span>
-                      <div>${fullAuth ? `<span class="pill pill-ok">完全授权</span>` : `<span class="pill pill-warn">需审批</span>`}</div>
+                      <div class="inline-actions">${fullAuth ? `<span class="pill pill-ok">完全授权</span>` : `<span class="pill pill-warn">需审批</span>`}${enabledFeatureTags.map((tag) => `<span class="pill pill-busy">${escapeHtml(tag)}</span>`).join("")}</div>
                     </div>
                   </td>
                   <td class="col-workspace">

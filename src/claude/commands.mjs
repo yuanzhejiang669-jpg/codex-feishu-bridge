@@ -48,6 +48,7 @@ export function claudeHelpMarkdown({ shared = false } = {}) {
     '`/stop queue` — 停止当前任务并清空当前聊天等待队列',
     '`/stop all` / `/stopall` — 停止当前任务并清空本 Bot 全部等待队列',
     '`/queue` / `/clearqueue [all]` / `/clearqueueall` — 查看或清空等待队列',
+    '`/cron help` — 定时任务：例如 `/cron add 每天 09:00 <提示词>`、`/cron list`、`/cron del <编号>`',
     '`/approve 请求码` / `/deny 请求码` — 回答工具授权请求', '',
     `强度：low、medium、high、xhigh、max。切换自动保存于当前${shared ? '共享' : ''}会话；save 同步为全部 Claude Bot 引擎默认，下一轮生效。`,
     shared ? '各 Bot 当前选择独立；同一共享会话同时只允许一个 Bot 执行。' : '',

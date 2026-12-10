@@ -1490,6 +1490,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         '`/steer <补充指令>` — 任务运行中追加要求，并入当前这一轮，做完手头这一步后读取',
         '`/stop` / `/stopall` — 停止当前任务或后台等待唤醒会话',
         '`/queue` / `/clearqueue [all]` — 查看或清空等待队列',
+        '`/cron help` — 定时任务：例如 `/cron add 每天 09:00 <提示词>`、`/cron list`、`/cron del <编号>`',
         '`/approve 请求码` / `/deny 请求码` — 回答工具授权请求',
         '',
         '原生斜杠指令直接透传执行：`/goal`、`/compact`、`/plan`、`/boost`、`/teamwork`、`/swarm`、`/schedule`、`/browser`、`/grill-me`、`/learn`、`/btw` 及全部原生技能。',

@@ -167,6 +167,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- [v0.10.45 桌面端可视化交互能力开关与三引擎 /help 对齐说明](apps/desktop/docs/release-0.10.45.md)
 - [v0.10.44 定时任务、运行卡片按钮、文档评论 @ 机器人与机器人菜单说明](apps/desktop/docs/release-0.10.44.md)
 - [v0.10.43 修复 Antigravity 热会话 30 秒误杀说明](apps/desktop/docs/release-0.10.43.md)
 - [v0.10.42 飞书视频/语音支持与批量附件静默暂存说明](apps/desktop/docs/release-0.10.42.md)

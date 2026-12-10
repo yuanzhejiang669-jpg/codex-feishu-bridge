@@ -778,7 +778,7 @@ function managedBotForAction(name) {
 
 function feishuConsoleUrl(appId, section, brand = "feishu") {
   if (!/^cli_[A-Za-z0-9]+$/.test(String(appId || ""))) throw new Error("飞书 App ID 无效");
-  const suffix = section === "event" ? "event" : "permission";
+  const suffix = section === "event" ? "event" : section === "bot" ? "bot" : "permission";
   const host = String(brand || "").toLowerCase() === "lark" ? "open.larksuite.com" : "open.feishu.cn";
   return `https://${host}/app/${encodeURIComponent(appId)}/${suffix}`;
 }
@@ -1671,7 +1671,7 @@ if (!singleInstance) {
     });
     ipcMain.handle("desktop:open-feishu-console", async (_event, input) => {
       const bot = managedBotForAction(input?.name);
-      const section = input?.section === "event" ? "event" : "permission";
+      const section = input?.section === "event" ? "event" : input?.section === "bot" ? "bot" : "permission";
       await shell.openExternal(feishuConsoleUrl(bot.appId, section, bot.brand));
       return { ok: true, section };
     });

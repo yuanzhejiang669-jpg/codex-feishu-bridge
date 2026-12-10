@@ -2,6 +2,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { normalizeEngine } = require("./agent-engines.cjs");
+const { restoreBotFeatures, writeBotFeatures } = require("./bot-features.cjs");
 const { readCatalog: readClaudeCatalog, listOfficialClaudeProviders, EFFORTS: CLAUDE_EFFORTS } = require("./claude-providers.cjs");
 const { queueClaudeReconfiguration } = require("./claude-reconfiguration.cjs");
 const { queueCodexBotReload } = require("./codex-reconfiguration.cjs");
@@ -170,8 +171,19 @@ async function updateManagedBotConfig(input = {}, options = {}) {
 
   next.configurationChangedAt = new Date().toISOString();
 
+  const hasFeaturesInput = Object.prototype.hasOwnProperty.call(input, "features") && input.features !== undefined;
+  let featuresWrite = null;
+  if (hasFeaturesInput) {
+    featuresWrite = writeBotFeatures(options.localAppData, name, input.features, { env: options.env || process.env });
+  }
+
   if (claudeSettingsWrite) {
-    atomicWriteJson(claudeSettingsWrite.settingsPath, claudeSettingsWrite.updatedNative);
+    try {
+      atomicWriteJson(claudeSettingsWrite.settingsPath, claudeSettingsWrite.updatedNative);
+    } catch (error) {
+      if (featuresWrite) restoreBotFeatures(featuresWrite.filePath, featuresWrite.previousRaw);
+      throw error;
+    }
   }
   try {
     if (typeof options.writeBotConfig === "function") {
@@ -180,6 +192,7 @@ async function updateManagedBotConfig(input = {}, options = {}) {
       atomicWriteJson(configPath, next);
     }
   } catch (error) {
+    if (featuresWrite) restoreBotFeatures(featuresWrite.filePath, featuresWrite.previousRaw);
     if (claudeSettingsWrite) {
       if (claudeSettingsWrite.originalNative) atomicWriteJson(claudeSettingsWrite.settingsPath, claudeSettingsWrite.originalNative);
       else fs.rmSync(claudeSettingsWrite.settingsPath, { force: true });
@@ -188,10 +201,16 @@ async function updateManagedBotConfig(input = {}, options = {}) {
     throw error;
   }
 
+  const botResult = {
+    ...next,
+    configPath,
+    ...(featuresWrite ? { features: featuresWrite.features, featureFilePath: featuresWrite.filePath } : {}),
+  };
+
   const bots = typeof options.inspectBots === "function" ? await options.inspectBots() : [];
   const runtimeBot = bots.find((item) => item.name === name);
   if (!runtimeBot || !runtimeBot.online) {
-    return { ok: true, bot: { ...next, configPath }, applied: "saved-offline" };
+    return { ok: true, bot: botResult, applied: "saved-offline" };
   }
   if (Number(runtimeBot.activeRunCount || 0) > 0) {
     if (engine === "claude" || engine === "antigravity") {
@@ -199,13 +218,13 @@ async function updateManagedBotConfig(input = {}, options = {}) {
     } else {
       queueCodexBotReload(options.dataRoot, [name]);
     }
-    return { ok: true, bot: { ...next, configPath }, applied: "queued-idle-reload" };
+    return { ok: true, bot: botResult, applied: "queued-idle-reload" };
   }
   if (typeof options.stopBot === "function" && typeof options.startBot === "function") {
     try {
       await options.stopBot(name);
       await options.startBot(name);
-      return { ok: true, bot: { ...next, configPath }, applied: "restarted" };
+      return { ok: true, bot: botResult, applied: "restarted" };
     } catch (error) {
       if (error?.code === "BOT_ACTIVE") {
         if (engine === "claude" || engine === "antigravity") {
@@ -213,12 +232,12 @@ async function updateManagedBotConfig(input = {}, options = {}) {
         } else {
           queueCodexBotReload(options.dataRoot, [name]);
         }
-        return { ok: true, bot: { ...next, configPath }, applied: "queued-idle-reload" };
+        return { ok: true, bot: botResult, applied: "queued-idle-reload" };
       }
       throw error;
     }
   }
-  return { ok: true, bot: { ...next, configPath }, applied: "restarted" };
+  return { ok: true, bot: botResult, applied: "restarted" };
 }
 
 module.exports = {

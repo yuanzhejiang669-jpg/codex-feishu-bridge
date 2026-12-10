@@ -7,6 +7,7 @@ const path = require("node:path");
 const { execFileSync, spawn } = require("node:child_process");
 const { activeRunCount, isProcessAlive, readJson } = require("./bridge-discovery.cjs");
 const { readManagedBots } = require("./bot-setup.cjs");
+const { resolveBotFeatures } = require("./bot-features.cjs");
 const { inspectProviderCatalog } = require("./provider-manager.cjs");
 const { readDesktopSettings } = require("./desktop-settings.cjs");
 const { withNodeEnvProxy } = require("./proxy-fetch.cjs");
@@ -52,6 +53,7 @@ function buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identiti
     if (messageEventVerified) {
       try { messageEventVerifiedAt = fs.statSync(seenEventsPath).mtime.toISOString(); } catch {}
     }
+    const featureState = resolveBotFeatures(localAppData, bot.name);
     return {
       ...bot,
       runtimeRoot,
@@ -64,6 +66,10 @@ function buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identiti
       messageEventVerified,
       messageEventVerifiedAt,
       messageEventCount: Array.isArray(seenEvents) ? seenEvents.length : 0,
+      features: featureState.features,
+      featureEnvOverrides: featureState.envOverrides,
+      featureFilePath: featureState.instanceFile,
+      featureFileExists: Boolean(featureState.instanceFile && fs.existsSync(featureState.instanceFile)),
       logDir: path.join(runtimeRoot, "logs"),
     };
   });
