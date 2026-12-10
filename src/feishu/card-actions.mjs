@@ -11,6 +11,7 @@ export const RUN_BUTTON_ACTIONS = Object.freeze({
   list: Object.freeze({ text: "/list", anchor: "📋 会话列表（来自卡片按钮）", shortDebounce: true }),
   status: Object.freeze({ text: "/status", anchor: "ℹ️ 查看状态（来自卡片按钮）", shortDebounce: true }),
   model_list: Object.freeze({ text: "/model list", anchor: "🤖 模型列表（来自卡片按钮）", shortDebounce: true }),
+  provider_list: Object.freeze({ text: "/provider list", anchor: "🔌 渠道列表（来自卡片按钮）", shortDebounce: true }),
   cron_list: Object.freeze({ text: "/cron list", anchor: "⏰ 定时任务列表（来自卡片按钮）", shortDebounce: true }),
   reset: Object.freeze({ text: "/reset", anchor: "🔄 清空当前会话上下文（来自卡片按钮）" }),
   queue: Object.freeze({ text: "/queue", anchor: "📥 查看等待队列（来自卡片按钮）", shortDebounce: true }),

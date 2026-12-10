@@ -26,7 +26,7 @@ function rowPairs(elements) {
     .map((set) => set.columns.flatMap((col) => col.elements).map((btn) => `${btn.text.content}:${btn.behaviors[0].value.action}${btn.behaviors[0].value.arg ? `:${btn.behaviors[0].value.arg}` : ""}`));
 }
 
-test("v0.10.48 runCardButtonElements: mobile-safe 3-column equal-width grid (<=4 chars per label, zero mobile ellipsis)", () => {
+test("v0.10.49 runCardButtonElements: mobile-safe 3-column equal-width grid with provider_list replacing reset (<=4 chars)", () => {
   const baseEvent = { message_id: "om_run", chat_id: "oc_chat", chat_type: "p2p" };
 
   const runningRows = runCardButtonElements({ terminal: "running", event: baseEvent }, ON);
@@ -39,20 +39,20 @@ test("v0.10.48 runCardButtonElements: mobile-safe 3-column equal-width grid (<=4
   const doneRows = runCardButtonElements({ terminal: "done", event: baseEvent }, ON);
   assert.deepEqual(rowPairs(doneRows), [
     ["继续:continue", "新会话:new", "会话列表:list"],
-    ["压缩:compact", "查看状态:status", "模型列表:model_list"],
-    ["定时任务:cron_list", "清空重置:reset", "命令帮助:help"],
+    ["压缩:compact", "模型列表:model_list", "渠道列表:provider_list"],
+    ["查看状态:status", "定时任务:cron_list", "命令帮助:help"],
   ]);
 
   for (const terminal of ["error", "interrupted"]) {
     assert.deepEqual(rowPairs(runCardButtonElements({ terminal, event: baseEvent, retryable: true }, ON)), [
       ["重试:retry", "新会话:new", "会话列表:list"],
-      ["压缩:compact", "查看状态:status", "模型列表:model_list"],
-      ["定时任务:cron_list", "清空重置:reset", "命令帮助:help"],
+      ["压缩:compact", "模型列表:model_list", "渠道列表:provider_list"],
+      ["查看状态:status", "定时任务:cron_list", "命令帮助:help"],
     ]);
     assert.deepEqual(rowPairs(runCardButtonElements({ terminal, event: baseEvent, retryable: false }, ON)), [
       ["继续:continue", "新会话:new", "会话列表:list"],
-      ["压缩:compact", "查看状态:status", "模型列表:model_list"],
-      ["定时任务:cron_list", "清空重置:reset", "命令帮助:help"],
+      ["压缩:compact", "模型列表:model_list", "渠道列表:provider_list"],
+      ["查看状态:status", "定时任务:cron_list", "命令帮助:help"],
     ]);
   }
 
@@ -209,6 +209,15 @@ test("v0.10.47 card-actions: parses select_static option for switch_session, gua
   // Legacy `more` on historical cards still opens quick panel
   await handle(makeButtonEvent("more"));
   assert.equal(panels.length, 1);
+
+  // `provider_list` dispatches `/provider list` with 3s debounce; legacy `reset` stays compatible
+  await handle(makeButtonEvent("provider_list"));
+  assert.equal(synthetic.at(-1).text, "/provider list");
+  clock += 3_500;
+  await handle(makeButtonEvent("provider_list"));
+  assert.equal(synthetic.filter((s) => s.text === "/provider list").length, 2);
+  await handle(makeButtonEvent("reset"));
+  assert.equal(synthetic.at(-1).text, "/reset");
 
   // `confirm_delete` dispatches `/confirm delete 1-3`
   await handle(makeButtonEvent("confirm_delete", { arg: "1-3" }));

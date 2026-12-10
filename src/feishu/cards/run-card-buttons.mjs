@@ -63,12 +63,12 @@ export function runCardButtonElements(state, config) {
     ]),
     buttonRow([
       ["压缩", "default", { ...base, action: "compact" }],
-      ["查看状态", "default", { ...base, action: "status" }],
       ["模型列表", "default", { ...base, action: "model_list" }],
+      ["渠道列表", "default", { ...base, action: "provider_list" }],
     ]),
     buttonRow([
+      ["查看状态", "default", { ...base, action: "status" }],
       ["定时任务", "default", { ...base, action: "cron_list" }],
-      ["清空重置", "default", { ...base, action: "reset" }],
       ["命令帮助", "default", { ...base, action: "help" }],
     ]),
   ];

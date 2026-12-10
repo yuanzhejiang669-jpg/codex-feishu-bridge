@@ -41,8 +41,8 @@ test("v0.10.44 run card buttons: off by default, stop while running, continue/ne
     const labels = buttonsOf(runCardButtonElements(runState(terminal), ON)).map((button) => `${button.text.content}:${button.behaviors[0].value.action}`);
     assert.deepEqual(labels, [
       "继续:continue", "新会话:new", "会话列表:list",
-      "压缩:compact", "查看状态:status", "模型列表:model_list",
-      "定时任务:cron_list", "清空重置:reset", "命令帮助:help",
+      "压缩:compact", "模型列表:model_list", "渠道列表:provider_list",
+      "查看状态:status", "定时任务:cron_list", "命令帮助:help",
     ]);
   }
   assert.ok(Buffer.byteLength(JSON.stringify(runCardButtonElements(runState("done"), ON))) < 3600, "buttons stay small inside the 28 KB card budget");
