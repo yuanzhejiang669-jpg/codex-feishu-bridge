@@ -225,14 +225,14 @@ export function createCommandRouter(deps = {}) {
         return;
       case "/sessions":
       case "/list": {
-        const { markdown, switchIndexes } = await sessionsListData(chatId, command.rest);
+        const { markdown, switchOptions } = await sessionsListData(chatId, command.rest);
         log("INFO", "sessions command rendered", { messageId, chatId, chars: markdown.length });
         const sentAsCard = await deps.interactionFeatures?.sendSessionListCard?.({
           chatId,
           chatType: event.chat_type || "",
           sourceMessageId: messageId,
           markdownText: markdown,
-          switchIndexes,
+          switchOptions,
         });
         if (!sentAsCard) await sendMarkdown(chatId, markdown, "sessions", messageId);
         log("INFO", "sessions command sent", { messageId, chatId });
@@ -2584,7 +2584,7 @@ export function createCommandRouter(deps = {}) {
           "当前没有与 Codex 侧边栏同步的可见会话。",
           "直接发送普通消息，或使用 `/new [标题]` 创建新的飞书 Codex 会话。",
         ].join("\n"),
-        switchIndexes: [],
+        switchOptions: [],
       };
     }
     if (!visibleItems.length) {
@@ -2595,7 +2595,7 @@ export function createCommandRouter(deps = {}) {
           mode === "residue" ? "当前没有残留记录。" : "当前没有可显示的会话。",
           hiddenResidue ? `已隐藏 ${hiddenResidue} 条残留记录；发送 \`/list all\` 查看全部，或 \`/list residue\` 只看残留。` : "",
         ].filter(Boolean).join("\n"),
-        switchIndexes: [],
+        switchOptions: [],
       };
     }
     const countText = hiddenResidue ? `共 ${visibleItems.length} 个，隐藏残留 ${hiddenResidue} 个` : `共 ${visibleItems.length} 个`;
@@ -2624,7 +2624,11 @@ export function createCommandRouter(deps = {}) {
     lines.push("使用 `/switch <序号或ID>` 切换会话；使用 `/rename 新标题` 或 `/rename <序号> 新标题` 改名；使用 `/delete <序号或ID>`、`/delete 1 2 3`、`/delete 1-18`、`/delete 3-7 8-12` 删除会话；删除需按预览里的 `/confirm delete <序号或区间>` 确认；使用 `/new [标题]` 创建新会话。");
     return {
       markdown: lines.join("\n"),
-      switchIndexes: visibleItems.slice(0, 5).map(({ index }) => index),
+      switchOptions: visibleItems.map(({ session, index }) => ({
+        index,
+        title: `${session.title || "未命名会话"} (${session.id})`,
+        current: Boolean(session._isCurrent || session.id === currentId),
+      })),
     };
   }
 

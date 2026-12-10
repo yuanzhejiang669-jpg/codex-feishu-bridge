@@ -24,7 +24,7 @@ test("v0.10.44 run card buttons: off by default, stop while running, continue/ne
   const running = runCardButtonElements(runState("running"), ON);
   assert.equal(running.length, 1);
   assert.equal(running[0].tag, "column_set");
-  const [stop, stopQueue] = buttonsOf(running);
+  const [stop, clearQueue, stopQueue] = buttonsOf(running);
   assert.equal(stop.tag, "button");
   assert.equal(stop.text.content, "停止");
   assert.equal(stop.type, "danger");
@@ -32,14 +32,19 @@ test("v0.10.44 run card buttons: off by default, stop while running, continue/ne
     type: "callback",
     value: { bridge: RUN_BUTTON_MARKER, v: 1, run_message_id: "om_run", chat_id: "oc_chat", chat_type: "p2p", action: "stop" },
   }]);
+  assert.equal(clearQueue.text.content, "清队列");
+  assert.equal(clearQueue.behaviors[0].value.action, "clear_queue");
   assert.equal(stopQueue.text.content, "停并清队列");
   assert.equal(stopQueue.behaviors[0].value.action, "stop_queue");
 
   for (const terminal of ["done", "error", "interrupted"]) {
     const labels = buttonsOf(runCardButtonElements(runState(terminal), ON)).map((button) => `${button.text.content}:${button.behaviors[0].value.action}`);
-    assert.deepEqual(labels, ["继续:continue", "新会话:new", "更多:more"]);
+    assert.deepEqual(labels, [
+      "继续:continue", "新会话:new", "会话:list", "压缩:compact", "状态:status",
+      "模型:model_list", "定时:cron_list", "重置:reset", "清队列:clear_queue", "帮助:help",
+    ]);
   }
-  assert.ok(Buffer.byteLength(JSON.stringify(runCardButtonElements(runState("done"), ON))) < 1800, "buttons stay small inside the 28 KB card budget");
+  assert.ok(Buffer.byteLength(JSON.stringify(runCardButtonElements(runState("done"), ON))) < 3500, "buttons stay small inside the 28 KB card budget");
 });
 
 test("v0.10.44 card actions: only our buttons are parsed", () => {

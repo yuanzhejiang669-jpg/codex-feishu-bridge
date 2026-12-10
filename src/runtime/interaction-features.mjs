@@ -78,9 +78,16 @@ export function createInteractionFeatures(runtime) {
     });
   }
 
-  async function sendSessionListCard({ chatId, chatType, sourceMessageId = "", markdownText = "", switchIndexes = [] } = {}) {
-    if (!features.cardButtons || !switchIndexes?.length) return false;
-    const card = buildSessionListCard({ markdownText, switchIndexes, chatId, chatType, sourceMessageId });
+  async function sendSessionListCard({
+    chatId,
+    chatType,
+    sourceMessageId = "",
+    markdownText = "",
+    switchOptions = [],
+    switchIndexes = [],
+  } = {}) {
+    if (!features.cardButtons || (!switchOptions?.length && !switchIndexes?.length)) return false;
+    const card = buildSessionListCard({ markdownText, switchOptions, switchIndexes, chatId, chatType, sourceMessageId });
     if (!card) return false;
     return sendInteractiveCard(runtime.larkJsonWithData, {
       chatId,

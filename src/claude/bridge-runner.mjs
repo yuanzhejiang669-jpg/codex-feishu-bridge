@@ -1241,7 +1241,11 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         chatType: event.chat_type || '',
         sourceMessageId: messageId,
         markdownText: listText,
-        switchIndexes: merged.slice(0, 5).map((_, idx) => idx + 1),
+        switchOptions: merged.map((entry, idx) => ({
+          index: idx + 1,
+          title: String(entry.label || '').replace(/^当前\s*·\s*/, ''),
+          current: Boolean(entry.current),
+        })),
       });
       if (!sentAsCard) await reply(listText);
       return true;

@@ -2,6 +2,7 @@ import { idempotencyKey, markdownElements, noteMd } from "./primitives.mjs";
 import { RUN_BUTTON_MARKER } from "./run-card-buttons.mjs";
 
 const MAX_ACTION_CARD_BYTES = 28_000;
+const MAX_SELECT_OPTIONS = 100;
 const VALID_CHAT_TYPES = new Set(["p2p", "group"]);
 export const DELETE_CONFIRM_ARG_PATTERN = /^[0-9,\-\s]{1,64}$/;
 export const SWITCH_SESSION_ARG_PATTERN = /^[1-9]\d{0,3}$/;
@@ -45,10 +46,12 @@ function withinByteBudget(card) {
   return Buffer.byteLength(JSON.stringify(card), "utf8") <= MAX_ACTION_CARD_BYTES;
 }
 
-// Prioritized "More" Quick Actions panel card:
-// Row 1 (most frequent): Session list / Compact / Status
-// Row 2 (common):        Model list / Cron list / Reset
-// Row 3 (queue & help):  Queue / Clear queue / Help
+function clipOptionText(text, max = 48) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+// Preserved for backward compatibility with older cards that still carry a `[更多]` button.
 export function buildQuickActionsCard({ chatId, chatType, runMessageId = "" } = {}) {
   const safeChatId = String(chatId || "").trim();
   const safeChatType = String(chatType || "").trim();
@@ -87,24 +90,58 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "" } = 
   return withinByteBudget(card) ? card : null;
 }
 
-// Session list card with one-tap switch buttons for up to the first 5 visible sessions.
-export function buildSessionListCard({ markdownText, switchIndexes = [], chatId, chatType, sourceMessageId = "" } = {}) {
+function normalizeSwitchOptions({ switchOptions = [], switchIndexes = [] } = {}) {
+  const seen = new Set();
+  const normalized = [];
+
+  if (Array.isArray(switchOptions) && switchOptions.length) {
+    for (const raw of switchOptions) {
+      const idx = Number(raw?.index);
+      if (!Number.isInteger(idx) || idx < 1 || idx > 9999 || seen.has(idx)) continue;
+      seen.add(idx);
+      const title = clipOptionText(raw?.title || raw?.label || `会话 #${idx}`, 44);
+      normalized.push({
+        index: idx,
+        current: Boolean(raw?.current),
+        label: clipOptionText(`${idx}. ${title}`, 48),
+      });
+      if (normalized.length >= MAX_SELECT_OPTIONS) break;
+    }
+  } else if (Array.isArray(switchIndexes) && switchIndexes.length) {
+    for (const raw of switchIndexes) {
+      const idx = Number(raw);
+      if (!Number.isInteger(idx) || idx < 1 || idx > 9999 || seen.has(idx)) continue;
+      seen.add(idx);
+      normalized.push({ index: idx, current: false, label: `${idx}. 会话 #${idx}` });
+      if (normalized.length >= MAX_SELECT_OPTIONS) break;
+    }
+  }
+
+  // Prefer excluding the already-active session so every option in the dropdown is actionable.
+  const nonCurrent = normalized.filter((item) => !item.current);
+  return nonCurrent.length ? nonCurrent : normalized;
+}
+
+// Session list card with a Card JSON 2.0 `select_static` dropdown covering all visible sessions (up to 100).
+export function buildSessionListCard({
+  markdownText,
+  switchOptions = [],
+  switchIndexes = [],
+  chatId,
+  chatType,
+  sourceMessageId = "",
+} = {}) {
   const safeChatId = String(chatId || "").trim();
   const safeChatType = String(chatType || "").trim();
   const text = String(markdownText || "").trim();
   if (!safeChatId || !VALID_CHAT_TYPES.has(safeChatType) || !text) return null;
 
-  const uniqueIndexes = [];
-  for (const raw of Array.isArray(switchIndexes) ? switchIndexes : []) {
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 1 || n > 9999) continue;
-    if (!uniqueIndexes.includes(n)) uniqueIndexes.push(n);
-    if (uniqueIndexes.length >= 5) break;
-  }
-  if (!uniqueIndexes.length) return null;
+  const allOptions = normalizeSwitchOptions({ switchOptions, switchIndexes });
+  if (!allOptions.length) return null;
 
   const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: sourceMessageId || `list_${Date.now()}` });
-  const card = {
+  const mdElements = markdownElements(text);
+  const makeCard = (opts) => ({
     schema: "2.0",
     config: {
       summary: { content: "📋 会话列表" },
@@ -115,17 +152,32 @@ export function buildSessionListCard({ markdownText, switchIndexes = [], chatId,
     },
     body: {
       elements: [
-        ...markdownElements(text),
-        noteMd("快捷切换最近会话（点击等同发送 /switch <序号>）："),
-        buttonRow(uniqueIndexes.map((idx) => [
-          `切到 #${idx}`,
-          "default",
-          { ...base, action: "switch_session", arg: String(idx) },
-        ])),
+        ...mdElements,
+        {
+          tag: "select_static",
+          width: "fill",
+          placeholder: { tag: "plain_text", content: `选择要切换的会话（共 ${opts.length} 个可切换）` },
+          behaviors: [{
+            type: "callback",
+            value: { ...base, action: "switch_session" },
+          }],
+          options: opts.map((item) => ({
+            text: { tag: "plain_text", content: item.label },
+            value: String(item.index),
+          })),
+        },
       ],
     },
-  };
-  return withinByteBudget(card) ? card : null;
+  });
+
+  // Fit within Feishu's 28 KB card budget by gracefully trimming tail options if the list is huge.
+  let limit = allOptions.length;
+  while (limit > 0) {
+    const candidate = makeCard(allOptions.slice(0, limit));
+    if (withinByteBudget(candidate)) return candidate;
+    limit = Math.floor(limit / 2);
+  }
+  return null;
 }
 
 // Delete preview warning card with a red one-tap confirmation button.

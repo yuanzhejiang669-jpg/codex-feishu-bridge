@@ -1562,7 +1562,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         chatType: event.chat_type || '',
         sourceMessageId: event.message_id || event.id || '',
         markdownText: listText,
-        switchIndexes: merged.slice(0, 5).map((_, idx) => idx + 1),
+        switchOptions: merged.map((entry, idx) => ({
+          index: idx + 1,
+          title: String(entry.label || '').replace(/^●\s*/, ''),
+          current: Boolean(entry.current),
+        })),
       });
       if (!sentAsCard) await reply(listText);
       return true;

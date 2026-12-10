@@ -14,7 +14,7 @@ export const RUN_BUTTON_ACTIONS = Object.freeze({
   cron_list: Object.freeze({ text: "/cron list", anchor: "⏰ 定时任务列表（来自卡片按钮）", shortDebounce: true }),
   reset: Object.freeze({ text: "/reset", anchor: "🔄 清空当前会话上下文（来自卡片按钮）" }),
   queue: Object.freeze({ text: "/queue", anchor: "📥 查看等待队列（来自卡片按钮）", shortDebounce: true }),
-  clear_queue: Object.freeze({ text: "/clearqueue", anchor: "🧹 清空本聊天等待队列（来自卡片按钮）" }),
+  clear_queue: Object.freeze({ text: "/clearqueue", anchor: "🧹 清空本聊天等待队列（来自卡片按钮）", shortDebounce: true }),
   help: Object.freeze({ text: "/help", anchor: "❓ 全部命令帮助（来自卡片按钮）", shortDebounce: true }),
 });
 
@@ -31,9 +31,10 @@ function validateSpecialActionArg(action, rawArg) {
   return "";
 }
 
-// Returns null for anything that is not one of our bridge interactive card buttons.
+// Returns null for anything that is not one of our bridge interactive card controls.
 export function parseRunButtonAction(event) {
-  if (String(event?.action_tag || "") !== "button") return null;
+  const actionTag = String(event?.action_tag || "");
+  if (actionTag !== "button" && actionTag !== "select_static") return null;
   let value = event?.action_value;
   if (typeof value === "string") {
     try {
@@ -44,13 +45,15 @@ export function parseRunButtonAction(event) {
   }
   if (!value || typeof value !== "object" || value.bridge !== RUN_BUTTON_MARKER) return null;
   const action = String(value.action || "");
+  if (actionTag === "select_static" && action !== "switch_session") return null;
   const isStatic = Object.prototype.hasOwnProperty.call(RUN_BUTTON_ACTIONS, action);
   const isSpecial = SPECIAL_CARD_ACTIONS.includes(action);
   if (!isStatic && !isSpecial) return null;
 
   let arg = "";
   if (isSpecial) {
-    const validated = validateSpecialActionArg(action, value.arg);
+    const rawArg = actionTag === "select_static" ? (event?.option ?? value.arg) : value.arg;
+    const validated = validateSpecialActionArg(action, rawArg);
     if (validated === null) return null;
     arg = validated;
   }

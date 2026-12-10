@@ -12,7 +12,6 @@ import {
   buildSessionListCard,
 } from "../src/feishu/cards/action-cards.mjs";
 import {
-  COMPACT_HINT_PERCENT,
   RUN_BUTTON_MARKER,
   runCardButtonElements,
 } from "../src/feishu/cards/run-card-buttons.mjs";
@@ -21,87 +20,69 @@ import { createInteractionFeatures } from "../src/runtime/interaction-features.m
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ON = { features: { cardButtons: true } };
 
-function buttonsOf(elements) {
+function rowPairs(elements) {
   return elements
-    .filter((el) => el.tag === "column_set")
-    .flatMap((set) => set.columns.flatMap((column) => column.elements));
-}
-
-function rowButtonPairs(card) {
-  return card.body.elements
     .filter((el) => el.tag === "column_set")
     .map((set) => set.columns.flatMap((col) => col.elements).map((btn) => `${btn.text.content}:${btn.behaviors[0].value.action}${btn.behaviors[0].value.arg ? `:${btn.behaviors[0].value.arg}` : ""}`));
 }
 
-test("v0.10.46 runCardButtonElements: contextual core buttons stay compact and smart-reveal compact/retry", () => {
+test("v0.10.47 runCardButtonElements: 3-button running bar and direct 2-row 10-button finished layout without extra More click", () => {
   const baseEvent = { message_id: "om_run", chat_id: "oc_chat", chat_type: "p2p" };
 
-  // Running: stop + stop_queue
-  const runningBtns = buttonsOf(runCardButtonElements({ terminal: "running", event: baseEvent }, ON))
-    .map((b) => `${b.text.content}:${b.behaviors[0].value.action}`);
-  assert.deepEqual(runningBtns, ["停止:stop", "停并清队列:stop_queue"]);
+  assert.deepEqual(rowPairs(runCardButtonElements({ terminal: "running", event: baseEvent }, ON)), [[
+    "停止:stop",
+    "清队列:clear_queue",
+    "停并清队列:stop_queue",
+  ]]);
 
-  // Done with low context (< 60%): no compact button
-  const doneLow = buttonsOf(runCardButtonElements({
-    terminal: "done",
-    event: baseEvent,
-    meta: { contextUsage: { percent: COMPACT_HINT_PERCENT - 1, usedTokens: 59000, contextWindow: 100000 } },
-  }, ON)).map((b) => `${b.text.content}:${b.behaviors[0].value.action}`);
-  assert.deepEqual(doneLow, ["继续:continue", "新会话:new", "更多:more"]);
+  assert.deepEqual(rowPairs(runCardButtonElements({ terminal: "done", event: baseEvent }, ON)), [
+    ["继续:continue", "新会话:new", "会话:list", "压缩:compact", "状态:status"],
+    ["模型:model_list", "定时:cron_list", "重置:reset", "清队列:clear_queue", "帮助:help"],
+  ]);
 
-  // Done with high context (>= 60%): smart compact button appears
-  const doneHigh = buttonsOf(runCardButtonElements({
-    terminal: "done",
-    event: baseEvent,
-    meta: { contextUsage: { percent: COMPACT_HINT_PERCENT, usedTokens: 60000, contextWindow: 100000 } },
-  }, ON)).map((b) => `${b.text.content}:${b.behaviors[0].value.action}`);
-  assert.deepEqual(doneHigh, ["继续:continue", "压缩:compact", "新会话:new", "更多:more"]);
-
-  // Error / interrupted with retryable text -> retry button; without text -> fallback to continue
   for (const terminal of ["error", "interrupted"]) {
-    const withRetry = buttonsOf(runCardButtonElements({ terminal, event: baseEvent, retryable: true }, ON))
-      .map((b) => `${b.text.content}:${b.behaviors[0].value.action}`);
-    assert.deepEqual(withRetry, ["重试:retry", "新会话:new", "更多:more"]);
-
-    const withoutRetry = buttonsOf(runCardButtonElements({ terminal, event: baseEvent, retryable: false }, ON))
-      .map((b) => `${b.text.content}:${b.behaviors[0].value.action}`);
-    assert.deepEqual(withoutRetry, ["继续:continue", "新会话:new", "更多:more"]);
+    assert.deepEqual(rowPairs(runCardButtonElements({ terminal, event: baseEvent, retryable: true }, ON)), [
+      ["重试:retry", "新会话:new", "会话:list", "压缩:compact", "状态:status"],
+      ["模型:model_list", "定时:cron_list", "重置:reset", "清队列:clear_queue", "帮助:help"],
+    ]);
+    assert.deepEqual(rowPairs(runCardButtonElements({ terminal, event: baseEvent, retryable: false }, ON)), [
+      ["继续:continue", "新会话:new", "会话:list", "压缩:compact", "状态:status"],
+      ["模型:model_list", "定时:cron_list", "重置:reset", "清队列:clear_queue", "帮助:help"],
+    ]);
   }
 
-  assert.ok(Buffer.byteLength(JSON.stringify(runCardButtonElements({
-    terminal: "done",
-    event: baseEvent,
-    meta: { contextUsage: { percent: 85 } },
-  }, ON))) < 1800);
+  assert.ok(Buffer.byteLength(JSON.stringify(runCardButtonElements({ terminal: "done", event: baseEvent }, ON))) < 3500);
 });
 
-test("v0.10.46 action-cards: quick actions panel prioritizes high-frequency actions, list switch caps at 5, delete validates spec", () => {
+test("v0.10.47 action-cards: /list renders select_static dropdown covering all non-current sessions, and delete validates spec", () => {
   const panel = buildQuickActionsCard({ chatId: "oc_chat", chatType: "p2p", runMessageId: "om_run" });
-  assert.ok(panel);
-  assert.equal(panel.header.title.content, "⚡ 快捷操作");
-  assert.deepEqual(rowButtonPairs(panel), [
-    ["会话列表:list", "压缩上下文:compact", "查看状态:status"],
-    ["模型列表:model_list", "定时任务:cron_list", "清空重置:reset"],
-    ["查看队列:queue", "清空队列:clear_queue", "全部帮助:help"],
-  ]);
-  assert.ok(Buffer.byteLength(JSON.stringify(panel), "utf8") < 4000);
+  assert.ok(panel, "legacy More quick actions card stays available for older cards in chat history");
 
   const listCard = buildSessionListCard({
-    markdownText: "**会话列表**\n1. A\n2. B\n3. C\n4. D\n5. E\n6. F",
-    switchIndexes: [1, 2, 2, 3, 4, 5, 6, 7],
+    markdownText: "**会话列表**\n1. 当前会话\n2. 查额度\n3. 写作业\n4. 新会话\n5. 飞书归档\n6. 新的\n7. 周报\n8. 随便聊聊",
+    switchOptions: [
+      { index: 1, title: "当前会话", current: true },
+      { index: 2, title: "查额度", current: false },
+      { index: 3, title: "写作业", current: false },
+      { index: 4, title: "新会话", current: false },
+      { index: 5, title: "飞书归档", current: false },
+      { index: 6, title: "新的", current: false },
+      { index: 7, title: "周报", current: false },
+      { index: 8, title: "随便聊聊", current: false },
+    ],
     chatId: "oc_chat",
     chatType: "p2p",
     sourceMessageId: "om_list",
   });
   assert.ok(listCard);
-  assert.deepEqual(rowButtonPairs(listCard), [[
-    "切到 #1:switch_session:1",
-    "切到 #2:switch_session:2",
-    "切到 #3:switch_session:3",
-    "切到 #4:switch_session:4",
-    "切到 #5:switch_session:5",
-  ]]);
-  assert.equal(buildSessionListCard({ markdownText: "empty", switchIndexes: [], chatId: "oc_chat", chatType: "p2p" }), null);
+  const selectEl = listCard.body.elements.find((el) => el.tag === "select_static");
+  assert.ok(selectEl, "expected select_static dropdown in session list card");
+  assert.equal(selectEl.width, "fill");
+  assert.equal(selectEl.behaviors[0].value.action, "switch_session");
+  assert.deepEqual(selectEl.options.map((o) => o.value), ["2", "3", "4", "5", "6", "7", "8"]);
+  assert.equal(selectEl.options[0].text.content, "2. 查额度");
+  assert.equal(selectEl.options[5].text.content, "7. 周报");
+  assert.equal(buildSessionListCard({ markdownText: "empty", switchOptions: [], chatId: "oc_chat", chatType: "p2p" }), null);
 
   const delCard = buildDeleteConfirmCard({
     markdownText: "**删除确认**\n1. 会话A",
@@ -112,13 +93,13 @@ test("v0.10.46 action-cards: quick actions panel prioritizes high-frequency acti
   });
   assert.ok(delCard);
   assert.equal(delCard.header.template, "orange");
-  assert.deepEqual(rowButtonPairs(delCard), [["确认删除 1-3, 5:confirm_delete:1-3, 5"]]);
+  assert.deepEqual(rowPairs(delCard.body.elements), [["确认删除 1-3, 5:confirm_delete:1-3, 5"]]);
   assert.equal(buildDeleteConfirmCard({ markdownText: "x", confirmSpec: "1; rm -rf", chatId: "oc_chat", chatType: "p2p" }), null);
   assert.equal(buildDeleteConfirmCard({ markdownText: "x", confirmSpec: "abc", chatId: "oc_chat", chatType: "p2p" }), null);
 });
 
-test("v0.10.46 card-actions: validates special action args, debounces panel/read actions, and guards stop_queue/retry", async () => {
-  const makeEvent = (action, extraVal = {}, extraEvt = {}) => ({
+test("v0.10.47 card-actions: parses select_static option for switch_session, guards stop_queue/retry, and short-debounces clear_queue", async () => {
+  const makeButtonEvent = (action, extraVal = {}, extraEvt = {}) => ({
     event_id: `evt_${Math.random()}`,
     action_tag: "button",
     action_value: JSON.stringify({
@@ -136,12 +117,30 @@ test("v0.10.46 card-actions: validates special action args, debounces panel/read
     ...extraEvt,
   });
 
-  // Arg validation
-  assert.equal(parseRunButtonAction(makeEvent("switch_session", { arg: "3" }))?.arg, "3");
-  assert.equal(parseRunButtonAction(makeEvent("switch_session", { arg: "0" })), null);
-  assert.equal(parseRunButtonAction(makeEvent("switch_session", { arg: "1; /stop" })), null);
-  assert.equal(parseRunButtonAction(makeEvent("confirm_delete", { arg: "1-4 6" }))?.arg, "1-4 6");
-  assert.equal(parseRunButtonAction(makeEvent("confirm_delete", { arg: "all" })), null);
+  const makeSelectEvent = (option, action = "switch_session") => ({
+    event_id: `evt_sel_${Math.random()}`,
+    action_tag: "select_static",
+    action_value: JSON.stringify({
+      bridge: RUN_BUTTON_MARKER,
+      v: 1,
+      run_message_id: "om_list",
+      chat_id: "oc_chat",
+      chat_type: "p2p",
+      action,
+    }),
+    option,
+    chat_id: "oc_chat",
+    message_id: "om_list_card",
+    operator_id: "ou_owner",
+  });
+
+  // select_static parsing & strict validation
+  assert.equal(parseRunButtonAction(makeSelectEvent("7"))?.arg, "7");
+  assert.equal(parseRunButtonAction(makeSelectEvent("0")), null);
+  assert.equal(parseRunButtonAction(makeSelectEvent("7; /stop")), null);
+  assert.equal(parseRunButtonAction(makeSelectEvent("7", "stop")), null, "select_static only allowed for switch_session");
+  assert.equal(parseRunButtonAction(makeButtonEvent("confirm_delete", { arg: "1-4 6" }))?.arg, "1-4 6");
+  assert.equal(parseRunButtonAction(makeButtonEvent("confirm_delete", { arg: "all" })), null);
 
   let clock = 1_000_000;
   let active = false;
@@ -162,45 +161,45 @@ test("v0.10.46 card-actions: validates special action args, debounces panel/read
     now: () => clock,
   });
 
-  // `more` opens quick panel directly (no anchor / no synthetic run) with 3s debounce
-  await handle(makeEvent("more"));
-  await handle(makeEvent("more"));
-  assert.equal(panels.length, 1);
-  assert.equal(anchors.length, 0);
-  assert.equal(synthetic.length, 0);
+  // Dropdown selection triggers `/switch 8`
+  await handle(makeSelectEvent("8"));
+  assert.equal(synthetic.at(-1).text, "/switch 8");
   clock += 3_500;
-  await handle(makeEvent("more"));
-  assert.equal(panels.length, 2);
+  await handle(makeSelectEvent("7"));
+  assert.equal(synthetic.at(-1).text, "/switch 7");
 
-  // `stop_queue` blocked when run is inactive, works when active
-  await handle(makeEvent("stop_queue"));
+  // `clear_queue` works anytime with 3s debounce (never stops current run)
+  await handle(makeButtonEvent("clear_queue"));
+  assert.equal(synthetic.at(-1).text, "/clearqueue");
+  clock += 3_500;
+  await handle(makeButtonEvent("clear_queue"));
+  assert.equal(synthetic.filter((s) => s.text === "/clearqueue").length, 2);
+
+  // `stop_queue` blocked when inactive, allowed when active
+  await handle(makeButtonEvent("stop_queue"));
   assert.equal(notices.length, 1);
-  assert.equal(synthetic.length, 0);
   active = true;
   clock += 11 * 60_000;
-  await handle(makeEvent("stop_queue"));
+  await handle(makeButtonEvent("stop_queue"));
   assert.equal(synthetic.at(-1).text, "/stop queue");
 
-  // `retry` replays exact cached prompt; missing prompt notifies gracefully
-  await handle(makeEvent("retry"));
+  // `retry` replays cached prompt; missing prompt notifies gracefully
+  await handle(makeButtonEvent("retry"));
   assert.equal(synthetic.at(-1).text, "请帮我重构登录模块");
-  await handle(makeEvent("retry", { run_message_id: "om_missing" }));
+  await handle(makeButtonEvent("retry", { run_message_id: "om_missing" }));
   assert.match(notices.at(-1).text, /已过期|重发/);
 
-  // `switch_session` dispatches `/switch 2` and allows re-click after 3s
-  await handle(makeEvent("switch_session", { arg: "2" }));
-  assert.equal(synthetic.at(-1).text, "/switch 2");
-  clock += 3_500;
-  await handle(makeEvent("switch_session", { arg: "2" }));
-  assert.equal(synthetic.filter((s) => s.text === "/switch 2").length, 2);
+  // Legacy `more` on historical cards still opens quick panel
+  await handle(makeButtonEvent("more"));
+  assert.equal(panels.length, 1);
 
   // `confirm_delete` dispatches `/confirm delete 1-3`
-  await handle(makeEvent("confirm_delete", { arg: "1-3" }));
+  await handle(makeButtonEvent("confirm_delete", { arg: "1-3" }));
   assert.equal(synthetic.at(-1).text, "/confirm delete 1-3");
 });
 
-test("v0.10.46 controller: end-to-end LRU retry, quick actions panel, list/delete cards, and entrypoint line budget", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-v01046-"));
+test("v0.10.47 controller: end-to-end select_static switch, LRU retry, list/delete cards, and entrypoint line budget", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-v01047-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const lark = [];
   const enqueued = [];
@@ -230,41 +229,36 @@ test("v0.10.46 controller: end-to-end LRU retry, quick actions panel, list/delet
   assert.equal(controller.getRunPrompt("om_205", "oc_chat"), "prompt #205");
   assert.equal(controller.getRunPrompt("om_205", "oc_other"), "");
 
-  // Clicking `more` sends interactive quick actions card directly
+  // End-to-end dropdown selection routes to `/switch 8`
   controller.routeSideEvent("card.action.trigger", {
-    event_id: "evt_more",
-    action_tag: "button",
-    action_value: JSON.stringify({ bridge: RUN_BUTTON_MARKER, v: 1, run_message_id: "om_205", chat_id: "oc_chat", chat_type: "p2p", action: "more" }),
+    event_id: "evt_sel_8",
+    action_tag: "select_static",
+    action_value: JSON.stringify({ bridge: RUN_BUTTON_MARKER, v: 1, run_message_id: "om_list", chat_id: "oc_chat", chat_type: "p2p", action: "switch_session" }),
+    option: "8",
     chat_id: "oc_chat",
-    message_id: "om_card",
-    operator_id: "ou_owner",
-  });
-  await new Promise((r) => setTimeout(r, 25));
-  assert.equal(lark.length, 1);
-  assert.equal(lark[0].data.msg_type, "interactive");
-  assert.equal(enqueued.length, 0);
-
-  // Clicking `retry` replays remembered prompt
-  controller.routeSideEvent("card.action.trigger", {
-    event_id: "evt_retry",
-    action_tag: "button",
-    action_value: JSON.stringify({ bridge: RUN_BUTTON_MARKER, v: 1, run_message_id: "om_205", chat_id: "oc_chat", chat_type: "p2p", action: "retry" }),
-    chat_id: "oc_chat",
-    message_id: "om_card",
+    message_id: "om_list_card",
     operator_id: "ou_owner",
   });
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(enqueued.length, 1);
-  assert.deepEqual(JSON.parse(enqueued[0].content), { text: "prompt #205" });
+  assert.deepEqual(JSON.parse(enqueued[0].content), { text: "/switch 8" });
 
-  // Session list & delete preview cards send when enabled
+  // Session list card uses select_static dropdown
   const listSent = await controller.sendSessionListCard({
     chatId: "oc_chat",
     chatType: "p2p",
     sourceMessageId: "om_src_1",
-    markdownText: "**列表**\n1. 会话A",
-    switchIndexes: [1],
+    markdownText: "**列表**\n1. 会话A\n2. 会话B",
+    switchOptions: [
+      { index: 1, title: "会话A", current: true },
+      { index: 2, title: "会话B", current: false },
+    ],
   });
+  assert.equal(listSent, true);
+  const sentCard = JSON.parse(lark.at(-1).data.content);
+  assert.ok(sentCard.body.elements.some((el) => el.tag === "select_static"));
+
+  // Delete preview card sends cleanly
   const delSent = await controller.sendDeletePreviewCard({
     chatId: "oc_chat",
     chatType: "p2p",
@@ -272,7 +266,6 @@ test("v0.10.46 controller: end-to-end LRU retry, quick actions panel, list/delet
     markdownText: "**删除确认**\n1. 会话A",
     confirmSpec: "1",
   });
-  assert.equal(listSent, true);
   assert.equal(delSent, true);
 
   // T-018 guardrail: entrypoint stays <= 1500 lines
