@@ -687,6 +687,7 @@ const eventDispatcher = createEventDispatcher({
   log,
 });
 
+let interactionFeatures = null;
 const bridgeRuntime = {
   acceptedEfforts, capabilityOutcomeLines, loadReasoningRegistry, mapReasoningEffort, reasoningReviewStatus,
   ROOT, DEFAULT_TOOLS, DEFAULT_DATA_ROOT, LARK_PROFILE, LARK_PROFILE_HOME, EVENT_KEYS,
@@ -717,7 +718,7 @@ const bridgeRuntime = {
   sessionStore, getChatState, getSession, resetSession, saveSessions, sessions, chatEventContexts,
   stats, eventReplayGuard, chatCommandQueue, LEVEL_A_COMMANDS, eventDispatcher,
   safeRelativePath, parseTokens, safeFilePart, removePendingEventsByMessageId, clearPendingEventsForChat,
-  pendingEventsForChat, cancelQueuedExecution, queueSummary, handleRecallEvent, isLevelCCommand,
+  pendingEventsForChat, cancelQueuedExecution, queueSummary, handleRecallEvent, isLevelCCommand, interactionFeatures,
   isOutOfBandCommand, handleOutOfBandCommand, handleEvent, cleanupClearedDownloads, activeOwnerFile, routeSideEvent, handleCronCommand,
 };
 
@@ -804,6 +805,7 @@ const claudeBridge = CONFIG.engine === 'claude' ? createClaudeBridge({
   sharedSessions: sessionStore.shared,
   pendingAttachments: pendingAttachmentStore,
   cleanupClearedDownloads,
+  interactionFeatures: () => bridgeRuntime.interactionFeatures,
 }) : null;
 shutdownCallbacks.add(() => claudeBridge?.close());
 const antigravityBridge = CONFIG.engine === 'antigravity' ? createAntigravityBridge({
@@ -813,6 +815,7 @@ const antigravityBridge = CONFIG.engine === 'antigravity' ? createAntigravityBri
   markInterrupted: markRunInterrupted, markError: markRunError, queueSummary, sharedSessions: sessionStore.shared, log,
   pendingAttachments: pendingAttachmentStore,
   cleanupClearedDownloads,
+  interactionFeatures: () => bridgeRuntime.interactionFeatures,
 }) : null;
 shutdownCallbacks.add(() => antigravityBridge?.close());
 Object.assign(bridgeRuntime, {
@@ -1149,6 +1152,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     return;
   }
   const cardState = createRunState(session, event, userContent);
+  bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, userContent);
   let card = null;
   let activeRunRecorded = recordActiveRunSafely({
     chatId,

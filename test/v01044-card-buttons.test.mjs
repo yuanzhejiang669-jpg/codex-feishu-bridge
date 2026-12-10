@@ -24,7 +24,7 @@ test("v0.10.44 run card buttons: off by default, stop while running, continue/ne
   const running = runCardButtonElements(runState("running"), ON);
   assert.equal(running.length, 1);
   assert.equal(running[0].tag, "column_set");
-  const [stop] = buttonsOf(running);
+  const [stop, stopQueue] = buttonsOf(running);
   assert.equal(stop.tag, "button");
   assert.equal(stop.text.content, "停止");
   assert.equal(stop.type, "danger");
@@ -32,12 +32,14 @@ test("v0.10.44 run card buttons: off by default, stop while running, continue/ne
     type: "callback",
     value: { bridge: RUN_BUTTON_MARKER, v: 1, run_message_id: "om_run", chat_id: "oc_chat", chat_type: "p2p", action: "stop" },
   }]);
+  assert.equal(stopQueue.text.content, "停并清队列");
+  assert.equal(stopQueue.behaviors[0].value.action, "stop_queue");
 
   for (const terminal of ["done", "error", "interrupted"]) {
     const labels = buttonsOf(runCardButtonElements(runState(terminal), ON)).map((button) => `${button.text.content}:${button.behaviors[0].value.action}`);
-    assert.deepEqual(labels, ["继续:continue", "新会话:new"]);
+    assert.deepEqual(labels, ["继续:continue", "新会话:new", "更多:more"]);
   }
-  assert.ok(Buffer.byteLength(JSON.stringify(runCardButtonElements(runState("done"), ON))) < 1200, "buttons stay small inside the 28 KB card budget");
+  assert.ok(Buffer.byteLength(JSON.stringify(runCardButtonElements(runState("done"), ON))) < 1800, "buttons stay small inside the 28 KB card budget");
 });
 
 test("v0.10.44 card actions: only our buttons are parsed", () => {
@@ -52,7 +54,9 @@ test("v0.10.44 card actions: only our buttons are parsed", () => {
   assert.equal(parseRunButtonAction({ ...event, action_value: JSON.stringify({ ...value, bridge: "other" }) }), null);
   assert.equal(parseRunButtonAction({ ...event, action_value: JSON.stringify({ ...value, action: "rm -rf" }) }), null);
   assert.equal(parseRunButtonAction({ ...event, chat_id: "oc_other" }), null, "a value copied into another chat is rejected");
-  assert.deepEqual(Object.keys(RUN_BUTTON_ACTIONS).sort(), ["continue", "new", "stop"]);
+  for (const core of ["continue", "new", "stop", "stop_queue", "compact", "list", "status"]) {
+    assert.ok(Object.prototype.hasOwnProperty.call(RUN_BUTTON_ACTIONS, core), `expected RUN_BUTTON_ACTIONS to include ${core}`);
+  }
 });
 
 function handlerHarness({ owner = true, active = true } = {}) {

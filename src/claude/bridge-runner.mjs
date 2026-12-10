@@ -112,8 +112,10 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   userText, sendText, sendMarkdown, activeChildren, activeJobs, appendText, reduceEvent,
   markPhase, ensureDone, markInterrupted, markError, terminateProcessTree, log,
   queueSummary, refreshModels, sharedSessions, pendingAttachments = null, cleanupClearedDownloads = null,
+  interactionFeatures = null,
   createClient = (options) => new ClaudeCliClient(options),
   probeCapabilitiesImpl = probeClaudeCapabilities }) {
+  const getInteractionFeatures = () => (typeof interactionFeatures === 'function' ? interactionFeatures() : interactionFeatures);
   const withAttachmentLock = (chatId, fn) => (
     pendingAttachments?.withAttachmentLock
       ? pendingAttachments.withAttachmentLock(chatId, fn)
@@ -632,6 +634,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     sharedSessions,
     accessContextFor,
     collectNativeSessions: collectNativeClaudeSessions,
+    sendDeletePreview: (opts) => getInteractionFeatures()?.sendDeletePreviewCard?.(opts),
     onBeforeDelete: retireWarmMatching,
   });
   const capabilityCache = new Map();
@@ -1227,12 +1230,21 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const nativeHint = hiddenNativeCount > 0
         ? `\n\n本机原生 Claude CLI 另有 ${hiddenNativeCount} 条会话，发送 \`/list all\` 查看全部并支持 \`/switch <序号>\` 续接。`
         : '';
-      await reply(heading
+      const listText = heading
         + (merged.length
           ? merged.map((entry, i) => `${i + 1}. ${entry.label}`).join('\n')
           : '当前作用域下暂无会话，可直接发送消息或使用 `/new` 创建。')
         + nativeHint
-        + '\n\n使用 `/switch 序号或ID` 切换；`/rename 新标题` 或 `/rename 序号 新标题` 改名；`/new [标题]` 创建会话；`/delete 序号或ID` 预览删除，支持 `1 2`、`1-3`；按预览中的 `/confirm delete 序号或区间` 确认。'); return true;
+        + '\n\n使用 `/switch 序号或ID` 切换；`/rename 新标题` 或 `/rename 序号 新标题` 改名；`/new [标题]` 创建会话；`/delete 序号或ID` 预览删除，支持 `1 2`、`1-3`；按预览中的 `/confirm delete 序号或区间` 确认。';
+      const sentAsCard = merged.length > 0 && await getInteractionFeatures()?.sendSessionListCard?.({
+        chatId,
+        chatType: event.chat_type || '',
+        sourceMessageId: messageId,
+        markdownText: listText,
+        switchIndexes: merged.slice(0, 5).map((_, idx) => idx + 1),
+      });
+      if (!sentAsCard) await reply(listText);
+      return true;
     }
     if (command.name === '/switch') {
       if (activeJobs.has(chatId)) throw new Error('请在当前任务结束后切换会话');

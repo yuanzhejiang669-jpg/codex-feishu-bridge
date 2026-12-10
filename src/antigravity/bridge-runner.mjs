@@ -208,7 +208,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   userText, sendMarkdown, activeChildren, activeJobs, appendText, reduceEvent, markPhase,
   ensureDone, markInterrupted, markError, queueSummary, sharedSessions, log = null,
   pendingAttachments = null, cleanupClearedDownloads = null,
+  interactionFeatures = null,
   createClient = (options) => new AntigravityAcpClient(options) }) {
+  const getInteractionFeatures = () => (typeof interactionFeatures === 'function' ? interactionFeatures() : interactionFeatures);
   const withAttachmentLock = (chatId, fn) => (
     pendingAttachments?.withAttachmentLock
       ? pendingAttachments.withAttachmentLock(chatId, fn)
@@ -1554,7 +1556,15 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         hiddenDesktopCount > 0 ? `Antigravity 客户端侧边栏另有 ${hiddenDesktopCount} 条原生对话，发送 \`/list all\` 查看全部并支持 \`/switch <序号>\` 续接。` : '',
         '发送 `/switch <序号或ID>` 切换续接；`/delete 1 3-5` 预览批量删除；`/new [标题]` 新建对话。',
       ].filter(Boolean).join('\n');
-      await reply(`${title}\n${body}\n\n${footer}`);
+      const listText = `${title}\n${body}\n\n${footer}`;
+      const sentAsCard = merged.length > 0 && await getInteractionFeatures()?.sendSessionListCard?.({
+        chatId: event.chat_id,
+        chatType: event.chat_type || '',
+        sourceMessageId: event.message_id || event.id || '',
+        markdownText: listText,
+        switchIndexes: merged.slice(0, 5).map((_, idx) => idx + 1),
+      });
+      if (!sentAsCard) await reply(listText);
       return true;
     }
     if (command.name === '/switch') {
@@ -1777,7 +1787,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         `**${item.index}.** ${item.title} · \`${item.id}\` · ${item.sourceLabel}${item.kind === 'bridge' && item.id === chat.currentSessionId ? ' · 当前会话' : ''}`
       ));
       if (resolvedItems.length > 20) previewLines.push(`… 其余 ${resolvedItems.length - 20} 条已省略`);
-      await reply([
+      const previewText = [
         '**Antigravity 会话删除确认**',
         '',
         `待删除：${resolvedItems.length} 条（关联本地会话文件/目录 ${artifactCount} 个）；工作区代码与文件完整保留。`,
@@ -1785,7 +1795,15 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         ...(desktopOnlyItems.length ? ['', ...desktopGuide(desktopOnlyItems)] : []),
         '',
         `确认删除请输入：\`/confirm delete ${confirmText}\``,
-      ].join('\n'));
+      ].join('\n');
+      const sentAsCard = await getInteractionFeatures()?.sendDeletePreviewCard?.({
+        chatId: event.chat_id,
+        chatType: event.chat_type || '',
+        sourceMessageId: event.message_id || event.id || '',
+        markdownText: previewText,
+        confirmSpec: confirmText,
+      });
+      if (!sentAsCard) await reply(previewText);
       return true;
     }
     if (command.name === '/confirm') {

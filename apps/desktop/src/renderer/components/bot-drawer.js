@@ -329,7 +329,7 @@ function renderConfigTab(bot, state) {
           <label class="checkbox-row">
             <input type="checkbox" class="cfg-feature-toggle" id="cfg-feature-card-buttons" ${features.cardButtons ? "checked" : ""} />
             <span>
-              <strong>运行卡片交互按钮（停止 / 清空队列 / 删除确认）</strong>
+              <strong>运行卡片交互按钮（停止 / 重试 / 快捷面板 / 切会话与删除确认）</strong>
               <div class="field-hint">需多常驻 1 个 lark-cli 进程；在飞书后台“事件与回调”开启长连接卡片回调（<code>card.action.trigger</code>）后即可点击生效。</div>
             </span>
           </label>

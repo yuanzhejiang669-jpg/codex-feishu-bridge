@@ -56,7 +56,7 @@ export function claudeSessionArtifacts(home, nativeId) {
 }
 
 export function createClaudeSessionDeletion({ config, getChatState, getChats, saveSessions, activeJobs,
-  now = Date.now, sharedSessions, accessContextFor, collectNativeSessions = null, onBeforeDelete = null }) {
+  now = Date.now, sharedSessions, accessContextFor, collectNativeSessions = null, onBeforeDelete = null, sendDeletePreview = null }) {
   const lists = new Map();
   const pending = new Map();
   const ttl = Number(config.deleteConfirmTtlMs) > 0 ? Number(config.deleteConfirmTtlMs) : 5 * 60_000;
@@ -226,12 +226,20 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
               ? '确认后将从所有 Claude Bot 的共享会话库删除所选共享会话，并删除所选共享会话与本机原生 CLI 会话对应的本地聊天记录及会话数据目录。工作区文件保留。'
               : '确认后将从所有 Claude Bot 的共享会话库删除所选会话，并删除其原生聊天记录及会话数据目录。各 Bot 将无法再续接这些会话。工作区文件保留。')
             : '确认后将删除所选 Bridge 会话绑定、对应原生聊天记录及其会话数据目录。工作区文件保留。';
-        await reply(['**Claude 会话删除确认**', '',
+        const previewText = ['**Claude 会话删除确认**', '',
           desc,
           `待删除：${items.length} 条；本地会话记录路径：${new Set(checked.flatMap((item) => item.artifacts)).size} 个`,
           ...items.map((item) => `${item.index}. ${item.title} (${item.id})${item.kind === 'native' ? ' · 原生 CLI' : (item.id === visibleChat.currentSessionId ? ' · 当前会话' : '')}`),
           '', `确认有效期：${new Date(expiresAt).toLocaleString('zh-CN')}`,
-          `确认删除请输入：\`/confirm delete ${confirmText}\``].join('\n'));
+          `确认删除请输入：\`/confirm delete ${confirmText}\``].join('\n');
+        const sentAsCard = await sendDeletePreview?.({
+          chatId: event.chat_id,
+          chatType: event.chat_type || '',
+          sourceMessageId: event.message_id || event.id || '',
+          markdownText: previewText,
+          confirmSpec: confirmText,
+        });
+        if (!sentAsCard) await reply(previewText);
         return true;
       }
       const match = command.rest.trim().match(/^delete\s+(.+)$/i);

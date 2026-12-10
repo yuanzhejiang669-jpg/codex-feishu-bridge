@@ -73,6 +73,7 @@ export function createRunCardRenderer(deps = {}) {
       session,
       event,
       userContent,
+      retryable: Boolean(String(userContent || "").trim()),
       threadId: "",
       goalMode: false,
       goal: null,

@@ -225,16 +225,23 @@ export function createCommandRouter(deps = {}) {
         return;
       case "/sessions":
       case "/list": {
-        const markdown = await sessionsMarkdown(chatId, command.rest);
+        const { markdown, switchIndexes } = await sessionsListData(chatId, command.rest);
         log("INFO", "sessions command rendered", { messageId, chatId, chars: markdown.length });
-        await sendMarkdown(chatId, markdown, "sessions", messageId);
+        const sentAsCard = await deps.interactionFeatures?.sendSessionListCard?.({
+          chatId,
+          chatType: event.chat_type || "",
+          sourceMessageId: messageId,
+          markdownText: markdown,
+          switchIndexes,
+        });
+        if (!sentAsCard) await sendMarkdown(chatId, markdown, "sessions", messageId);
         log("INFO", "sessions command sent", { messageId, chatId });
         return;
       }
       case "/delete":
       case "/del":
       case "/rm":
-        await handleDeleteCommand(chatId, command.rest, messageId);
+        await handleDeleteCommand(chatId, command.rest, messageId, event.chat_type || "");
         return;
       case "/confirm":
         await handleConfirmCommand(chatId, command.rest, messageId);
@@ -691,7 +698,17 @@ export function createCommandRouter(deps = {}) {
     return [];
   }
 
-  async function handleDeleteCommand(chatId, target, messageId) {
+  async function handleDeleteCommand(chatId, target, messageId, chatType = "") {
+    const sendDeletePreview = async (markdownText, confirmSpec) => {
+      const sentAsCard = await deps.interactionFeatures?.sendDeletePreviewCard?.({
+        chatId,
+        chatType,
+        sourceMessageId: messageId,
+        markdownText,
+        confirmSpec: String(confirmSpec ?? ""),
+      });
+      if (!sentAsCard) await sendMarkdown(chatId, markdownText, "delete-preview", messageId);
+    };
     if (activeCodexJobs.has(chatId)) {
       await sendText(chatId, "当前聊天有任务正在运行，请先 /stop 或等待结束后再执行 /delete。", "delete-busy", messageId);
       return;
@@ -755,8 +772,7 @@ export function createCommandRouter(deps = {}) {
         expiresAt,
       });
 
-      await sendMarkdown(
-        chatId,
+      await sendDeletePreview(
         items.length === 1
           ? deletePreviewMarkdown({
               entry: { ...items[0], id: items[0].sessionId, codexThreadId: items[0].threadId, _isCurrent: Boolean(items[0].isCurrent) },
@@ -765,8 +781,7 @@ export function createCommandRouter(deps = {}) {
               expiresAt,
             })
           : deleteBatchPreviewMarkdown({ items, expiresAt, confirmText }),
-        "delete-preview",
-        messageId,
+        confirmText,
       );
       return;
     }
@@ -805,11 +820,9 @@ export function createCommandRouter(deps = {}) {
         createdAt: Date.now(),
         expiresAt,
       });
-      await sendMarkdown(
-        chatId,
+      await sendDeletePreview(
         deletePreviewMarkdown({ entry, record: { id: "", title: entry.title || "", rollout_path: "" }, index: match.index, expiresAt }),
-        "delete-preview",
-        messageId,
+        match.index,
       );
       return;
     }
@@ -845,11 +858,9 @@ export function createCommandRouter(deps = {}) {
       expiresAt,
     });
 
-    await sendMarkdown(
-      chatId,
+    await sendDeletePreview(
       deletePreviewMarkdown({ entry, record, index: match.index, expiresAt }),
-      "delete-preview",
-      messageId,
+      match.index,
     );
   }
 
@@ -2559,27 +2570,33 @@ export function createCommandRouter(deps = {}) {
       });
   }
 
-  async function sessionsMarkdown(chatId, rest = "") {
+  async function sessionsListData(chatId, rest = "") {
     const mode = parseSessionsListMode(rest);
     const fullList = await listChatSessionsSynced(chatId, { includeAllWorkspaces: mode === "all" });
     const visibleItems = visibleSessionItemsForListMode(fullList, mode);
     const hiddenResidue = mode === "default" ? fullList.length - visibleItems.length : 0;
     const currentId = sessions.chats[chatId]?.currentSessionId || "";
     if (!fullList.length) {
-      return [
-        "**Codex 会话列表**",
-        "",
-        "当前没有与 Codex 侧边栏同步的可见会话。",
-        "直接发送普通消息，或使用 `/new [标题]` 创建新的飞书 Codex 会话。",
-      ].join("\n");
+      return {
+        markdown: [
+          "**Codex 会话列表**",
+          "",
+          "当前没有与 Codex 侧边栏同步的可见会话。",
+          "直接发送普通消息，或使用 `/new [标题]` 创建新的飞书 Codex 会话。",
+        ].join("\n"),
+        switchIndexes: [],
+      };
     }
     if (!visibleItems.length) {
-      return [
-        "**Codex 会话列表**",
-        "",
-        mode === "residue" ? "当前没有残留记录。" : "当前没有可显示的会话。",
-        hiddenResidue ? `已隐藏 ${hiddenResidue} 条残留记录；发送 \`/list all\` 查看全部，或 \`/list residue\` 只看残留。` : "",
-      ].filter(Boolean).join("\n");
+      return {
+        markdown: [
+          "**Codex 会话列表**",
+          "",
+          mode === "residue" ? "当前没有残留记录。" : "当前没有可显示的会话。",
+          hiddenResidue ? `已隐藏 ${hiddenResidue} 条残留记录；发送 \`/list all\` 查看全部，或 \`/list residue\` 只看残留。` : "",
+        ].filter(Boolean).join("\n"),
+        switchIndexes: [],
+      };
     }
     const countText = hiddenResidue ? `共 ${visibleItems.length} 个，隐藏残留 ${hiddenResidue} 个` : `共 ${visibleItems.length} 个`;
     const lines = [`**Codex 会话列表（${countText}）**`, ""];
@@ -2605,7 +2622,14 @@ export function createCommandRouter(deps = {}) {
       lines.push("");
     }
     lines.push("使用 `/switch <序号或ID>` 切换会话；使用 `/rename 新标题` 或 `/rename <序号> 新标题` 改名；使用 `/delete <序号或ID>`、`/delete 1 2 3`、`/delete 1-18`、`/delete 3-7 8-12` 删除会话；删除需按预览里的 `/confirm delete <序号或区间>` 确认；使用 `/new [标题]` 创建新会话。");
-    return lines.join("\n");
+    return {
+      markdown: lines.join("\n"),
+      switchIndexes: visibleItems.slice(0, 5).map(({ index }) => index),
+    };
+  }
+
+  async function sessionsMarkdown(chatId, rest = "") {
+    return (await sessionsListData(chatId, rest)).markdown;
   }
 
   function formatAnswer(result, session) {

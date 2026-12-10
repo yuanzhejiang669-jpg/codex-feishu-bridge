@@ -2,6 +2,12 @@ import path from "node:path";
 import { handleCronCommand as runCronCommand } from "../commands/cron-command.mjs";
 import { createBotMenuHandler } from "../feishu/bot-menu.mjs";
 import { createCardActionHandler } from "../feishu/card-actions.mjs";
+import {
+  buildDeleteConfirmCard,
+  buildQuickActionsCard,
+  buildSessionListCard,
+  sendInteractiveCard,
+} from "../feishu/cards/action-cards.mjs";
 import { createDocCommentHandler } from "../feishu/doc-comments.mjs";
 import { createCronJobs, startCronScheduler } from "./cron-jobs.mjs";
 import { FEATURE_EVENT_KEYS } from "./features.mjs";
@@ -10,12 +16,14 @@ import { buildSyntheticEvent, sendAnchorMessage } from "./synthetic-events.mjs";
 
 export { applyFeatureConfig } from "./features.mjs";
 
+const MAX_REMEMBERED_RUN_PROMPTS = 200;
+
 function clip(text, max) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   return value.length > max ? `${value.slice(0, max)}…` : value;
 }
 
-// One controller for all v0.10.44 interaction features. `runtime` is the main bridgeRuntime object;
+// One controller for all v0.10.44+ interaction features. `runtime` is the main bridgeRuntime object;
 // everything is read lazily from it so the controller can be created after the command router.
 export function createInteractionFeatures(runtime) {
   const { CONFIG, log } = runtime;
@@ -36,6 +44,63 @@ export function createInteractionFeatures(runtime) {
   };
   const notify = (chatId, text, replyToMessageId) => Promise.resolve(runtime.sendText(chatId, text, "interaction-notice", replyToMessageId))
     .catch((error) => log("WARN", "interaction notice failed", { chatId, error: String(error?.message || error).slice(0, 300) }));
+
+  // Bounded in-memory LRU cache of recent runnable prompts so the `[重试]` button works without
+  // embedding raw prompts into Feishu card callback payloads.
+  const runPrompts = new Map();
+  function rememberRunPrompt(messageId, chatId, text) {
+    const id = String(messageId || "").trim();
+    const chat = String(chatId || "").trim();
+    const body = String(text || "").trim();
+    if (!id || !chat || !body) return;
+    if (runPrompts.has(id)) runPrompts.delete(id);
+    runPrompts.set(id, { chatId: chat, text: body });
+    while (runPrompts.size > MAX_REMEMBERED_RUN_PROMPTS) {
+      const oldest = runPrompts.keys().next().value;
+      runPrompts.delete(oldest);
+    }
+  }
+  function getRunPrompt(messageId, chatId) {
+    const entry = runPrompts.get(String(messageId || "").trim());
+    if (!entry || entry.chatId !== String(chatId || "").trim()) return "";
+    return entry.text;
+  }
+
+  async function sendQuickActionsPanel({ chatId, chatType, runMessageId = "", eventId = "" } = {}) {
+    if (!features.cardButtons) return false;
+    const card = buildQuickActionsCard({ chatId, chatType, runMessageId });
+    if (!card) return false;
+    return sendInteractiveCard(runtime.larkJsonWithData, {
+      chatId,
+      card,
+      dedupeKey: `quick-panel:${eventId || `${chatId}:${runMessageId}:${Date.now()}`}`,
+      log,
+    });
+  }
+
+  async function sendSessionListCard({ chatId, chatType, sourceMessageId = "", markdownText = "", switchIndexes = [] } = {}) {
+    if (!features.cardButtons || !switchIndexes?.length) return false;
+    const card = buildSessionListCard({ markdownText, switchIndexes, chatId, chatType, sourceMessageId });
+    if (!card) return false;
+    return sendInteractiveCard(runtime.larkJsonWithData, {
+      chatId,
+      card,
+      dedupeKey: `list-card:${sourceMessageId || `${chatId}:${Date.now()}`}`,
+      log,
+    });
+  }
+
+  async function sendDeletePreviewCard({ chatId, chatType, sourceMessageId = "", markdownText = "", confirmSpec = "" } = {}) {
+    if (!features.cardButtons || !confirmSpec) return false;
+    const card = buildDeleteConfirmCard({ markdownText, confirmSpec, chatId, chatType, sourceMessageId });
+    if (!card) return false;
+    return sendInteractiveCard(runtime.larkJsonWithData, {
+      chatId,
+      card,
+      dedupeKey: `delete-card:${sourceMessageId || `${chatId}:${Date.now()}`}`,
+      log,
+    });
+  }
 
   const cronJobs = createCronJobs({ file: path.join(CONFIG.stateDir, "cron-jobs.json") });
   let scheduler = null;
@@ -67,6 +132,8 @@ export function createInteractionFeatures(runtime) {
     sendAnchor,
     enqueueSynthetic,
     notify,
+    sendQuickActionsPanel,
+    getRunPrompt,
     log,
   });
   const docComments = createDocCommentHandler({
@@ -120,5 +187,19 @@ export function createInteractionFeatures(runtime) {
   }
 
   runtime.shutdownCallbacks?.add(dispose);
-  return { features, isOwner, cronJobs, routeSideEvent, handleCronCommand, onRunAnswered, start, dispose };
+  return {
+    features,
+    isOwner,
+    cronJobs,
+    rememberRunPrompt,
+    getRunPrompt,
+    sendQuickActionsPanel,
+    sendSessionListCard,
+    sendDeletePreviewCard,
+    routeSideEvent,
+    handleCronCommand,
+    onRunAnswered,
+    start,
+    dispose,
+  };
 }
