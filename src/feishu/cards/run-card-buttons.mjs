@@ -1,17 +1,21 @@
 // Card JSON 2.0 buttons appended to the bottom of every run card when features.cardButtons is on.
 // A click arrives as a `card.action.trigger` event whose action_value is the `value` object below.
+// Strictly uses 3 equal-width columns (weight=1) with <=4 CJK chars per button so mobile Feishu
+// NEVER truncates labels into "...".
 export const RUN_BUTTON_MARKER = "codex_bridge_run";
 
 function buttonColumn(label, type, value) {
   return {
     tag: "column",
-    width: "auto",
+    width: "weighted",
+    weight: 1,
     elements: [
       {
         tag: "button",
         text: { tag: "plain_text", content: label },
         type,
         size: "small",
+        width: "fill",
         behaviors: [{ type: "callback", value }],
       },
     ],
@@ -22,7 +26,7 @@ function buttonRow(buttons) {
   return {
     tag: "column_set",
     flex_mode: "none",
-    horizontal_spacing: "8px",
+    horizontal_spacing: "small",
     columns: buttons.map(([label, type, value]) => buttonColumn(label, type, value)),
   };
 }
@@ -40,8 +44,8 @@ export function runCardButtonElements(state, config) {
     return [
       buttonRow([
         ["停止", "danger", { ...base, action: "stop" }],
-        ["清队列", "default", { ...base, action: "clear_queue" }],
-        ["停并清队列", "default", { ...base, action: "stop_queue" }],
+        ["只清队列", "default", { ...base, action: "clear_queue" }],
+        ["停并清空", "default", { ...base, action: "stop_queue" }],
       ]),
     ];
   }
@@ -55,16 +59,17 @@ export function runCardButtonElements(state, config) {
     buttonRow([
       firstBtn,
       ["新会话", "default", { ...base, action: "new" }],
-      ["会话", "default", { ...base, action: "list" }],
-      ["压缩", "default", { ...base, action: "compact" }],
-      ["状态", "default", { ...base, action: "status" }],
+      ["会话列表", "default", { ...base, action: "list" }],
     ]),
     buttonRow([
-      ["模型", "default", { ...base, action: "model_list" }],
-      ["定时", "default", { ...base, action: "cron_list" }],
-      ["重置", "default", { ...base, action: "reset" }],
-      ["清队列", "default", { ...base, action: "clear_queue" }],
-      ["帮助", "default", { ...base, action: "help" }],
+      ["压缩", "default", { ...base, action: "compact" }],
+      ["查看状态", "default", { ...base, action: "status" }],
+      ["模型列表", "default", { ...base, action: "model_list" }],
+    ]),
+    buttonRow([
+      ["定时任务", "default", { ...base, action: "cron_list" }],
+      ["清空重置", "default", { ...base, action: "reset" }],
+      ["命令帮助", "default", { ...base, action: "help" }],
     ]),
   ];
 }

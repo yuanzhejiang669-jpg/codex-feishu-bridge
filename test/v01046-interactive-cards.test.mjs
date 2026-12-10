@@ -26,32 +26,49 @@ function rowPairs(elements) {
     .map((set) => set.columns.flatMap((col) => col.elements).map((btn) => `${btn.text.content}:${btn.behaviors[0].value.action}${btn.behaviors[0].value.arg ? `:${btn.behaviors[0].value.arg}` : ""}`));
 }
 
-test("v0.10.47 runCardButtonElements: 3-button running bar and direct 2-row 10-button finished layout without extra More click", () => {
+test("v0.10.48 runCardButtonElements: mobile-safe 3-column equal-width grid (<=4 chars per label, zero mobile ellipsis)", () => {
   const baseEvent = { message_id: "om_run", chat_id: "oc_chat", chat_type: "p2p" };
 
-  assert.deepEqual(rowPairs(runCardButtonElements({ terminal: "running", event: baseEvent }, ON)), [[
+  const runningRows = runCardButtonElements({ terminal: "running", event: baseEvent }, ON);
+  assert.deepEqual(rowPairs(runningRows), [[
     "停止:stop",
-    "清队列:clear_queue",
-    "停并清队列:stop_queue",
+    "只清队列:clear_queue",
+    "停并清空:stop_queue",
   ]]);
 
-  assert.deepEqual(rowPairs(runCardButtonElements({ terminal: "done", event: baseEvent }, ON)), [
-    ["继续:continue", "新会话:new", "会话:list", "压缩:compact", "状态:status"],
-    ["模型:model_list", "定时:cron_list", "重置:reset", "清队列:clear_queue", "帮助:help"],
+  const doneRows = runCardButtonElements({ terminal: "done", event: baseEvent }, ON);
+  assert.deepEqual(rowPairs(doneRows), [
+    ["继续:continue", "新会话:new", "会话列表:list"],
+    ["压缩:compact", "查看状态:status", "模型列表:model_list"],
+    ["定时任务:cron_list", "清空重置:reset", "命令帮助:help"],
   ]);
 
   for (const terminal of ["error", "interrupted"]) {
     assert.deepEqual(rowPairs(runCardButtonElements({ terminal, event: baseEvent, retryable: true }, ON)), [
-      ["重试:retry", "新会话:new", "会话:list", "压缩:compact", "状态:status"],
-      ["模型:model_list", "定时:cron_list", "重置:reset", "清队列:clear_queue", "帮助:help"],
+      ["重试:retry", "新会话:new", "会话列表:list"],
+      ["压缩:compact", "查看状态:status", "模型列表:model_list"],
+      ["定时任务:cron_list", "清空重置:reset", "命令帮助:help"],
     ]);
     assert.deepEqual(rowPairs(runCardButtonElements({ terminal, event: baseEvent, retryable: false }, ON)), [
-      ["继续:continue", "新会话:new", "会话:list", "压缩:compact", "状态:status"],
-      ["模型:model_list", "定时:cron_list", "重置:reset", "清队列:clear_queue", "帮助:help"],
+      ["继续:continue", "新会话:new", "会话列表:list"],
+      ["压缩:compact", "查看状态:status", "模型列表:model_list"],
+      ["定时任务:cron_list", "清空重置:reset", "命令帮助:help"],
     ]);
   }
 
-  assert.ok(Buffer.byteLength(JSON.stringify(runCardButtonElements({ terminal: "done", event: baseEvent }, ON))) < 3500);
+  for (const rows of [runningRows, doneRows]) {
+    for (const set of rows) {
+      assert.equal(set.columns.length, 3, "each row must have exactly 3 columns for mobile readability");
+      for (const col of set.columns) {
+        assert.equal(col.width, "weighted");
+        assert.equal(col.weight, 1);
+        const btn = col.elements[0];
+        assert.equal(btn.width, "fill");
+        assert.ok(btn.text.content.length <= 4, `label "${btn.text.content}" exceeds 4 chars and risks mobile ellipsis`);
+      }
+    }
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(doneRows)) < 3600);
 });
 
 test("v0.10.47 action-cards: /list renders select_static dropdown covering all non-current sessions, and delete validates spec", () => {
