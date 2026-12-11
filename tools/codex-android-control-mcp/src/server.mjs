@@ -102,15 +102,19 @@ export const TOOLS = [
   },
   {
     name: "android_connect",
-    description: "Connect or disconnect a wireless ADB device endpoint (host:port).",
+    description: "Connect, disconnect, auto-reconnect saved endpoints, or enable persistent TCP/IP port 5555 (best via USB so it survives Wi-Fi/5G switches until reboot).",
     inputSchema: {
       type: "object",
       properties: {
-        host: { type: "string", description: "Phone IP address." },
-        port: { type: "number", description: "Wireless Debugging connection port." },
-        action: { type: "string", enum: ["connect", "disconnect"], description: "Defaults to connect." },
+        host: { type: "string", description: "Phone IP address (required for connect; optional for enable_tcpip as preferred host)." },
+        port: { type: "number", description: "Wireless Debugging connection port (or TCP/IP port for enable_tcpip, default 5555)." },
+        device_id: { type: "string", description: "Target device serial (used with enable_tcpip)." },
+        action: {
+          type: "string",
+          enum: ["connect", "disconnect", "reconnect", "enable_tcpip"],
+          description: "Defaults to connect. Use enable_tcpip (ideally while USB-connected) to pin port 5555 and auto-save Tailscale/Wi-Fi IPs; use reconnect to retry saved endpoints.",
+        },
       },
-      required: ["host"],
     },
   },
   {
@@ -317,6 +321,7 @@ export function createAndroidMcpRuntime(options = {}) {
       case "android_status": {
         const ver = await adb.version();
         const devices = ver.available ? await adb.listDevices().catch(() => []) : [];
+        const savedEndpoints = typeof adb.readSavedEndpoints === "function" ? adb.readSavedEndpoints() : [];
         return {
           ok: true,
           server: SERVER_NAME,
@@ -326,9 +331,11 @@ export function createAndroidMcpRuntime(options = {}) {
           device_count: devices.length,
           online_count: devices.filter((d) => d.online).length,
           devices,
+          saved_endpoints: savedEndpoints,
           output_root: OUTPUT_ROOT,
           setup_hints: {
             xiaomi_hyperos: "红米/小米需在「开发者选项」同时开启：1) 无线调试  2) USB 调试（安全设置）",
+            persistent_5555: "长期无线不断线：插一次 USB 数据线执行 android_connect(action='enable_tcpip') 激活 5555 端口后拔线，手机重启前掉线自动重连",
             oppo_vivo: "OPPO/一加开启「禁止权限监控」；vivo/iQOO 开启「USB 模拟点击」",
             chinese_input: "纯中文输入推荐手机安装开源 ADBKeyboard（com.android.adbkeyboard）",
           },
@@ -358,6 +365,17 @@ export function createAndroidMcpRuntime(options = {}) {
         if (act === "disconnect") {
           return adb.disconnect({ host: args.host, port: args.port });
         }
+        if (act === "reconnect") {
+          return adb.reconnectSavedEndpoints();
+        }
+        if (act === "enable_tcpip") {
+          return adb.enableTcpip({
+            serial: args.device_id || "",
+            port: args.port || 5555,
+            rememberHost: args.host || "",
+          });
+        }
+        if (!args.host) throw new Error("连接无线 ADB 时必须提供 host");
         if (!args.port) throw new Error("连接无线 ADB 时必须提供 port");
         return adb.connect({ host: args.host, port: args.port });
       }

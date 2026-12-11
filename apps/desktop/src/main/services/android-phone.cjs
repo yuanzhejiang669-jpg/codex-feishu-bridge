@@ -191,6 +191,69 @@ function inspectMcpRegistration({ codexHome, dataRoot }) {
   };
 }
 
+function endpointsFilePath(options = {}) {
+  if (options.endpointsFile) return path.resolve(options.endpointsFile);
+  const env = options.env || process.env;
+  const userHome = options.userHome || os.homedir();
+  const root = env.ANDROID_CONTROL_OUTPUT_DIR || path.join(userHome, ".codex", "tmp", "android-control");
+  return path.resolve(root, "endpoints.json");
+}
+
+function readSavedEndpoints(options = {}) {
+  const filePath = endpointsFilePath(options);
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return (Array.isArray(parsed?.endpoints) ? parsed.endpoints : [])
+      .map((item) => String(item || "").trim())
+      .filter((ep) => /^[A-Za-z0-9._-]+:\d{1,5}$/.test(ep))
+      .slice(0, 6);
+  } catch {
+    return [];
+  }
+}
+
+function rememberSavedEndpoint(endpoint, options = {}) {
+  const ep = String(endpoint || "").trim();
+  if (!/^[A-Za-z0-9._-]+:\d{1,5}$/.test(ep)) return readSavedEndpoints(options);
+  const existing = readSavedEndpoints(options).filter((item) => item !== ep);
+  const merged = [ep, ...existing].sort((a, b) => {
+    const score = (val) => (val.endsWith(":5555") ? 4 : 0) + (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(val) ? 2 : 0);
+    return score(b) - score(a);
+  }).slice(0, 6);
+  const filePath = endpointsFilePath(options);
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, `${JSON.stringify({ updatedAt: new Date().toISOString(), lastEndpoint: merged[0] || "", endpoints: merged }, null, 2)}\n`, "utf8");
+  } catch {}
+  return merged;
+}
+
+function parsePhoneIpAddresses(ipOutput) {
+  let currentIface = "";
+  let tailscale = "";
+  let wifi = "";
+  for (const rawLine of String(ipOutput || "").split(/\r?\n/)) {
+    const ifaceMatch = /^\d+:\s+([^:@\s]+)/.exec(rawLine);
+    if (ifaceMatch) {
+      currentIface = ifaceMatch[1].toLowerCase();
+      continue;
+    }
+    const inetMatch = /\binet\s+(\d{1,3}(?:\.\d{1,3}){3})\//.exec(rawLine);
+    if (!inetMatch) continue;
+    const ip = inetMatch[1];
+    if (ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+    const octets = ip.split(".").map(Number);
+    const isTailscale = octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+    if (!tailscale && (isTailscale || /tun|tailscale/.test(currentIface))) {
+      tailscale = ip;
+    } else if (!wifi && (/wlan|wifi/.test(currentIface) || octets[0] === 192 || octets[0] === 10 || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31))) {
+      wifi = ip;
+    }
+  }
+  return { tailscale, wifi };
+}
+
 async function inspectAndroidPhoneStatus(options = {}) {
   const userHome = options.userHome || os.homedir();
   const codexHome = options.codexHome || path.join(userHome, ".codex");
@@ -200,6 +263,7 @@ async function inspectAndroidPhoneStatus(options = {}) {
   const adbPath = discoverAdbBinary({ ...options, userHome });
   const mcpEntry = resolveAndroidMcpEntry({ ...options, userHome });
   const registered = inspectMcpRegistration({ codexHome, dataRoot });
+  const savedEndpoints = readSavedEndpoints({ ...options, userHome });
 
   let adbVersion = "";
   let devices = [];
@@ -231,6 +295,7 @@ async function inspectAndroidPhoneStatus(options = {}) {
     mcpAvailable: Boolean(mcpEntry),
     registered,
     devices,
+    savedEndpoints,
     onlineCount: devices.filter((item) => item.online).length,
     installCommandHint: (options.platform || process.platform) === "win32"
       ? "winget install Google.PlatformTools"
@@ -272,10 +337,79 @@ async function connectAndroidWirelessDevice(input = {}, options = {}) {
     throw new Error("未检测到 ADB (platform-tools)。请先安装 Google Platform-Tools。");
   }
   const action = String(input.action || "connect").trim().toLowerCase();
-  if (!["connect", "disconnect"].includes(action)) {
+  if (!["connect", "disconnect", "reconnect", "enable_tcpip"].includes(action)) {
     throw new Error(`不支持的操作类型：${action}`);
   }
   const execImpl = options.execAdbImpl || defaultExecAdb;
+
+  if (action === "reconnect") {
+    const saved = readSavedEndpoints(options);
+    if (!saved.length) {
+      throw new Error("暂无已记住的无线端点，请先配对或通过 USB 激活持久 5555 端口。");
+    }
+    const attempts = [];
+    for (const ep of saved) {
+      try {
+        const res = await execImpl(adbPath, ["connect", ep], 5_000);
+        const output = `${res.stdout}\n${res.stderr}`.trim();
+        const ok = /connected to|already connected/i.test(output) && !/cannot connect|failed to connect|unable to connect/i.test(output);
+        attempts.push({ endpoint: ep, ok, output });
+        if (ok) return { ok: true, action, endpoint: ep, output, attempts };
+      } catch (error) {
+        attempts.push({ endpoint: ep, ok: false, output: String(error?.message || error).slice(0, 160) });
+      }
+    }
+    throw new Error(`自动重连失败（已尝试 ${saved.join(" / ")}）：请确认手机持久 5555 或无线调试处于开启状态`);
+  }
+
+  if (action === "enable_tcpip") {
+    const port = validatePort(input.port || 5555, "持久端口");
+    const devRes = await execImpl(adbPath, ["devices", "-l"], 5_000);
+    const online = parseAdbDevicesOutput(devRes.stdout).filter((d) => d.online);
+    const targetSerial = input.serial
+      ? validateHost(input.serial)
+      : (online.find((d) => !d.wireless)?.serial || online[0]?.serial || "");
+    if (!targetSerial) {
+      throw new Error("未检测到在线设备，请先插上 USB 线或连上无线调试后再激活持久 5555 端口。");
+    }
+    const viaUsb = online.some((d) => d.serial === targetSerial && !d.wireless);
+    let detected = { tailscale: "", wifi: "" };
+    try {
+      const ipRes = await execImpl(adbPath, ["-s", targetSerial, "shell", "ip", "-f", "inet", "addr", "show"], 6_000);
+      detected = parsePhoneIpAddresses(ipRes.stdout);
+    } catch {}
+    const tcpRes = await execImpl(adbPath, ["-s", targetSerial, "tcpip", String(port)], 10_000);
+    const sleepMs = Number(options.tcpipDelayMs ?? 1_500);
+    if (sleepMs > 0) await new Promise((resolve) => setTimeout(resolve, sleepMs));
+
+    const hosts = [input.host ? validateHost(input.host) : "", detected.tailscale, detected.wifi]
+      .filter((h, i, arr) => h && arr.indexOf(h) === i);
+    const connectedEndpoints = [];
+    for (const h of hosts) {
+      const ep = `${h}:${port}`;
+      rememberSavedEndpoint(ep, options);
+      try {
+        const res = await execImpl(adbPath, ["connect", ep], 5_000);
+        const out = `${res.stdout}\n${res.stderr}`.trim();
+        if (/connected to|already connected/i.test(out) && !/cannot connect|failed to connect|unable to connect/i.test(out)) {
+          connectedEndpoints.push(ep);
+        }
+      } catch {}
+    }
+    return {
+      ok: true,
+      action,
+      port,
+      serial: targetSerial,
+      viaUsb,
+      endpoint: connectedEndpoints[0] || (hosts[0] ? `${hosts[0]}:${port}` : ""),
+      detectedIps: detected,
+      connectedEndpoints,
+      savedEndpoints: readSavedEndpoints(options),
+      output: `${tcpRes.stdout}\n${tcpRes.stderr}`.trim(),
+    };
+  }
+
   let endpoint = "";
   if (input.serial) {
     endpoint = validateHost(input.serial);
@@ -293,8 +427,9 @@ async function connectAndroidWirelessDevice(input = {}, options = {}) {
     if (!ok) {
       throw new Error(`连接手机失败：${output || "请确认手机无线调试已开启且在同一局域网或 Tailscale 网络"}`);
     }
+    rememberSavedEndpoint(endpoint, options);
   }
-  return { ok: true, action, endpoint, output };
+  return { ok: true, action, endpoint, output, savedEndpoints: readSavedEndpoints(options) };
 }
 
 function configureAndroidMcp(input = {}, options = {}) {

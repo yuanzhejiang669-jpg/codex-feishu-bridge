@@ -321,6 +321,7 @@ function renderSharedEngineCapabilitiesTab(engine, tools, homePath = "") {
 function renderAndroidPhoneTab(androidPhone, refreshing) {
   const status = androidPhone || null;
   const devices = status?.devices || [];
+  const savedEndpoints = status?.savedEndpoints || [];
   const reg = status?.registered || { codex: false, claude: false, antigravity: false };
   const anyRegistered = Boolean(reg.codex || reg.claude || reg.antigravity);
   const allRegistered = Boolean(reg.codex && reg.claude && reg.antigravity);
@@ -358,12 +359,15 @@ function renderAndroidPhoneTab(androidPhone, refreshing) {
             <span class="pill ${reg.claude ? "pill-ok" : "pill-neutral"}">Claude ${reg.claude ? "已注册" : "未注册"}</span>
             <span class="pill ${reg.antigravity ? "pill-ok" : "pill-neutral"}">Antigravity ${reg.antigravity ? "已注册" : "未注册"}</span>
           </dd>
+          <dt>自动重连记忆端点</dt>
+          <dd class="mono">${savedEndpoints.length ? escapeHtml(savedEndpoints.join(" · ")) : "暂无（连接或插 USB 线激活 5555 后自动记住）"}</dd>
         </dl>
         ${status?.adbError ? `<div class="alert-row warn"><div class="alert-text">${escapeHtml(status.adbError)}</div></div>` : ""}
         <div class="inline-actions">
           <button class="btn btn-primary btn-sm" type="button" id="btn-android-install-mcp" ${!status?.mcpAvailable ? "disabled" : ""}>
             ${allRegistered ? "刷新三引擎 MCP 配置" : "一键注册到三引擎 (Codex/Claude/Antigravity)"}
           </button>
+          ${savedEndpoints.length ? `<button class="btn btn-sm" type="button" id="btn-android-reconnect">一键重连记忆设备</button>` : ""}
           ${anyRegistered ? `<button class="btn btn-sm" type="button" id="btn-android-remove-mcp">从三引擎移除 MCP</button>` : ""}
           ${!status?.adbAvailable && status?.installCommandHint ? `<button class="btn btn-sm" type="button" data-copy-path="${escapeHtml(status.installCommandHint)}">复制安装 ADB 命令</button>` : ""}
         </div>
@@ -374,7 +378,7 @@ function renderAndroidPhoneTab(androidPhone, refreshing) {
       <div class="card-header">
         <div>
           <h3 class="card-title">已发现设备 (${devices.length})</h3>
-          <div class="card-sub">支持局域网 Wi-Fi、Tailscale 加密内网及 USB 线直连</div>
+          <div class="card-sub">支持局域网 Wi-Fi、Tailscale 加密内网及 USB 线直连；USB 连接时点「激活持久 5555」拔线后重启前可长期无线/5G 自动重连</div>
         </div>
       </div>
       <div class="item-list">
@@ -388,9 +392,12 @@ function renderAndroidPhoneTab(androidPhone, refreshing) {
               </div>
               <div class="item-sub">${escapeHtml([dev.model, dev.device].filter(Boolean).join(" · ") || "Android 设备")}</div>
             </div>
-            ${dev.wireless ? `<button class="btn btn-sm" type="button" data-android-disconnect="${escapeHtml(dev.serial)}">断开</button>` : ""}
+            <div class="inline-actions">
+              ${!dev.wireless && dev.online ? `<button class="btn btn-primary btn-sm" type="button" data-android-tcpip="${escapeHtml(dev.serial)}">激活持久 5555</button>` : ""}
+              ${dev.wireless ? `<button class="btn btn-sm" type="button" data-android-disconnect="${escapeHtml(dev.serial)}">断开</button>` : ""}
+            </div>
           </div>
-        `).join("") || `<div class="empty-state"><div class="empty-state-sub">当前暂无已连接设备。请在下方使用手机「无线调试 -> 使用配对码配对设备」完成首次配对。</div></div>`}
+        `).join("") || `<div class="empty-state"><div class="empty-state-sub">当前暂无已连接设备。可插 USB 线激活持久 5555（拔线不掉线），或在下方用 6 位配对码完成无线配对。</div></div>`}
       </div>
     </div>
 
@@ -638,6 +645,37 @@ export function renderCapabilitiesView(container, actions = {}) {
     } finally {
       btn.disabled = false;
     }
+  });
+
+  container.querySelector("#btn-android-reconnect")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api.androidPhoneConnect({ action: "reconnect" });
+      showToast(`已自动重连设备：${res.endpoint}`, "ok");
+      await actions.onRefreshAndroidPhone?.({ silent: true });
+    } catch (error) {
+      showToast(formatIpcError(error), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  container.querySelectorAll("[data-android-tcpip]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const serial = btn.dataset.androidTcpip;
+      if (!serial) return;
+      btn.disabled = true;
+      try {
+        const res = await api.androidPhoneConnect({ serial, action: "enable_tcpip", port: 5555 });
+        showToast(res.endpoint ? `已激活持久 5555 并记住端点：${res.endpoint}（现在可拔掉 USB 线）` : "已激活持久 5555 端口", "ok");
+        await actions.onRefreshAndroidPhone?.({ silent: true });
+      } catch (error) {
+        showToast(formatIpcError(error), "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 
   container.querySelectorAll("[data-android-disconnect]").forEach((btn) => {

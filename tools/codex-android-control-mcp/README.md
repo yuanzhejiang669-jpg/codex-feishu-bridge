@@ -4,7 +4,7 @@
 
 - **紧凑无障碍树 + Set-of-Marks (`[e1..eN]`) + 增量 Diff**：`android_snapshot` 剪枝去重控件树、向上归并子文案、自动脱敏密码框（`••••`），并支持可选 SoM 编号标注截图。
 - **硬安全护栏（默认 `strict` 开启）**：自动拦截支付宝、微信支付、各大银行/券商、系统安装器/权限弹窗、密码/验证码框以及支付/转账/卸载/删号等高危按钮，需用户明确二次授权后方可继续。
-- **无线 ADB 6 位码配对 & 跨网直连**：支持 Android 11+ 原生「无线调试」，配合 Tailscale 甚至可在 5G 外网加密直连控制手机。
+- **无线 ADB 6 位码配对、持久 `5555` 端口与断线自动重连**：支持 Android 11+ 原生「无线调试」，并支持经 USB 线一键执行 `android_connect(action="enable_tcpip")` 激活持久 `5555` 端口并自动记住 Tailscale / Wi-Fi IP，手机重启前掉线自动无感重连。
 - **零常驻待机内存**：按需由 Codex / Claude Code / Antigravity MCP 客户端拉起，手机免装任何侧载 APK。
 
 ## 手机端准备（支持全部 Android 11+，特别优化红米/小米 HyperOS）

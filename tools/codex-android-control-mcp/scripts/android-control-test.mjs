@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -6,6 +9,7 @@ import {
   formatAdbError,
   parseAdbDevicesOutput,
   parseForegroundActivity,
+  parsePhoneIpAddresses,
   resolveAppAlias,
   resolveKeyCode,
   validatePairingCode,
@@ -220,4 +224,70 @@ test("runtime & workflow: snapshot diff cache, ref action, $0.result chaining, a
   assert.equal(wf.steps[1].ok, true);
   assert.equal(wf.steps[2].blocked, true);
   assert.deepEqual(actionsSent, [["tap", 610, 190]]);
+});
+
+test("adb-client: enableTcpip auto-detects Tailscale & Wi-Fi IPs, prioritizes 5555 endpoints, auto-reconnects on resolveSerial, and rejects silent clipboard failures", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "android-mcp-reconnect-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const endpointsFile = path.join(tmpDir, "endpoints.json");
+
+  const ipDump = [
+    "1: lo: <LOOPBACK,UP> mtu 65536",
+    "    inet 127.0.0.1/8 scope host lo",
+    "24: wlan0: <BROADCAST,MULTICAST,UP> mtu 1500",
+    "    inet 10.22.53.174/16 brd 10.22.255.255 scope global wlan0",
+    "31: tun0: <POINTOPOINT,UP> mtu 1280",
+    "    inet 100.116.142.55/32 scope global tun0",
+  ].join("\n");
+  assert.deepEqual(parsePhoneIpAddresses(ipDump), {
+    tailscale: "100.116.142.55",
+    wifi: "10.22.53.174",
+    all: ["10.22.53.174", "100.116.142.55"],
+  });
+
+  let connectedSerials = ["USB12345"];
+  const client = createAdbClient({
+    adbPath: "mock-adb",
+    endpointsFile,
+    sleepImpl: async () => {},
+    execFileImpl: async (_file, args) => {
+      if (args[0] === "devices") {
+        const rows = connectedSerials.map((s) => `${s} device model:2407FRK8EC device:rothko`);
+        return { stdout: ["List of devices attached", ...rows].join("\n"), stderr: "" };
+      }
+      if (args.includes("addr") && args.includes("show")) {
+        return { stdout: ipDump, stderr: "" };
+      }
+      if (args.includes("tcpip")) {
+        return { stdout: "restarting in TCP mode port: 5555", stderr: "" };
+      }
+      if (args[0] === "connect") {
+        const ep = args[1];
+        if (!connectedSerials.includes(ep)) connectedSerials.push(ep);
+        return { stdout: `connected to ${ep}`, stderr: "" };
+      }
+      if (args.includes("ime")) {
+        return { stdout: "com.sohu.inputmethod.sogou.xiaomi/.SogouIME\n", stderr: "" };
+      }
+      if (args.includes("clipboard")) {
+        return { stdout: "Unknown command: set", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  const tcpRes = await client.enableTcpip({ port: 5555 });
+  assert.equal(tcpRes.ok, true);
+  assert.equal(tcpRes.via_usb, true);
+  assert.equal(tcpRes.persistent_until_reboot, true);
+  assert.equal(tcpRes.saved_endpoints[0], "100.116.142.55:5555");
+  assert.ok(tcpRes.saved_endpoints.includes("10.22.53.174:5555"));
+
+  // Simulate cable unplugged + Wi-Fi disconnect -> adb devices is empty -> resolveSerial silently auto-reconnects Tailscale:5555!
+  connectedSerials = [];
+  const resolved = await client.resolveSerial("");
+  assert.equal(resolved, "100.116.142.55:5555");
+
+  // Silent Android 16 `cmd clipboard` error must NOT report false success
+  await assert.rejects(() => client.inputText("100.116.142.55:5555", "中文测试"), /ADBKeyboard/);
 });

@@ -285,11 +285,43 @@ export function resolveKeyCode(key) {
   throw new Error(`不支持的按键名：${raw}（常用值：home, back, recents, enter, delete, wakeup, volume_up, volume_down）`);
 }
 
+export function parsePhoneIpAddresses(ipOutput) {
+  const text = String(ipOutput || "");
+  let currentIface = "";
+  let tailscale = "";
+  let wifi = "";
+  const all = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const ifaceMatch = /^\d+:\s+([^:@\s]+)/.exec(rawLine);
+    if (ifaceMatch) {
+      currentIface = ifaceMatch[1].toLowerCase();
+      continue;
+    }
+    const inetMatch = /\binet\s+(\d{1,3}(?:\.\d{1,3}){3})\//.exec(rawLine);
+    if (!inetMatch) continue;
+    const ip = inetMatch[1];
+    if (ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+    if (!all.includes(ip)) all.push(ip);
+    const octets = ip.split(".").map(Number);
+    const isTailscaleRange = octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+    if (!tailscale && (isTailscaleRange || /tun|tailscale/.test(currentIface))) {
+      tailscale = ip;
+    } else if (!wifi && (/wlan|wifi/.test(currentIface) || octets[0] === 192 || octets[0] === 10 || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31))) {
+      wifi = ip;
+    }
+  }
+  return { tailscale, wifi, all };
+}
+
 export function createAdbClient(options = {}) {
   const env = options.env || process.env;
   const platform = options.platform || process.platform;
   const homeDir = options.homeDir || os.homedir();
   const fsImpl = options.fsImpl || fs;
+  const outputRoot = path.resolve(options.outputRoot || env.ANDROID_CONTROL_OUTPUT_DIR || path.join(homeDir, ".codex", "tmp", "android-control"));
+  const endpointsFile = options.endpointsFile || path.join(outputRoot, "endpoints.json");
+  const autoReconnectEnabled = options.autoReconnect !== false && env.ANDROID_CONTROL_AUTO_RECONNECT !== "0";
+  const sleepFn = options.sleepImpl || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const execText = options.execFileImpl || (async (file, args, opts = {}) => {
     const res = await execFileAsync(file, args, {
       windowsHide: true,
@@ -368,22 +400,123 @@ export function createAdbClient(options = {}) {
     return parseAdbDevicesOutput(stdout);
   }
 
+  function readSavedEndpoints() {
+    const list = [];
+    const envDefault = String(env.ANDROID_DEFAULT_ENDPOINT || "").trim();
+    if (envDefault && /^[A-Za-z0-9._-]+:\d{1,5}$/.test(envDefault)) {
+      list.push(envDefault);
+    }
+    try {
+      if (fsImpl.existsSync(endpointsFile)) {
+        const raw = fsImpl.readFileSync(endpointsFile, "utf8");
+        const parsed = JSON.parse(raw);
+        for (const item of Array.isArray(parsed?.endpoints) ? parsed.endpoints : []) {
+          const ep = String(item || "").trim();
+          if (ep && /^[A-Za-z0-9._-]+:\d{1,5}$/.test(ep) && !list.includes(ep)) {
+            list.push(ep);
+          }
+        }
+      }
+    } catch {}
+    return list.slice(0, 6);
+  }
+
+  function writeSavedEndpoints(endpoints) {
+    try {
+      const unique = [];
+      for (const item of endpoints) {
+        const ep = String(item || "").trim();
+        if (ep && /^[A-Za-z0-9._-]+:\d{1,5}$/.test(ep) && !unique.includes(ep)) {
+          unique.push(ep);
+        }
+      }
+      // Prioritize fixed port 5555 and Tailscale 100.x endpoints first for reliable auto-reconnect
+      unique.sort((a, b) => {
+        const score = (ep) => (ep.endsWith(":5555") ? 4 : 0) + (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ep) ? 2 : 0);
+        return score(b) - score(a);
+      });
+      const trimmed = unique.slice(0, 6);
+      fsImpl.mkdirSync(path.dirname(endpointsFile), { recursive: true });
+      fsImpl.writeFileSync(
+        endpointsFile,
+        `${JSON.stringify({ updatedAt: new Date().toISOString(), lastEndpoint: trimmed[0] || "", endpoints: trimmed }, null, 2)}\n`,
+        "utf8",
+      );
+      return trimmed;
+    } catch {
+      return [];
+    }
+  }
+
+  function rememberEndpoint(endpoint) {
+    const ep = String(endpoint || "").trim();
+    if (!ep || !/^[A-Za-z0-9._-]+:\d{1,5}$/.test(ep)) return readSavedEndpoints();
+    const existing = readSavedEndpoints().filter((item) => item !== ep);
+    return writeSavedEndpoints([ep, ...existing]);
+  }
+
+  async function reconnectSavedEndpoints({ timeoutMs = 3_500 } = {}) {
+    const candidates = readSavedEndpoints();
+    const attempts = [];
+    for (const ep of candidates) {
+      const idx = ep.lastIndexOf(":");
+      const host = ep.slice(0, idx);
+      const port = Number(ep.slice(idx + 1));
+      try {
+        const { stdout, stderr } = await runAdb(["connect", ep], { timeout: timeoutMs });
+        const output = `${stdout}\n${stderr}`.trim();
+        const ok = /connected to|already connected/i.test(output) && !/cannot connect|failed to connect|unable to connect/i.test(output);
+        attempts.push({ endpoint: ep, ok, output });
+        if (ok) {
+          return { ok: true, connected_endpoint: ep, host, port, attempts };
+        }
+      } catch (error) {
+        attempts.push({ endpoint: ep, ok: false, output: String(error?.message || error).slice(0, 160) });
+      }
+    }
+    return { ok: false, connected_endpoint: "", attempts };
+  }
+
   async function resolveSerial(requestedSerial = "") {
-    const devices = await listDevices();
-    const online = devices.filter((d) => d.online);
+    let devices = await listDevices();
+    let online = devices.filter((d) => d.online);
     if (requestedSerial) {
-      const exact = devices.find((d) => d.serial === requestedSerial);
+      let exact = devices.find((d) => d.serial === requestedSerial);
+      if ((!exact || !exact.online) && autoReconnectEnabled && requestedSerial.includes(":")) {
+        const idx = requestedSerial.lastIndexOf(":");
+        await connect({ host: requestedSerial.slice(0, idx), port: Number(requestedSerial.slice(idx + 1)), timeoutMs: 4_000 }).catch(() => {});
+        devices = await listDevices();
+        online = devices.filter((d) => d.online);
+        exact = devices.find((d) => d.serial === requestedSerial);
+      }
       if (!exact) throw new Error(`未找到指定设备：${requestedSerial}（当前在线：${online.map((d) => d.serial).join(", ") || "无"}）`);
       if (!exact.online) throw new Error(`设备 ${requestedSerial} 当前状态为 ${exact.state}，无法操作`);
       return exact.serial;
+    }
+    if (online.length === 0 && autoReconnectEnabled) {
+      const rec = await reconnectSavedEndpoints();
+      if (rec.ok) {
+        devices = await listDevices();
+        online = devices.filter((d) => d.online);
+      }
     }
     if (online.length === 0) {
       if (devices.length > 0) {
         throw new Error(`发现 ${devices.length} 台设备但均未就绪：${devices.map((d) => `${d.serial}(${d.state})`).join(", ")}`);
       }
-      throw new Error("未检测到在线 Android 设备。请先通过 USB 或 android_pair / android_connect 连接手机。");
+      const saved = readSavedEndpoints();
+      const hint = saved.length
+        ? `（已尝试自动重连 ${saved.join(", ")} 均未响应；请确认手机无线调试或 5555 持久端口已开启，或插一下 USB 线重新激活 5555）`
+        : "请先通过 USB 或 android_pair / android_connect 连接手机。";
+      throw new Error(`未检测到在线 Android 设备。${hint}`);
     }
     if (online.length === 1) return online[0].serial;
+    // If the exact same phone is attached over both USB and wireless tcpip, prefer low-latency USB cleanly
+    const usbOnline = online.filter((d) => !d.wireless);
+    const sameModel = online.every((d) => d.model && d.model === online[0].model);
+    if (usbOnline.length === 1 && sameModel) {
+      return usbOnline[0].serial;
+    }
     throw new Error(`检测到多台在线设备（${online.map((d) => d.serial).join(", ")}），请通过 device_id 参数明确指定目标设备。`);
   }
 
@@ -407,14 +540,73 @@ export function createAdbClient(options = {}) {
     };
   }
 
-  async function connect({ host, port }) {
+  async function connect({ host, port, timeoutMs = 15_000 }) {
     const cleanHost = validateEndpointHost(host);
     const cleanPort = validatePort(port, "port");
     const endpoint = `${cleanHost}:${cleanPort}`;
-    const { stdout, stderr } = await runAdb(["connect", endpoint], { timeout: 15_000 });
+    const { stdout, stderr } = await runAdb(["connect", endpoint], { timeout: timeoutMs });
     const output = `${stdout}\n${stderr}`.trim();
     const ok = /connected to|already connected/i.test(output) && !/cannot connect|failed to connect|unable to connect/i.test(output);
-    return { ok, endpoint, output };
+    const savedEndpoints = ok ? rememberEndpoint(endpoint) : readSavedEndpoints();
+    return { ok, endpoint, output, saved_endpoints: savedEndpoints };
+  }
+
+  async function enableTcpip({ serial = "", port = 5555, rememberHost = "" } = {}) {
+    const cleanPort = validatePort(port, "port");
+    const devices = await listDevices();
+    const online = devices.filter((d) => d.online);
+    let targetSerial = serial;
+    if (!targetSerial) {
+      const usbFirst = online.find((d) => !d.wireless);
+      targetSerial = usbFirst ? usbFirst.serial : await resolveSerial("");
+    }
+    const targetDevice = online.find((d) => d.serial === targetSerial);
+    const viaUsb = Boolean(targetDevice && !targetDevice.wireless);
+
+    // Detect phone's Tailscale & Wi-Fi IP before switching adbd into tcpip mode
+    let detectedIps = { tailscale: "", wifi: "", all: [] };
+    try {
+      const { stdout } = await runAdb(["-s", targetSerial, "shell", "ip", "-f", "inet", "addr", "show"], { timeout: 8_000 });
+      detectedIps = parsePhoneIpAddresses(stdout);
+    } catch {}
+
+    const { stdout, stderr } = await runAdb(["-s", targetSerial, "tcpip", String(cleanPort)], { timeout: 12_000 });
+    const tcpipOutput = `${stdout}\n${stderr}`.trim();
+    await sleepFn(1_500);
+
+    const candidateHosts = [];
+    if (rememberHost) candidateHosts.push(validateEndpointHost(rememberHost));
+    if (detectedIps.tailscale && !candidateHosts.includes(detectedIps.tailscale)) candidateHosts.push(detectedIps.tailscale);
+    if (detectedIps.wifi && !candidateHosts.includes(detectedIps.wifi)) candidateHosts.push(detectedIps.wifi);
+    if (targetSerial.includes(":")) {
+      const prevHost = targetSerial.slice(0, targetSerial.lastIndexOf(":"));
+      if (prevHost && !candidateHosts.includes(prevHost)) candidateHosts.push(prevHost);
+    }
+
+    const connectedEndpoints = [];
+    for (const h of candidateHosts) {
+      const ep = `${h}:${cleanPort}`;
+      rememberEndpoint(ep);
+      try {
+        const conn = await connect({ host: h, port: cleanPort, timeoutMs: 6_000 });
+        if (conn.ok) connectedEndpoints.push(ep);
+      } catch {}
+    }
+
+    return {
+      ok: true,
+      port: cleanPort,
+      source_serial: targetSerial,
+      via_usb: viaUsb,
+      persistent_until_reboot: viaUsb,
+      output: tcpipOutput,
+      detected_ips: detectedIps,
+      connected_endpoints: connectedEndpoints,
+      saved_endpoints: readSavedEndpoints(),
+      note: viaUsb
+        ? `已通过 USB 激活持久端口 ${cleanPort}（拔掉数据线后、手机重启前均可通过无线/Tailscale 自动重连）。`
+        : `已在无线会话下切换至端口 ${cleanPort}（注意：若要息屏/切网后长期不掉线，建议插一次 USB 线执行本操作）。`,
+    };
   }
 
   async function disconnect({ host, port }) {
@@ -578,9 +770,13 @@ export function createAdbClient(options = {}) {
           }
           method = "adb_keyboard_b64";
         } else {
-          // Android 12+ service call / cmd clipboard fallback attempt
+          // Android 12+ cmd clipboard fallback attempt (verify output didn't fail silently on Android 15/16)
           try {
-            await runAdb(["-s", serial, "shell", "cmd", "clipboard", "set", "text", value], { timeout: 8_000 });
+            const clipRes = await runAdb(["-s", serial, "shell", "cmd", "clipboard", "set", "text", value], { timeout: 8_000 });
+            const clipOut = `${clipRes.stdout}\n${clipRes.stderr}`.trim();
+            if (/unknown\s+command|can'?t\s+find|exception|error|denied|not\s+found|usage:/i.test(clipOut)) {
+              throw new Error(clipOut || "clipboard command unsupported");
+            }
             await runAdb(["-s", serial, "shell", "input", "keyevent", "KEYCODE_PASTE"], { timeout: 8_000 });
             method = "clipboard_paste";
           } catch {
@@ -637,9 +833,13 @@ export function createAdbClient(options = {}) {
     getAdbPath,
     version,
     listDevices,
+    readSavedEndpoints,
+    rememberEndpoint,
+    reconnectSavedEndpoints,
     resolveSerial,
     pair,
     connect,
+    enableTcpip,
     disconnect,
     getScreenSize,
     getForegroundInfo,

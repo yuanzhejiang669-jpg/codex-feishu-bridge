@@ -43,6 +43,10 @@ test("android-phone: inspects ADB/devices, validates & runs wireless pair/connec
     if (args[0] === "pair") return { stdout: `Successfully paired to ${args[1]} [guid=adb-test]\n`, stderr: "" };
     if (args[0] === "connect") return { stdout: `connected to ${args[1]}\n`, stderr: "" };
     if (args[0] === "disconnect") return { stdout: `disconnected ${args[1]}\n`, stderr: "" };
+    if (args.includes("addr") && args.includes("show")) {
+      return { stdout: "24: wlan0:\n    inet 10.22.53.174/16\n31: tun0:\n    inet 100.116.142.55/32\n", stderr: "" };
+    }
+    if (args.includes("tcpip")) return { stdout: "restarting in TCP mode port: 5555\n", stderr: "" };
     return { stdout: "", stderr: "" };
   };
 
@@ -53,6 +57,8 @@ test("android-phone: inspects ADB/devices, validates & runs wireless pair/connec
     adbPath: fakeAdb,
     entryPath: fakeEntry,
     nodePath: process.execPath,
+    endpointsFile: path.join(root, "endpoints.json"),
+    tcpipDelayMs: 0,
     execAdbImpl,
   };
 
@@ -80,6 +86,15 @@ test("android-phone: inspects ADB/devices, validates & runs wireless pair/connec
   const discRes = await connectAndroidWirelessDevice({ serial: "192.168.1.88:38241", action: "disconnect" }, baseOpts);
   assert.equal(discRes.ok, true);
   assert.ok(calls.some((c) => c[0] === "disconnect" && c[1] === "192.168.1.88:38241"));
+
+  // 2b. Persistent tcpip 5555 activation & saved-endpoint reconnect
+  const tcpRes = await connectAndroidWirelessDevice({ action: "enable_tcpip", port: 5555 }, baseOpts);
+  assert.equal(tcpRes.ok, true);
+  assert.equal(tcpRes.endpoint, "100.116.142.55:5555");
+  assert.equal(tcpRes.savedEndpoints[0], "100.116.142.55:5555");
+  const recRes = await connectAndroidWirelessDevice({ action: "reconnect" }, baseOpts);
+  assert.equal(recRes.ok, true);
+  assert.equal(recRes.endpoint, "100.116.142.55:5555");
 
   // 3. Configure MCP install across all 3 engines
   const installed = configureAndroidMcp({ action: "install", engines: ["codex", "claude", "antigravity"], guardMode: "strict" }, baseOpts);
@@ -138,4 +153,6 @@ test("android-phone: IPC channels wired cleanly across preload, main, renderer i
   assert.ok(capViewSrc.includes('data-cap-tab="android"'));
   assert.ok(capViewSrc.includes('id="android-pair-form"'));
   assert.ok(capViewSrc.includes('id="btn-android-install-mcp"'));
+  assert.ok(capViewSrc.includes('id="btn-android-reconnect"'));
+  assert.ok(capViewSrc.includes('data-android-tcpip='));
 });
