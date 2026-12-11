@@ -48,11 +48,16 @@ async function handleExtMessage(msg, sender) {
         const tab = await chrome.tabs.update(msg.tabId, { active: true });
         await chrome.windows.update(tab.windowId, { focused: true });
         return { ok: true };
-      } else {
-        const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
-        const data = tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId }));
-        return { ok: true, data };
       }
+      if (msg.method === 'remove' || msg.method === 'close') {
+        const targetId = msg.tabId || sender.tab?.id;
+        if (!targetId) return { ok: false, error: 'no tabId' };
+        await chrome.tabs.remove(Number(targetId));
+        return { ok: true, data: { removedTabId: Number(targetId) } };
+      }
+      const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
+      const data = tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId }));
+      return { ok: true, data };
     } catch (e) { return { ok: false, error: e.message }; }
   }
   if (msg.cmd === 'management') {
@@ -155,18 +160,33 @@ async function handleBatch(msg, sender) {
   }
 }
 
+// Serialize chrome.debugger attach/send/detach per tabId to prevent concurrent CDP collisions.
+const tabDebuggerQueues = new Map();
+function withTabDebuggerLock(tabId, fn) {
+  const key = Number(tabId);
+  const prev = tabDebuggerQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => fn());
+  const cleanup = next.finally(() => {
+    if (tabDebuggerQueues.get(key) === cleanup) tabDebuggerQueues.delete(key);
+  });
+  tabDebuggerQueues.set(key, cleanup);
+  return next;
+}
+
 async function handleCDP(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
-  try {
-    await chrome.debugger.attach({ tabId }, '1.3');
-    const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
-    await chrome.debugger.detach({ tabId });
-    return { ok: true, data: result };
-  } catch (e) {
-    try { await chrome.debugger.detach({ tabId }); } catch (_) {}
-    return { ok: false, error: e.message };
-  }
+  return await withTabDebuggerLock(tabId, async () => {
+    try {
+      await chrome.debugger.attach({ tabId }, '1.3');
+      const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
+      await chrome.debugger.detach({ tabId });
+      return { ok: true, data: result };
+    } catch (e) {
+      try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+      return { ok: false, error: e.message };
+    }
+  });
 }
 // Filter out chrome:// and other internal tabs that can't be scripted
 const isScriptable = url => url && /^https?:/.test(url);

@@ -19,6 +19,7 @@ def main() -> int:
     python = sys.executable
     run('protocol smoke', [python, 'scripts/desktop_protocol_smoke_test.py'])
     run('workflow unit', [python, 'scripts/desktop_workflow_test.py'])
+    run('T0 fusion & UIA unit', [python, 'scripts/desktop_t0_test.py'])
     if sys.platform == 'darwin':
         run('macOS desktop smoke', [python, 'scripts/macos_desktop_smoke_test.py'])
     else:

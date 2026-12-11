@@ -1,11 +1,59 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from typing import Any, Callable
 
 
 MAX_WORKFLOW_STEPS = 50
+_EXACT_REF_RE = re.compile(r'^\$(\d+)(?:\.(.+))?$')
+_INLINE_REF_RE = re.compile(r'\$(\d+)\.([A-Za-z0-9_$.\[\]-]+)')
+
+
+def _path_get(value: Any, path_text: str = '') -> Any:
+    if not path_text:
+        return value
+    cursor = value
+    normalized = re.sub(r'\[(\d+)\]', r'.\1', str(path_text))
+    for part in [p for p in normalized.split('.') if p]:
+        if cursor is None:
+            return None
+        if isinstance(cursor, (list, tuple)):
+            if not part.isdigit():
+                return None
+            idx = int(part)
+            cursor = cursor[idx] if 0 <= idx < len(cursor) else None
+        elif isinstance(cursor, dict):
+            cursor = cursor.get(part)
+        else:
+            cursor = getattr(cursor, part, None)
+    return cursor
+
+
+def resolve_workflow_refs(value: Any, results: list[dict[str, Any]]) -> Any:
+    """Resolve `$0.result.foo` / `$1.result.elements[0].ref` placeholders from prior workflow steps."""
+    if isinstance(value, str):
+        exact = _EXACT_REF_RE.match(value)
+        if exact:
+            step_idx = int(exact.group(1))
+            if 0 <= step_idx < len(results):
+                return _path_get(results[step_idx], exact.group(2) or '')
+            return None
+
+        def _replace(match: re.Match[str]) -> str:
+            step_idx = int(match.group(1))
+            if 0 <= step_idx < len(results):
+                resolved = _path_get(results[step_idx], match.group(2))
+                return '' if resolved is None else str(resolved)
+            return ''
+
+        return _INLINE_REF_RE.sub(_replace, value)
+    if isinstance(value, list):
+        return [resolve_workflow_refs(item, results) for item in value]
+    if isinstance(value, dict):
+        return {k: resolve_workflow_refs(v, results) for k, v in value.items()}
+    return value
 
 
 def compare_images(before, after, *, threshold: int = 12) -> dict[str, Any]:
@@ -48,6 +96,7 @@ def execute_workflow(
     dispatch: Callable[[str, dict[str, Any]], dict[str, Any]],
     *,
     continue_on_error: bool = False,
+    on_step_failure: Callable[[int, str, dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(steps, list) or not steps:
         raise ValueError('steps must be a non-empty list')
@@ -62,9 +111,10 @@ def execute_workflow(
         action = str(step.get('action') or '').strip()
         if not action:
             raise ValueError(f'step {index} is missing action')
-        arguments = step.get('arguments') or {}
-        if not isinstance(arguments, dict):
+        raw_arguments = step.get('arguments') or {}
+        if not isinstance(raw_arguments, dict):
             raise ValueError(f'step {index} arguments must be an object')
+        arguments = resolve_workflow_refs(raw_arguments, results)
         step_started = time.monotonic()
         try:
             result = dispatch(action, arguments)
@@ -76,13 +126,20 @@ def execute_workflow(
                 'code': 'TOOL_ERROR',
                 'error': f'action returned {type(result).__name__}, expected object',
             }
-        item = {
+        item: dict[str, Any] = {
             'index': index,
             'action': action,
             'ok': bool(result.get('ok')),
             'elapsed_ms': int((time.monotonic() - step_started) * 1000),
             'result': result,
         }
+        if not item['ok'] and callable(on_step_failure):
+            try:
+                evidence = on_step_failure(index, action, result)
+                if evidence:
+                    item['failure_evidence'] = evidence
+            except Exception:
+                pass
         results.append(item)
         if not item['ok'] and not continue_on_error:
             break

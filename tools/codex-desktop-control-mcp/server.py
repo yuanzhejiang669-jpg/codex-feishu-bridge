@@ -6,6 +6,7 @@ import io
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,6 +16,15 @@ from mcp.server.fastmcp import FastMCP
 
 from diagnostics import fail as _fail
 from diagnostics import ui_model_install_payload as _build_ui_model_install_payload
+from som_renderer import render_som_image as _render_som_image
+from uia_engine import (
+    SnapshotRefRegistry,
+    collect_pruned_controls as _collect_pruned_controls,
+    extract_control_semantics as _extract_control_semantics,
+    perform_uia_action as _perform_uia_action,
+    relink_control_by_locator as _relink_control_by_locator,
+)
+from vision_fusion import DesktopSnapshotCache, fuse_desktop_elements as _fuse_desktop_elements
 from workflow_runtime import compare_images as _compare_images
 from workflow_runtime import execute_workflow as _execute_workflow
 
@@ -72,6 +82,8 @@ DEFAULT_OUTPUT_DIR = Path(os.environ.get('CODEX_DESKTOP_CONTROL_OUTPUT_DIR', Pat
 DEFAULT_UI_MODEL_PATH = Path(os.environ.get('CODEX_DESKTOP_CONTROL_UI_MODEL_PATH', DEFAULT_OUTPUT_DIR / 'weights' / 'icon_detect' / 'model.pt')).expanduser().resolve()
 _RAPID_ENGINE = None
 _YOLO_MODELS: dict[str, Any] = {}
+_SNAPSHOT_CACHE = DesktopSnapshotCache(max_entries=40)
+_REF_REGISTRY = SnapshotRefRegistry(max_snapshots=12)
 MAX_OCR_PIXELS = 12_000_000
 UIA_OPTIONAL_MODULES = ('uiautomation', 'pywinauto', 'comtypes')
 
@@ -682,16 +694,8 @@ def _send_hotkey(keys: list[str], delay_seconds: float = 0.02) -> None:
         if normalized not in key_map:
             raise ValueError(f'unsupported key: {key}')
         codes.append(key_map[normalized])
-    pressed = []
-    try:
-        for code in codes:
-            win32api.keybd_event(code, 0, 0, 0)
-            pressed.append(code)
-            time.sleep(delay_seconds)
-    finally:
-        for code in reversed(pressed):
-            win32api.keybd_event(code, 0, win32con.KEYEVENTF_KEYUP, 0)
-            time.sleep(delay_seconds)
+    if codes:
+        _windows_input.send_hotkey(codes, delay_seconds=delay_seconds)
 
 
 def _open_clipboard_with_retry(retries: int = 10, delay_seconds: float = 0.05) -> None:
@@ -834,27 +838,7 @@ def _uia_rect(rect) -> list[float] | None:
 
 
 def _uia_control_payload(control, depth: int) -> dict[str, Any]:
-    def safe_attr(name: str, default=None):
-        try:
-            return getattr(control, name)
-        except Exception:
-            return default
-
-    rect = _uia_rect(safe_attr('BoundingRectangle'))
-    center = None
-    if rect:
-        center = [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0]
-    return {
-        'depth': depth,
-        'name': safe_attr('Name', '') or '',
-        'automation_id': safe_attr('AutomationId', '') or '',
-        'class_name': safe_attr('ClassName', '') or '',
-        'control_type': safe_attr('ControlTypeName', '') or '',
-        'native_window_handle': int(safe_attr('NativeWindowHandle', 0) or 0),
-        'rect': rect,
-        'center': center,
-        'coordinate_system': 'virtual_screen_physical_pixels' if center else None,
-    }
+    return _extract_control_semantics(control, depth=depth, include_patterns=False)
 
 
 def _uia_control_children(control) -> list[Any]:
@@ -986,7 +970,11 @@ def _uia_tree_payload(control, depth: int, max_depth: int, limit_state: dict[str
     return payload
 
 
-def _uia_click_control(control) -> dict[str, Any]:
+def _uia_click_control(control, *, invoke: bool = True, restore_cursor: bool = False) -> dict[str, Any]:
+    if invoke:
+        semantic = _perform_uia_action(control, 'invoke', prefer_semantic=True)
+        if semantic.get('ok'):
+            return semantic
     try:
         control.Click()
         return {'ok': True, 'method': 'uia_click'}
@@ -995,7 +983,7 @@ def _uia_click_control(control) -> dict[str, Any]:
         center = payload.get('center')
         if not center:
             return _fail(f'UIA click failed and no center is available: {exc}', 'UIA_UNAVAILABLE')
-        fallback = _click_payload(center[0], center[1])
+        fallback = _click_payload(center[0], center[1], restore_cursor=restore_cursor)
         return {'ok': bool(fallback.get('ok')), 'method': 'coordinate_fallback', 'uia_error': str(exc), 'fallback': fallback}
 
 
@@ -1212,14 +1200,16 @@ def codex_desktop_control_uia_click(
     title_contains: str | None = None,
     exact: bool = False,
     index: int = 0,
-    max_depth: int = 4,
+    max_depth: int = 6,
+    invoke: bool = True,
+    restore_cursor: bool = False,
     verify_after: bool = False,
     verify_bbox: list[int] | None = None,
     verify_delay_ms: int = 200,
 ) -> dict[str, Any]:
     """Find and invoke or click one native UIA control.
 
-    Filters match codex_desktop_control_uia_find; exact=true requires complete equality. index selects among matches. Prefer invoke=true for buttons and use verify_after to capture post-action evidence.
+    Filters match codex_desktop_control_uia_find; exact=true requires complete equality. index selects among matches. invoke=true prefers silent UIA Invoke/Toggle/Selection patterns before physical mouse fallback; restore_cursor returns the cursor when physical fallback runs.
     """
     if not any([query, name_contains, automation_id, class_name, control_type]):
         return _fail('provide query, name_contains, automation_id, class_name, or control_type', 'VALIDATION_ERROR')
@@ -1258,7 +1248,7 @@ def codex_desktop_control_uia_click(
         if not found:
             return _fail('no matching UIA control found', 'UIA_UNAVAILABLE')
         selected = found[max(0, min(int(index), len(found) - 1))]
-        clicked = _uia_click_control(selected['control'])
+        clicked = _uia_click_control(selected['control'], invoke=invoke, restore_cursor=restore_cursor)
         result: dict[str, Any] = {'ok': bool(clicked.get('ok')), 'selected': selected['payload'], 'click': clicked}
         if verify_after:
             result['verification'] = _post_action_verification(
@@ -1447,10 +1437,18 @@ def _workflow_dispatch(action: str, arguments: dict[str, Any]) -> dict[str, Any]
     if normalized.startswith(prefix):
         normalized = normalized[len(prefix):]
     actions = {
+        'snapshot': codex_desktop_control_snapshot,
+        'act': codex_desktop_control_act,
+        'wait_for_uia': codex_desktop_control_wait_for_uia,
+        'window_action': codex_desktop_control_window_action,
         'activate_window': codex_desktop_control_activate_window,
+        'list_windows': codex_desktop_control_list_windows,
         'screenshot': codex_desktop_control_screenshot,
         'observe': codex_desktop_control_observe,
+        'uia_find': codex_desktop_control_uia_find,
+        'uia_tree': codex_desktop_control_uia_tree,
         'uia_click': codex_desktop_control_uia_click,
+        'detect_ui_elements': codex_desktop_control_detect_ui_elements,
         'click': codex_desktop_control_click,
         'mouse_button': codex_desktop_control_mouse_button,
         'move_mouse': codex_desktop_control_move_mouse,
@@ -1481,11 +1479,37 @@ def codex_desktop_control_workflow(
     observe_changes: bool = False,
     observe_bbox: list[int] | None = None,
     change_threshold: int = 12,
+    capture_failure_evidence: bool = True,
 ) -> dict[str, Any]:
-    """Execute up to 50 desktop actions in order in one MCP call. Steps are unrestricted existing actions; failures stop the workflow unless continue_on_error=true."""
+    """Execute up to 50 desktop actions in order in one MCP call.
+
+    Later steps may reference earlier outputs with `$0.result.elements[0].ref` syntax. Failures stop the workflow unless continue_on_error=true, and capture_failure_evidence records the foreground window and failure screenshot.
+    """
     try:
         before = _capture_screen(_normalize_bbox(observe_bbox)) if observe_changes else None
-        result = _execute_workflow(steps, _workflow_dispatch, continue_on_error=continue_on_error)
+
+        def _on_failure(step_index: int, action_name: str, _res: dict[str, Any]) -> dict[str, Any] | None:
+            if not capture_failure_evidence:
+                return None
+            evidence: dict[str, Any] = {'step_index': step_index, 'action': action_name}
+            try:
+                evidence['foreground'] = _foreground_window_info()
+            except Exception:
+                pass
+            try:
+                shot = _capture_screen(_normalize_bbox(observe_bbox))
+                payload = _image_to_payload(shot, include_data=False, path=f'workflow_fail_{step_index}_{time.time_ns()}.png', format='png', default_name='workflow_fail')
+                evidence['screenshot_path'] = payload.get('path')
+            except Exception:
+                pass
+            return evidence
+
+        result = _execute_workflow(
+            steps,
+            _workflow_dispatch,
+            continue_on_error=continue_on_error,
+            on_step_failure=_on_failure if capture_failure_evidence else None,
+        )
         if before is not None:
             after = _capture_screen(_normalize_bbox(observe_bbox))
             result['difference'] = _compare_images(before, after, threshold=change_threshold)
@@ -1794,6 +1818,7 @@ def _mouse_button_payload(
     action: str = 'click',
     clicks: int = 1,
     activate_title_contains: str | None = None,
+    restore_cursor: bool = False,
 ) -> dict[str, Any]:
     try:
         _activate_if_requested(activate_title_contains)
@@ -1809,7 +1834,10 @@ def _mouse_button_payload(
         elif IS_LINUX:
             _linux.mouse_button(ix, iy, button=normalized_button, action=normalized_action, clicks=clicks)
         else:
-            _windows_input.mouse_button(ix, iy, button=normalized_button, action=normalized_action, clicks=clicks)
+            kwargs: dict[str, Any] = {'button': normalized_button, 'action': normalized_action, 'clicks': clicks}
+            if restore_cursor:
+                kwargs['restore_cursor'] = True
+            _windows_input.mouse_button(ix, iy, **kwargs)
         return {
             'ok': True, 'x': ix, 'y': iy, 'button': normalized_button,
             'action': normalized_action, 'clicks': max(1, int(clicks)),
@@ -1829,6 +1857,7 @@ def _click_payload(
     verify_after: bool = False,
     verify_bbox: list[int] | None = None,
     verify_delay_ms: int = 200,
+    restore_cursor: bool = False,
 ) -> dict[str, Any]:
     try:
         if IS_MACOS:
@@ -1840,6 +1869,7 @@ def _click_payload(
             result = _mouse_button_payload(
                 x, y, button='left', action='click', clicks=1,
                 activate_title_contains=activate_title_contains,
+                restore_cursor=restore_cursor,
             )
         if not result.get('ok'):
             return result
@@ -1861,8 +1891,9 @@ def codex_desktop_control_click(
     verify_after: bool = False,
     verify_bbox: list[int] | None = None,
     verify_delay_ms: int = 200,
+    restore_cursor: bool = False,
 ) -> dict[str, Any]:
-    """Left-click physical virtual-screen coordinates x,y. Optionally activate a window title first; verify_after captures bounded post-action visual evidence."""
+    """Left-click physical virtual-screen coordinates x,y. Optionally activate a window title first, restore cursor afterwards, and capture bounded post-action visual evidence."""
     return _click_payload(
         x=x,
         y=y,
@@ -1870,6 +1901,7 @@ def codex_desktop_control_click(
         verify_after=verify_after,
         verify_bbox=verify_bbox,
         verify_delay_ms=verify_delay_ms,
+        restore_cursor=restore_cursor,
     )
 
 
@@ -1881,11 +1913,13 @@ def codex_desktop_control_mouse_button(
     action: str = 'click',
     clicks: int = 1,
     activate_title_contains: str | None = None,
+    restore_cursor: bool = False,
 ) -> dict[str, Any]:
     """Click, press, or release the left, right, or middle mouse button at physical screen coordinates. No confirmation or application restriction is added."""
     return _mouse_button_payload(
         x, y, button=button, action=action, clicks=clicks,
         activate_title_contains=activate_title_contains,
+        restore_cursor=restore_cursor,
     )
 
 
@@ -2193,6 +2227,445 @@ def codex_desktop_control_paste_text(
                 restored = _fail(exc, 'CLIPBOARD_RESTORE_FAILED')
             if result is not None:
                 result['clipboard_restore'] = restored
+
+
+@mcp.tool()
+def codex_desktop_control_snapshot(
+    hwnd: int | None = None,
+    title_contains: str | None = None,
+    bbox: list[int] | None = None,
+    image_path: str | None = None,
+    client_area: bool = False,
+    include_uia: bool = True,
+    include_ocr: bool = True,
+    include_yolo: bool = True,
+    conf_threshold: float = 0.25,
+    max_depth: int = 12,
+    max_elements: int = 100,
+    uia_timeout_ms: int = 2500,
+    render_som: bool = True,
+    som_max_width: int = 1600,
+    som_path: str | None = None,
+    include_som_data: bool = False,
+    diff_only: bool = False,
+) -> dict[str, Any]:
+    """Capture a T0 unified desktop snapshot fusing UIA semantics + OCR + YOLO icon detection with Set-of-Marks `[e1..eN]` references.
+
+    Use the returned `ref` values (e.g. `e12`) with `codex_desktop_control_act` to trigger silent UIA patterns or exact physical clicks. Set `diff_only=true` on subsequent calls to return only added/modified/removed elements.
+    """
+    started = time.monotonic()
+    if conf_threshold < 0 or conf_threshold > 1:
+        return _fail('conf_threshold must be between 0 and 1', 'VALIDATION_ERROR')
+    try:
+        img, origin, coordinate_space, source = _capture_source(
+            image_path=image_path,
+            hwnd=hwnd,
+            title_contains=title_contains,
+            bbox=bbox,
+            client_area=client_area,
+        )
+        resolved_hwnd = source.get('hwnd') if source.get('type') == 'window' else None
+        window_rect = source.get('rect') if source.get('type') == 'window' else None
+        warnings: list[str] = []
+
+        # 1. Pruned UIA interactive controls
+        uia_items: list[dict[str, Any]] = []
+        uia_meta: dict[str, Any] = {'enabled': False}
+        if include_uia and not image_path:
+            if IS_WINDOWS and _module_available('uiautomation'):
+                try:
+                    target_hwnd = resolved_hwnd
+                    if target_hwnd is None:
+                        fg = _foreground_window_info()
+                        target_hwnd = fg.get('hwnd')
+                    root = _uia_root(hwnd=target_hwnd) if target_hwnd else _uia_root()
+                    uia_scan = _collect_pruned_controls(
+                        root,
+                        window_rect=window_rect,
+                        max_depth=max_depth,
+                        max_controls=max(max_elements, 120),
+                        timeout_ms=uia_timeout_ms,
+                    )
+                    uia_items = uia_scan['items']
+                    uia_meta = {
+                        'enabled': True,
+                        'backend': 'uiautomation',
+                        'count': len(uia_items),
+                        'visited': uia_scan['visited'],
+                        'elapsed_ms': uia_scan['elapsed_ms'],
+                        'truncated': uia_scan['truncated'],
+                        'truncated_reason': uia_scan['truncated_reason'],
+                    }
+                except Exception as exc:
+                    warnings.append(f'UIA scan failed: {exc}')
+                    uia_meta = {'enabled': False, 'error': str(exc)}
+            elif IS_MACOS and resolved_hwnd:
+                try:
+                    ax_els = _macos.accessibility_elements(resolved_hwnd, limit=max_elements)
+                    uia_items = [{'control': None, 'payload': el} for el in ax_els]
+                    uia_meta = {'enabled': True, 'backend': 'macos-accessibility', 'count': len(uia_items)}
+                except Exception as exc:
+                    warnings.append(f'macOS Accessibility scan failed: {exc}')
+
+        # 2. RapidOCR text detections
+        ocr_details: list[dict[str, Any]] = []
+        ocr_text = ''
+        if include_ocr:
+            try:
+                ocr = _ocr_image(img, enhance=False)
+                ocr_details = ocr.get('details', [])
+                ocr_text = ocr.get('text', '')
+            except Exception as exc:
+                warnings.append(f'OCR failed: {exc}')
+
+        # 3. OmniParser YOLO icon detections (gracefully degrades if model missing)
+        yolo_detections: list[dict[str, Any]] = []
+        detector_used = 'none'
+        if include_yolo:
+            try:
+                model, _resolved_model = _get_yolo_model()
+                detector_used = 'yolo'
+                results = model(img, conf=conf_threshold, verbose=False)
+                for result in results:
+                    boxes = getattr(result, 'boxes', None)
+                    if boxes is None:
+                        continue
+                    for box in boxes:
+                        x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].cpu().tolist()]
+                        yolo_detections.append({
+                            'rect': [x1, y1, x2, y2],
+                            'confidence': float(box.conf[0]),
+                            'detector': 'yolo',
+                        })
+            except Exception as exc:
+                detector_used = 'visual_fallback'
+                warnings.append(f'YOLO detector unavailable, used visual fallback: {exc}')
+                try:
+                    for det in _detect_visual_ui_candidates(img, conf_threshold=conf_threshold, max_candidates=60):
+                        yolo_detections.append({
+                            'rect': det['rect'],
+                            'confidence': det['confidence'],
+                            'detector': 'visual_fallback',
+                        })
+                except Exception:
+                    pass
+
+        # 4. Fuse all three streams into unified `[e1..eN]` elements + register live handles
+        elements, live_controls = _fuse_desktop_elements(
+            image_size=(img.width, img.height),
+            origin=origin,
+            coordinate_space=coordinate_space,
+            uia_items=uia_items,
+            ocr_details=ocr_details,
+            yolo_detections=yolo_detections,
+            max_elements=max_elements,
+        )
+        snapshot_id = _REF_REGISTRY.register(hwnd=resolved_hwnd, elements=elements, live_controls=live_controls)
+
+        # 5. Render Set-of-Marks annotated preview image
+        som_payload = None
+        if render_som:
+            som_img, som_scale = _render_som_image(img, elements, max_width=som_max_width)
+            target_som_path = som_path or f'som_{snapshot_id}.png'
+            som_payload = _image_to_payload(
+                som_img,
+                include_data=include_som_data,
+                path=target_som_path,
+                format='png',
+                default_name=f'som_{snapshot_id}',
+            )
+            som_payload['scale'] = round(som_scale, 4)
+
+        # 6. Incremental diff cache
+        cache_key = f'hwnd:{resolved_hwnd}' if resolved_hwnd is not None else f'source:{source}'
+        diff = _SNAPSHOT_CACHE.compare(cache_key, elements)
+
+        payload: dict[str, Any] = {
+            'ok': True,
+            'snapshot_id': snapshot_id,
+            'source': source,
+            'origin': origin,
+            'coordinate_space': coordinate_space,
+            'image_size': [img.width, img.height],
+            'elapsed_ms': int((time.monotonic() - started) * 1000),
+            'uia': uia_meta,
+            'detector': detector_used,
+            'count': len(elements),
+            'som': som_payload,
+            'diff': diff,
+            'warnings': warnings,
+        }
+        if diff_only and not diff.get('baseline'):
+            payload['elements'] = diff.get('added', []) + [m['after'] for m in diff.get('modified', [])]
+        else:
+            payload['elements'] = elements
+        if ocr_text:
+            payload['ocr_text_preview'] = ocr_text[:2000]
+        return payload
+    except Exception as exc:
+        return _fail(exc)
+
+
+@mcp.tool()
+def codex_desktop_control_act(
+    ref: str,
+    action: str = 'invoke',
+    value: str | None = None,
+    snapshot_id: str | None = None,
+    scroll_direction: str = 'down',
+    scroll_amount: int = 360,
+    prefer_semantic: bool = True,
+    restore_cursor: bool = False,
+    verify_after: bool = False,
+    verify_delay_ms: int = 200,
+) -> dict[str, Any]:
+    """Act on a desktop element reference (`e1..eN`) returned by `codex_desktop_control_snapshot`.
+
+    Supports `invoke`, `click`, `double_click`, `right_click`, `hover`, `set_value`, `toggle`, `select`, `expand`, `collapse`, `scroll`, and `focus`. By default (`prefer_semantic=true`), silently executes Windows UIA Control Patterns without hijacking the mouse or clipboard, and falls back smoothly to physical SendInput when a control lacks UIA pattern support.
+    """
+    act = str(action or 'invoke').strip().lower()
+    supported = {'invoke', 'click', 'double_click', 'right_click', 'hover', 'set_value', 'toggle', 'select', 'expand', 'collapse', 'scroll', 'focus'}
+    if act not in supported:
+        return _fail(f'unsupported act action: {action}', 'VALIDATION_ERROR', supported_actions=sorted(supported))
+    if act == 'set_value' and value is None:
+        return _fail('set_value requires value', 'VALIDATION_ERROR')
+
+    element, live_control, snap = _REF_REGISTRY.resolve(ref, snapshot_id=snapshot_id)
+    if element is None:
+        return _fail(f'element reference not found in snapshot registry: {ref}', 'VALIDATION_ERROR')
+
+    target_hwnd = snap.get('hwnd') if snap else None
+    screen_center = element.get('screen_center') or element.get('center')
+    semantic_error: str | None = None
+
+    # 1. Try silent Windows UIA semantic pattern first when applicable
+    if IS_WINDOWS and prefer_semantic and element.get('source') == 'uia' and act in {'invoke', 'click', 'set_value', 'toggle', 'select', 'expand', 'collapse', 'scroll', 'focus'}:
+        ctrl = live_control
+        # Verify or relink control if live handle is missing or stale
+        if ctrl is None and _module_available('uiautomation'):
+            try:
+                root = _uia_root(hwnd=target_hwnd) if target_hwnd else _uia_root()
+                ctrl = _relink_control_by_locator(root, element)
+            except Exception:
+                ctrl = None
+        if ctrl is not None:
+            sem = _perform_uia_action(
+                ctrl,
+                act,
+                value=value,
+                scroll_direction=scroll_direction,
+                prefer_semantic=True,
+            )
+            if sem.get('ok'):
+                result: dict[str, Any] = {
+                    'ok': True,
+                    'ref': element['ref'],
+                    'action': act,
+                    'element': element,
+                    'execution': sem,
+                }
+                if verify_after:
+                    result['verification'] = _post_action_verification(delay_seconds=float(verify_delay_ms) / 1000.0)
+                return result
+            semantic_error = sem.get('reason')
+            if sem.get('fallback_needed') is False:
+                return _fail(semantic_error or 'semantic action rejected', sem.get('code') or 'VALIDATION_ERROR', element=element)
+
+    # 2. Graceful fallback to exact SendInput physical input at element's screen_center
+    if not screen_center or len(screen_center) < 2:
+        return _fail(f'element {ref} has no screen coordinates for physical fallback (semantic_error={semantic_error})', 'COORD_OUT_OF_BOUNDS', element=element)
+
+    cx, cy = float(screen_center[0]), float(screen_center[1])
+    if target_hwnd:
+        try:
+            _activate(int(target_hwnd))
+        except Exception:
+            pass
+
+    if act in {'invoke', 'click', 'toggle', 'select', 'expand', 'collapse'}:
+        exec_res = _click_payload(cx, cy, restore_cursor=restore_cursor)
+    elif act == 'double_click':
+        exec_res = _mouse_button_payload(cx, cy, button='left', action='click', clicks=2, restore_cursor=restore_cursor)
+    elif act == 'right_click':
+        exec_res = _mouse_button_payload(cx, cy, button='right', action='click', clicks=1, restore_cursor=restore_cursor)
+    elif act == 'hover':
+        exec_res = codex_desktop_control_move_mouse(cx, cy)
+    elif act == 'focus':
+        exec_res = _click_payload(cx, cy, restore_cursor=restore_cursor)
+    elif act == 'scroll':
+        delta_y, delta_x = 0, 0
+        d = str(scroll_direction or 'down').strip().lower()
+        amt = abs(int(scroll_amount))
+        if d == 'up':
+            delta_y = amt
+        elif d == 'down':
+            delta_y = -amt
+        elif d == 'left':
+            delta_x = -amt
+        elif d == 'right':
+            delta_x = amt
+        exec_res = codex_desktop_control_scroll(delta_y=delta_y, delta_x=delta_x, x=cx, y=cy)
+    elif act == 'set_value':
+        clicked = _click_payload(cx, cy, restore_cursor=restore_cursor)
+        if not clicked.get('ok'):
+            return _fail(clicked.get('error') or 'focus click failed', clicked.get('code'), element=element)
+        time.sleep(0.05)
+        _send_hotkey(['command', 'a'] if IS_MACOS else ['ctrl', 'a'])
+        time.sleep(0.03)
+        typed = codex_desktop_control_type_text(str(value))
+        exec_res = {'ok': bool(typed.get('ok')), 'method': 'physical_select_all_and_type', 'click': clicked, 'type': typed}
+    else:
+        return _fail(f'unhandled action: {act}', 'VALIDATION_ERROR')
+
+    result = {
+        'ok': bool(exec_res.get('ok')),
+        'ref': element['ref'],
+        'action': act,
+        'element': element,
+        'semantic_fallback_reason': semantic_error,
+        'execution': exec_res,
+    }
+    if verify_after:
+        result['verification'] = _post_action_verification(delay_seconds=float(verify_delay_ms) / 1000.0)
+    return result
+
+
+@mcp.tool()
+def codex_desktop_control_wait_for_uia(
+    query: str | None = None,
+    name_contains: str | None = None,
+    automation_id: str | None = None,
+    class_name: str | None = None,
+    control_type: str | None = None,
+    hwnd: int | None = None,
+    title_contains: str | None = None,
+    state: str = 'visible',
+    exact: bool = False,
+    max_depth: int = 10,
+    timeout_ms: int = 5000,
+    interval_ms: int = 150,
+) -> dict[str, Any]:
+    """Wait until a native UIA control matches state (`visible`, `hidden`, or `enabled`). Much faster and more accurate than OCR polling."""
+    if not any([query, name_contains, automation_id, class_name, control_type]):
+        return _fail('provide query, name_contains, automation_id, class_name, or control_type', 'VALIDATION_ERROR')
+    normalized_state = str(state or 'visible').strip().lower()
+    if normalized_state not in {'visible', 'hidden', 'enabled'}:
+        return _fail('state must be visible, hidden, or enabled', 'VALIDATION_ERROR')
+    if IS_LINUX:
+        return _fail('Linux Wayland semantic UI automation is unavailable', 'UIA_UNAVAILABLE')
+
+    started = time.monotonic()
+    deadline = started + max(0.0, float(timeout_ms) / 1000.0)
+    poll_sleep = max(0.05, float(interval_ms) / 1000.0)
+    last_matches: list[dict[str, Any]] = []
+    while True:
+        try:
+            if IS_MACOS:
+                _resolved, matches = _macos_uia_find(
+                    query=query, name_contains=name_contains, automation_id=automation_id,
+                    class_name=class_name, control_type=control_type, hwnd=hwnd,
+                    title_contains=title_contains, exact=exact, limit=10,
+                )
+            else:
+                found = _uia_find_controls(
+                    query=query, name_contains=name_contains, automation_id=automation_id,
+                    class_name=class_name, control_type=control_type, hwnd=hwnd,
+                    title_contains=title_contains, exact=exact, max_depth=max_depth, limit=10,
+                )
+                matches = [item['payload'] for item in found]
+        except Exception as exc:
+            if normalized_state == 'hidden':
+                return {'ok': True, 'state': normalized_state, 'elapsed_ms': int((time.monotonic() - started) * 1000), 'matches': []}
+            if time.monotonic() >= deadline:
+                return _fail(exc, 'TIMEOUT', elapsed_ms=int((time.monotonic() - started) * 1000))
+            time.sleep(poll_sleep)
+            continue
+
+        last_matches = matches
+        visible_matches = [m for m in matches if not m.get('is_offscreen')]
+        if normalized_state == 'visible' and visible_matches:
+            return {'ok': True, 'state': normalized_state, 'elapsed_ms': int((time.monotonic() - started) * 1000), 'count': len(visible_matches), 'matches': visible_matches}
+        if normalized_state == 'enabled':
+            enabled_matches = [m for m in visible_matches if m.get('is_enabled', True)]
+            if enabled_matches:
+                return {'ok': True, 'state': normalized_state, 'elapsed_ms': int((time.monotonic() - started) * 1000), 'count': len(enabled_matches), 'matches': enabled_matches}
+        if normalized_state == 'hidden' and not visible_matches:
+            return {'ok': True, 'state': normalized_state, 'elapsed_ms': int((time.monotonic() - started) * 1000), 'count': 0, 'matches': []}
+
+        if time.monotonic() >= deadline:
+            return _fail(
+                f'UIA condition not met before timeout ({normalized_state})',
+                'TIMEOUT',
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                last_count=len(last_matches),
+            )
+        time.sleep(poll_sleep)
+
+
+@mcp.tool()
+def codex_desktop_control_window_action(
+    action: str,
+    hwnd: int | None = None,
+    title_contains: str | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    command: str | None = None,
+    args: list[str] | None = None,
+    wait_title_contains: str | None = None,
+    wait_timeout_ms: int = 5000,
+) -> dict[str, Any]:
+    """Manage desktop windows: `activate`, `minimize`, `maximize`, `restore`, `move_resize`, `close`, or `launch` an application and optionally wait for its window."""
+    act = str(action or '').strip().lower()
+    supported = {'activate', 'minimize', 'maximize', 'restore', 'move_resize', 'close', 'launch'}
+    if act not in supported:
+        return _fail(f'unsupported window action: {action}', 'VALIDATION_ERROR', supported_actions=sorted(supported))
+    try:
+        if act == 'launch':
+            if not command or not str(command).strip():
+                return _fail('launch requires command', 'VALIDATION_ERROR')
+            cmd_list = [str(command).strip(), *[str(a) for a in (args or [])]]
+            proc = subprocess.Popen(cmd_list)
+            waited_window = None
+            if wait_title_contains:
+                deadline = time.monotonic() + max(0.2, float(wait_timeout_ms) / 1000.0)
+                while time.monotonic() < deadline:
+                    matches = _list_windows(title_contains=wait_title_contains, visible_only=True)
+                    if matches:
+                        waited_window = matches[0]
+                        break
+                    time.sleep(0.15)
+            return {'ok': True, 'action': 'launch', 'pid': int(proc.pid), 'window': waited_window}
+
+        resolved = _resolve_hwnd(hwnd=hwnd, title_contains=title_contains)
+        if act == 'activate':
+            return _activate(resolved)
+        if not IS_WINDOWS:
+            return _fail(f'window action {act} is currently only implemented on Windows', 'TOOL_ERROR')
+
+        _api, win32con, win32gui, _ui, _clip, _windll = _import_win32()
+        if act == 'minimize':
+            win32gui.ShowWindow(resolved, win32con.SW_MINIMIZE)
+        elif act == 'maximize':
+            win32gui.ShowWindow(resolved, win32con.SW_MAXIMIZE)
+        elif act == 'restore':
+            win32gui.ShowWindow(resolved, win32con.SW_RESTORE)
+        elif act == 'close':
+            win32gui.PostMessage(resolved, win32con.WM_CLOSE, 0, 0)
+        elif act == 'move_resize':
+            cur_l, cur_t, cur_r, cur_b = win32gui.GetWindowRect(resolved)
+            nx = cur_l if x is None else int(x)
+            ny = cur_t if y is None else int(y)
+            nw = (cur_r - cur_l) if width is None else max(80, int(width))
+            nh = (cur_b - cur_t) if height is None else max(60, int(height))
+            win32gui.MoveWindow(resolved, nx, ny, nw, nh, True)
+        time.sleep(0.1)
+        rect = list(win32gui.GetWindowRect(resolved)) if win32gui.IsWindow(resolved) else None
+        return {'ok': True, 'action': act, 'hwnd': int(resolved), 'rect': rect}
+    except Exception as exc:
+        code = 'WINDOW_NOT_FOUND' if 'no matching window' in str(exc).lower() else 'TOOL_ERROR'
+        return _fail(exc, code)
 
 
 if __name__ == '__main__':

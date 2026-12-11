@@ -4,14 +4,19 @@
 
 ## 能力
 
+- **T0 融合感知与 Set-of-Marks 引用操控**：
+  - `codex_desktop_control_snapshot`：单次调用融合 **Windows UIA 剪枝交互树 + RapidOCR + OmniParser YOLO (`icon_detect/model.pt`)**，输出统一去重编号 `[e1..eN]`、高对比度防重叠 Set-of-Marks 标注图以及跨轮次增量 Diff（`diff_only=true`）。
+  - `codex_desktop_control_act`：按 `ref`（如 `e12`）执行 `invoke` / `set_value` / `toggle` / `select` / `expand` / `collapse` / `scroll` / `click` / `double_click` / `right_click` / `hover`；默认优先走不抢鼠标、不污染剪贴板的原生 UIA Control Patterns，不支持时自动无缝回退现代 `SendInput` 物理输入。
+  - `codex_desktop_control_wait_for_uia`：毫秒级等待原生 UIA 控件出现、消失或变为可点击状态。
+  - `codex_desktop_control_window_action`：统一应用启动（`launch`）与窗口生命周期控制（`activate` / `minimize` / `maximize` / `restore` / `move_resize` / `close`）。
 - 窗口状态和自检：`codex_desktop_control_status`、`codex_desktop_control_self_check`
 - 截图、OCR、找文字：`codex_desktop_control_screenshot`、`codex_desktop_control_ocr`、`codex_desktop_control_find_text`、`codex_desktop_control_wait_for_text`
 - UI 检测：`codex_desktop_control_detect_ui_elements`
-- 坐标动作：`codex_desktop_control_click`、`codex_desktop_control_double_click`、`codex_desktop_control_hotkey`
+- 坐标动作：`codex_desktop_control_click`、`codex_desktop_control_double_click`、`codex_desktop_control_hotkey`（Windows 全面采用现代 `SendInput` 虚拟桌面绝对坐标，支持可选 `restore_cursor`）
 - 完整输入：`codex_desktop_control_mouse_button`、`codex_desktop_control_move_mouse`、`codex_desktop_control_scroll`、`codex_desktop_control_drag`、`codex_desktop_control_press_key`、`codex_desktop_control_type_text`
 - 粘贴文本：`codex_desktop_control_paste_text`，默认会尝试恢复原剪贴板文本格式
-- UI Automation 语义层：`codex_desktop_control_uia_status`、`codex_desktop_control_uia_tree`、`codex_desktop_control_uia_find`、`codex_desktop_control_uia_click`
-- 连续执行与观察：`codex_desktop_control_workflow`、`codex_desktop_control_observe`
+- UI Automation 语义层：`codex_desktop_control_uia_status`、`codex_desktop_control_uia_tree`、`codex_desktop_control_uia_find`、`codex_desktop_control_uia_click`（支持 `invoke=true` 优先后台触发）
+- 连续执行与观察：`codex_desktop_control_workflow`（支持 `$0.result.xxx` 链式传参与失败现场自动留证）、`codex_desktop_control_observe`
 
 macOS 核心后端使用系统 `screencapture`、System Events、Accessibility、CoreGraphics、AppleScript 和 `pbcopy` / `pbpaste`，覆盖窗口、截图、完整鼠标输入、快捷键、直接文本输入、粘贴和语义控件操作。
 

@@ -124,6 +124,10 @@ def main() -> None:
             'codex_desktop_control_type_text',
             'codex_desktop_control_observe',
             'codex_desktop_control_workflow',
+            'codex_desktop_control_snapshot',
+            'codex_desktop_control_act',
+            'codex_desktop_control_wait_for_uia',
+            'codex_desktop_control_window_action',
         ]:
             require(required in names, f'missing tool {required}; tools={names}')
 
