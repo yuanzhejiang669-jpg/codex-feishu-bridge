@@ -1,0 +1,34 @@
+# Codex Android Control MCP (MIT)
+
+独立、零外部 npm 依赖的 Android 11+ 手机控制 MCP 服务（MIT 协议，纯 Node.js >=22），提供与 `codex-desktop-control-mcp` / `codex-browser-control-mcp` 一致的 T0 交互范式：
+
+- **紧凑无障碍树 + Set-of-Marks (`[e1..eN]`) + 增量 Diff**：`android_snapshot` 剪枝去重控件树、向上归并子文案、自动脱敏密码框（`••••`），并支持可选 SoM 编号标注截图。
+- **硬安全护栏（默认 `strict` 开启）**：自动拦截支付宝、微信支付、各大银行/券商、系统安装器/权限弹窗、密码/验证码框以及支付/转账/卸载/删号等高危按钮，需用户明确二次授权后方可继续。
+- **无线 ADB 6 位码配对 & 跨网直连**：支持 Android 11+ 原生「无线调试」，配合 Tailscale 甚至可在 5G 外网加密直连控制手机。
+- **零常驻待机内存**：按需由 Codex / Claude Code / Antigravity MCP 客户端拉起，手机免装任何侧载 APK。
+
+## 手机端准备（支持全部 Android 11+，特别优化红米/小米 HyperOS）
+
+1. **电脑端安装 Google Platform-Tools (`adb`)**：
+   - Windows：`winget install Google.PlatformTools`（或解压至 `%USERPROFILE%\.codex\tools\platform-tools\`，也可通过 `ANDROID_ADB_PATH` 指定）。
+   - macOS：`brew install android-platform-tools`
+   - Linux：`sudo apt install android-tools-adb`
+2. **手机端开启无线调试（以红米 K70 Ultra / HyperOS 为例）**：
+   - `设置 -> 我的设备 -> 全部参数与信息`，连续点击「OS 版本」开启开发者选项。
+   - `设置 -> 更多设置 -> 开发者选项`：
+     - 开启 **无线调试**
+     - **务必同时开启「USB 调试（安全设置）」**（否则 HyperOS 会拦截模拟点击，报错 `INJECT_EVENTS`）
+   - 其他品牌提示：OPPO / 一加 / 真我开启「禁止权限监控」；vivo / iQOO 开启「USB 模拟点击」。
+3. **（可选）稳定中文输入**：如需直接输入长中文文本，建议在手机安装开源 `ADBKeyboard`（`com.android.adbkeyboard`）并启用输入法；否则自动尝试系统剪贴板粘贴或使用英文/拼音输入。
+
+## 16 个核心 MCP 工具
+
+- 设备与连接：`android_status`、`android_devices`、`android_pair`、`android_connect`、`android_device_info`
+- T0 感知与定位：`android_snapshot`、`android_screenshot`、`android_wait_for`
+- 精准操作与编排：`android_act`、`android_tap`、`android_swipe`、`android_type`、`android_key`、`android_open_app`、`android_list_apps`、`android_workflow`
+
+## 验证命令
+
+```bash
+npm run verify
+```

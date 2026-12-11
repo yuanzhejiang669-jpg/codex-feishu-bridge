@@ -17,6 +17,7 @@ export const store = {
   capabilityTab: "matrix",
   busyActions: new Set(),
   mcpHealth: null,
+  androidPhone: null,
   restartProgress: null,
   registrationProgress: null,
   factoryProgress: null,

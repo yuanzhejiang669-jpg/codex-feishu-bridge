@@ -54,6 +54,20 @@ async function runMcpProbe() {
   }
 }
 
+async function refreshAndroidPhone({ silent = false } = {}) {
+  if (store.busyActions.has("android-phone-status")) return;
+  setState((s) => { s.busyActions.add("android-phone-status"); });
+  try {
+    const result = await api.androidPhoneStatus();
+    setState({ androidPhone: result });
+    if (!silent) showToast("已刷新 Android 手机与 ADB 状态", "ok");
+  } catch (error) {
+    if (!silent) showToast(formatIpcError(error), "error");
+  } finally {
+    setState((s) => { s.busyActions.delete("android-phone-status"); });
+  }
+}
+
 export async function refreshState({ force = false, silent = false } = {}) {
   if (refreshInFlight) return refreshInFlight;
   const refreshBtn = document.getElementById("btn-refresh");
@@ -93,6 +107,7 @@ const sharedActions = {
   onOpenBotDrawer: openBotDrawer,
   onOpenWizard: openCreateWizard,
   onRunMcpProbe: runMcpProbe,
+  onRefreshAndroidPhone: refreshAndroidPhone,
 };
 
 function renderShell(current) {

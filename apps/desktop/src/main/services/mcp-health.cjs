@@ -4,6 +4,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const TOML = require("smol-toml");
 const { isWindowsStoreCodexCommand } = require("./windows-store-codex.cjs");
+const { discoverAdbBinary, parseAdbDevicesOutput } = require("./android-phone.cjs");
 
 function readJsonSafe(filePath) {
   try {
@@ -226,6 +227,46 @@ async function probeMcpHealth(options = {}) {
             : isOnline
               ? bridgeProbe.detail
               : "命令与脚本就绪（Edge 扩展桥 127.0.0.1:18795 按需启动，当前空闲）",
+        commandAvailable,
+      });
+      continue;
+    }
+
+    if (lowerName === "codex_android_control") {
+      const scriptArg = (Array.isArray(primary.args) ? primary.args : [])
+        .map((arg) => String(arg || "").trim())
+        .find((arg) => /\.(?:m?js|cjs)$/i.test(arg)) || "";
+      const scriptMissing = Boolean(scriptArg && !fs.existsSync(scriptArg));
+      const adbPath = discoverAdbBinary({
+        adbPath: primary?.env?.ANDROID_ADB_PATH || primary?.env?.ADB_PATH || "",
+        env,
+        platform,
+        userHome,
+      });
+      let onlineDevices = 0;
+      if (adbPath && !options.skipAdbProbe) {
+        try {
+          const res = spawnSync(adbPath, ["devices", "-l"], { windowsHide: true, encoding: "utf8", timeout: 2_500 });
+          if (res.status === 0) {
+            onlineDevices = parseAdbDevicesOutput(res.stdout).filter((d) => d.online).length;
+          }
+        } catch {}
+      }
+      servers.push({
+        name,
+        engines,
+        active: true,
+        disabled: false,
+        status: commandAvailable === false || scriptMissing ? "error" : adbPath ? "ok" : "warn",
+        detail: commandAvailable === false
+          ? `命令不可用：${command}`
+          : scriptMissing
+            ? `脚本不存在：${scriptArg}`
+            : !adbPath
+              ? "MCP 脚本就绪，但本机未检测到 ADB（请安装 Google Platform-Tools 并在「Android 手机控制」页配对）"
+              : onlineDevices > 0
+                ? `ADB 就绪，当前已连接 ${onlineDevices} 台在线 Android 设备（硬安全护栏已启用）`
+                : "ADB 与脚本就绪（当前 0 台在线设备，可在「Android 手机控制」页无线配对）",
         commandAvailable,
       });
       continue;

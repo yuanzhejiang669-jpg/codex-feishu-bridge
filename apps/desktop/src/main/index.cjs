@@ -41,6 +41,12 @@ const { queueAllManagedBotsReload, readDesktopSettings, setOwnerOpenId, writeDes
 const { updateManagedBotConfig } = require("./services/bot-config-editor.cjs");
 const { readBotLogs } = require("./services/bot-logs.cjs");
 const { probeMcpHealth } = require("./services/mcp-health.cjs");
+const {
+  configureAndroidMcp,
+  connectAndroidWirelessDevice,
+  inspectAndroidPhoneStatus,
+  pairAndroidWirelessDevice,
+} = require("./services/android-phone.cjs");
 const { repairStaleStoreCodexConfig } = require("./services/windows-store-codex.cjs");
 const { createDesktopStartup } = require("./services/windows-startup.cjs");
 const { createCredentialStore, waitForCredentialStoreHydration } = require("./services/credential-store.cjs");
@@ -1771,6 +1777,32 @@ if (!singleInstance) {
         env: process.env,
         platform: process.platform,
       });
+    });
+    const androidPhoneOptions = () => ({
+      dataRoot: managedDataRoot(),
+      userHome: app.getPath("home"),
+      codexHome: path.join(app.getPath("home"), ".codex"),
+      engineRoot: currentState?.engine?.engineRoot || "",
+      nodePath: currentState?.engine?.nodePath || "",
+      desktopRoot: path.resolve(__dirname, "..", ".."),
+      env: process.env,
+      platform: process.platform,
+    });
+    ipcMain.handle("desktop:android-phone-status", async () => (
+      inspectAndroidPhoneStatus(androidPhoneOptions())
+    ));
+    ipcMain.handle("desktop:android-phone-pair", async (_event, input) => (
+      pairAndroidWirelessDevice(input || {}, androidPhoneOptions())
+    ));
+    ipcMain.handle("desktop:android-phone-connect", async (_event, input) => (
+      connectAndroidWirelessDevice(input || {}, androidPhoneOptions())
+    ));
+    ipcMain.handle("desktop:android-phone-configure-mcp", async (_event, input) => {
+      assertStartupReady();
+      const result = configureAndroidMcp(input || {}, androidPhoneOptions());
+      coldStateCache = null;
+      await loadState({ force: true });
+      return result;
     });
     ipcMain.handle("desktop:set-owner-open-id", async (_event, input) => {
       assertStartupReady();

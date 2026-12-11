@@ -1,0 +1,19 @@
+{
+  "name": "codex-android-control-mcp",
+  "version": "0.1.0",
+  "description": "Independent MIT-licensed MCP server for controlling Android 11+ devices over wireless or USB ADB with compact UI snapshots, Set-of-Marks refs, and sensitive-screen security guardrails.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "codex-android-control-mcp": "./src/server.mjs"
+  },
+  "scripts": {
+    "start": "node ./src/server.mjs",
+    "unit": "node --test ./scripts/android-control-test.mjs",
+    "smoke": "npm run unit && node ./scripts/protocol-smoke-test.mjs",
+    "verify": "npm run smoke"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
