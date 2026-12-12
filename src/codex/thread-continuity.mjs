@@ -66,6 +66,7 @@ export async function prepareThreadContinuation({
   timeoutMs = 60000,
   isBusy = () => false,
   loadFallbackTurns = null,
+  deferNewThread = false,
 }) {
   const provider = clean(params.modelProvider) || 'openai';
   const account = clean(targetAccount);
@@ -107,6 +108,21 @@ export async function prepareThreadContinuation({
   }
 
   if (!source) {
+    if (deferNewThread) {
+      const carriedHandoff = existingHandoff
+        ? { ...existingHandoff, toProvider: provider, toAccount: account }
+        : null;
+      return {
+        threadId: '',
+        provider,
+        account,
+        lineage: session.codexThreadLineage || [],
+        transition: null,
+        pendingProviderHandoff: carriedHandoff,
+        handoffMode: carriedHandoff ? 'clean-handoff' : 'fresh-start',
+        targetKey,
+      };
+    }
     const started = await client.request('thread/start', params, timeoutMs);
     if (!started?.thread?.id) throw new Error('目标渠道未返回新 thread ID');
     const resolvedProvider = clean(started.modelProvider || started.thread?.modelProvider) || provider;
@@ -153,6 +169,18 @@ export async function prepareThreadContinuation({
       };
     } catch (error) {
       if (!existingHandoff) throw error;
+      if (deferNewThread) {
+        return {
+          threadId: '',
+          provider,
+          account,
+          lineage: session.codexThreadLineage || [],
+          transition: null,
+          pendingProviderHandoff: { ...existingHandoff, toProvider: provider, toAccount: account },
+          handoffMode: 'clean-handoff',
+          targetKey,
+        };
+      }
       const { threadId: _ignoredThreadId, ...startParams } = params;
       const started = await client.request('thread/start', startParams, timeoutMs);
       if (!started?.thread?.id) throw error;
@@ -178,12 +206,20 @@ export async function prepareThreadContinuation({
   // Cross-provider or cross-account switch: always create a clean native thread
   // on the destination provider rather than thread/fork (which replays external
   // response_item IDs and triggers HTTP 400 on OpenAI official endpoints).
+  // When deferNewThread is true (during /provider), leave codexThreadId empty
+  // until the first real turn runs so Codex CLI does not mint an unpersisted
+  // 0-turn thread ID that vanishes when the temporary app-server exits.
   const now = Date.now();
-  const { threadId: _ignoredThreadId, ...startParams } = params;
-  const started = await client.request('thread/start', startParams, timeoutMs);
-  if (!started?.thread?.id) throw new Error('目标渠道未返回新 thread ID');
-  const resolvedProvider = clean(started.modelProvider || started.thread?.modelProvider) || provider;
-  if (resolvedProvider !== provider) throw new Error('新会话返回的 Provider 与目标不一致');
+  let nextThreadId = '';
+  let resolvedProvider = provider;
+  if (!deferNewThread) {
+    const { threadId: _ignoredThreadId, ...startParams } = params;
+    const started = await client.request('thread/start', startParams, timeoutMs);
+    if (!started?.thread?.id) throw new Error('目标渠道未返回新 thread ID');
+    resolvedProvider = clean(started.modelProvider || started.thread?.modelProvider) || provider;
+    if (resolvedProvider !== provider) throw new Error('新会话返回的 Provider 与目标不一致');
+    nextThreadId = started.thread.id;
+  }
 
   let pendingProviderHandoff = null;
   if (existingHandoff) {
@@ -215,10 +251,13 @@ export async function prepareThreadContinuation({
     });
   }
 
-  const lineage = appendCodexLineage(session.codexThreadLineage, [
+  const lineageEntries = [
     { threadId: source, provider: sourceProvider, account: sourceAccount, fromThreadId: '', at: now },
-    { threadId: started.thread.id, provider: resolvedProvider, account, fromThreadId: source, at: now },
-  ]);
+  ];
+  if (nextThreadId) {
+    lineageEntries.push({ threadId: nextThreadId, provider: resolvedProvider, account, fromThreadId: source, at: now });
+  }
+  const lineage = appendCodexLineage(session.codexThreadLineage, lineageEntries);
 
   if (session.codexThreadTransition) {
     session.codexThreadTransition = null;
@@ -228,7 +267,7 @@ export async function prepareThreadContinuation({
   }
 
   return {
-    threadId: started.thread.id,
+    threadId: nextThreadId,
     provider: resolvedProvider,
     account,
     lineage,

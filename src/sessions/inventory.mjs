@@ -468,6 +468,7 @@ export function createSessionInventory(deps = {}) {
   function shouldKeepEmptyCurrentSession(session, chatState) {
     if (!session || session.id !== chatState.currentSessionId) return false;
     if (String(session.codexThreadId || "").trim()) return false;
+    if (normalizePendingProviderHandoff(session.pendingProviderHandoff)) return true;
     if (Array.isArray(session.messages) && session.messages.length > 0) return true;
     return !isEmptySessionExpired(session);
   }
@@ -475,6 +476,7 @@ export function createSessionInventory(deps = {}) {
   function shouldKeepLocalEmptySession(session, chatState) {
     if (!session) return false;
     if (String(session.codexThreadId || "").trim()) return false;
+    if (normalizePendingProviderHandoff(session.pendingProviderHandoff)) return true;
     if (Array.isArray(session.messages) && session.messages.length > 0) return true;
     const keepMs = Number(CONFIG.keepEmptySessionMs);
     if (!Number.isFinite(keepMs) || keepMs <= 0) return true;

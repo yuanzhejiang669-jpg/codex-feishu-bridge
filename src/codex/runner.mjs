@@ -224,15 +224,37 @@ export function createCodexRunner(deps = {}) {
       await testCurrentProviderModel(staged, model);
     }
     if (runtimeOptionsForSession(staged).configIdentity !== snapshot.configIdentity) throw new Error('Provider 配置在准备期间发生变化，原会话保持不变');
+    const targetAccount = snapshot.accountAlias || '';
+    const existingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
+    const wantsRestoreOriginal = Boolean(
+      existingHandoff
+      && existingHandoff.sourceNativeId
+      && existingHandoff.fromProvider === snapshot.provider
+      && existingHandoff.fromAccount === targetAccount
+      && (existingHandoff.toProvider !== snapshot.provider || existingHandoff.toAccount !== targetAccount),
+    );
+    const sourceThreadId = String(session.codexThreadId || '').trim();
+    const sourceProvider = String(session.codexThreadProvider || '').trim();
+    const sourceAccount = String(session.codexThreadAccount || '').trim();
+    const needsClient = wantsRestoreOriginal
+      || Boolean(sourceThreadId && (!sourceProvider || (sourceProvider === snapshot.provider && sourceAccount === targetAccount)));
+    const continuationOptions = {
+      session,
+      params: { ...appServerStartParams(staged), model },
+      save: saveSessions,
+      targetAccount,
+      isBusy: sourceThreadIsBusy,
+      loadFallbackTurns: loadCodexFallbackTurns,
+      targetKey: snapshot.verificationIdentity + ':' + model,
+      deferNewThread: true,
+    };
+    if (!needsClient) {
+      return await prepareThreadContinuation({ client: null, ...continuationOptions });
+    }
     const client = startAppServerClient(snapshot);
     try {
       await initializeAppServerClient(client);
-      return await prepareThreadContinuation({ client, session,
-        params: { ...appServerStartParams(staged), model }, save: saveSessions,
-        targetAccount: snapshot.accountAlias || '',
-        isBusy: sourceThreadIsBusy,
-        loadFallbackTurns: loadCodexFallbackTurns,
-        targetKey: snapshot.verificationIdentity + ':' + model });
+      return await prepareThreadContinuation({ client, ...continuationOptions });
     } finally { await client.stop(); }
   }
 
