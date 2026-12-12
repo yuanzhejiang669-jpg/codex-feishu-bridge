@@ -138,18 +138,39 @@ export async function prepareThreadContinuation({
   const sourceAccount = clean(session.codexThreadAccount);
 
   if (sourceProvider === provider && sourceAccount === account) {
-    const resumed = await client.request('thread/resume', { ...params, threadId: source, excludeTurns: true }, timeoutMs);
-    const resumedProvider = clean(resumed.modelProvider || resumed.thread?.modelProvider);
-    if (resumedProvider && resumedProvider !== provider) throw new Error('恢复结果的 Provider 与目标不一致');
-    return {
-      threadId: resumed.thread.id,
-      provider,
-      account,
-      lineage: session.codexThreadLineage || [],
-      transition: session.codexThreadTransition || null,
-      pendingProviderHandoff: existingHandoff,
-      handoffMode: 'native-resume',
-    };
+    try {
+      const resumed = await client.request('thread/resume', { ...params, threadId: source, excludeTurns: true }, timeoutMs);
+      const resumedProvider = clean(resumed.modelProvider || resumed.thread?.modelProvider);
+      if (resumedProvider && resumedProvider !== provider) throw new Error('恢复结果的 Provider 与目标不一致');
+      return {
+        threadId: resumed.thread.id,
+        provider,
+        account,
+        lineage: session.codexThreadLineage || [],
+        transition: session.codexThreadTransition || null,
+        pendingProviderHandoff: existingHandoff,
+        handoffMode: 'native-resume',
+      };
+    } catch (error) {
+      if (!existingHandoff) throw error;
+      const { threadId: _ignoredThreadId, ...startParams } = params;
+      const started = await client.request('thread/start', startParams, timeoutMs);
+      if (!started?.thread?.id) throw error;
+      const resolvedProvider = clean(started.modelProvider || started.thread?.modelProvider) || provider;
+      if (resolvedProvider !== provider) throw new Error('新会话返回的 Provider 与目标不一致');
+      const lineage = appendCodexLineage(session.codexThreadLineage, [
+        { threadId: started.thread.id, provider: resolvedProvider, account, fromThreadId: existingHandoff.sourceNativeId || '', at: Date.now() },
+      ]);
+      return {
+        threadId: started.thread.id,
+        provider: resolvedProvider,
+        account,
+        lineage,
+        transition: null,
+        pendingProviderHandoff: { ...existingHandoff, toProvider: resolvedProvider, toAccount: account },
+        handoffMode: 'clean-handoff',
+      };
+    }
   }
 
   if (isBusy(source)) throw new Error('原生会话仍有活动任务，已拒绝切换 Provider');

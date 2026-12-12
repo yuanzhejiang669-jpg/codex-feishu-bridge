@@ -1130,6 +1130,41 @@ export function createCommandRouter(deps = {}) {
     return String(rest || "").trim().split(/\s+/).filter(Boolean);
   }
 
+  function isUtilityCodexModelId(modelId) {
+    const id = String(modelId || "").trim().toLowerCase();
+    return !id
+      || id === "codex-auto-review"
+      || id.startsWith("gpt-image")
+      || /(^|[-_/])(image|tts|whisper|transcribe|embedding|moderation|realtime|audio|search-preview|auto-review)($|[-_/])/.test(id);
+  }
+
+  function pickProviderFallbackModel(models) {
+    if (!Array.isArray(models) || !models.length) return null;
+    const explicitDefault = models.find((item) => item?.isDefault);
+    if (explicitDefault) return explicitDefault;
+    const general = models.filter((item) => !isUtilityCodexModelId(item?.id || item?.model));
+    if (!general.length) return models[0];
+    const scoreModel = (id) => {
+      const lower = String(id || "").trim().toLowerCase();
+      const match = lower.match(/^gpt-(\d+)(?:\.(\d+))?/);
+      const major = match ? Number(match[1]) : 0;
+      const minor = match && match[2] ? Number(match[2]) : 0;
+      const tier = lower.includes("astra") ? 4 : (lower.includes("sol") ? 3 : (lower.includes("terra") ? 2 : (lower.includes("luna") ? 1 : 0)));
+      const preferStandard = lower.endsWith("-pro") ? 0 : 1;
+      return [major, minor, tier, preferStandard];
+    };
+    return [...general].sort((a, b) => {
+      const idA = String(a?.id || a?.model || "");
+      const idB = String(b?.id || b?.model || "");
+      const sa = scoreModel(idA);
+      const sb = scoreModel(idB);
+      for (let i = 0; i < sa.length; i += 1) {
+        if (sb[i] !== sa[i]) return sb[i] - sa[i];
+      }
+      return idA.localeCompare(idB);
+    })[0] || models[0];
+  }
+
   async function handleProviderCommand(chatId, rest, messageId) {
     const args = commandArgs(rest);
     const action = String(args[0] || '').toLowerCase();
@@ -1183,8 +1218,22 @@ export function createCommandRouter(deps = {}) {
             const targetSettings = effectiveSessionSettings(target);
             const currentModel = targetSettings.model;
             const matchedCurrent = models.find((item) => (item.id || item.model) === currentModel);
-            if (currentModel && !matchedCurrent) {
-              const fallbackModel = models.find((item) => item.isDefault) || models[0];
+            let verifiedCurrent = false;
+            if (currentModel && !matchedCurrent && listed?.source === "provider") {
+              const targetVerificationId = typeof deps.runtimeOptionsForSession === "function"
+                ? deps.runtimeOptionsForSession(target)?.verificationIdentity
+                : "";
+              if (targetVerificationId && verifiedModels?.has?.(targetVerificationId, currentModel)) {
+                verifiedCurrent = true;
+              } else if (typeof deps.testCurrentProviderModel === "function") {
+                try {
+                  await deps.testCurrentProviderModel(target, currentModel);
+                  verifiedCurrent = true;
+                } catch {}
+              }
+            }
+            if (currentModel && !matchedCurrent && !verifiedCurrent) {
+              const fallbackModel = pickProviderFallbackModel(models);
               const nextModelId = fallbackModel?.id || fallbackModel?.model || "";
               if (nextModelId) {
                 target.modelOverride = nextModelId;

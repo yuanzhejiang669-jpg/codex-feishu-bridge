@@ -448,6 +448,10 @@ export function createSessionInventory(deps = {}) {
   function sessionHasRunnableCodexBinding(session, resumeInfoByThread = null) {
     const threadId = String(session?.codexThreadId || "").trim();
     if (!threadId) return true;
+    // A freshly prepared cross-provider handoff thread has not executed its first
+    // turn yet, so Codex CLI has not written a rollout file to disk yet. Keep the
+    // logical session and its providerOverride/pendingProviderHandoff intact.
+    if (normalizePendingProviderHandoff(session?.pendingProviderHandoff)) return true;
     if (!resumeInfoByThread) return true;
     return Boolean(resumeInfoByThread.get(threadId)?.resumeable);
   }

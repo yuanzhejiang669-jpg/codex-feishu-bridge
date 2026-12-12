@@ -218,7 +218,11 @@ export function createCodexRunner(deps = {}) {
     const targetChanged = current.provider !== snapshot.provider || current.accountAlias !== snapshot.accountAlias
       || Boolean(session.codexThreadId && (session.codexThreadProvider !== snapshot.provider || (session.codexThreadAccount || '') !== (snapshot.accountAlias || '')));
     const previousFailure = ['auth', 'quota', 'model_provider_mismatch', 'configuration'].includes(session.lastFailure?.kind);
-    if (targetChanged || previousFailure || !verifiedModels.has(snapshot.verificationIdentity, model)) await testCurrentProviderModel(staged, model);
+    const freshlyVerified = verifiedModels.list(snapshot.verificationIdentity)
+      .some((entry) => entry.model === model && (Date.now() - Number(entry.verifiedAt || 0)) < 60_000);
+    if (!freshlyVerified && (targetChanged || previousFailure || !verifiedModels.has(snapshot.verificationIdentity, model))) {
+      await testCurrentProviderModel(staged, model);
+    }
     if (runtimeOptionsForSession(staged).configIdentity !== snapshot.configIdentity) throw new Error('Provider 配置在准备期间发生变化，原会话保持不变');
     const client = startAppServerClient(snapshot);
     try {
@@ -1251,8 +1255,15 @@ export function createCodexRunner(deps = {}) {
     if (session.codexThreadId && sameBinding) {
       const info = await loadCodexThreadResumeInfo(session.codexThreadId);
       if (!info.resumeable) {
-        markSessionResumeFailure(session, info);
-        throw errorFromFailure(missingRolloutFailureForThread(session.codexThreadId, info.reason || ''));
+        if (normalizePendingProviderHandoff(session.pendingProviderHandoff)) {
+          // Unmaterialized pre-created handoff thread: clear threadId so
+          // prepareThreadContinuation starts a live thread on the active client
+          // while preserving pendingProviderHandoff for the first turn.
+          session.codexThreadId = '';
+        } else {
+          markSessionResumeFailure(session, info);
+          throw errorFromFailure(missingRolloutFailureForThread(session.codexThreadId, info.reason || ''));
+        }
       }
     }
     const binding = await prepareThreadContinuation({ client, session,
