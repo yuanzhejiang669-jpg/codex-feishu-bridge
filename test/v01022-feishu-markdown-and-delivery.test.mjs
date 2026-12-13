@@ -234,14 +234,46 @@ test("v0.10.22 (P1-6 & P1-9): runCard caps failed tool panels, escapes header co
     return state;
   };
 
-  // Normal body + 12 failed tools: capped to 1 summary panel + 5 recent failed panels, headers escaped
+  // Normal body + 12 failed tools: single collapsed blue summary panel (no expanded red error cards or "需查看")
   const normalCard = renderer.renderRunCard(makeToolsState("排查完成。"));
-  const panelCount = normalCard.body.elements.filter((e) => e.tag === "collapsible_panel").length;
-  assert.equal(panelCount, 6);
+  const panels = normalCard.body.elements.filter((e) => e.tag === "collapsible_panel");
+  assert.equal(panels.length, 1);
+  assert.equal(panels[0].expanded, false);
+  assert.equal(panels[0].border.color, "blue");
   const normalJson = JSON.stringify(normalCard);
-  assert.match(normalJson, /\\\\\*\\\\_log\\\\_11\\\\\*/);
-  assert.match(normalJson, /&lt;tag&gt;/);
-  assert.match(normalJson, /````/);
+  assert.match(normalJson, /12 个步骤已完成/);
+  assert.doesNotMatch(normalJson, /需查看/);
+
+  // Debug card mode still renders individual error tool panels with escaped headers and safe outer code fences
+  const debugRenderer = makeRenderer({ debugCards: true });
+  const debugCard = debugRenderer.renderRunCard(makeToolsState("排查完成。"));
+  const debugJson = JSON.stringify(debugCard);
+  assert.match(debugJson, /\\\\\*\\\\_log\\\\_11\\\\\*/);
+  assert.match(debugJson, /&lt;tag&gt;/);
+  assert.match(debugJson, /````/);
+
+  // >20 steps keep only latest 20 inside the collapsed summary panel
+  const manyState = renderer.createRunState({ id: "s2", title: "many" }, {}, "prompt");
+  for (let i = 0; i < 25; i += 1) {
+    manyState.blocks.push({
+      kind: "tool",
+      tool: { id: `m-${i}`, source: "command", name: "bash", input: { command: `step_${i}` }, output: "err", status: i % 3 === 0 ? "error" : "done" },
+    });
+  }
+  manyState.blocks.push({ kind: "text", content: "全部完成。", streaming: false });
+  manyState.terminal = "done";
+  const manyCard = renderer.renderRunCard(manyState);
+  const manyPanels = manyCard.body.elements.filter((e) => e.tag === "collapsible_panel");
+  assert.equal(manyPanels.length, 1);
+  assert.equal(manyPanels[0].expanded, false);
+  assert.equal(manyPanels[0].border.color, "blue");
+  const manyText = JSON.stringify(manyPanels[0]);
+  assert.match(manyText, /25 个步骤已完成/);
+  assert.doesNotMatch(manyText, /需查看/);
+  assert.match(manyText, /只显示最近 20 个调用明细/);
+  assert.match(manyText, /\\n6\. /);
+  assert.match(manyText, /\\n25\. /);
+  assert.doesNotMatch(manyText, /\\n5\. /);
 
   // Giant Chinese body + 12 failed tools: enforced strictly under 28KB UTF-8 limit
   const hugeCard = renderer.renderRunCard(

@@ -384,11 +384,16 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const feishuAppId = process.env.FEISHU_APP_ID;
+const feishuAppSecret = process.env.FEISHU_APP_SECRET;
+const feishuBrand = process.env.FEISHU_BRAND;
+delete process.env.FEISHU_APP_SECRET;
+
 const larkClient = createLarkClient({
   workspace: CONFIG.workspace,
-  appId: process.env.FEISHU_APP_ID,
-  appSecret: process.env.FEISHU_APP_SECRET,
-  brand: process.env.FEISHU_BRAND,
+  appId: feishuAppId,
+  appSecret: feishuAppSecret,
+  brand: feishuBrand,
   larkCli: CONFIG.larkCli,
   larkProfileHome: CONFIG.larkProfileHome,
   runTool,

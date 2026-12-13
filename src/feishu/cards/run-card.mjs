@@ -900,8 +900,6 @@ export function createRunCardRenderer(deps = {}) {
     };
   }
 
-  const MAX_FINAL_DETAIL_ERROR_TOOLS = 5;
-
   function renderToolGroup(tools, finalized) {
     const visibleTools = CONFIG.debugCards ? tools : tools.filter(shouldShowToolInCard);
     if (visibleTools.length === 0) return [];
@@ -910,11 +908,7 @@ export function createRunCardRenderer(deps = {}) {
       return capped.map((tool) => toolCardPanel(tool, tool.status === "running" || tool.status === "error"));
     }
     if (finalized) {
-      const detailTools = visibleTools.filter((tool) => tool.status === "error").slice(-MAX_FINAL_DETAIL_ERROR_TOOLS);
-      return [
-        toolSummaryPanel(visibleTools, true),
-        ...detailTools.map((tool) => toolCardPanel(tool, true)),
-      ];
+      return [toolSummaryPanel(visibleTools, true)];
     }
     const prior = visibleTools.slice(0, -1);
     const latest = visibleTools[visibleTools.length - 1];
@@ -941,7 +935,7 @@ export function createRunCardRenderer(deps = {}) {
       tag: "collapsible_panel",
       expanded: !finalized,
       header: panelHeader(`**${toolSummaryTitle(total, counts, finalized)}**`),
-      border: { color: counts.error ? "red" : "blue", corner_radius: "5px" },
+      border: { color: !finalized && counts.error ? "red" : "blue", corner_radius: "5px" },
       vertical_spacing: "8px",
       padding: "8px 8px 8px 8px",
       elements: [{ tag: "markdown", content: cardMarkdownContent(body || "_暂无步骤_"), text_size: "notation" }],
@@ -977,26 +971,17 @@ export function createRunCardRenderer(deps = {}) {
     }, { done: 0, error: 0, running: 0 });
   }
 
-  function toolSummaryTitle(total, counts, finalized) {
+  function toolSummaryTitle(total, _counts, finalized) {
     if (!finalized) return `${total} 个步骤已记录`;
-    const parts = [`${total} 个步骤已完成`];
-    if (counts.error) parts.push(`${counts.error} 个需查看`);
-    return parts.join(" · ");
+    return `${total} 个步骤已完成`;
   }
 
   function toolSummaryFinalBody(tools, counts) {
     const lines = [`完成 ${counts.done} 个，失败 ${counts.error} 个，运行中 ${counts.running} 个。`];
     const visibleTools = limitRunningToolDetails(tools);
     const omitted = Math.max(0, tools.length - visibleTools.length);
-    if (counts.error) {
-      lines.push("");
-      lines.push(counts.error > MAX_FINAL_DETAIL_ERROR_TOOLS
-        ? `失败步骤较多（共 ${counts.error} 个），已在下方展开最近 ${MAX_FINAL_DETAIL_ERROR_TOOLS} 个失败详情；其余已保存在本机日志。`
-        : "失败步骤已在下方展开；多数探索命令未命中不一定影响最终结论。");
-    } else {
-      lines.push("");
-      lines.push("成功步骤已折叠，保留最终结果和必要元信息。");
-    }
+    lines.push("");
+    lines.push("执行步骤已折叠，保留最近步骤明细；完整过程与报错详情保存在本机日志。");
     const names = [...new Set(tools.map((tool) => displayToolName(tool)).filter(Boolean))].slice(0, 6);
     if (names.length) lines.push(`工具：${names.join(" · ")}`);
     if (omitted > 0) {

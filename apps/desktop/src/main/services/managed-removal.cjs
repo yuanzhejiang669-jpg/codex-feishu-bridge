@@ -1,6 +1,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { readManagedBots } = require("./bot-setup.cjs");
+const { clearClaudePending } = require("./claude-reconfiguration.cjs");
+const { clearCodexPendingReload } = require("./codex-reconfiguration.cjs");
 const { inspectManagedBots, managedRuntimeRoot } = require("./supervisor.cjs");
 
 function isolatedSpaces(dataRoot) {
@@ -178,6 +180,9 @@ async function applyManagedRemoval(input, options) {
       fs.rmSync(assertOwnedChild(options.dataRoot, preview.paths.antigravityHome, "Antigravity Home"), { recursive: true, force: true });
     }
     pruneFactoryQueue(options.dataRoot, new Set(removed));
+    clearClaudePending(options.dataRoot, removed, "claude");
+    clearClaudePending(options.dataRoot, removed, "antigravity");
+    clearCodexPendingReload(options.dataRoot, removed);
     return {
       ok: true,
       kind,

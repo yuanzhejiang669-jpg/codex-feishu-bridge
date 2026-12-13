@@ -63,7 +63,7 @@ export function createLarkClient({
   larkCli,
   workspace = process.cwd(),
   appId, appSecret, brand,
-  directApi = createDirectApi({ appId, appSecret, brand }),
+  directApi = (appId && appSecret) ? createDirectApi({ appId, appSecret, brand }) : null,
   larkProfileHome = "",
   runTool,
   delay,

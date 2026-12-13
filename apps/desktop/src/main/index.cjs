@@ -115,8 +115,8 @@ const { cancelClaudeAccountLogin, claudeAccountState, getActiveClaudeLoginUrl, s
   saveClaudeOAuthToken, forgetClaudeAccount, waitForClaudeLoginUrl } = require('./services/claude-accounts.cjs');
 const { assignClaudeProvider } = require('./services/claude-bots.cjs');
 const { inspectClaudeCapabilities, migrateClaudeCapabilities, saveClaudeMcp } = require('./services/claude-capabilities.cjs');
-const { queueClaudeReconfiguration, processClaudeReconfiguration, readPending: readClaudePending } = require('./services/claude-reconfiguration.cjs');
-const { queueCodexBotReload, queueCodexCredentialReload, processCodexCredentialReload, readPendingCodexReload } = require('./services/codex-reconfiguration.cjs');
+const { clearClaudePending, queueClaudeReconfiguration, processClaudeReconfiguration, readPending: readClaudePending } = require('./services/claude-reconfiguration.cjs');
+const { clearCodexPendingReload, queueCodexBotReload, queueCodexCredentialReload, processCodexCredentialReload, readPendingCodexReload } = require('./services/codex-reconfiguration.cjs');
 
 const smokeTest = process.argv.includes("--smoke-test");
 const capturePath = process.env.CFB_DESKTOP_CAPTURE_PATH || "";
@@ -445,7 +445,7 @@ async function applyPendingAntigravityConfiguration() {
   if (runtimeInitializing || isQuitting || !Object.keys(readClaudePending(managedDataRoot(), 'antigravity').bots).length) return;
   return operationCoordinator.runExclusive('apply-antigravity-reconfiguration', async () => {
     if (runtimeInitializing || isQuitting || !Object.keys(readClaudePending(managedDataRoot(), 'antigravity').bots).length) return;
-    await processClaudeReconfiguration({
+    return processClaudeReconfiguration({
       dataRoot: managedDataRoot(),
       engine: 'antigravity',
       inspectBots: () => inspectManagedBots(managedDataRoot(), runtimeLocalAppData()),
@@ -453,6 +453,62 @@ async function applyPendingAntigravityConfiguration() {
       startBot: (name) => startManagedBot(name, supervisorOptions()),
     });
   });
+}
+
+function clearPendingReloadsForBots(names) {
+  const list = [...new Set(names.map((name) => String(name || "").trim()).filter(Boolean))];
+  if (!list.length) return;
+  const dataRoot = managedDataRoot();
+  const changed = [
+    clearClaudePending(dataRoot, list, "claude"),
+    clearClaudePending(dataRoot, list, "antigravity"),
+    clearCodexPendingReload(dataRoot, list),
+  ].some(Boolean);
+  if (changed && !hasPendingProviderConfiguration()) scheduleProviderConfigurationCheck();
+}
+
+function queuePendingReloadForBot(bot, options = {}) {
+  if (bot.engine === "claude" || bot.engine === "antigravity") {
+    queueClaudeReconfiguration(managedDataRoot(), [bot.name], bot.engine, options);
+  } else {
+    queueCodexBotReload(managedDataRoot(), [bot.name], options);
+  }
+  scheduleProviderConfigurationCheck();
+}
+
+async function applyLarkSecretChange(bot, action) {
+  const { name } = bot;
+  const state = inspectManagedBots(managedDataRoot(), runtimeLocalAppData()).find((item) => item.name === name);
+  let applied = "saved-offline";
+  if (!state?.online) {
+    clearPendingReloadsForBots([name]);
+  } else if (state.activeRunCount > 0) {
+    queuePendingReloadForBot(bot);
+    applied = "queued-idle-reload";
+  } else {
+    let stopped = false;
+    try {
+      await stopManagedBot(name, supervisorOptions());
+      stopped = true;
+      const started = await startManagedBot(name, supervisorOptions());
+      if (started?.online === false) throw new Error("Bot 未能恢复在线");
+      applied = "restarted";
+    } catch (error) {
+      if (error?.code === "BOT_ACTIVE") {
+        queuePendingReloadForBot(bot);
+        applied = "queued-idle-reload";
+      } else {
+        const message = String(error?.message || error || "自动重启失败");
+        queuePendingReloadForBot(bot, { stoppedByUpdate: stopped, error: message, lastAttemptAt: Date.now() });
+        await loadState({ force: false });
+        const reason = stopped ? "重启失败，已加入后台恢复队列" : "停止失败，已加入后台重载队列";
+        throw new Error(`飞书 App Secret 已在磁盘上${action}，Bot ${name} ${reason}：${message}`);
+      }
+    }
+    if (applied === "restarted") clearPendingReloadsForBots([name]);
+  }
+  await loadState({ force: false });
+  return { ok: true, applied };
 }
 
 function hasPendingProviderConfiguration() {
@@ -543,7 +599,7 @@ async function applyPendingClaudeConfiguration() {
   if (runtimeInitializing || isQuitting || !Object.keys(readClaudePending(managedDataRoot()).bots).length) return;
   return operationCoordinator.runExclusive('apply-claude-reconfiguration', async () => {
     if (runtimeInitializing || isQuitting || !Object.keys(readClaudePending(managedDataRoot()).bots).length) return;
-    await processClaudeReconfiguration({
+    return processClaudeReconfiguration({
       dataRoot: managedDataRoot(),
       inspectBots: () => inspectManagedBots(managedDataRoot(), runtimeLocalAppData()),
       stopBot: (name) => stopManagedBot(name, supervisorOptions()),
@@ -556,7 +612,7 @@ async function applyPendingCodexConfiguration() {
   if (runtimeInitializing || isQuitting || !Object.keys(readPendingCodexReload(managedDataRoot()).bots).length) return;
   return operationCoordinator.runExclusive('apply-codex-reconfiguration', async () => {
     if (runtimeInitializing || isQuitting || !Object.keys(readPendingCodexReload(managedDataRoot()).bots).length) return;
-    await processCodexCredentialReload({
+    return processCodexCredentialReload({
       dataRoot: managedDataRoot(),
       inspectBots: () => inspectManagedBots(managedDataRoot(), runtimeLocalAppData()),
       stopBot: (name) => stopManagedBot(name, supervisorOptions()),
@@ -574,9 +630,21 @@ function queueCodexProviderReload(result) {
   return result;
 }
 async function applyPendingProviderConfiguration() {
-  await applyPendingClaudeConfiguration();
-  await applyPendingCodexConfiguration();
-  await applyPendingAntigravityConfiguration();
+  const root = managedDataRoot();
+  const pendingCount = () => Object.keys(readClaudePending(root).bots).length
+    + Object.keys(readPendingCodexReload(root).bots).length
+    + Object.keys(readClaudePending(root, "antigravity").bots).length;
+  const before = pendingCount();
+  const results = [];
+  try {
+    results.push(await applyPendingClaudeConfiguration());
+    results.push(await applyPendingCodexConfiguration());
+    results.push(await applyPendingAntigravityConfiguration());
+  } finally {
+    if (results.some((result) => result?.restarted.length || result?.failed.length) || pendingCount() < before) {
+      await loadState({ force: false }).catch(() => {});
+    }
+  }
 }
 
 function modelSourceOptions() {
@@ -1560,11 +1628,13 @@ if (!singleInstance) {
     ipcMain.handle("desktop:set-bot-openai-account", async (_event, input) => {
       assertStartupReady();
       const result = await setBotAccount(input, modelSourceOptions());
+      if (result.restarted) clearPendingReloadsForBots([result.name]);
       await loadState(); return result;
     });
     ipcMain.handle("desktop:forget-openai-account", async (_event, input) => {
       assertStartupReady();
       const result = await forgetAccount(input, modelSourceOptions());
+      if (Array.isArray(result?.restarted)) clearPendingReloadsForBots(result.restarted.map((bot) => bot.name || bot));
       await loadState(); return result;
     });
     ipcMain.handle("desktop:trust-codex-home", async (_event, codexHome) => {
@@ -1579,18 +1649,21 @@ if (!singleInstance) {
     ipcMain.handle("desktop:apply-model-source-switch", async (_event, input) => {
       assertStartupReady();
       const result = await applyDesktopModelSourceSwitch(input, modelSourceOptions());
+      if (Array.isArray(result?.restarted)) clearPendingReloadsForBots(result.restarted.map((bot) => bot.name || bot));
       await loadState({ force: true });
       return result;
     });
     ipcMain.handle("desktop:start-bot", async (_event, name) => {
       assertStartupReady();
       const result = await startManagedBot(String(name || ""), supervisorOptions());
+      clearPendingReloadsForBots([name]);
       await loadState();
       return result;
     });
     ipcMain.handle("desktop:stop-bot", async (_event, name) => {
       assertStartupReady();
       const result = await stopManagedBotAndDisableAutoStart(String(name || ""), supervisorOptions());
+      clearPendingReloadsForBots([name]);
       await loadState();
       return result;
     });
@@ -1605,6 +1678,7 @@ if (!singleInstance) {
             if (!event.sender.isDestroyed()) event.sender.send("desktop:bot-restart-progress", progress);
           },
         });
+        clearPendingReloadsForBots([...(result.restarted || []), ...(result.recovered || [])]);
         await loadState({ force: false });
         return result;
       });
@@ -1646,6 +1720,7 @@ if (!singleInstance) {
       assertStartupReady();
       return operationCoordinator.runExclusive("apply-managed-removal", async () => {
         const result = await applyManagedRemoval(input, removalOptions());
+        clearPendingReloadsForBots(result.removed || []);
         await loadState({ force: false });
         return result;
       });
@@ -1764,6 +1839,9 @@ if (!singleInstance) {
           queueClaude: queueClaudeReconfiguration,
           queueCodexBotReload,
         });
+        if (result?.applied === "restarted" || result?.applied === "saved-offline") {
+          clearPendingReloadsForBots([input?.name]);
+        }
         scheduleProviderConfigurationCheck();
         await loadState({ force: false });
         return result;
@@ -1778,29 +1856,7 @@ if (!singleInstance) {
         if (!bot?.appId) throw new Error("Bot App ID 不存在");
         await verifyFeishuAppSecret({ appId: bot.appId, appSecret, brand: bot.brand });
         writeLarkSecret(path.dirname(bot.configPath), appSecret, larkSecretOptions().encryptSecret);
-        const state = inspectManagedBots(managedDataRoot(), runtimeLocalAppData()).find((item) => item.name === name);
-        let applied = "saved-offline";
-        if (state?.online && state.activeRunCount > 0) {
-          if (bot.engine === "claude" || bot.engine === "antigravity") queueClaudeReconfiguration(managedDataRoot(), [name], bot.engine);
-          else queueCodexBotReload(managedDataRoot(), [name]);
-          applied = "queued-idle-reload";
-        } else if (state?.online) {
-          try {
-            await stopManagedBot(name, supervisorOptions());
-            await startManagedBot(name, supervisorOptions());
-            applied = "restarted";
-          } catch (error) {
-            if (error?.code === "BOT_ACTIVE") {
-              if (bot.engine === "claude" || bot.engine === "antigravity") queueClaudeReconfiguration(managedDataRoot(), [name], bot.engine);
-              else queueCodexBotReload(managedDataRoot(), [name]);
-              applied = "queued-idle-reload";
-            } else {
-              throw error;
-            }
-          }
-        }
-        await loadState({ force: false });
-        return { ok: true, applied };
+        return applyLarkSecretChange(bot, "保存");
       });
     });
     ipcMain.handle("bot:clearLarkSecret", async (_event, input) => {
@@ -1810,29 +1866,7 @@ if (!singleInstance) {
         const bot = readManagedBots(managedDataRoot()).find((item) => item.name === name);
         if (!bot) throw new Error("找不到受管 Bot");
         deleteLarkSecret(path.dirname(bot.configPath));
-        const state = inspectManagedBots(managedDataRoot(), runtimeLocalAppData()).find((item) => item.name === name);
-        let applied = "saved-offline";
-        if (state?.online && state.activeRunCount > 0) {
-          if (bot.engine === "claude" || bot.engine === "antigravity") queueClaudeReconfiguration(managedDataRoot(), [name], bot.engine);
-          else queueCodexBotReload(managedDataRoot(), [name]);
-          applied = "queued-idle-reload";
-        } else if (state?.online) {
-          try {
-            await stopManagedBot(name, supervisorOptions());
-            await startManagedBot(name, supervisorOptions());
-            applied = "restarted";
-          } catch (error) {
-            if (error?.code === "BOT_ACTIVE") {
-              if (bot.engine === "claude" || bot.engine === "antigravity") queueClaudeReconfiguration(managedDataRoot(), [name], bot.engine);
-              else queueCodexBotReload(managedDataRoot(), [name]);
-              applied = "queued-idle-reload";
-            } else {
-              throw error;
-            }
-          }
-        }
-        await loadState({ force: false });
-        return { ok: true, applied };
+        return applyLarkSecretChange(bot, "清除");
       });
     });
     ipcMain.handle("desktop:read-bot-logs", (_event, input) => readBotLogs(input || {}, {

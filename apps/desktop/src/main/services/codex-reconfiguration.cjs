@@ -55,14 +55,29 @@ async function processCodexCredentialReload(options) {
   }
   return result;
 }
-function queueCodexBotReload(dataRoot, names) {
+function clearCodexPendingReload(dataRoot, names) {
+  const state = read(dataRoot);
+  let changed = false;
+  for (const name of names) {
+    if (!Object.hasOwn(state.bots, name)) continue;
+    delete state.bots[name];
+    changed = true;
+  }
+  if (changed) write(dataRoot, state);
+  return changed;
+}
+function queueCodexBotReload(dataRoot, names, options = {}) {
+  const { stoppedByUpdate = false, error = '', lastAttemptAt = 0 } = options;
   const state = read(dataRoot);
   const queued = [];
   for (const name of [...new Set((names || []).map((item) => String(item || '').trim()).filter(Boolean))]) {
-    state.bots[name] = { revision: crypto.randomUUID(), requestedAt: Date.now(), stoppedByUpdate: false };
+    state.bots[name] = {
+      revision: crypto.randomUUID(), requestedAt: Date.now(), stoppedByUpdate, error,
+      ...(lastAttemptAt ? { lastAttemptAt } : {}),
+    };
     queued.push(name);
   }
   write(dataRoot, state);
   return queued;
 }
-module.exports = { queueCodexBotReload, queueCodexCredentialReload, processCodexCredentialReload, readPendingCodexReload: read };
+module.exports = { clearCodexPendingReload, queueCodexBotReload, queueCodexCredentialReload, processCodexCredentialReload, readPendingCodexReload: read };

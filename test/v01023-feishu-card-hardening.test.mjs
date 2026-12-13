@@ -145,6 +145,7 @@ test("v0.10.23 (#17): superseded card renders concise notice, recallMessage call
   const calls = [];
   const lark = createLarkClient({
     larkCli: "lark-cli",
+    directApi: null,
     splitText,
     idempotencyKey: (b, s) => `${b}:${s}`,
     delay: async () => {},
@@ -177,6 +178,7 @@ test("v0.10.23 (#18): isTransientLarkError retries Feishu 2200/server_error/retr
   const sent = [];
   const lark1 = createLarkClient({
     larkCli: "lark-cli",
+    directApi: null,
     splitText,
     idempotencyKey: (b, s) => `${b}:${s}`,
     delay: async () => {},
@@ -199,6 +201,7 @@ test("v0.10.23 (#18): isTransientLarkError retries Feishu 2200/server_error/retr
   const fbCalls = [];
   const lark2 = createLarkClient({
     larkCli: "lark-cli",
+    directApi: null,
     splitText,
     idempotencyKey: (b, s) => `${b}:${s}`,
     delay: async () => {},

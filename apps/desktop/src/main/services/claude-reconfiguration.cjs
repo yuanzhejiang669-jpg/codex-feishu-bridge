@@ -12,9 +12,24 @@ function writePending(dataRoot, state, engine) {
   fs.mkdirSync(dataRoot, { recursive: true });
   fs.writeFileSync(temporary, JSON.stringify(state, null, 2)+'\n', 'utf8'); fs.renameSync(temporary, file);
 }
-function queueClaudeReconfiguration(dataRoot, names, engine = 'claude') {
+function clearClaudePending(dataRoot, names, engine = 'claude') {
   const state = readPending(dataRoot, engine);
-  for (const name of names) state.bots[name] = { revision: crypto.randomUUID(), requestedAt: Date.now(), error: '' };
+  let changed = false;
+  for (const name of names) {
+    if (!Object.hasOwn(state.bots, name)) continue;
+    delete state.bots[name];
+    changed = true;
+  }
+  if (changed) writePending(dataRoot, state, engine);
+  return changed;
+}
+function queueClaudeReconfiguration(dataRoot, names, engine = 'claude', options = {}) {
+  const { stoppedByUpdate = false, error = '', lastAttemptAt = 0 } = options;
+  const state = readPending(dataRoot, engine);
+  for (const name of names) state.bots[name] = {
+    revision: crypto.randomUUID(), requestedAt: Date.now(), stoppedByUpdate, error,
+    ...(lastAttemptAt ? { lastAttemptAt } : {}),
+  };
   writePending(dataRoot, state, engine);
   return Object.keys(state.bots);
 }
@@ -25,15 +40,22 @@ async function processClaudeReconfiguration(options) {
   for (const [name, entry] of Object.entries(state.bots)) {
     const bot = options.inspectBots().find((item) => item.name === name);
     if (bot && bot.engine !== engine) throw new Error('Claude 更新队列包含其他内核 Bot');
-    if (bot?.activeRunCount > 0) { result.pending.push(name); continue; }
-    if (entry.lastAttemptAt && Date.now()-entry.lastAttemptAt < 60_000) { result.deferred.push(name); continue; }
-    let done = !bot || !bot.online;
+    const shouldRestart = Boolean(bot?.online || entry.stoppedByUpdate);
+    let done = !bot || !shouldRestart;
+    if (!done && bot.activeRunCount > 0) { result.pending.push(name); continue; }
+    if (!done && entry.lastAttemptAt && Date.now()-entry.lastAttemptAt < 60_000) { result.deferred.push(name); continue; }
     try {
       if (bot?.online) {
+        const current = readPending(options.dataRoot, engine);
+        if (current.bots[name]?.revision !== entry.revision) continue;
+        current.bots[name].stoppedByUpdate = true;
+        writePending(options.dataRoot, current, engine);
         const stopped = await options.stopBot(name);
         if (stopped?.online || options.inspectBots().find((item) => item.name === name)?.online) {
           result.pending.push(name); continue;
         }
+      }
+      if (bot && shouldRestart) {
         const started = await options.startBot(name);
         if (started && started.online === false) throw new Error('Claude Bot 未能恢复运行');
         result.restarted.push(name); done = true;
@@ -54,4 +76,4 @@ async function processClaudeReconfiguration(options) {
   }
   return result;
 }
-module.exports = { processClaudeReconfiguration, queueClaudeReconfiguration, readPending, statePath };
+module.exports = { clearClaudePending, processClaudeReconfiguration, queueClaudeReconfiguration, readPending, statePath };

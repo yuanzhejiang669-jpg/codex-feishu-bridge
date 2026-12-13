@@ -195,17 +195,50 @@ export function computeOverviewMetrics(state = store.desktopState, mcpHealth = s
     });
   }
 
-  const pendingNames = [
-    ...Object.keys(state?.claudePendingConfiguration?.bots || {}),
-    ...Object.keys(state?.antigravityPendingConfiguration?.bots || {}),
-    ...Object.keys(state?.codexPendingConfiguration?.bots || {}),
-  ];
-  if (pendingNames.length > 0) {
+  const botsByName = new Map(bots.map((bot) => [bot.name, bot]));
+  const pending = new Map();
+  for (const queue of [state?.claudePendingConfiguration, state?.antigravityPendingConfiguration, state?.codexPendingConfiguration]) {
+    for (const [name, entry] of Object.entries(queue?.bots || {})) {
+      if (botsByName.has(name) && !pending.get(name)) pending.set(name, String(entry?.error || "").trim());
+    }
+  }
+  const failedEntries = [];
+  const busyNames = [];
+  const queuedOtherNames = [];
+  for (const [name, error] of pending) {
+    const bot = botsByName.get(name);
+    if (error) failedEntries.push(`${name}：${error.slice(0, 100)}`);
+    else if (bot.online && Number(bot.activeRunCount || 0) > 0) busyNames.push(name);
+    else queuedOtherNames.push(name);
+  }
+  if (failedEntries.length) {
+    alerts.push({
+      id: "pending-reload-failed",
+      severity: "warn",
+      title: `${failedEntries.length} 个 Bot 配置重载失败，等待自动重试`,
+      detail: failedEntries.join("；"),
+      actionLabel: "查看 Bot 中心",
+      actionType: "goto-view",
+      view: "bots",
+    });
+  }
+  if (busyNames.length) {
     alerts.push({
       id: "pending-reload",
       severity: "info",
-      title: `${pendingNames.length} 个忙碌 Bot 正在等待空闲重载新配置`,
-      detail: `等待名单：${pendingNames.join("、")}（当前任务结束后自动应用，不会中断在途任务）。`,
+      title: `${busyNames.length} 个忙碌 Bot 正在等待空闲重载新配置`,
+      detail: `等待名单：${busyNames.join("、")}（当前任务结束后自动应用，不会中断在途任务）。`,
+      actionLabel: "查看 Bot 中心",
+      actionType: "goto-view",
+      view: "bots",
+    });
+  }
+  if (queuedOtherNames.length) {
+    alerts.push({
+      id: "pending-reload-queued",
+      severity: "info",
+      title: `${queuedOtherNames.length} 个 Bot 正在等待后台应用新配置`,
+      detail: `等待名单：${queuedOtherNames.join("、")}（后台将自动完成重启生效，也可手动刷新查看状态）。`,
       actionLabel: "查看 Bot 中心",
       actionType: "goto-view",
       view: "bots",
