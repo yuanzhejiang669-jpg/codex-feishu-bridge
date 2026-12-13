@@ -14,13 +14,13 @@ Codex Feishu Bridge Desktop (Electron)
 
 飞书客户端
   -> 飞书开放平台 Bot
-  -> lark-cli profile / 实时事件通道
-  -> codex-feishu-bridge.mjs（单 Bot 独立进程）
-       ├── Codex 引擎        -> codex app-server --listen stdio://
-       ├── Claude Code 引擎  -> claude --output-format stream-json --resume
-       └── Antigravity 引擎  -> agy acp（原生 ACP 协议）
+  -> lark-cli 长连接事件监听 + 可选 HTTPS Keep-Alive 直连发卡/回写（lark-secret.bin）
+  -> codex-feishu-bridge.mjs（单 Bot 独立进程；启动后立即清除子进程环境中的 FEISHU_APP_SECRET）
+       ├── Codex 引擎        -> codex app-server --listen stdio://（30 分钟热池复用）
+       ├── Claude Code 引擎  -> claude --output-format stream-json --resume（30 分钟热会话复用）
+       └── Antigravity 引擎  -> agy acp（原生 ACP 协议，30 分钟热会话复用）
   -> 本机工作空间 / 引擎会话库 / 共享工具库 / 内置 feishu_bridge MCP
-  -> Bridge 实时回写飞书进度卡片、公式与授权文件附件
+  -> Bridge 实时回写飞书进度卡片、交互控制卡片、公式与授权文件附件
 ```
 
 桌面客户端安装包内置 Node.js、`lark-cli` 与版本匹配的 Bridge 引擎。普通安装用户无需手动运行仓库脚本；仓库中的 PowerShell、watchdog 和旧网页控制面板仍作为高级兼容层保留，但同一个 Bot 不能同时由两套管理器接管。
@@ -48,18 +48,20 @@ Codex Feishu Bridge Desktop (Electron)
 ### 主用户身份边界与安全凭据存储
 
 - **跨 Bot 主用户归属**：支持通过首次私聊自动绑定或在 **系统与诊断** 中显式指定飞书 Union ID（`on_*`），统一界定三引擎受管 Bot 的主用户私聊共享权限。
-- **操作系统安全凭据存储**：第三方渠道 API Key 与官方账号加密快照按引擎分目录加密存储（`provider-credentials`、`claude-provider-credentials`、`antigravity-provider-credentials`），Windows 使用 DPAPI、macOS 使用 Keychain、Linux 使用 Secret Service（拒绝不安全的 `basic_text` 明文回退）。密钥仅在子进程启动时按需注入，不落盘明文。
+- **操作系统安全凭据存储**：第三方渠道 API Key、官方账号加密快照按引擎分目录加密存储（`provider-credentials`、`claude-provider-credentials`、`antigravity-provider-credentials`），可选的飞书直连加速凭据按 Bot 加密存为 `managed-bots/<name>/lark-secret.bin`。Windows 使用 DPAPI、macOS 使用 Keychain、Linux 使用 Secret Service（拒绝不安全的 `basic_text` 明文回退）。密钥仅在子进程启动时按需注入内存，其中 `FEISHU_APP_SECRET` 在 Bridge 进程初始化直连客户端后立即从 `process.env` 删除，不落盘明文也不泄露给子 Agent 进程。
 
 ## 桌面管理层核心模块
 
 - `apps/desktop/src/main/index.cjs`：Electron 主进程、安全存储初始化、IPC 路由、无头截图模式、托盘生命周期（含统一退出保护、冷启动并发自启恢复、可选托盘释放界面与按需后台轮询调度）。
 - `apps/desktop/src/main/services/supervisor.cjs`：三引擎受管 Bot 统一无黑窗直接启停（Windows 不再经由 PowerShell 包装脚本产生多余 `conhost.exe`）、活动任务感知、空闲滚动重启、每 Bot `cloakbrowser` 隔离目录注入、三引擎统一 `idleTimeoutMinutes` 下发与限频崩溃恢复。
-- `apps/desktop/src/main/services/lifecycle-helpers.cjs`：冷启动受控并发自启恢复（并发度 4）、托盘退出活动任务规划与优雅并发停机（并发度 6，不篡改 `autoStart`）。
+- `apps/desktop/src/main/services/lifecycle-helpers.cjs`：冷启动受控并发自启恢复（并发度 8）、托盘退出活动任务规划与优雅并发停机（并发度 6，不篡改 `autoStart`）。
+- `apps/desktop/src/main/services/lark-secret-store.cjs`：飞书 `App Secret` 在线校验、OS 安全存储原子加密落盘（`lark-secret.bin`）与清除，不接触 `lark-cli` 私有 keychain。
+- `apps/desktop/src/main/services/android-phone.cjs`：ADB 运行状态检测、Android 11+ 无线配对、端点记忆重连与三引擎 `codex_android_control` MCP 一键注册。
 - `apps/desktop/src/main/services/safe-cache-cleaner.cjs`：严格白名单范围的安全缓存扫描与清理（仅覆盖更新器缓存与临时运行缓存，严禁触碰 Bot 配置、凭据、会话、工作区与浏览器目录）。
 - `apps/desktop/src/main/services/desktop-settings.cjs`：客户端偏好（开机启动、关闭到托盘、托盘隐藏 3 分钟后释放界面进程、主用户归属 ID、`idleTimeoutMinutes`）持久化与校验。
 - `apps/desktop/src/main/services/workspace-factory.cjs`：统一三引擎 `1-16` 批量空间工厂队列、预览、扫码注册与安全回滚。
 - `apps/desktop/src/main/services/provider-manager.cjs` / `openai-accounts.cjs` / `protocol-proxy.cjs`：Codex 渠道目录、OpenAI 官方多账号池及本机回环 Chat Completions -> Responses 转换代理（`mimo2codex`）。
-- `apps/desktop/src/main/services/claude-providers.cjs` / `claude-accounts.cjs` / `claude-reconfiguration.cjs`：Claude 渠道验证、OAuth 账号管理及繁忙 Bot 延迟重载队列。
+- `apps/desktop/src/main/services/claude-providers.cjs` / `claude-accounts.cjs` / `claude-reconfiguration.cjs` / `codex-reconfiguration.cjs`：三引擎渠道与账号管理、带 `stoppedByUpdate` 崩溃恢复保护的待重载队列，以及人工启停/重启/删除后的自动队列清理。
 - `apps/desktop/src/main/services/antigravity.cjs`：Antigravity 运行时检测、官方登录快照、原生 Gemini API 渠道验证与隔离配置管理。
 - `apps/desktop/src/main/services/mcp-health.cjs` / `capability-migration.cjs` / `claude-capabilities.cjs`：跨引擎 MCP 健康矩阵、无副作用探针与跨引擎 MCP / Skills 选择性迁移。
 - `apps/desktop/src/main/services/windows-store-codex.cjs`：Windows Store `OpenAI.Codex` 缺包/权限导致的 `node_repl` 启动异常自动诊断与自愈。
@@ -68,7 +70,9 @@ Codex Feishu Bridge Desktop (Electron)
 
 ## Bridge 执行层核心模块
 
-- `codex-feishu-bridge.mjs`：单 Bot 执行入口与高层编排，依据 `CODEX_FEISHU_ENGINE` 路由到对应引擎适配器。
+- `codex-feishu-bridge.mjs`：单 Bot 执行入口与高层编排，依据 `CODEX_FEISHU_ENGINE` 路由到对应引擎适配器；三引擎默认热会话保活时长统一为 30 分钟，启动初始化直连客户端后立即清除 `process.env.FEISHU_APP_SECRET`。
+- `src/feishu/direct-api.mjs` & `src/feishu/lark-cli.mjs`：合规飞书 HTTPS Keep-Alive 直连客户端（per-app single-flight `tenant_access_token` 缓存、401 刷新、429 退避、日志脱敏），显式提供凭据时走直连，无密钥或非 Bot 场景自动无感回退 `lark-cli`。
+- `src/feishu/cards/`（`run-card.mjs`、`managed-card.mjs`、`action-cards.mjs`、`control-card-format.mjs`）：首包 Leading-Edge 流式进度卡片、三引擎统一 `/model` & `/provider` Card 2.0 交互表单，以及终态单条蓝色折叠条（保留最近 20 条步骤明细，不自动展开红色报错框）。
 - `src/codex/app-server-client.mjs` & `app-server-protocol.mjs`：Codex `app-server` stdio 通信、线程/轮次/流式 `/steer` 构造与空闲热复用。
 - `src/claude/cli-client.mjs` & `src/claude/runtime.mjs`：Claude Code 原生 CLI 会话管理、流式输入 `/steer`、3 分钟上游静默非强杀提示、超时原因精准上报（不再被 `keepAlive` 中断掩盖为 `USER_STOP`）及跨 Bot 共享会话目录。
 - `src/antigravity/acp-client.mjs` & `src/antigravity/runtime.mjs`：Antigravity 原生 `agy acp` 协议桥接、官方账号锁与跨 Bot 共享会话租约。

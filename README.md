@@ -22,8 +22,8 @@
 
 1. 打开 **Codex Feishu Bridge**，在 **总览** 确认三引擎 CLI 运行时（Codex / Claude Code / Antigravity）及 MCP 工具链状态。
 2. 在 **渠道与账号** 按引擎配置官方登录或第三方 Provider（所有第三方渠道在保存前执行真实模型目录与连通性验证，密钥存入系统安全凭据库）。
-3. 点击右上角 **+ 新建 Bot**，选择执行引擎，单个扫码创建或切换到 **批量空间工厂 (1-16)** 批量生成受管 Bot 队列；也可在 **Bot 中心** 接管已有旧脚本部署的 Bot。
-4. 在 **工具与技能** 查看跨引擎 MCP 统一健康矩阵、运行无副作用探针，并将 Codex 的 MCP / Skills 选择性迁移到 Claude Code 与 Antigravity 共享工具库。
+3. 点击右上角 **+ 新建 Bot**，选择执行引擎，单个扫码创建或切换到 **批量空间工厂 (1-16)** 批量生成受管 Bot 队列（新注册 Bot 自动启用加密飞书直连加速）；也可在 **Bot 中心** 接管已有旧脚本部署的 Bot，或在详情抽屉 **配置与授权 -> 飞书直连加速** 一键开启直连提速。
+4. 在 **工具与技能** 查看跨引擎 MCP 统一健康矩阵、运行无副作用探针、管理 **Android 手机无线 ADB 控制**，并将 Codex 的 MCP / Skills 选择性迁移到 Claude Code 与 Antigravity 共享工具库。
 5. 在 **系统与诊断** 配置开机自启、关闭到托盘、托盘释放界面省内存开关（默认关闭）、安全缓存扫描与清理、三引擎统一**空闲无进展自动中止**时长与跨 Bot 主用户飞书 Union ID 归属边界。
 
 ## 客户端预览
@@ -42,7 +42,7 @@
 
 ![渠道与账号](docs/assets/desktop/providers.png)
 
-**工具与技能**：展示跨引擎 MCP 统一健康矩阵与实时无副作用探针，支持直接编辑 Codex / Claude / Antigravity 工具库，并一键迁移 MCP 与 Skills。
+**工具与技能**：展示跨引擎 MCP 统一健康矩阵与实时无副作用探针，支持直接编辑 Codex / Claude / Antigravity 工具库、一键迁移 MCP 与 Skills，以及通过 **Android 手机控制** 面板完成无线 ADB 配对与三引擎一键接入。
 
 ![工具与技能](docs/assets/desktop/capabilities.png)
 
@@ -68,17 +68,19 @@
   - **Claude Code**：支持官方登录 / OAuth 账号与兼容 Anthropic Messages API 的第三方渠道，并支持 `/model list`、`/model test` 与无感更换密钥（空闲自动滚动生效）。
   - **Antigravity**：支持共享本机官方登录（Windows 支持加密官方账号快照手动切换）与原生 Gemini API 渠道。
   - 所有第三方密钥均由操作系统安全存储加密（Windows DPAPI / macOS Keychain / Linux Secret Service，拒绝明文回退）。
-- **跨引擎工具链治理与浏览器隔离**：内置跨引擎 MCP 统一健康矩阵与无副作用探针；为每个受管 Bot 自动隔离 `cloakbrowser` 的 `PLAYWRIGHT_MCP_USER_DATA_DIR`，避免多 Bot 并发抢锁；已登录浏览器自动化通过 `codex_browser_control`（Edge 扩展桥 `:18795`）协同；Windows 端内置 Windows Store `OpenAI.Codex` 的 `node_repl` 启动自愈。
-- **长任务超时与静默可观测性**：单轮任务总时长不设硬上限，三引擎统一通过 **空闲无进展自动中止**（默认 60 分钟，可调至 120 / 240 分钟或关闭）保护真正卡死的进程；Claude Code 在上游连续 3 分钟无新流式事件时仅在飞书卡片展示静默等待提醒，不再强制中断长思考或长工具调用。
-- **体验与安全护栏**：支持飞书卡片与引擎启动并行、空闲热复用、运行中 `/steer` 补充指令、LaTeX/KaTeX 混合公式渲染、重启后旧消息宽限窗口过滤，以及两步快照确认删除（`/delete` -> `/confirm delete`）。
+- **全链路低延迟与飞书直连加速（15–50× 提速）**：支持合规的飞书开放平台 HTTPS Keep-Alive 直连模式（Bot `App Secret` 经系统安全存储加密保存为 `lark-secret.bin`，启动注入内存后立即从子进程 `process.env` 清除，无密钥时自动回退 `lark-cli`），配合卡片首包直发、按钮直派、冗余 `mget` 跳过与模型目录缓存，将按钮/模型面板弹出压至 ~0.15 秒、首卡弹出压至 ~0.2–0.3 秒；三引擎统一保持 **30 分钟热会话保活**（每 Bot 最多 1 个热会话），半小时内续聊零冷启动。
+- **三引擎统一交互控制卡片与干净终态排版**：Codex / Claude / Antigravity 的 `/model`、`/provider` 统一输出 Card 2.0 交互表单（含 5 行精简状态、可折叠模型目录、手机防截断 `2+2`/`3+2` 思考强度快捷按钮、底部一键「存为全局 / 恢复默认 / 刷新列表」）；任务完成后的回复卡片自动收起为单条蓝色折叠条（保留最近 20 步明细，完整日志留存本机），不再在底部刷屏展开红色报错框。
+- **跨引擎工具链治理、桌面 T0 与 Android 无线控制**：内置跨引擎 MCP 统一健康矩阵与无副作用探针；包含 MIT 自研 `codex_android_control`（16 个 T0 工具、严格支付/密码护栏、无线 ADB 配对与持久 `5555`/Tailscale 自动重连）及 T0 级 `codex_desktop_control`（UIA + OCR + SoM 融合）；为每个受管 Bot 自动隔离 `cloakbrowser` 的 `PLAYWRIGHT_MCP_USER_DATA_DIR`；已登录浏览器通过 `codex_browser_control`（Edge 扩展桥 `:18795`）协同；Windows 端内置 Windows Store `OpenAI.Codex` 的 `node_repl` 启动自愈。
+- **长任务超时与可靠待重载闭环**：单轮任务总时长不设硬上限，三引擎统一通过 **空闲无进展自动中止**（默认 60 分钟，可调至 120 / 240 分钟或关闭）保护真正卡死的进程；Claude Code 在上游连续 3 分钟无新流式事件时仅在飞书卡片展示静默等待提醒；桌面端待重载队列覆盖配置与直连密钥变更，自动区分忙碌等待、后台待应用与失败重试，并在手动启停/重启/删除后自动销账。
+- **体验与安全护栏**：支持飞书卡片与引擎启动并行、运行中 `/steer` 补充指令、`/cron` 定时任务、LaTeX/KaTeX 混合公式渲染、重启后旧消息宽限窗口过滤，以及两步快照确认删除（`/delete` -> `/confirm delete`）。
 
 ## 工作方式
 
 ```text
-飞书用户（私聊 / 群聊 / 图片与文件附件）
-  -> 飞书开放平台 Bot / lark-cli 事件通道
-  -> Codex Feishu Bridge 引擎（队列 / 租约 / 卡片 / 审批 / 配方 / feishu_bridge MCP）
-  -> 执行引擎进程：
+飞书用户（私聊 / 群聊 / 卡片按钮 / 图片与文件附件）
+  -> 飞书开放平台 Bot（lark-cli 长连接事件监听 + 可选 HTTPS Keep-Alive 直连发卡/回写）
+  -> Codex Feishu Bridge 引擎（队列 / 租约 / Card 2.0 交互卡片 / 审批 / 定时任务 / feishu_bridge MCP）
+  -> 执行引擎进程（三引擎统一 30 分钟空闲热会话保活）：
        ├─ Codex CLI        : codex app-server --listen stdio://
        ├─ Claude Code CLI  : claude --output-format stream-json --resume
        └─ Antigravity CLI  : agy acp
@@ -107,17 +109,18 @@
 /queue   /clearqueue  /clearqueueall
 /compact [focus]           # 触发原生上下文压缩
 
-# 渠道、模型与权限
-/provider list | <id> | save <id> | clear
-/model list | refresh | capability | test <id> | <id> [effort] | save | clear
-/effort <low|medium|high|xhigh|max>
+# 渠道、模型、定时任务与权限（/model 与 /provider 返回可点击交互卡片）
+/provider [list | <id> [effort] | save [id] [effort] | clear]
+/model [list | refresh | capability | test <id> | <id> [effort] | save [id] [effort] | clear]
+/effort <low|medium|high|xhigh|max|clear>
+/cron list | add <时间> <提示词> | remove <ID>
 /approve <TOKEN>           # 手动审批模式下放行单次工具请求
 /deny <TOKEN>
 /<skill-name> [参数]       # 触发原生 Skill / 引擎内置斜杠命令
 ```
 
 - `/delete` 只在允许的当前配置目录或受管会话归属范围内操作，不会删除工作区源代码、渠道密钥或飞书历史聊天记录。
-- `/model list` 与 `/model refresh` 实时查询当前渠道或已选中官方账号的模型目录，查询失败时直接报错而不静默回退旧缓存。
+- `/model list` 优先读取短期内存缓存以实现秒开，`/model refresh` 强制重新探测当前渠道或已选中官方账号的实时模型目录；查询失败时直接报错而不静默回退旧缓存。
 - 各引擎命令细节差异见 [Claude / Codex 命令对齐](docs/claude-command-parity.md) 与 [Antigravity 使用说明](docs/antigravity.md)。
 
 ## 源码开发与旧脚本兼容模式
@@ -167,6 +170,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.50 – v0.10.58 更新说明（飞书直连加速、统一交互卡片、Android 无线控制、待重载闭环与卡片降噪）](apps/desktop/docs/release-0.10.58.md)**
 - [v0.10.49 运行卡片「清空重置」替换为「渠道列表」说明](apps/desktop/docs/release-0.10.49.md)
 - [v0.10.48 移动端运行卡片按钮 3 列等宽防截断修复说明](apps/desktop/docs/release-0.10.48.md)
 - [v0.10.47 卡片两排直达按钮与全覆盖会话切换下拉框说明](apps/desktop/docs/release-0.10.47.md)

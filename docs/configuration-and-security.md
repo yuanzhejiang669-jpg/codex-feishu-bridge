@@ -31,6 +31,7 @@
 - Codex 渠道凭据：`provider-credentials/`
 - Claude Code 渠道凭据：`claude-provider-credentials/`
 - Antigravity 渠道凭据与官方账号快照：`antigravity-provider-credentials/`
+- 飞书直连加速密钥（按 Bot 可选）：`managed-bots/<bot>/lark-secret.bin`（绝不读取 `lark-cli` 私有 keychain，保存前先经飞书官方接口在线校验）
 
 各平台加密后端：
 
@@ -40,14 +41,16 @@
 
 安全规则：
 
-- 配置文件（JSON / TOML）只保存凭据引用（如 `envKey`），不写入明文 API Key。
+- 配置文件（JSON / TOML）只保存凭据引用（如 `envKey`），不写入明文 API Key 或 `App Secret`。
+- 飞书直连密钥（`FEISHU_APP_SECRET`）仅在启动受管 Bot 时由桌面端解密后通过内存环境变量一次性传入；Bridge 进程在启动初始化 `createLarkClient` 后**立即执行 `delete process.env.FEISHU_APP_SECRET`**，确保 Codex / Claude / Antigravity 子进程、`lark-cli` 与工具终端均无法读取该密钥。
 - 新增或更换渠道密钥前，客户端先执行真实的模型目录拉取与最小连通性测试；验证失败不会覆盖原有可用凭据。
 - 日志、诊断卡片与 UI 均不回显完整密钥；MCP 编辑器保存时会自动拦截内联明文 `sk-...`、`Bearer ...` 或 `secret`/`token` 字段，强制要求使用环境变量引用（`${ENV_VAR}`）。
+- `codex_android_control` MCP 默认启用 `strict` 护栏，自动拦截支付/转账界面、密码/验证码输入框、应用安装器与高危系统确认按钮，需在飞书获用户显式确认后才允许放行。
 
 ## 主用户身份边界与运行保护
 
 - **跨 Bot 主用户飞书归属**：在 **系统与诊断** 中配置 `on_` 开头的飞书 Union ID（或留空由首次私聊自动绑定），用于统一界定跨 Bot 私聊共享会话的合法归属者，防止非主用户误访问或误操作跨 Bot 会话。
-- **三引擎统一空闲超时策略**：在 **系统与诊断** 中设置 **空闲无进展自动中止**（默认 `60` 分钟，可选 `60` / `120` / `240` 分钟或 `0` 关闭）。单轮总执行时长不限，仅连续无进展超限时中止；修改后自动对空闲 Bot 滚动重载，不强行中断在途任务。
+- **三引擎统一空闲超时与 30 分钟热会话保活**：在 **系统与诊断** 中设置 **空闲无进展自动中止**（默认 `60` 分钟，可选 `60` / `120` / `240` 分钟或 `0` 关闭），用于单轮任务连续无进展时兜底中止；与之独立的**热会话保活时长**在三引擎中统一默认为 **30 分钟**（单 Bot 默认上限 1 个热会话），用于半小时内免冷启动续聊，超期自动回收。
 - **浏览器自动化隔离**：桌面端启动受管 Bot 时，自动为每个 Bot 注入独立的 `PLAYWRIGHT_MCP_USER_DATA_DIR`，确保多 Bot 并发使用 `cloakbrowser` 时互不冲突且不污染用户主浏览器配置；需复用用户已登录态的站点操作则统一经由 `codex_browser_control`（本机 `:18795` 扩展桥）。
 
 ## 旧脚本实例配置（兼容模式）

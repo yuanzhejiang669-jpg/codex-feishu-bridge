@@ -1,6 +1,6 @@
 # Codex Feishu Bridge Desktop
 
-The integrated desktop client also supports fixed Claude Code CLI Bots, separate Claude Providers and a shared native MCP/Skills library. See the [dual-engine guide](docs/dual-engine.md).
+The integrated three-engine desktop console manages **Codex CLI**, **Claude Code CLI**, and **Antigravity CLI (ACP)** Bots, provider credentials, shared MCP/Skills libraries, Android wireless ADB control, and optional encrypted Feishu Direct HTTPS API acceleration. See the [dual-engine guide](docs/dual-engine.md) and the [v0.10.50–v0.10.58 release notes](docs/release-0.10.58.md).
 
 Windows, macOS, and Ubuntu desktop distribution for Codex Feishu Bridge. The packaged app is the recommended user-facing installation; root-level PowerShell scripts and the web control panel remain advanced compatibility tools.
 
@@ -27,7 +27,10 @@ Windows releases are currently unsigned and may trigger SmartScreen. macOS test 
 - Windows DPAPI, macOS Keychain, and Linux Secret Service-backed Provider credential encryption. Linux refuses Electron's insecure `basic_text` fallback.
 - Selective MCP and Skills source/target preview and migration.
 - Bundled Node.js, lark-cli, and version-matched Bridge engine.
-- Unified direct no-window Bot spawning on Windows/macOS/Linux (zero extra PowerShell/`conhost.exe` console hosts), bounded-concurrency cold-start auto-start bootstrap, active-run-aware full tray quit (plus an explicit UI-only quit option), login startup, optional tray renderer release to save memory, and rate-limited crash recovery.
+- Optional **Feishu Direct HTTPS API acceleration**: online-verified per-Bot `App Secret` stored encrypted via OS `safeStorage` (`managed-bots/<name>/lark-secret.bin`, never plaintext and never touching `lark-cli`'s private keychain), automatically enabled for newly registered Bots and one-click configurable in the Bot drawer; scrubbed from child process `process.env` immediately after Bridge initialization.
+- Unified pending-reload lifecycle across Codex, Claude, and Antigravity (`stoppedByUpdate` crash/restart-failure recovery, automatic cleanup on manual start/stop/restart/removal, and accurate Overview alerts separating failed retries, busy Bots, and queued background reloads).
+- Built-in **Android Phone Control** tab under Capabilities (`codex_android_control` MIT MCP with wireless ADB pairing, saved endpoint auto-reconnect, one-click persistent `5555`/Tailscale setup, and three-engine registration).
+- Unified direct no-window Bot spawning on Windows/macOS/Linux (zero extra PowerShell/`conhost.exe` console hosts), bounded-concurrency cold-start auto-start bootstrap (concurrency 8) and batch restart (concurrency 6), cached runtime probes, active-run-aware full tray quit (plus an explicit UI-only quit option), login startup, optional tray renderer release to save memory, and rate-limited crash recovery.
 - Whitelisted safe cache inspection and cleanup in the System view (updater and temp runtime caches only; never touches Bot configs, credentials, sessions, workspaces, or browser profiles).
 - Deduplicated packaging that ships `node` and `lark-cli` only under `resources/tools/` (verified by release checks).
 - GitHub Release checks, background download, active-task installation guard, and post-upgrade Bot restoration.
