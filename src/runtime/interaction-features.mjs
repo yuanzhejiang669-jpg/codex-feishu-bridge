@@ -121,6 +121,10 @@ export function createInteractionFeatures(runtime) {
     efforts = [],
     currentEffort = "",
     title = "🤖 模型与思考强度",
+    collapsibleTitle = "",
+    collapsibleMarkdown = "",
+    collapsibleExpanded = false,
+    usageNote = "",
   } = {}) {
     if (!features.cardButtons) return false;
     const card = buildModelControlCard({
@@ -130,6 +134,10 @@ export function createInteractionFeatures(runtime) {
       efforts,
       currentEffort,
       title,
+      collapsibleTitle,
+      collapsibleMarkdown,
+      collapsibleExpanded,
+      usageNote,
       chatId,
       chatType,
       sourceMessageId,
@@ -153,6 +161,10 @@ export function createInteractionFeatures(runtime) {
     efforts = [],
     currentEffort = "",
     title = "🔌 渠道与默认设置",
+    collapsibleTitle = "",
+    collapsibleMarkdown = "",
+    collapsibleExpanded = false,
+    usageNote = "",
   } = {}) {
     if (!features.cardButtons) return false;
     const card = buildProviderControlCard({
@@ -162,6 +174,10 @@ export function createInteractionFeatures(runtime) {
       efforts,
       currentEffort,
       title,
+      collapsibleTitle,
+      collapsibleMarkdown,
+      collapsibleExpanded,
+      usageNote,
       chatId,
       chatType,
       sourceMessageId,

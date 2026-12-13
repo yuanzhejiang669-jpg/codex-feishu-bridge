@@ -11,6 +11,13 @@ import {
   buildProviderControlCard,
 } from '../src/feishu/cards/action-cards.mjs';
 import {
+  formatCompactModelCatalog,
+  formatCompactProviderCatalog,
+  formatModelStatusSummary,
+  formatProviderStatusSummary,
+  pickCompatibleEffort,
+} from '../src/feishu/cards/control-card-format.mjs';
+import {
   createCardActionHandler,
   parseRunButtonAction,
 } from '../src/feishu/card-actions.mjs';
@@ -52,7 +59,7 @@ test('v0.10.54: buildModelControlCard produces valid Card 2.0 form without behav
   const scopeSelect = form.elements.find((el) => el.tag === 'select_static' && el.name === 'scope');
   const submitBtn = form.elements.find((el) => el.tag === 'button');
   assert.equal(modelSelect.initial_option, 'gemini-4-neon');
-  assert.equal(effortSelect.initial_option, 'xhigh');
+  assert.equal(effortSelect.initial_option, KEEP_EFFORT_SENTINEL);
   assert.ok(effortSelect.options.some((o) => o.value === 'max'), 'form effort select merges per-model efforts');
   assert.equal(scopeSelect.initial_option, 'session');
   assert.deepEqual(scopeSelect.options.map((o) => o.value), ['session', 'save']);
@@ -60,10 +67,16 @@ test('v0.10.54: buildModelControlCard produces valid Card 2.0 form without behav
   assert.equal(submitBtn.form_action_type, 'submit');
   assert.equal(Object.prototype.hasOwnProperty.call(submitBtn, 'behaviors'), false, 'Card 2.0 form submit button must NOT have behaviors');
 
-  const effortRow = card.body.elements.find((el) => el.tag === 'column_set' && el.columns.some((c) => c.elements[0]?.behaviors?.[0]?.value?.action === 'set_effort'));
-  assert.ok(effortRow);
-  const activeEffortBtn = effortRow.columns.map((c) => c.elements[0]).find((b) => b.behaviors[0].value.arg === 'xhigh');
+  // v0.10.55: 4 effort levels must split symmetrically into 2+2 rows so "medium" never truncates on mobile
+  const effortRows = card.body.elements.filter(
+    (el) => el.tag === 'column_set' && el.columns.some((c) => c.elements[0]?.behaviors?.[0]?.value?.action === 'set_effort'),
+  );
+  assert.equal(effortRows.length, 2);
+  assert.deepEqual(effortRows.map((r) => r.columns.length), [2, 2]);
+  const allEffortBtns = effortRows.flatMap((r) => r.columns.map((c) => c.elements[0]));
+  const activeEffortBtn = allEffortBtns.find((b) => b.behaviors[0].value.arg === 'xhigh');
   assert.equal(activeEffortBtn.type, 'primary_filled');
+  assert.ok(card.body.elements.some((el) => el.tag === 'hr'), 'divider hr separates info block from interactive controls');
 });
 
 test('v0.10.54: buildProviderControlCard produces valid Card 2.0 form and respects 28 KB budget', () => {
@@ -497,4 +510,191 @@ test('v0.10.54: Antigravity bridge sends model/provider cards and supports /prov
   assert.equal(saved.provider.id, 'alt-gemini');
   assert.equal(saved.provider.model, 'gemini-3-pro');
   assert.equal(saved.provider.reasoning, 'high');
+});
+
+test('v0.10.55: unified control card layout (2+2 / 3+2 mobile rows, clean labels, collapsible_panel, effort dedupe & auto-compat)', async (t) => {
+  // 1. Mobile button row layouts: 3 -> [3], 4 -> [2, 2], 5 -> [3, 2]
+  const card5 = buildModelControlCard({
+    markdownText: '当前会话：`测试` (s1)',
+    models: [
+      { id: 'claude-opus-5-5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], current: true },
+      { id: 'claude-sonnet-5-5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    ],
+    currentModel: 'claude-opus-5-5',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    currentEffort: 'high',
+    collapsibleTitle: '📋 展开完整模型目录（共 2 个）',
+    collapsibleMarkdown: '来源：实时\n\n● `claude-opus-5-5` ← 当前\n  `claude-sonnet-5-5`',
+    collapsibleExpanded: false,
+    usageNote: '用法：`/model <模型ID> [强度]`',
+    chatId: 'oc_1',
+    chatType: 'p2p',
+    sourceMessageId: 'om_55_1',
+  });
+  assert.ok(card5);
+  const effortRows5 = card5.body.elements.filter(
+    (el) => el.tag === 'column_set' && el.columns.some((c) => c.elements[0]?.behaviors?.[0]?.value?.action === 'set_effort'),
+  );
+  assert.deepEqual(effortRows5.map((r) => r.columns.length), [3, 2]);
+
+  // Dropdown labels must NOT append noisy "· low/medium/..." suffix when display label is absent
+  const form5 = card5.body.elements.find((el) => el.tag === 'form');
+  const modelSelect5 = form5.elements.find((el) => el.tag === 'select_static' && el.name === 'model');
+  assert.equal(modelSelect5.options[0].text.content, 'claude-opus-5-5 (当前)');
+  assert.equal(modelSelect5.options[1].text.content, 'claude-sonnet-5-5');
+
+  // Collapsible panel exists and defaults to collapsed
+  const panel = card5.body.elements.find((el) => el.tag === 'collapsible_panel');
+  assert.ok(panel);
+  assert.equal(panel.expanded, false);
+  assert.equal(panel.header.title.content, '📋 展开完整模型目录（共 2 个）');
+  assert.equal(panel.elements.some((el) => el.tag === 'form'), false, 'collapsible_panel must never contain form');
+
+  // 2. formatCompactModelCatalog suppresses repeated identical efforts (Claude) while preserving distinct efforts (Antigravity)
+  const uniformCatalog = formatCompactModelCatalog({
+    sourceLabel: '渠道实时 /v1/models',
+    models: [
+      { id: 'claude-opus-5-5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], current: true },
+      { id: 'claude-3-5-haiku-20241022', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    ],
+    currentModel: 'claude-opus-5-5',
+  });
+  assert.equal(uniformCatalog.detailMarkdown.includes('强度：'), false, 'identical effort sets should not repeat per row');
+
+  const distinctCatalog = formatCompactModelCatalog({
+    sourceLabel: '实时只读探针',
+    models: [
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], current: true },
+      { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', efforts: [] },
+    ],
+    currentModel: 'gemini-4-neon',
+  });
+  assert.match(distinctCatalog.detailMarkdown, /`gemini-4-neon` · Gemini 4 Neon（强度：low \/ medium \/ high \/ xhigh） ← 当前/);
+  assert.match(distinctCatalog.detailMarkdown, /`claude-opus-5-5` · Claude Opus 5\.5（强度：low \/ medium \/ high）/);
+  assert.doesNotMatch(distinctCatalog.detailMarkdown, /Orchestrator \(Neon\)（强度：/);
+
+  // 3. formatCompactProviderCatalog renders inline when <=6 and folds when >6
+  const smallProv = formatCompactProviderCatalog({
+    providers: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }],
+    activeProviderId: 'a',
+  });
+  assert.ok(smallProv.inlineMarkdown.includes('● `a` · A ← 当前'));
+  assert.equal(smallProv.collapsibleTitle, '');
+  const bigProv = formatCompactProviderCatalog({
+    providers: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, name: `P${i}` })),
+    activeProviderId: 'p0',
+  });
+  assert.equal(bigProv.inlineMarkdown, '');
+  assert.match(bigProv.collapsibleTitle, /共 8 个/);
+
+  // 4. pickCompatibleEffort gracefully steps down xhigh -> high when switching to a model maxing at high
+  assert.deepEqual(pickCompatibleEffort('xhigh', ['low', 'medium', 'high']), {
+    adjusted: true,
+    effort: 'high',
+    previous: 'xhigh',
+  });
+  assert.deepEqual(pickCompatibleEffort('high', ['low', 'medium', 'high']), {
+    adjusted: false,
+    effort: 'high',
+    previous: 'high',
+  });
+
+  // 5. Antigravity cross-model switch auto-adapts xhigh -> high when switching from gemini-4-neon to claude-opus-5-5
+  const dir = makeTempDir(t, 'cfb-v01055-agy-compat-');
+  const botConfigPath = path.join(dir, 'bot.json');
+  fs.writeFileSync(path.join(dir, 'antigravity-providers.json'), JSON.stringify({ schemaVersion: 1, providers: [] }));
+  fs.writeFileSync(botConfigPath, JSON.stringify({
+    name: 'agy-compat',
+    provider: { mode: 'antigravity', id: 'official', name: '官方账号', model: 'gemini-4-neon', reasoning: 'xhigh' },
+    antigravity: { permissionMode: 'always-proceed' },
+  }));
+  const session = { id: 'a2', title: '统一测试', engine: 'antigravity' };
+  const agyCards = [];
+  const bridge = createAntigravityBridge({
+    config: {
+      workspace: dir,
+      stateDir: dir,
+      logDir: dir,
+      larkProfile: 'agy-compat',
+      antigravityBotConfig: botConfigPath,
+      antigravityDataRoot: dir,
+      antigravityHome: dir,
+      antigravityAppDataDir: dir,
+      antigravityCli: { command: 'agy', argsPrefix: [] },
+    },
+    getSession: () => session,
+    getChatState: () => ({ currentSessionId: 'a2', sessions: [session] }),
+    getChats: () => ({}),
+    resetSession: () => session,
+    saveSessions: () => {},
+    sendMarkdown: async () => {},
+    activeChildren: new Map(),
+    activeJobs: new Map(),
+    interactionFeatures: {
+      sendModelControlCard: async (opts) => { agyCards.push(opts); return true; },
+      sendProviderControlCard: async () => true,
+    },
+    createClient: () => ({
+      closed: false,
+      stopped: false,
+      async openSession() {
+        return {
+          sessionId: 'probe-1',
+          models: {
+            currentModelId: 'gemini-4-neon-xhigh',
+            availableModels: [
+              { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+              { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+              { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+              { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+              { modelId: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
+              { modelId: 'claude-opus-5-5-medium', name: 'Claude Opus 5.5 (Medium)' },
+              { modelId: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+            ],
+          },
+          configOptions: [
+            { id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }, { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' }] },
+            { id: 'thought_level', currentValue: 'xhigh', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+          ],
+          modes: [],
+        };
+      },
+      async close() { this.closed = true; },
+      interrupt() {},
+    }),
+  });
+  const ev = { chat_id: 'oc_a2', chat_type: 'p2p', message_id: 'om_a2' };
+  await bridge.handleCommand(ev, { name: '/model', rest: 'list' });
+  assert.ok(agyCards[0].collapsibleTitle.includes('展开完整模型目录'));
+  assert.match(agyCards[0].markdownText, /当前会话：`统一测试` \(a2\)/);
+  await bridge.handleCommand(ev, { name: '/model', rest: 'claude-opus-5-5' });
+  assert.equal(session.modelOverride, 'claude-opus-5-5');
+  assert.equal(session.reasoningOverride, 'high', 'switching from xhigh to high-max model auto-adapts reasoningOverride');
+  assert.match(agyCards.at(-1).markdownText, /已自动调整为 `high`/);
+
+  // 6. Summary formatters produce uniform required lines
+  const sModel = formatModelStatusSummary({
+    sessionTitle: 'S',
+    sessionId: 'id1',
+    model: 'm1',
+    modelSource: '会话覆盖',
+    effort: 'high',
+    effortSource: '会话覆盖',
+    efforts: ['low', 'high'],
+    provider: 'p1',
+    permissionLabel: '`always-proceed`',
+  });
+  assert.match(sModel, /当前会话：`S` \(id1\)/);
+  assert.match(sModel, /思考强度：`high`（会话覆盖） · 可选：`low` \/ `high`/);
+  const sProv = formatProviderStatusSummary({
+    sessionTitle: 'S',
+    sessionId: 'id1',
+    provider: 'p1',
+    providerSource: '默认配置',
+    model: 'm1',
+    effort: 'high',
+  });
+  assert.match(sProv, /当前会话：`S` \(id1\)/);
+  assert.match(sProv, /渠道：`p1`（默认配置）/);
 });

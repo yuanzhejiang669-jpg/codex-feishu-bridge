@@ -3,6 +3,16 @@ import path from 'node:path';
 import { readJsonFile, writeJsonFileAtomicSync } from '../utils/json.mjs';
 import { claudeSessionArtifacts } from './session-deletion.mjs';
 import { lookupClaudeModelCapability } from './cli-client.mjs';
+import {
+  MODEL_USAGE_NOTE,
+  PROVIDER_USAGE_NOTE,
+  combineFallbackMarkdown,
+  formatCompactModelCatalog,
+  formatCompactProviderCatalog,
+  formatModelStatusSummary,
+  formatProviderStatusSummary,
+  pickCompatibleEffort,
+} from '../feishu/cards/control-card-format.mjs';
 import nativeLock from '../sessions/native-lock.cjs';
 import claudeDefaults from './defaults.cjs';
 const { lockDirectoryAsync } = nativeLock;
@@ -76,7 +86,15 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     }
     return { efforts: [...CLAUDE_EFFORTS], capability: null, fromLive: false };
   }
-  async function sendModelCardOrReply(event, session, markdownText, reply, { models = null, capMap = null, title = '🤖 Claude 模型与思考强度' } = {}) {
+  async function sendModelCardOrReply(event, session, markdownText, reply, {
+    models = null,
+    capMap = null,
+    title = '🤖 Claude 模型与思考强度',
+    collapsibleTitle = '',
+    collapsibleMarkdown = '',
+    collapsibleExpanded = false,
+    usageNote = MODEL_USAGE_NOTE,
+  } = {}) {
     const selected = settings(session);
     const provider = currentProvider(session);
     const effectiveCapMap = capMap || provider?.modelCapabilities || {};
@@ -102,10 +120,20 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       efforts,
       currentEffort: selected.reasoning,
       title,
+      collapsibleTitle,
+      collapsibleMarkdown,
+      collapsibleExpanded,
+      usageNote,
     });
-    if (!sentAsCard) await reply(markdownText);
+    if (!sentAsCard) await reply(combineFallbackMarkdown(markdownText, collapsibleMarkdown, usageNote));
   }
-  async function sendProviderCardOrReply(event, session, markdownText, reply, { title = '🔌 Claude 渠道与默认设置' } = {}) {
+  async function sendProviderCardOrReply(event, session, markdownText, reply, {
+    title = '🔌 Claude 渠道与默认设置',
+    collapsibleTitle = '',
+    collapsibleMarkdown = '',
+    collapsibleExpanded = false,
+    usageNote = PROVIDER_USAGE_NOTE,
+  } = {}) {
     const selected = settings(session);
     const providerOptions = providers().map((p) => ({
       id: p.id,
@@ -124,8 +152,12 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       efforts: [...CLAUDE_EFFORTS],
       currentEffort: selected.reasoning,
       title,
+      collapsibleTitle,
+      collapsibleMarkdown,
+      collapsibleExpanded,
+      usageNote,
     });
-    if (!sentAsCard) await reply(markdownText);
+    if (!sentAsCard) await reply(combineFallbackMarkdown(markdownText, collapsibleMarkdown, usageNote));
   }
   function persistDefaults(patch, { enginePatch = null, providerMeta = null } = {}) {
     if (!config.claudeBotConfig) throw new Error('当前 Bot 没有可写的默认配置路径');
@@ -163,8 +195,9 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     if (!CLAUDE_EFFORTS.has(value)) throw new Error('Claude 可用强度：low、medium、high、xhigh、max');
     return value;
   }
-  function modelStatus(session, title = 'Claude 模型设置') {
+  function modelStatus(session, notice = '', { capMap = null } = {}) {
     const selected = settings(session);
+    const provider = currentProvider(session);
     const bot = botConfiguration();
     const engineDefaults = dataRoot ? readClaudeEngineDefaults(dataRoot) : null;
     const botTs = Date.parse(bot?.configurationChangedAt || '') || 0;
@@ -178,16 +211,39 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     const permLabel = selected.permissionMode === 'bypassPermissions'
       ? '`完全授权（bypassPermissions）`'
       : `\`${selected.permissionMode}\``;
-    return [
-      `**${title}**`,
-      `当前会话：\`${session?.title || '未命名会话'}\` (${session?.id || '-'})`,
-      `模型：\`${selected.model}\`${session.modelOverride ? '（会话覆盖）' : modelFromEngine ? '（引擎默认）' : '（Bot 默认）'}`,
-      `思考强度：\`${selected.reasoning}\`${session.reasoningOverride ? '（会话覆盖）' : effortFromEngine ? '（引擎默认）' : '（Bot 默认）'}`,
-      `渠道：\`${selected.provider}\``,
-      `权限模式：${permLabel}`,
-      '',
-      '用法：`/model list`、`/model refresh`、`/model capability`、`/model test <模型ID>`、`/model <模型ID> [强度]`、`/model effort <强度|clear>`、`/model save [模型ID] [强度]`、`/model clear`',
-    ].join('\n');
+    const { efforts } = liveEffortsFor(selected.model, capMap || provider?.modelCapabilities || {});
+    return formatModelStatusSummary({
+      notice,
+      sessionTitle: session?.title || '未命名会话',
+      sessionId: session?.id || '-',
+      model: selected.model,
+      modelSource: session.modelOverride ? '会话覆盖' : modelFromEngine ? '引擎默认' : 'Bot 默认',
+      effort: selected.reasoning,
+      effortSource: session.reasoningOverride ? '会话覆盖' : effortFromEngine ? '引擎默认' : 'Bot 默认',
+      efforts,
+      provider: selected.provider,
+      providerLabel: provider?.name || '',
+      permissionLabel: permLabel,
+    });
+  }
+  function providerStatus(session, notice = '') {
+    const selected = settings(session);
+    const p = currentProvider(session);
+    const extraLines = [];
+    if (p && !isProviderReady(p)) {
+      extraLines.push('⚠️ 当前渠道凭据不可用，请在客户端配置或重新登录');
+    }
+    return formatProviderStatusSummary({
+      notice,
+      sessionTitle: session?.title || '未命名会话',
+      sessionId: session?.id || '-',
+      provider: p?.id || selected.provider,
+      providerLabel: p?.name || '',
+      providerSource: session.providerOverride ? '会话覆盖' : '默认配置',
+      model: selected.model,
+      effort: selected.reasoning,
+      extraLines,
+    });
   }
   async function fetchModels(provider, { forceRefresh = false } = {}) {
     if (provider?.authMode === 'official') {
@@ -299,21 +355,29 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       target.title = title; changed(target); await reply(`会话已命名为：${title}`); return true;
     }
     if (command.name === '/provider') {
-      if (!action) {
-        const p = currentProvider(session);
-        const modeLabel = p?.authMode === 'official' ? '官方订阅账号' : p?.baseUrl || '';
-        const text = `当前 Claude 渠道：${p.name || p.id} (${p.id})\n${modeLabel}\n\n用法：/provider list、/provider <id> [强度]、/provider save [id] [强度]、/provider clear`;
-        await sendProviderCardOrReply(event, session, text, reply); return true;
-      }
-      if (action === 'list' && !args[1]) {
-        const listLines = providers().map((p) => {
-          const tag = p.authMode === 'official'
-            ? `官方订阅账号${p.subscriptionType ? ` (${p.subscriptionType})` : ''}${isProviderReady(p) ? '' : ' · 需重登'}`
-            : p.baseUrl;
-          return `${p.id}${p.id === settings(session).provider ? ' ← 当前' : ''} · ${p.name || p.id} · ${tag}`;
+      if (!action || (action === 'list' && !args[1]) || ['status', 'view'].includes(action)) {
+        const activeId = settings(session).provider;
+        const providerView = formatCompactProviderCatalog({
+          providers: providers().map((p) => ({
+            id: p.id,
+            name: p.name,
+            tag: p.authMode === 'official'
+              ? `官方订阅账号${p.subscriptionType ? ` (${p.subscriptionType})` : ''}`
+              : '第三方渠道',
+            warning: isProviderReady(p) ? '' : '需重登/未配置',
+            current: p.id === activeId,
+          })),
+          activeProviderId: activeId,
         });
-        const text = listLines.join('\n') || '尚无 Claude 渠道或官方账号';
-        await sendProviderCardOrReply(event, session, text, reply, { title: '🔌 Claude 渠道列表' }); return true;
+        const summaryMd = providerStatus(session);
+        const bodyMd = providerView.inlineMarkdown ? `${summaryMd}\n\n${providerView.inlineMarkdown}` : summaryMd;
+        await sendProviderCardOrReply(event, session, bodyMd, reply, {
+          title: action === 'list' ? '🔌 Claude 渠道列表' : '🔌 Claude 渠道与默认设置',
+          collapsibleTitle: providerView.collapsibleTitle,
+          collapsibleMarkdown: providerView.collapsibleMarkdown,
+          collapsibleExpanded: false,
+        });
+        return true;
       }
       if (['shortcuts', 'shortcut', 'bundles', 'bundle'].includes(action) || (action === 'list' && ['shortcuts', 'shortcut', 'bundles', 'bundle'].includes(args[1]))) {
         await reply('Claude 当前未配置旧渠道组合快捷方式。使用 /provider list 查看真实渠道与官方账号。'); return true;
@@ -331,7 +395,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
           : handoffMode === 'restored-original'
             ? '已恢复 Claude 引擎默认渠道，并无损恢复原原生会话'
             : '已恢复 Claude 引擎默认渠道、模型与强度';
-        await sendProviderCardOrReply(event, session, modelStatus(session, clearTitle), reply); return true;
+        await sendProviderCardOrReply(event, session, providerStatus(session, clearTitle), reply); return true;
       }
       const persist = action === 'save';
       const tailArgs = persist ? args.slice(1) : [...args];
@@ -348,7 +412,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
         );
         session.providerOverride = ''; session.modelOverride = ''; session.reasoningOverride = '';
         changed(session);
-        await sendProviderCardOrReply(event, session, modelStatus(session, '已将当前渠道、模型与强度保存为全部 Claude Bot 引擎默认'), reply); return true;
+        await sendProviderCardOrReply(event, session, providerStatus(session, '已将当前渠道、模型与强度保存为全部 Claude Bot 引擎默认'), reply); return true;
       }
       if (!tailArgs[0] || tailArgs.length > 2) throw new Error('用法：/provider <id> [强度]；或 /provider save [id] [强度]');
       const id = tailArgs[0];
@@ -405,7 +469,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
           : (persist
             ? '已切换并保存为全部 Claude Bot 引擎默认渠道'
             : '已切换当前会话渠道');
-      await sendProviderCardOrReply(event, session, `${modelStatus(session, switchTitle)}${compatNote}`, reply); return true;
+      await sendProviderCardOrReply(event, session, `${providerStatus(session, switchTitle)}${compatNote}`, reply); return true;
     }
     if (!['/model', '/effort'].includes(command.name)) return false;
     if (command.name === '/effort') {
@@ -441,23 +505,32 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       capRes = await fetchLiveCapabilities(provider, { forceRefresh: op === 'refresh' });
       const capMap = capRes.modelCapabilities || provider.modelCapabilities || {};
       const activeModel = settings(session).model;
-      const formatted = models.map((m) => {
-        const cap = lookupClaudeModelCapability(m, capMap);
-        const effortTag = cap?.supportedEffortLevels?.length ? `（强度：${cap.supportedEffortLevels.join(' / ')}）` : '';
-        return m === activeModel ? `● \`${m}\`${effortTag} ← 当前` : `  \`${m}\`${effortTag}`;
-      });
       const sourceLabel = provider.authMode === 'official'
         ? (capRes.ok ? '原生 CLI 实时探测' : '已保存目录')
         : (capRes.ok ? '渠道实时 /v1/models + 原生 CLI 实时能力' : '渠道实时 /v1/models');
-      const listText = [
-        '**Claude 可用模型列表**',
-        `当前模型：\`${activeModel}\` · 思考强度：\`${settings(session).reasoning}\` · 渠道：\`${provider.id}\` · 来源：${sourceLabel}${notice}`,
-        '',
-        formatted.join('\n'),
-        '',
-        '切换：`/model <模型ID> [强度]` · 测活：`/model test <模型ID>` · 设为默认：`/model save <模型ID> [强度]`',
-      ].join('\n');
-      await sendModelCardOrReply(event, session, listText, reply, { models, capMap, title: '🤖 Claude 模型列表' }); return true;
+      const summaryMd = modelStatus(session, '', { capMap });
+      const catalogView = formatCompactModelCatalog({
+        sourceLabel,
+        models: models.map((m) => {
+          const cap = lookupClaudeModelCapability(m, capMap);
+          return {
+            id: m,
+            efforts: Array.isArray(cap?.supportedEffortLevels) ? cap.supportedEffortLevels : [],
+            current: m === activeModel,
+          };
+        }),
+        currentModel: activeModel,
+        warningNote: notice.trim(),
+      });
+      await sendModelCardOrReply(event, session, summaryMd, reply, {
+        models,
+        capMap,
+        title: '🤖 Claude 模型列表',
+        collapsibleTitle: catalogView.collapsibleTitle,
+        collapsibleMarkdown: catalogView.detailMarkdown,
+        collapsibleExpanded: false,
+      });
+      return true;
     }
     if (['capability', 'capabilities'].includes(op)) {
       const activeModel = settings(session).model;
@@ -528,12 +601,24 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       return true;
     }
     const model = effortOnly ? settings(session).model : args[0];
-    const effort = effortOnly || args[1] ? validEffort(args[1]) : null;
+    let effort = effortOnly || args[1] ? validEffort(args[1]) : null;
+    let autoEffortNote = '';
+    let capResForCard = null;
     if (effort) {
-      const capRes = await fetchLiveCapabilities(provider, { forceRefresh: false });
-      const { efforts: allowedEfforts, fromLive } = liveEffortsFor(model, capRes.modelCapabilities);
+      capResForCard = await fetchLiveCapabilities(provider, { forceRefresh: false });
+      const { efforts: allowedEfforts, fromLive } = liveEffortsFor(model, capResForCard.modelCapabilities);
       if (fromLive && !allowedEfforts.includes(effort)) {
         throw new Error(`模型 ${model} 当前实时支持的思考强度为：${allowedEfforts.join('、')}`);
+      }
+    } else if (!effortOnly) {
+      capResForCard = await fetchLiveCapabilities(provider, { forceRefresh: false });
+      const { efforts: allowedEfforts, fromLive } = liveEffortsFor(model, capResForCard.modelCapabilities);
+      if (fromLive) {
+        const compat = pickCompatibleEffort(settings(session).reasoning, allowedEfforts);
+        if (compat.adjusted) {
+          effort = compat.effort;
+          autoEffortNote = `（原强度 \`${compat.previous}\` 不适用于 \`${model}\`，已自动调整为 \`${compat.effort}\`）`;
+        }
       }
     }
     if (!(provider.models || [provider.model]).includes(model)) {
@@ -562,7 +647,15 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       if (!effortOnly) session.modelOverride = model;
       if (effort) session.reasoningOverride = effort;
     }
-    changed(session); await sendModelCardOrReply(event, session, modelStatus(session, persist ? '已切换并保存为全部 Claude Bot 引擎默认' : '已切换当前会话设置；下一轮生效'), reply); return true;
+    changed(session);
+    await sendModelCardOrReply(
+      event,
+      session,
+      modelStatus(session, `${persist ? '已切换并保存为全部 Claude Bot 引擎默认' : '已切换当前会话设置；下一轮生效'}${autoEffortNote}`, { capMap: capResForCard?.modelCapabilities || null }),
+      reply,
+      { capMap: capResForCard?.modelCapabilities || null },
+    );
+    return true;
   }
   return { handle };
 }

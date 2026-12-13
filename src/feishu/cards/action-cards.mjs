@@ -280,7 +280,6 @@ function normalizeModelOptions(models = [], currentModel = "") {
     const parts = [id];
     if (isCurrent) parts.push("(当前)");
     if (name && name.toLowerCase() !== id.toLowerCase()) parts.push(`· ${name}`);
-    else if (efforts.length) parts.push(`· ${efforts.join("/")}`);
     options.push({
       id,
       current: isCurrent,
@@ -344,8 +343,9 @@ function normalizeProviderOptions(providers = [], currentProvider = "") {
 function effortButtonRows(efforts, currentEffort, base) {
   if (!efforts.length) return [];
   const active = String(currentEffort || "").trim().toLowerCase();
-  const hasLong = efforts.some((e) => e.length > 6);
-  const perRow = (!hasLong && efforts.length <= 4) ? efforts.length : 3;
+  // Mobile Feishu cards truncate 6-char labels like "medium" when 4 columns share one row.
+  // Use 1-3 columns for <=3 levels, symmetrical 2+2 for 4 levels, and 3 columns for 5+ levels.
+  const perRow = efforts.length <= 3 ? efforts.length : (efforts.length === 4 ? 2 : 3);
   const rows = [];
   for (let i = 0; i < efforts.length; i += perRow) {
     const slice = efforts.slice(i, i + perRow);
@@ -358,6 +358,24 @@ function effortButtonRows(efforts, currentEffort, base) {
   return rows;
 }
 
+function collapsiblePanelElement(title, markdown, { expanded = false } = {}) {
+  const headerTitle = String(title || "").trim();
+  const bodyMd = String(markdown || "").trim();
+  if (!headerTitle || !bodyMd) return null;
+  return {
+    tag: "collapsible_panel",
+    expanded: Boolean(expanded),
+    background_color: "grey-50",
+    padding: "8px",
+    border: { color: "grey-200", corner_radius: "6px" },
+    header: {
+      title: { tag: "plain_text", content: clipOptionText(headerTitle, 80) },
+      vertical_align: "center",
+    },
+    elements: markdownElements(bodyMd),
+  };
+}
+
 // Interactive Card JSON 2.0 for /model, /model list, /model refresh, /effort across all 3 engines.
 export function buildModelControlCard({
   markdownText,
@@ -366,6 +384,10 @@ export function buildModelControlCard({
   efforts = [],
   currentEffort = "",
   title = "🤖 模型与思考强度",
+  collapsibleTitle = "",
+  collapsibleMarkdown = "",
+  collapsibleExpanded = false,
+  usageNote = "",
   chatId,
   chatType,
   sourceMessageId = "",
@@ -388,13 +410,17 @@ export function buildModelControlCard({
 
   const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: sourceMessageId || `model_${Date.now()}` });
   const mdElements = markdownElements(text);
+  const panelEl = collapsiblePanelElement(collapsibleTitle, collapsibleMarkdown, { expanded: collapsibleExpanded });
+  const cleanUsage = String(usageNote || "").trim();
   const submitName = safeChatType === "group" ? FORM_SUBMIT_NAMES.model_group : FORM_SUBMIT_NAMES.model_p2p;
 
-  const makeCard = (modelOpts) => {
+  const makeCard = (modelOpts, includePanel = true) => {
     const elements = [...mdElements];
+    if (includePanel && panelEl) elements.push(panelEl);
+    elements.push({ tag: "hr", margin: "4px 0" });
 
     if (quickEfforts.length) {
-      elements.push(noteMd("⚡ 当前模型快捷强度（点击即刻应用到当前会话）："));
+      elements.push(noteMd("⚡ 快捷切换思考强度（点击即刻应用到当前会话）："));
       elements.push(...effortButtonRows(quickEfforts, activeEffort, base));
     }
 
@@ -429,7 +455,7 @@ export function buildModelControlCard({
         name: "effort",
         width: "fill",
         placeholder: { tag: "plain_text", content: "选择思考强度" },
-        initial_option: formEfforts.includes(activeEffort) ? activeEffort : KEEP_EFFORT_SENTINEL,
+        initial_option: KEEP_EFFORT_SENTINEL,
         options: effortOptions,
       });
     }
@@ -469,6 +495,8 @@ export function buildModelControlCard({
       ["刷新列表", "default", { ...base, action: "model_refresh" }],
     ]));
 
+    if (cleanUsage) elements.push(noteMd(cleanUsage));
+
     return {
       schema: "2.0",
       config: {
@@ -482,19 +510,22 @@ export function buildModelControlCard({
     };
   };
 
-  if (!allModels.length) {
-    const candidate = makeCard([]);
-    return withinByteBudget(candidate) ? candidate : null;
+  for (const includePanel of panelEl ? [true, false] : [false]) {
+    if (!allModels.length) {
+      const candidate = makeCard([], includePanel);
+      if (withinByteBudget(candidate)) return candidate;
+      continue;
+    }
+    let limit = allModels.length;
+    while (limit > 0) {
+      const candidate = makeCard(allModels.slice(0, limit), includePanel);
+      if (withinByteBudget(candidate)) return candidate;
+      limit = Math.floor(limit / 2);
+    }
+    const minimal = makeCard([], includePanel);
+    if (withinByteBudget(minimal)) return minimal;
   }
-
-  let limit = allModels.length;
-  while (limit > 0) {
-    const candidate = makeCard(allModels.slice(0, limit));
-    if (withinByteBudget(candidate)) return candidate;
-    limit = Math.floor(limit / 2);
-  }
-  const minimal = makeCard([]);
-  return withinByteBudget(minimal) ? minimal : null;
+  return null;
 }
 
 // Interactive Card JSON 2.0 for /provider and /provider list across all 3 engines.
@@ -505,6 +536,10 @@ export function buildProviderControlCard({
   efforts = [],
   currentEffort = "",
   title = "🔌 渠道与默认设置",
+  collapsibleTitle = "",
+  collapsibleMarkdown = "",
+  collapsibleExpanded = false,
+  usageNote = "",
   chatId,
   chatType,
   sourceMessageId = "",
@@ -522,9 +557,11 @@ export function buildProviderControlCard({
   const formEfforts = normalizeEffortList([...efforts, activeEffort]);
   const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: sourceMessageId || `provider_${Date.now()}` });
   const mdElements = markdownElements(text);
+  const panelEl = collapsiblePanelElement(collapsibleTitle, collapsibleMarkdown, { expanded: collapsibleExpanded });
+  const cleanUsage = String(usageNote || "").trim();
   const submitName = safeChatType === "group" ? FORM_SUBMIT_NAMES.provider_group : FORM_SUBMIT_NAMES.provider_p2p;
 
-  const makeCard = (providerOpts) => {
+  const makeCard = (providerOpts, includePanel = true) => {
     const formElements = [];
     const providerSelect = {
       tag: "select_static",
@@ -580,8 +617,10 @@ export function buildProviderControlCard({
       form_action_type: "submit",
     });
 
-    const elements = [
-      ...mdElements,
+    const elements = [...mdElements];
+    if (includePanel && panelEl) elements.push(panelEl);
+    elements.push({ tag: "hr", margin: "4px 0" });
+    elements.push(
       {
         tag: "form",
         name: "cfb_provider_form",
@@ -593,7 +632,8 @@ export function buildProviderControlCard({
         ["恢复默认", "default", { ...base, action: "clear_provider" }],
         ["模型列表", "default", { ...base, action: "model_list" }],
       ]),
-    ];
+    );
+    if (cleanUsage) elements.push(noteMd(cleanUsage));
 
     return {
       schema: "2.0",
@@ -608,11 +648,13 @@ export function buildProviderControlCard({
     };
   };
 
-  let limit = allProviders.length;
-  while (limit > 0) {
-    const candidate = makeCard(allProviders.slice(0, limit));
-    if (withinByteBudget(candidate)) return candidate;
-    limit = Math.floor(limit / 2);
+  for (const includePanel of panelEl ? [true, false] : [false]) {
+    let limit = allProviders.length;
+    while (limit > 0) {
+      const candidate = makeCard(allProviders.slice(0, limit), includePanel);
+      if (withinByteBudget(candidate)) return candidate;
+      limit = Math.floor(limit / 2);
+    }
   }
   return null;
 }

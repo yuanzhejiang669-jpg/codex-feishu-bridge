@@ -3,6 +3,16 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { AntigravityAcpClient, antigravityContent } from './acp-client.mjs';
 import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
+import {
+  MODEL_USAGE_NOTE,
+  PROVIDER_USAGE_NOTE,
+  combineFallbackMarkdown,
+  formatCompactModelCatalog,
+  formatCompactProviderCatalog,
+  formatModelStatusSummary,
+  formatProviderStatusSummary,
+  pickCompatibleEffort,
+} from '../feishu/cards/control-card-format.mjs';
 import { formatAttachmentFailurePromptNote } from '../attachments/vision-guard.mjs';
 import configuration from './configuration.cjs';
 import accountLock from './account-lock.cjs';
@@ -1908,25 +1918,27 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       return true;
     }
     const session = currentSession();
-    const modelStatusMarkdown = (targetSession, title = 'Antigravity 模型设置', explicitCatalog = null) => {
+    const modelStatusMarkdown = (targetSession, notice = '', explicitCatalog = null) => {
       const info = displayModelInfo(targetSession, explicitCatalog);
       const activeBase = info.catalog?.baseModels?.find((m) => m.id === info.effectiveModel);
       const effortChoices = activeBase?.efforts?.length
         ? activeBase.efforts
         : (info.catalog?.thoughtLevels?.length ? info.catalog.thoughtLevels : []);
-      const effortHint = effortChoices.length ? ` · 可选：${effortChoices.map((e) => `\`${e}\``).join(' / ')}` : '';
-      const modelValue = info.effectiveModel ? `\`${info.effectiveModel}\`（${info.modelSource}）` : '官方默认（首次运行或 `/model list` 后可见具体 ID）';
-      const effortValue = info.effectiveEffort ? `\`${info.effectiveEffort}\`（${info.effortSource}）` : '官方默认';
-      return [
-        `**${title}**`,
-        `当前会话：\`${targetSession.title || '未命名会话'}\` (${targetSession.id})`,
-        `模型：${modelValue}`,
-        `思考强度：${effortValue}${effortHint}`,
-        `渠道：\`${info.selected.provider}\``,
-        `权限模式：\`${info.selected.permissionMode}\``,
-        '',
-        '用法：`/model list`、`/model refresh`、`/model capability`、`/model <模型ID> [强度]`、`/model effort <强度|clear>`、`/model save [模型ID] [强度]`、`/model clear`',
-      ].join('\n');
+      return formatModelStatusSummary({
+        notice,
+        sessionTitle: targetSession.title || '未命名会话',
+        sessionId: targetSession.id,
+        model: info.effectiveModel,
+        modelSource: info.modelSource,
+        modelFallbackText: '官方默认（首次运行或 `/model list` 后可见具体 ID）',
+        effort: info.effectiveEffort,
+        effortSource: info.effortSource,
+        effortFallbackText: '官方默认',
+        efforts: effortChoices,
+        provider: info.selected.provider,
+        providerLabel: info.provider?.name || '',
+        permissionLabel: `\`${info.selected.permissionMode}\``,
+      });
     };
     const modelCapabilityMarkdown = (targetSession, explicitCatalog = null, { sourceNote = '' } = {}) => {
       const info = displayModelInfo(targetSession, explicitCatalog);
@@ -1970,7 +1982,14 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         sharedSessions?.assertIdle(targetSession);
       }
     };
-    const sendModelCardOrReply = async (targetSession, markdownText, { explicitCatalog = null, title = '🤖 Antigravity 模型与思考强度' } = {}) => {
+    const sendModelCardOrReply = async (targetSession, markdownText, {
+      explicitCatalog = null,
+      title = '🤖 Antigravity 模型与思考强度',
+      collapsibleTitle = '',
+      collapsibleMarkdown = '',
+      collapsibleExpanded = false,
+      usageNote = MODEL_USAGE_NOTE,
+    } = {}) => {
       const info = displayModelInfo(targetSession, explicitCatalog);
       const baseModels = Array.isArray(info.catalog?.baseModels) ? info.catalog.baseModels : [];
       const activeBase = baseModels.find((m) => m.id === info.effectiveModel);
@@ -1993,10 +2012,33 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         efforts,
         currentEffort: info.effectiveEffort || '',
         title,
+        collapsibleTitle,
+        collapsibleMarkdown,
+        collapsibleExpanded,
+        usageNote,
       });
-      if (!sentAsCard) await reply(markdownText);
+      if (!sentAsCard) await reply(combineFallbackMarkdown(markdownText, collapsibleMarkdown, usageNote));
     };
-    const sendProviderCardOrReply = async (targetSession, markdownText, { title = '🔌 Antigravity 渠道与默认设置' } = {}) => {
+    const providerStatusMarkdown = (targetSession, notice = '') => {
+      const info = displayModelInfo(targetSession);
+      return formatProviderStatusSummary({
+        notice,
+        sessionTitle: targetSession.title || '未命名会话',
+        sessionId: targetSession.id,
+        provider: info.selected.provider,
+        providerLabel: info.provider?.name || '',
+        providerSource: targetSession.providerOverride ? '会话覆盖' : '默认配置',
+        model: info.effectiveModel || '官方默认',
+        effort: info.effectiveEffort || '官方默认',
+      });
+    };
+    const sendProviderCardOrReply = async (targetSession, markdownText, {
+      title = '🔌 Antigravity 渠道与默认设置',
+      collapsibleTitle = '',
+      collapsibleMarkdown = '',
+      collapsibleExpanded = false,
+      usageNote = PROVIDER_USAGE_NOTE,
+    } = {}) => {
       const activeId = settings(targetSession).provider;
       const info = displayModelInfo(targetSession);
       const catalogProviders = readCatalog(catalogRoot).providers || [];
@@ -2015,8 +2057,12 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         efforts,
         currentEffort: info.effectiveEffort || '',
         title,
+        collapsibleTitle,
+        collapsibleMarkdown,
+        collapsibleExpanded,
+        usageNote,
       });
-      if (!sentAsCard) await reply(markdownText);
+      if (!sentAsCard) await reply(combineFallbackMarkdown(markdownText, collapsibleMarkdown, usageNote));
     };
     const applyEffortChange = async (targetSession, rawValue, { persist = false } = {}) => {
       const value = String(rawValue || '').trim().toLowerCase();
@@ -2098,18 +2144,25 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const sub = String(parts[0] || '').toLowerCase();
       if (!parts.length || sub === 'list' || sub === 'status' || sub === 'view') {
         const activeId = settings(session).provider;
-        const lines = readCatalog(catalogRoot).providers.map((item) => (
-          `${item.id === activeId ? '● ' : '  '}\`${item.id}\` · ${item.name} · \`${item.mode}\`${item.id === activeId ? ' ← 当前' : ''}`
-        ));
-        const listText = [
-          '**Antigravity 渠道列表**',
-          `当前渠道：\`${activeId}\``,
-          '',
-          lines.join('\n'),
-          '',
-          '用法：`/provider <渠道ID> [强度]`、`/provider save [渠道ID] [强度]`、`/provider clear`',
-        ].join('\n');
-        await sendProviderCardOrReply(session, listText, { title: '🔌 Antigravity 渠道列表' }); return true;
+        const catalogProviders = readCatalog(catalogRoot).providers || [];
+        const providerView = formatCompactProviderCatalog({
+          providers: catalogProviders.map((item) => ({
+            id: item.id,
+            name: item.name,
+            tag: item.mode === 'official' ? '官方账号' : item.mode,
+            current: item.id === activeId,
+          })),
+          activeProviderId: activeId,
+        });
+        const summaryMd = providerStatusMarkdown(session);
+        const bodyMd = providerView.inlineMarkdown ? `${summaryMd}\n\n${providerView.inlineMarkdown}` : summaryMd;
+        await sendProviderCardOrReply(session, bodyMd, {
+          title: sub === 'list' ? '🔌 Antigravity 渠道列表' : '🔌 Antigravity 渠道与默认设置',
+          collapsibleTitle: providerView.collapsibleTitle,
+          collapsibleMarkdown: providerView.collapsibleMarkdown,
+          collapsibleExpanded: false,
+        });
+        return true;
       }
       if (activeJobs.has(event.chat_id)) throw new Error('当前任务仍在运行，不能切换渠道');
       assertSessionIdleIgnoringOwnBg(session);
@@ -2126,7 +2179,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           : handoffMode === 'restored-original'
             ? '已清除会话渠道覆盖，并无损恢复原渠道原生会话。'
             : '已清除会话渠道覆盖，使用引擎默认配置。';
-        await sendProviderCardOrReply(session, clearReply); return true;
+        await sendProviderCardOrReply(session, providerStatusMarkdown(session, clearReply)); return true;
       }
       const persist = sub === 'save';
       const tailParts = persist ? parts.slice(1) : parts;
@@ -2135,7 +2188,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         persistEngineDefaults({ provider: current.provider, model: current.model, reasoning: current.reasoning });
         delete session.providerOverride; delete session.modelOverride; delete session.reasoningOverride;
         saveSessions();
-        await sendProviderCardOrReply(session, '已将当前渠道、模型和强度保存为全部 Antigravity Bot 引擎默认值。'); return true;
+        await sendProviderCardOrReply(session, providerStatusMarkdown(session, '已将当前渠道、模型和强度保存为全部 Antigravity Bot 引擎默认值。')); return true;
       }
       const targetProviderId = tailParts[0];
       const requestedEffort = tailParts[1] ? tailParts[1].trim().toLowerCase() : '';
@@ -2171,7 +2224,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           : (persist
             ? `已选择并保存 \`${provider.id}\`（${provider.name}）${effortSuffix}为全部 Antigravity Bot 引擎默认；下一轮生效。`
             : `已选择渠道 \`${provider.id}\`（${provider.name}）${effortSuffix}；下一轮由官方 CLI 使用该渠道。`);
-      await sendProviderCardOrReply(session, switchReply); return true;
+      await sendProviderCardOrReply(session, providerStatusMarkdown(session, switchReply)); return true;
     }
     if (command.name === '/model') {
       const parts = command.rest.trim().split(/\s+/).filter(Boolean);
@@ -2205,23 +2258,24 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         const result = await probeModelsReadOnly(session, event, { forceRefresh: true });
         const catalog = result.catalog || extractAntigravityModelCatalog(result.models, result.configOptions);
         const info = displayModelInfo(session, catalog);
-        const cacheNote = '（实时只读探针）';
-        const lines = catalog.baseModels.map((item) => {
-          const isCurrent = Boolean(info.effectiveModel && item.id === info.effectiveModel);
-          const prefix = isCurrent ? '● ' : '  ';
-          const effortSuffix = item.efforts?.length ? `（强度：${item.efforts.join(' / ')}）` : '';
-          return `${prefix}\`${item.id}\` · ${item.name}${effortSuffix}`;
+        const summaryMd = modelStatusMarkdown(session, '', catalog);
+        const catalogView = formatCompactModelCatalog({
+          sourceLabel: '实时只读探针',
+          models: catalog.baseModels.map((item) => ({
+            id: item.id,
+            name: item.name,
+            efforts: item.efforts || [],
+            current: Boolean(info.effectiveModel && item.id === info.effectiveModel),
+          })),
+          currentModel: info.effectiveModel || '',
         });
-        const listText = [
-          `**Antigravity 原生模型目录** ${cacheNote}`,
-          `当前会话：\`${session.title || '未命名会话'}\` (${session.id})`,
-          `当前生效：\`${info.effectiveModel || '官方默认'}\` · 思考强度：\`${info.effectiveEffort || '官方默认'}\`（${info.modelSource}）`,
-          '',
-          lines.join('\n') || '未返回可用模型',
-          '',
-          '切换：`/model <模型ID> [强度]` · 调强度：`/model effort <档位>` · 设为默认：`/model save [模型ID] [强度]`',
-        ].join('\n');
-        await sendModelCardOrReply(session, listText, { explicitCatalog: catalog, title: '🤖 Antigravity 模型列表' });
+        await sendModelCardOrReply(session, summaryMd, {
+          explicitCatalog: catalog,
+          title: '🤖 Antigravity 模型列表',
+          collapsibleTitle: catalogView.collapsibleTitle,
+          collapsibleMarkdown: catalogView.detailMarkdown,
+          collapsibleExpanded: false,
+        });
         return true;
       }
       if (['effort', 'reasoning'].includes(sub)) {
@@ -2270,9 +2324,17 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       if (!matchedBase && !matchedFlat) {
         throw new Error('模型不在当前 CLI 原生目录中，请 /model list 查看');
       }
+      let autoEffortNote = '';
       if (requestedEffort) {
         const allowed = matchedBase?.efforts?.length ? matchedBase.efforts : (result.thoughtLevels || [...EFFORTS].filter(Boolean));
         if (!allowed.includes(requestedEffort)) throw new Error(`思考强度无效，该模型可选：${allowed.join('、')}`);
+      } else if (matchedBase?.efforts?.length) {
+        const currentEff = displayModelInfo(session, catalog).effectiveEffort;
+        const compat = pickCompatibleEffort(currentEff, matchedBase.efforts);
+        if (compat.adjusted) {
+          requestedEffort = compat.effort;
+          autoEffortNote = `（原强度 \`${compat.previous}\` 不适用于 \`${requestedModel}\`，已自动调整为 \`${compat.effort}\`）`;
+        }
       }
       if (persist && !config.antigravityBotConfig) throw new Error('当前 Bot 没有可写的默认配置路径');
       await retireWarmSession(event.chat_id, 'model-change');
@@ -2293,7 +2355,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       saveSessions();
       await sendModelCardOrReply(session, modelStatusMarkdown(
         session,
-        persist ? '已保存为全部 Antigravity Bot 引擎默认模型设置（下一轮生效）' : '已切换当前会话模型设置（下一轮生效）',
+        `${persist ? '已保存为全部 Antigravity Bot 引擎默认模型设置（下一轮生效）' : '已切换当前会话模型设置（下一轮生效）'}${autoEffortNote}`,
         catalog,
       ), { explicitCatalog: catalog });
       return true;

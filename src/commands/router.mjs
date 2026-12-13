@@ -6,6 +6,16 @@ import {
   truncateCardText,
 } from "../feishu/cards/primitives.mjs";
 import {
+  MODEL_USAGE_NOTE,
+  PROVIDER_USAGE_NOTE,
+  combineFallbackMarkdown,
+  formatCompactModelCatalog,
+  formatCompactProviderCatalog,
+  formatModelStatusSummary,
+  formatProviderStatusSummary,
+  pickCompatibleEffort,
+} from "../feishu/cards/control-card-format.mjs";
+import {
   FAST_SERVICE_TIER,
   STANDARD_SERVICE_TIER,
 } from "../config/service-tier.mjs";
@@ -1186,7 +1196,14 @@ export function createCommandRouter(deps = {}) {
     };
   }
 
-  async function sendModelCardOrMarkdown(chatId, session, markdownText, tag, messageId, chatType, { listedModels = null, title = "🤖 Codex 模型与思考强度" } = {}) {
+  async function sendModelCardOrMarkdown(chatId, session, markdownText, tag, messageId, chatType, {
+    listedModels = null,
+    title = "🤖 Codex 模型与思考强度",
+    collapsibleTitle = "",
+    collapsibleMarkdown = "",
+    collapsibleExpanded = false,
+    usageNote = MODEL_USAGE_NOTE,
+  } = {}) {
     const data = codexModelCardData(session, listedModels);
     const sentAsCard = await deps.interactionFeatures?.sendModelControlCard?.({
       chatId,
@@ -1195,8 +1212,12 @@ export function createCommandRouter(deps = {}) {
       markdownText,
       ...data,
       title,
+      collapsibleTitle,
+      collapsibleMarkdown,
+      collapsibleExpanded,
+      usageNote,
     });
-    if (!sentAsCard) await sendMarkdown(chatId, markdownText, tag, messageId);
+    if (!sentAsCard) await sendMarkdown(chatId, combineFallbackMarkdown(markdownText, collapsibleMarkdown, usageNote), tag, messageId);
   }
 
   function codexProviderCardData(session) {
@@ -1242,7 +1263,13 @@ export function createCommandRouter(deps = {}) {
     };
   }
 
-  async function sendProviderCardOrMarkdown(chatId, session, markdownText, tag, messageId, chatType, { title = "🔌 Codex 渠道与默认设置" } = {}) {
+  async function sendProviderCardOrMarkdown(chatId, session, markdownText, tag, messageId, chatType, {
+    title = "🔌 Codex 渠道与默认设置",
+    collapsibleTitle = "",
+    collapsibleMarkdown = "",
+    collapsibleExpanded = false,
+    usageNote = PROVIDER_USAGE_NOTE,
+  } = {}) {
     const data = codexProviderCardData(session);
     const sentAsCard = await deps.interactionFeatures?.sendProviderControlCard?.({
       chatId,
@@ -1251,8 +1278,12 @@ export function createCommandRouter(deps = {}) {
       markdownText,
       ...data,
       title,
+      collapsibleTitle,
+      collapsibleMarkdown,
+      collapsibleExpanded,
+      usageNote,
     });
-    if (!sentAsCard) await sendMarkdown(chatId, markdownText, tag, messageId);
+    if (!sentAsCard) await sendMarkdown(chatId, combineFallbackMarkdown(markdownText, collapsibleMarkdown, usageNote), tag, messageId);
   }
 
   function isUtilityCodexModelId(modelId) {
@@ -1297,10 +1328,19 @@ export function createCommandRouter(deps = {}) {
       const session = getSession(chatId);
       if (action === 'list') {
         const shortcuts = ['shortcut', 'shortcuts', 'bundle', 'bundles'].includes(String(args[1] || '').toLowerCase());
-        const text = shortcuts ? providerShortcutListMarkdown(session) : providerListMarkdown(session);
-        await sendProviderCardOrMarkdown(chatId, session, text, shortcuts ? 'provider-shortcuts' : 'provider-list', messageId, chatType, {
-          title: shortcuts ? '🔌 Codex 快捷组合' : '🔌 Codex 渠道列表',
-        });
+        if (shortcuts) {
+          await sendProviderCardOrMarkdown(chatId, session, providerShortcutListMarkdown(session), 'provider-shortcuts', messageId, chatType, {
+            title: '🔌 Codex 快捷组合',
+          });
+        } else {
+          const pv = providerListData(session);
+          await sendProviderCardOrMarkdown(chatId, session, pv.bodyMarkdown, 'provider-list', messageId, chatType, {
+            title: '🔌 Codex 渠道列表',
+            collapsibleTitle: pv.collapsibleTitle,
+            collapsibleMarkdown: pv.collapsibleMarkdown,
+            collapsibleExpanded: false,
+          });
+        }
       }
       else if (['shortcut', 'shortcuts', 'bundle', 'bundles'].includes(action)) {
         await sendProviderCardOrMarkdown(chatId, session, providerShortcutListMarkdown(session), 'provider-shortcuts', messageId, chatType, {
@@ -1308,7 +1348,13 @@ export function createCommandRouter(deps = {}) {
         });
       }
       else {
-        await sendProviderCardOrMarkdown(chatId, session, providerStatusMarkdown(session), 'provider-status', messageId, chatType);
+        const pv = providerListData(session);
+        await sendProviderCardOrMarkdown(chatId, session, pv.bodyMarkdown, 'provider-status', messageId, chatType, {
+          title: '🔌 Codex 渠道与默认设置',
+          collapsibleTitle: pv.collapsibleTitle,
+          collapsibleMarkdown: pv.collapsibleMarkdown,
+          collapsibleExpanded: false,
+        });
       }
       return;
     }
@@ -1440,47 +1486,82 @@ export function createCommandRouter(deps = {}) {
     }
   }
 
-  function providerStatusMarkdown(session, title = "Codex provider") {
+  function providerStatusMarkdown(session, notice = "") {
     const settings = effectiveSessionSettings(session);
     const provider = findCodexProvider(settings.provider);
     const bundle = findProviderBundle(session.providerBundleOverride);
-    const lines = [
-      `**${title}**`,
-      "",
-      `当前会话：\`${session.title || "未命名会话"}\` (${session.id})`,
-      session.providerSwitchTransaction ? '切换准备中；当前显示的仍是已生效设置。' : '',
-      session.codexThreadTransition?.phase === 'uncertain' ? '此前接续结果尚待核实，原会话绑定保留。' : '',
-      `当前 provider：\`${settings.accountAlias || settings.provider || "默认"}\`${session.providerOverride ? "（会话覆盖）" : "（配置默认）"}`,
-      bundle ? `当前组合：\`${bundle.id}\`；${providerBundleLabel(bundle)}` : "",
-      provider ? providerDetailLine(provider) : "provider 未在当前 config.toml 中找到；如果它来自 profile 或外部配置，请确认 Bridge 启动参数也选择了对应配置。",
-      "",
-      `当前运行设置：${settingsSummary(session)}`,
-      "",
-      "用法：`/provider list`、`/provider shortcuts`、`/provider <providerId>`、`/provider save <providerId>`、`/provider clear`",
-    ];
-    return lines.join("\n");
+    const activeId = settings.accountAlias || settings.provider || "默认";
+    const extraLines = [];
+    if (bundle) extraLines.push(`组合：\`${bundle.id}\`（${providerBundleLabel(bundle)}）`);
+    if (session.providerSwitchTransaction) extraLines.push("⏳ 切换准备中；当前显示的仍是已生效设置。");
+    if (session.codexThreadTransition?.phase === "uncertain") extraLines.push("⚠️ 此前接续结果尚待核实，原会话绑定保留。");
+    if (!settings.accountAlias && !provider) {
+      extraLines.push("⚠️ provider 未在当前 config.toml 中找到，请确认 Bridge 启动配置。");
+    } else if (!settings.accountAlias && provider?.envKey && !provider.envVisible) {
+      extraLines.push(`⚠️ 环境变量 \`${provider.envKey}\` 当前进程不可见，配置后需重启 Bridge。`);
+    }
+    return formatProviderStatusSummary({
+      notice,
+      sessionTitle: session.title || "未命名会话",
+      sessionId: session.id,
+      provider: activeId,
+      providerLabel: settings.accountAlias ? "OpenAI 官方账号" : (provider?.name && provider.name !== activeId ? provider.name : ""),
+      providerSource: session.providerOverride || session.openaiAccountOverride ? "会话覆盖" : "配置默认",
+      model: settings.model || "默认",
+      effort: settings.requestedReasoning || "默认",
+      extraLines,
+    });
+  }
+
+  function providerListData(session, notice = "") {
+    const settings = effectiveSessionSettings(session);
+    const activeId = settings.accountAlias || settings.provider || "";
+    const items = [];
+    for (const provider of listCodexProviders()) {
+      const warning = provider.envKey && !provider.envVisible ? `${provider.envKey} 不可见` : "";
+      items.push({
+        id: provider.id,
+        name: provider.name || provider.id,
+        tag: provider.builtIn ? "内置" : (provider.requiresOpenaiAuth ? "OpenAI 鉴权" : "第三方渠道"),
+        warning,
+        current: !settings.accountAlias && provider.id === settings.provider,
+      });
+    }
+    const accounts = openaiAccounts.listAccounts(openaiAccounts.accountsRoot());
+    for (const account of accounts) {
+      items.push({
+        id: account.alias,
+        name: "OpenAI 官方账号",
+        tag: account.state === "saved" ? "已登录" : "",
+        warning: account.state === "saved" ? "" : "需重登",
+        current: account.alias === settings.accountAlias,
+      });
+    }
+    if (settings.accountAlias && !accounts.some((item) => item.alias === settings.accountAlias)) {
+      items.push({
+        id: settings.accountAlias,
+        name: "OpenAI 官方账号",
+        warning: "已移除或不可用",
+        current: true,
+      });
+    }
+    const summaryMd = providerStatusMarkdown(session, notice);
+    const catalogView = formatCompactProviderCatalog({
+      providers: items,
+      activeProviderId: activeId,
+    });
+    const bodyMarkdown = catalogView.inlineMarkdown ? `${summaryMd}\n\n${catalogView.inlineMarkdown}` : summaryMd;
+    return {
+      summaryMarkdown: summaryMd,
+      bodyMarkdown,
+      collapsibleTitle: catalogView.collapsibleTitle,
+      collapsibleMarkdown: catalogView.collapsibleMarkdown,
+    };
   }
 
   function providerListMarkdown(session, title = "Codex provider 列表") {
-    const settings = effectiveSessionSettings(session);
-    const providers = listCodexProviders();
-    const lines = [`**${title}**`, ""];
-    for (const provider of providers) {
-      const marker = !settings.accountAlias && provider.id === settings.provider ? " ← 当前" : "";
-      lines.push(`- \`${provider.id}\`${marker}：${provider.name || provider.id}；${providerDetailLine(provider)}`);
-    }
-    for (const account of openaiAccounts.listAccounts(openaiAccounts.accountsRoot())) {
-      const marker = account.alias === settings.accountAlias ? " ← 当前" : "";
-      lines.push(`- \`${account.alias}\`${marker}：OpenAI 官方账号；${account.state === "saved" ? "已保存登录" : "需要重新登录"}`);
-    }
-    if (settings.accountAlias && !openaiAccounts.listAccounts(openaiAccounts.accountsRoot()).some((item) => item.alias === settings.accountAlias)) {
-      lines.push(`- \`${settings.accountAlias}\` ← 当前：账号已移除或不可用；请重新选择，不会自动使用其他账号`);
-    }
-    lines.push("");
-    lines.push("只切当前飞书会话：`/provider <providerId>`");
-    lines.push("同时写入用户级 config.toml：`/provider save <providerId>`");
-    lines.push("查看旧组合快捷方式：`/provider shortcuts`");
-    return lines.join("\n");
+    const pv = providerListData(session, title);
+    return combineFallbackMarkdown(pv.bodyMarkdown, pv.collapsibleMarkdown, PROVIDER_USAGE_NOTE);
   }
 
   function providerShortcutListMarkdown(session, title = "Codex provider 快捷组合") {
@@ -1551,10 +1632,13 @@ export function createCommandRouter(deps = {}) {
 
     if (action === "list" || action === "refresh") {
       try {
-        const { markdown: listMd, models: listedModels } = await modelListData(session);
-        await sendModelCardOrMarkdown(chatId, session, listMd, "model-list", messageId, chatType, {
-          listedModels,
+        const listData = await modelListData(session);
+        await sendModelCardOrMarkdown(chatId, session, listData.summaryMarkdown, "model-list", messageId, chatType, {
+          listedModels: listData.models,
           title: "🤖 Codex 模型列表",
+          collapsibleTitle: listData.collapsibleTitle,
+          collapsibleMarkdown: listData.collapsibleMarkdown,
+          collapsibleExpanded: false,
         });
       } catch (error) {
         await sendMarkdown(chatId, runtimeCommandErrorMarkdown("provider /models 查询失败", error), "model-list-error", messageId);
@@ -1642,7 +1726,7 @@ export function createCommandRouter(deps = {}) {
       }
 
       const model = cleanOverride(args[0]);
-      const effort = normalizeReasoningEffort(args[1]);
+      let effort = normalizeReasoningEffort(args[1]);
       if (!model) {
         await sendText(chatId, "用法：`/model <模型ID> [推理强度]`，例如 `/model gpt-5.6-sol max`。", "model-usage", messageId);
         return;
@@ -1652,7 +1736,33 @@ export function createCommandRouter(deps = {}) {
         return;
       }
       await assertCurrentProviderModelAvailable(session, model);
-      if (effort) await validateReasoningSelectionLive(session, effectiveSessionSettings(session).provider, model, effort);
+      let autoEffortNote = "";
+      if (effort) {
+        await validateReasoningSelectionLive(session, effectiveSessionSettings(session).provider, model, effort);
+      } else if (model.toLowerCase() !== "default") {
+        const curSettings = effectiveSessionSettings(session);
+        const curEffort = curSettings.requestedReasoning;
+        if (curEffort) {
+          const providerKey = curSettings.accountAlias || curSettings.provider || "openai";
+          const cached = cachedModelsByProvider.get(providerKey) || [];
+          const matchedCached = cached.find((item) => (item.id || item.model) === model) || null;
+          const liveEfforts = extractLiveEffortsFromModel(matchedCached);
+          let allowedForTarget = liveEfforts;
+          if (!allowedForTarget.length && typeof mapReasoningEffort === "function" && typeof acceptedEfforts === "function" && MODEL_REASONING_REGISTRY) {
+            const mapping = mapReasoningEffort({ provider: curSettings.provider, model, effort: curEffort }, MODEL_REASONING_REGISTRY);
+            if (!mapping.supported) {
+              allowedForTarget = acceptedEfforts(mapping.capability, MODEL_REASONING_REGISTRY);
+            }
+          }
+          if (allowedForTarget.length) {
+            const compat = pickCompatibleEffort(curEffort, allowedForTarget);
+            if (compat.adjusted) {
+              effort = compat.effort;
+              autoEffortNote = `（原强度 \`${compat.previous}\` 不适用于 \`${model}\`，已自动调整为 \`${compat.effort}\`）`;
+            }
+          }
+        }
+      }
 
       if (model.toLowerCase() === "default") {
         session.modelOverride = "";
@@ -1667,7 +1777,14 @@ export function createCommandRouter(deps = {}) {
       }
       session.updatedAt = Date.now();
       saveSessions();
-      await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session, persist ? "已切换并保存 model 设置。" : "已切换当前会话 model 设置。"), "model-set", messageId, chatType);
+      await sendModelCardOrMarkdown(
+        chatId,
+        session,
+        modelStatusMarkdown(session, `${persist ? "已切换并保存全局默认模型设置。" : "已切换当前会话模型设置。"}${autoEffortNote}`),
+        "model-set",
+        messageId,
+        chatType,
+      );
     } catch (error) {
       await sendMarkdown(chatId, runtimeCommandErrorMarkdown("model 操作失败", error), "model-error", messageId);
     }
@@ -1763,25 +1880,37 @@ export function createCommandRouter(deps = {}) {
     return validateReasoningSelection(provider, model, normalized);
   }
 
-  function modelStatusMarkdown(session, title = "Codex model") {
+  function modelStatusMarkdown(session, notice = "") {
     const settings = effectiveSessionSettings(session);
     const mapping = settings.reasoningMapping;
-    const capability = mapping.capability;
-    const review = reasoningReviewStatus(capability, MODEL_REASONING_REGISTRY);
-    return [
-      `**${title}**`,
-      "",
-      `当前会话：\`${session.title || "未命名会话"}\` (${session.id})`,
-      `模型：\`${settings.model || "默认"}\`${session.modelOverride ? "（会话覆盖）" : "（配置默认）"}`,
-      `请求推理强度：\`${settings.requestedReasoning || "默认"}\`${session.reasoningOverride ? "（会话覆盖）" : "（配置默认）"}`,
-      `实际 Codex 参数：\`${mapping.supported ? mapping.effectiveEffort : "不支持"}\``,
-      `上游语义：\`${mapping.supported ? mapping.upstreamValue : "不支持"}\``,
-      `能力规则：${capability.known ? `\`${capability.name}\` · ${review.stale ? `待复核（应于 ${review.reviewDueAt} 前复核）` : "已收录"}` : "未收录，按 Codex 通用值透传"}`,
-      `provider：\`${settings.provider || "默认"}\``,
-      `速度：\`${displayServiceTier(settings.serviceTier) || "默认"}\``,
-      "",
-      "用法：`/model list`、`/model capability`、`/model test <模型ID>`、`/model <模型ID> [推理强度]`、`/model effort <强度>`、`/model save <模型ID> [强度]`、`/model clear`",
-    ].join("\n");
+    const providerId = settings.accountAlias || settings.provider || "默认";
+    const provider = settings.accountAlias ? null : findCodexProvider(settings.provider);
+    const cardData = codexModelCardData(session);
+    const extraLines = [];
+    if (mapping && !mapping.supported) {
+      extraLines.push(`⚠️ 当前强度 \`${settings.requestedReasoning}\` 不受该模型规则支持`);
+    } else if (mapping?.mapped && mapping.upstreamValue && mapping.upstreamValue !== settings.requestedReasoning) {
+      extraLines.push(`上游映射：实际参数 \`${mapping.effectiveEffort}\` → 上游语义 \`${mapping.upstreamValue}\``);
+    }
+    const speedLabel = displayServiceTier(settings.serviceTier) || "标准";
+    const sandboxLabel = CONFIG.sandbox || "默认";
+    return formatModelStatusSummary({
+      notice,
+      sessionTitle: session.title || "未命名会话",
+      sessionId: session.id,
+      model: settings.model || "",
+      modelSource: session.modelOverride ? "会话覆盖" : "配置默认",
+      modelFallbackText: "`默认`",
+      effort: settings.requestedReasoning || "",
+      effortSource: session.reasoningOverride ? "会话覆盖" : "配置默认",
+      effortFallbackText: "`默认`",
+      efforts: cardData.efforts,
+      provider: providerId,
+      providerLabel: settings.accountAlias ? "OpenAI 官方账号" : (provider?.name && provider.name !== providerId ? provider.name : ""),
+      permissionField: "速度与权限",
+      permissionLabel: `\`${speedLabel}\` · \`${sandboxLabel}\``,
+      extraLines,
+    });
   }
 
   function modelCapabilityMarkdown(session, { includeUsage = false, liveLookup = null } = {}) {
@@ -1865,59 +1994,58 @@ export function createCommandRouter(deps = {}) {
   async function modelListData(session) {
     const settings = effectiveSessionSettings(session);
     const result = await listCurrentProviderModels(session);
-    const models = result.models;
-    const lines = [
-      result.source === "codex" ? "**Codex model 目录**" : "**当前 provider 实时模型列表**",
-      "",
-      `provider：\`${settings.accountAlias || settings.provider || "默认"}\``,
-    ];
-    if (result.source !== "codex") {
-      lines.push(`来源：\`${result.url}\``);
-      if (result.provider?.envKey) lines.push(`鉴权：\`${result.provider.envKey}\``);
-      if (result.checkedAt) lines.push(`查询时间：${result.checkedAt}；全部 ${models.length} 个可选模型`);
-    } else {
-      lines.push("来源：Codex app-server `model/list`（可能使用缓存或内置目录，不代表实时权限清单）");
-    }
-    lines.push("");
-    if (!models.length) {
-      lines.push("没有拿到模型 ID。");
-    }
-    for (const model of models) {
-      const id = model.id || model.model || "";
-      if (!id) continue;
-      const marker = id === settings.model ? " ← 当前" : model.isDefault ? " ← 默认" : "";
-      if (result.source === "provider") {
-        const detail = [
-          model.displayName && model.displayName !== id ? model.displayName : "",
-          model.ownedBy ? `owned_by ${model.ownedBy}` : "",
-        ].filter(Boolean).join("；");
-        lines.push(`- \`${id}\`${marker}${detail ? `：${detail}` : ""}`);
-      } else {
-        const efforts = Array.isArray(model.supportedReasoningEfforts)
-          ? model.supportedReasoningEfforts.map((item) => item.reasoningEffort).filter(Boolean).join("/")
-          : "";
-        const fast = Array.isArray(model.serviceTiers) && model.serviceTiers.length
-          ? `；速度档：${model.serviceTiers.map((tier) => `${tier.name || tier.id}(${tier.id})`).join(", ")}`
-          : "";
-        lines.push(`- \`${id}\`${marker}：${model.displayName || id}${efforts ? `；推理 ${efforts}` : ""}${fast}`);
-      }
-    }
-    lines.push("");
-    if (result.source === "provider") {
-      const listed = new Set(models.map(model => model.id || model.model));
-      const extra = verifiedModels.list(runtimeOptionsForSession(session).verificationIdentity).filter(model => !listed.has(model.model));
-      if (extra.length) {
-        lines.push('**目录外实测通过（当前渠道与凭据）**');
-        for (const model of extra) lines.push('- \x60' + model.model + '\x60' + (model.model === settings.model ? ' ← 当前' : '') + '；验证时间：' + new Date(model.verifiedAt).toISOString());
-        lines.push('');
-      }
-      lines.push('上方目录实时查询当前渠道 /models；额外验证结果单独显示。明确输入目录外模型时，会先通过当前渠道完成一次轻量验证再允许选择。');
-    } else if (result.source === "openai-account") {
-      lines.push("`/model list` 和 `/model refresh` 每次都实时查询当前官方账号；不合并本地旧目录，隐藏的内部模型不展示。目录可见不保证每次请求都有可用额度。");
-    }
-    lines.push("切当前会话：`/model <模型ID> [推理强度]`，例如 `/model gpt-5.6-sol max`");
-    lines.push("保存为全局默认：`/model save <模型ID> [推理强度]`");
-    return { markdown: lines.join("\n"), models };
+    const models = Array.isArray(result.models) ? result.models : [];
+    const providerKey = settings.accountAlias || settings.provider || "openai";
+    if (models.length) cachedModelsByProvider.set(providerKey, models);
+
+    const listedIds = new Set(models.map((m) => m.id || m.model).filter(Boolean));
+    const extraVerified = result.source === "provider"
+      ? verifiedModels.list(runtimeOptionsForSession(session).verificationIdentity)
+        .filter((item) => item?.model && !listedIds.has(item.model))
+        .map((item) => ({
+          id: item.model,
+          current: item.model === settings.model,
+          verifiedAt: item.verifiedAt,
+        }))
+      : [];
+
+    const sourceLabel = result.source === "openai-account"
+      ? "官方账号实时目录"
+      : (result.source === "provider"
+        ? `${settings.provider || "渠道"} 实时 /v1/models`
+        : "Codex app-server 目录");
+
+    const normalizedList = models
+      .map((model) => {
+        const id = String(model.id || model.model || "").trim();
+        if (!id) return null;
+        return {
+          id,
+          name: model.displayName && model.displayName !== id ? model.displayName : "",
+          efforts: extractLiveEffortsFromModel(model),
+          tiers: Array.isArray(model.serviceTiers) && model.serviceTiers.length
+            ? model.serviceTiers.map((tier) => `${tier.name || tier.id}(${tier.id})`)
+            : [],
+          isDefault: Boolean(model.isDefault),
+          current: id === settings.model,
+        };
+      })
+      .filter(Boolean);
+
+    const summaryMarkdown = modelStatusMarkdown(session);
+    const catalogView = formatCompactModelCatalog({
+      sourceLabel,
+      models: normalizedList,
+      currentModel: settings.model || "",
+      extraVerifiedModels: extraVerified,
+    });
+    return {
+      summaryMarkdown,
+      collapsibleTitle: catalogView.collapsibleTitle,
+      collapsibleMarkdown: catalogView.detailMarkdown,
+      markdown: combineFallbackMarkdown(summaryMarkdown, catalogView.detailMarkdown, MODEL_USAGE_NOTE),
+      models,
+    };
   }
 
   async function modelListMarkdown(session) {
