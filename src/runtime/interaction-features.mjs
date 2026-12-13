@@ -4,6 +4,8 @@ import { createBotMenuHandler } from "../feishu/bot-menu.mjs";
 import { createCardActionHandler } from "../feishu/card-actions.mjs";
 import {
   buildDeleteConfirmCard,
+  buildModelControlCard,
+  buildProviderControlCard,
   buildQuickActionsCard,
   buildSessionListCard,
   sendInteractiveCard,
@@ -109,6 +111,70 @@ export function createInteractionFeatures(runtime) {
     });
   }
 
+  async function sendModelControlCard({
+    chatId,
+    chatType,
+    sourceMessageId = "",
+    markdownText = "",
+    models = [],
+    currentModel = "",
+    efforts = [],
+    currentEffort = "",
+    title = "🤖 模型与思考强度",
+  } = {}) {
+    if (!features.cardButtons) return false;
+    const card = buildModelControlCard({
+      markdownText,
+      models,
+      currentModel,
+      efforts,
+      currentEffort,
+      title,
+      chatId,
+      chatType,
+      sourceMessageId,
+    });
+    if (!card) return false;
+    return sendInteractiveCard(runtime.larkJsonWithData, {
+      chatId,
+      card,
+      dedupeKey: `model-card:${sourceMessageId || `${chatId}:${Date.now()}`}`,
+      log,
+    });
+  }
+
+  async function sendProviderControlCard({
+    chatId,
+    chatType,
+    sourceMessageId = "",
+    markdownText = "",
+    providers = [],
+    currentProvider = "",
+    efforts = [],
+    currentEffort = "",
+    title = "🔌 渠道与默认设置",
+  } = {}) {
+    if (!features.cardButtons) return false;
+    const card = buildProviderControlCard({
+      markdownText,
+      providers,
+      currentProvider,
+      efforts,
+      currentEffort,
+      title,
+      chatId,
+      chatType,
+      sourceMessageId,
+    });
+    if (!card) return false;
+    return sendInteractiveCard(runtime.larkJsonWithData, {
+      chatId,
+      card,
+      dedupeKey: `provider-card:${sourceMessageId || `${chatId}:${Date.now()}`}`,
+      log,
+    });
+  }
+
   const cronJobs = createCronJobs({ file: path.join(CONFIG.stateDir, "cron-jobs.json") });
   let scheduler = null;
 
@@ -203,6 +269,8 @@ export function createInteractionFeatures(runtime) {
     sendQuickActionsPanel,
     sendSessionListCard,
     sendDeletePreviewCard,
+    sendModelControlCard,
+    sendProviderControlCard,
     routeSideEvent,
     handleCronCommand,
     onRunAnswered,

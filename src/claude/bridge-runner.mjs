@@ -699,7 +699,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   const commands = createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions,
     activeJobs, getChatState, getSession, queueSummary, refreshModels, sharedSessions, resolveSession, accessContextFor,
-    hasWarm, hasBackground, backgroundTaskCount, probeCapabilities,
+    hasWarm, hasBackground, backgroundTaskCount, probeCapabilities, getInteractionFeatures,
     onConfigChange: async (chatId, reason) => {
       await retireWarmSession(chatId, reason);
       await retireBackgroundSession(chatId, reason, { interrupt: true, flush: true });

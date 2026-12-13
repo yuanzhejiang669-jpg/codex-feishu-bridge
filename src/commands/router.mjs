@@ -191,13 +191,13 @@ export function createCommandRouter(deps = {}) {
         await handleGoalCommand(chatId, command.rest, messageId);
         return;
       case "/provider":
-        await handleProviderCommand(chatId, command.rest, messageId);
+        await handleProviderCommand(chatId, command.rest, messageId, event.chat_type || "");
         return;
       case "/model":
-        await handleModelCommand(chatId, command.rest, messageId);
+        await handleModelCommand(chatId, command.rest, messageId, event.chat_type || "");
         return;
       case "/effort":
-        await handleEffortCommand(chatId, command.rest, messageId);
+        await handleEffortCommand(chatId, command.rest, messageId, event.chat_type || "");
         return;
       case "/fast":
         await handleFastCommand(chatId, command.rest, messageId);
@@ -1126,8 +1126,133 @@ export function createCommandRouter(deps = {}) {
     }
   }
 
+  const cachedModelsByProvider = new Map();
+
   function commandArgs(rest) {
     return String(rest || "").trim().split(/\s+/).filter(Boolean);
+  }
+
+  function codexModelCardData(session, listedModels = null) {
+    const settings = effectiveSessionSettings(session);
+    const providerKey = settings.accountAlias || settings.provider || "openai";
+    if (Array.isArray(listedModels) && listedModels.length) {
+      cachedModelsByProvider.set(providerKey, listedModels);
+    }
+    const sourceModels = Array.isArray(listedModels)
+      ? listedModels
+      : (cachedModelsByProvider.get(providerKey) || []);
+    const seen = new Set();
+    const modelOptions = [];
+    for (const item of sourceModels) {
+      const id = String(item?.id || item?.model || "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      modelOptions.push({
+        id,
+        label: item?.displayName && item.displayName !== id ? item.displayName : "",
+        efforts: extractLiveEffortsFromModel(item),
+        current: id === settings.model,
+      });
+    }
+    try {
+      const verificationId = typeof deps.runtimeOptionsForSession === "function"
+        ? deps.runtimeOptionsForSession(session)?.verificationIdentity
+        : "";
+      const extras = verificationId && verifiedModels?.list ? verifiedModels.list(verificationId) : [];
+      for (const extra of extras) {
+        const id = String(extra?.model || "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        modelOptions.unshift({
+          id,
+          label: "目录外实测",
+          efforts: [],
+          current: id === settings.model,
+        });
+      }
+    } catch {}
+    const liveCap = session?.liveReasoningCapabilities?.[`${providerKey}\0${settings.model}`];
+    const capEfforts = Array.isArray(liveCap?.efforts) && liveCap.efforts.length
+      ? liveCap.efforts
+      : (typeof acceptedEfforts === "function" && settings.reasoningMapping?.capability && MODEL_REASONING_REGISTRY
+        ? acceptedEfforts(settings.reasoningMapping.capability, MODEL_REASONING_REGISTRY)
+        : []);
+    const efforts = capEfforts.length ? capEfforts : ["low", "medium", "high", "xhigh", "max"];
+    return {
+      models: modelOptions,
+      currentModel: settings.model || "",
+      efforts,
+      currentEffort: settings.requestedReasoning || "",
+    };
+  }
+
+  async function sendModelCardOrMarkdown(chatId, session, markdownText, tag, messageId, chatType, { listedModels = null, title = "🤖 Codex 模型与思考强度" } = {}) {
+    const data = codexModelCardData(session, listedModels);
+    const sentAsCard = await deps.interactionFeatures?.sendModelControlCard?.({
+      chatId,
+      chatType: chatType || "",
+      sourceMessageId: messageId,
+      markdownText,
+      ...data,
+      title,
+    });
+    if (!sentAsCard) await sendMarkdown(chatId, markdownText, tag, messageId);
+  }
+
+  function codexProviderCardData(session) {
+    const settings = effectiveSessionSettings(session);
+    const providerOptions = [];
+    const seen = new Set();
+    for (const provider of (typeof listCodexProviders === "function" ? listCodexProviders() : [])) {
+      if (!provider?.id || seen.has(provider.id)) continue;
+      seen.add(provider.id);
+      providerOptions.push({
+        id: provider.id,
+        label: provider.name && provider.name !== provider.id ? provider.name : "",
+        current: !settings.accountAlias && !session.providerBundleOverride && provider.id === settings.provider,
+      });
+    }
+    try {
+      const accounts = openaiAccounts.listAccounts(openaiAccounts.accountsRoot());
+      for (const account of accounts) {
+        if (!account?.alias || seen.has(account.alias)) continue;
+        seen.add(account.alias);
+        providerOptions.push({
+          id: account.alias,
+          label: account.state === "saved" ? "OpenAI 官方" : "需重登",
+          current: account.alias === settings.accountAlias,
+        });
+      }
+    } catch {}
+    for (const bundle of (Array.isArray(PROVIDER_BUNDLES) ? PROVIDER_BUNDLES : [])) {
+      if (!bundle?.id || seen.has(bundle.id)) continue;
+      seen.add(bundle.id);
+      providerOptions.push({
+        id: bundle.id,
+        label: bundle.name || "快捷组合",
+        current: bundle.id === session.providerBundleOverride,
+      });
+    }
+    const { efforts, currentEffort } = codexModelCardData(session);
+    return {
+      providers: providerOptions,
+      currentProvider: settings.accountAlias || session.providerBundleOverride || settings.provider || "",
+      efforts,
+      currentEffort,
+    };
+  }
+
+  async function sendProviderCardOrMarkdown(chatId, session, markdownText, tag, messageId, chatType, { title = "🔌 Codex 渠道与默认设置" } = {}) {
+    const data = codexProviderCardData(session);
+    const sentAsCard = await deps.interactionFeatures?.sendProviderControlCard?.({
+      chatId,
+      chatType: chatType || "",
+      sourceMessageId: messageId,
+      markdownText,
+      ...data,
+      title,
+    });
+    if (!sentAsCard) await sendMarkdown(chatId, markdownText, tag, messageId);
   }
 
   function isUtilityCodexModelId(modelId) {
@@ -1165,17 +1290,26 @@ export function createCommandRouter(deps = {}) {
     })[0] || models[0];
   }
 
-  async function handleProviderCommand(chatId, rest, messageId) {
+  async function handleProviderCommand(chatId, rest, messageId, chatType = "") {
     const args = commandArgs(rest);
     const action = String(args[0] || '').toLowerCase();
     if (!args.length || ['status', 'view', 'check', 'list', 'shortcut', 'shortcuts', 'bundle', 'bundles'].includes(action)) {
       const session = getSession(chatId);
       if (action === 'list') {
         const shortcuts = ['shortcut', 'shortcuts', 'bundle', 'bundles'].includes(String(args[1] || '').toLowerCase());
-        await sendMarkdown(chatId, shortcuts ? providerShortcutListMarkdown(session) : providerListMarkdown(session), shortcuts ? 'provider-shortcuts' : 'provider-list', messageId);
+        const text = shortcuts ? providerShortcutListMarkdown(session) : providerListMarkdown(session);
+        await sendProviderCardOrMarkdown(chatId, session, text, shortcuts ? 'provider-shortcuts' : 'provider-list', messageId, chatType, {
+          title: shortcuts ? '🔌 Codex 快捷组合' : '🔌 Codex 渠道列表',
+        });
       }
-      else if (['shortcut', 'shortcuts', 'bundle', 'bundles'].includes(action)) await sendMarkdown(chatId, providerShortcutListMarkdown(session), 'provider-shortcuts', messageId);
-      else await sendMarkdown(chatId, providerStatusMarkdown(session), 'provider-status', messageId);
+      else if (['shortcut', 'shortcuts', 'bundle', 'bundles'].includes(action)) {
+        await sendProviderCardOrMarkdown(chatId, session, providerShortcutListMarkdown(session), 'provider-shortcuts', messageId, chatType, {
+          title: '🔌 Codex 快捷组合',
+        });
+      }
+      else {
+        await sendProviderCardOrMarkdown(chatId, session, providerStatusMarkdown(session), 'provider-status', messageId, chatType);
+      }
       return;
     }
     if (activeCodexJobs.has(chatId) || eventDispatcher.isChatActive(chatId, messageId)) {
@@ -1186,18 +1320,32 @@ export function createCommandRouter(deps = {}) {
     const session = getSession(chatId);
     const target = { ...session };
     const persist = action === 'save';
-    const id = normalizeProviderTarget(persist ? args.slice(1).join(' ') : args.join(' '));
+    const isClear = ['clear', 'default', 'reset'].includes(action);
+    const restArgs = persist ? args.slice(1) : [...args];
+    let requestedEffort = '';
+    if (!isClear && restArgs.length >= 2) {
+      const maybeEffort = normalizeReasoningEffort(restArgs[restArgs.length - 1]);
+      if (maybeEffort) {
+        requestedEffort = maybeEffort;
+        restArgs.pop();
+      }
+    }
+    let id = normalizeProviderTarget(restArgs.join(' '));
+    if (persist && !id) {
+      const currentSettings = effectiveSessionSettings(session);
+      id = normalizeProviderTarget(currentSettings.accountAlias || session.providerBundleOverride || currentSettings.provider || '');
+    }
     let defaults = null;
     let bundle = null;
     try {
-      if (['clear', 'default', 'reset'].includes(action)) {
+      if (isClear) {
         target.providerOverride = ''; target.openaiAccountOverride = '';
         clearProviderBundleOverride(target);
       } else {
         const savedAccount = openaiAccounts.listAccounts(openaiAccounts.accountsRoot()).find(account => account.alias === id);
         bundle = savedAccount ? null : findProviderBundle(id);
         const provider = savedAccount ? { id: 'openai' } : findCodexProvider(bundle?.provider || id);
-        if (!provider) { await sendMarkdown(chatId, providerListMarkdown(session, '没有找到 provider：' + id), 'provider-miss', messageId); return; }
+        if (!provider) { await sendProviderCardOrMarkdown(chatId, session, providerListMarkdown(session, '没有找到 provider：' + id), 'provider-miss', messageId, chatType); return; }
         if (savedAccount) openaiAccounts.readAccountAuth(openaiAccounts.accountsRoot(), savedAccount.alias);
         clearProviderBundleOverride(target);
         target.providerOverride = provider.id;
@@ -1210,12 +1358,13 @@ export function createCommandRouter(deps = {}) {
           ...(bundle ? { model: bundle.model, ...(bundle.reasoning ? { model_reasoning_effort: bundle.reasoning } : {}) } : {}) }, account: savedAccount?.alias || '' };
       }
       let autoModelNote = "";
-      if (!bundle && !['clear', 'default', 'reset'].includes(action) && typeof listCurrentProviderModels === "function" && typeof effectiveSessionSettings === "function") {
+      if (!bundle && !isClear && typeof listCurrentProviderModels === "function" && typeof effectiveSessionSettings === "function") {
         try {
           const listed = await listCurrentProviderModels(target);
           const models = Array.isArray(listed?.models) ? listed.models : [];
           if (models.length) {
             const targetSettings = effectiveSessionSettings(target);
+            cachedModelsByProvider.set(targetSettings.accountAlias || targetSettings.provider || "openai", models);
             const currentModel = targetSettings.model;
             const matchedCurrent = models.find((item) => (item.id || item.model) === currentModel);
             let verifiedCurrent = false;
@@ -1239,7 +1388,7 @@ export function createCommandRouter(deps = {}) {
                 target.modelOverride = nextModelId;
                 const liveEfforts = extractLiveEffortsFromModel(fallbackModel);
                 let nextEffort = "";
-                if (liveEfforts.length && targetSettings.requestedReasoning && !liveEfforts.includes(targetSettings.requestedReasoning)) {
+                if (!requestedEffort && liveEfforts.length && targetSettings.requestedReasoning && !liveEfforts.includes(targetSettings.requestedReasoning)) {
                   nextEffort = liveEfforts.includes("high") ? "high" : (liveEfforts.includes("medium") ? "medium" : liveEfforts[0]);
                   target.reasoningOverride = nextEffort;
                 }
@@ -1261,6 +1410,14 @@ export function createCommandRouter(deps = {}) {
           }
         } catch {}
       }
+      if (!isClear && requestedEffort) {
+        const nextSettings = effectiveSessionSettings(target);
+        await validateReasoningSelectionLive(target, nextSettings.provider, nextSettings.model, requestedEffort);
+        target.reasoningOverride = requestedEffort;
+        if (persist && defaults?.values) {
+          defaults.values.model_reasoning_effort = requestedEffort;
+        }
+      }
       const switchBinding = await providerSwitcher.switch(session, target, defaults);
       if (target.liveReasoningCapabilities) {
         session.liveReasoningCapabilities = { ...(session.liveReasoningCapabilities || {}), ...target.liveReasoningCapabilities };
@@ -1277,7 +1434,7 @@ export function createCommandRouter(deps = {}) {
           : (persist
             ? '已接续当前会话，并保存默认设置。'
             : '已接续当前会话，历史与工作区保留。');
-      await sendMarkdown(chatId, `${providerStatusMarkdown(session, switchTitle)}${autoModelNote}`, 'provider-set', messageId);
+      await sendProviderCardOrMarkdown(chatId, session, `${providerStatusMarkdown(session, switchTitle)}${autoModelNote}`, 'provider-set', messageId, chatType);
     } catch (error) {
       await sendMarkdown(chatId, runtimeCommandErrorMarkdown('Provider 切换未完成，原绑定保留', error), 'provider-error', messageId);
     }
@@ -1359,14 +1516,14 @@ export function createCommandRouter(deps = {}) {
     return parts.join("；") || "无额外信息";
   }
 
-  async function handleModelCommand(chatId, rest, messageId) {
+  async function handleModelCommand(chatId, rest, messageId, chatType = "") {
     await syncChatSessionsWithCodex(chatId);
     const session = getSession(chatId);
     let args = commandArgs(rest);
     const action = String(args[0] || "").toLowerCase();
 
     if (!args.length || action === "status" || action === "view") {
-      await sendMarkdown(chatId, modelStatusMarkdown(session), "model-status", messageId);
+      await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session), "model-status", messageId, chatType);
       return;
     }
 
@@ -1394,7 +1551,11 @@ export function createCommandRouter(deps = {}) {
 
     if (action === "list" || action === "refresh") {
       try {
-        await sendMarkdown(chatId, await modelListMarkdown(session), "model-list", messageId);
+        const { markdown: listMd, models: listedModels } = await modelListData(session);
+        await sendModelCardOrMarkdown(chatId, session, listMd, "model-list", messageId, chatType, {
+          listedModels,
+          title: "🤖 Codex 模型列表",
+        });
       } catch (error) {
         await sendMarkdown(chatId, runtimeCommandErrorMarkdown("provider /models 查询失败", error), "model-list-error", messageId);
       }
@@ -1429,7 +1590,7 @@ export function createCommandRouter(deps = {}) {
       session.reasoningOverride = "";
       session.updatedAt = Date.now();
       saveSessions();
-      await sendMarkdown(chatId, modelStatusMarkdown(session, "已清除当前会话的 model/reasoning 覆盖。"), "model-clear", messageId);
+      await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session, "已清除当前会话的 model/reasoning 覆盖。"), "model-clear", messageId, chatType);
       return;
     }
 
@@ -1438,6 +1599,25 @@ export function createCommandRouter(deps = {}) {
     const first = String(args[0] || "").toLowerCase();
 
     try {
+      if (persist && !args.length) {
+        const curSettings = effectiveSessionSettings(session);
+        if (!curSettings.model) {
+          await sendText(chatId, "当前没有可保存的模型，请先指定：`/model save <模型ID> [推理强度]`。", "model-save-usage", messageId);
+          return;
+        }
+        await writeCodexConfigValue("model", curSettings.model);
+        if (curSettings.requestedReasoning) {
+          await writeCodexConfigValue("model_reasoning_effort", curSettings.requestedReasoning);
+        }
+        session.modelOverride = "";
+        session.reasoningOverride = "";
+        session.providerBundleOverride = "";
+        session.updatedAt = Date.now();
+        saveSessions();
+        await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session, "已将当前模型与推理强度保存为全局默认。"), "model-set", messageId, chatType);
+        return;
+      }
+
       if (first === "effort" || first === "reasoning") {
         const effort = normalizeReasoningEffort(args[1]);
         if (!effort) {
@@ -1450,14 +1630,14 @@ export function createCommandRouter(deps = {}) {
           } catch (err) {
             liveLookup = { ok: false, error: String(err?.message || err).slice(0, 160) };
           }
-          await sendMarkdown(chatId, modelCapabilityMarkdown(session, { includeUsage: true, liveLookup }), "model-effort-usage", messageId);
+          await sendModelCardOrMarkdown(chatId, session, modelCapabilityMarkdown(session, { includeUsage: true, liveLookup }), "model-effort-usage", messageId, chatType);
           return;
         }
         const curSettings = effectiveSessionSettings(session);
         await validateReasoningSelectionLive(session, curSettings.provider, curSettings.model, effort);
         if (persist) await writeCodexConfigValue("model_reasoning_effort", effort);
         setSessionOverride(session, "reasoningOverride", effort);
-        await sendMarkdown(chatId, modelStatusMarkdown(session, persist ? "已切换并保存 reasoning。" : "已切换当前会话 reasoning。"), "model-effort", messageId);
+        await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session, persist ? "已切换并保存 reasoning。" : "已切换当前会话 reasoning。"), "model-effort", messageId, chatType);
         return;
       }
 
@@ -1487,21 +1667,23 @@ export function createCommandRouter(deps = {}) {
       }
       session.updatedAt = Date.now();
       saveSessions();
-      await sendMarkdown(chatId, modelStatusMarkdown(session, persist ? "已切换并保存 model 设置。" : "已切换当前会话 model 设置。"), "model-set", messageId);
+      await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session, persist ? "已切换并保存 model 设置。" : "已切换当前会话 model 设置。"), "model-set", messageId, chatType);
     } catch (error) {
       await sendMarkdown(chatId, runtimeCommandErrorMarkdown("model 操作失败", error), "model-error", messageId);
     }
   }
 
-  async function handleEffortCommand(chatId, rest, messageId) {
+  async function handleEffortCommand(chatId, rest, messageId, chatType = "") {
     const trimmed = String(rest || "").trim();
     const lower = trimmed.toLowerCase();
     if (!trimmed || lower === "status" || lower === "view") {
       await syncChatSessionsWithCodex(chatId);
       const session = getSession(chatId);
       let liveLookup = null;
+      let listedModels = null;
       try {
         const listed = await listCurrentProviderModels(session);
+        listedModels = listed.models || null;
         const cur = effectiveSessionSettings(session);
         const matched = (listed.models || []).find((item) => (item.id || item.model) === cur.model) || null;
         const liveEfforts = extractLiveEffortsFromModel(matched);
@@ -1513,7 +1695,7 @@ export function createCommandRouter(deps = {}) {
       } catch (err) {
         liveLookup = { ok: false, error: String(err?.message || err).slice(0, 160) };
       }
-      await sendMarkdown(chatId, modelCapabilityMarkdown(session, { includeUsage: true, liveLookup }), "effort-status", messageId);
+      await sendModelCardOrMarkdown(chatId, session, modelCapabilityMarkdown(session, { includeUsage: true, liveLookup }), "effort-status", messageId, chatType, { listedModels });
       return;
     }
     if (["clear", "default", "reset"].includes(lower)) {
@@ -1526,10 +1708,10 @@ export function createCommandRouter(deps = {}) {
       session.reasoningOverride = "";
       session.updatedAt = Date.now();
       saveSessions();
-      await sendMarkdown(chatId, modelStatusMarkdown(session, "已清除当前会话的推理强度覆盖，恢复默认。"), "effort-clear", messageId);
+      await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session, "已清除当前会话的推理强度覆盖，恢复默认。"), "effort-clear", messageId, chatType);
       return;
     }
-    await handleModelCommand(chatId, `effort ${trimmed}`, messageId);
+    await handleModelCommand(chatId, `effort ${trimmed}`, messageId, chatType);
   }
 
   function normalizeReasoningEffort(value) {
@@ -1680,7 +1862,7 @@ export function createCommandRouter(deps = {}) {
     ].filter(Boolean).join("\n");
   }
 
-  async function modelListMarkdown(session) {
+  async function modelListData(session) {
     const settings = effectiveSessionSettings(session);
     const result = await listCurrentProviderModels(session);
     const models = result.models;
@@ -1735,7 +1917,11 @@ export function createCommandRouter(deps = {}) {
     }
     lines.push("切当前会话：`/model <模型ID> [推理强度]`，例如 `/model gpt-5.6-sol max`");
     lines.push("保存为全局默认：`/model save <模型ID> [推理强度]`");
-    return lines.join("\n");
+    return { markdown: lines.join("\n"), models };
+  }
+
+  async function modelListMarkdown(session) {
+    return (await modelListData(session)).markdown;
   }
 
   async function handleFastCommand(chatId, rest, messageId) {

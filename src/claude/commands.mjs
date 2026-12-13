@@ -60,7 +60,8 @@ export function claudeHelpMarkdown({ shared = false } = {}) {
 export function createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions,
   activeJobs, getChatState, getSession, queueSummary = () => '无', testModel,
   refreshModels = null, probeCapabilities = null, now = Date.now, sharedSessions, resolveSession, accessContextFor,
-  onConfigChange = null, onProviderSwitched = null, hasWarm = null, hasBackground = null, backgroundTaskCount = null }) {
+  onConfigChange = null, onProviderSwitched = null, hasWarm = null, hasBackground = null, backgroundTaskCount = null,
+  getInteractionFeatures = null }) {
   const dataRoot = claudeDataRootFromConfig(config);
   function currentProvider(session) { return providers().find((p) => p.id === settings(session).provider); }
   function isProviderReady(p) {
@@ -74,6 +75,57 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       return { efforts: cap.supportedEffortLevels, capability: cap, fromLive: true };
     }
     return { efforts: [...CLAUDE_EFFORTS], capability: null, fromLive: false };
+  }
+  async function sendModelCardOrReply(event, session, markdownText, reply, { models = null, capMap = null, title = '🤖 Claude 模型与思考强度' } = {}) {
+    const selected = settings(session);
+    const provider = currentProvider(session);
+    const effectiveCapMap = capMap || provider?.modelCapabilities || {};
+    const rawModels = Array.isArray(models) && models.length
+      ? models
+      : (Array.isArray(provider?.models) && provider.models.length ? provider.models : [selected.model]);
+    const modelOptions = [...new Set(rawModels.filter(Boolean))].map((m) => {
+      const cap = lookupClaudeModelCapability(m, effectiveCapMap);
+      return {
+        id: m,
+        efforts: Array.isArray(cap?.supportedEffortLevels) ? cap.supportedEffortLevels : [],
+        current: m === selected.model,
+      };
+    });
+    const { efforts } = liveEffortsFor(selected.model, effectiveCapMap);
+    const sentAsCard = await getInteractionFeatures?.()?.sendModelControlCard?.({
+      chatId: event.chat_id,
+      chatType: event.chat_type || '',
+      sourceMessageId: event.message_id || event.id || '',
+      markdownText,
+      models: modelOptions,
+      currentModel: selected.model,
+      efforts,
+      currentEffort: selected.reasoning,
+      title,
+    });
+    if (!sentAsCard) await reply(markdownText);
+  }
+  async function sendProviderCardOrReply(event, session, markdownText, reply, { title = '🔌 Claude 渠道与默认设置' } = {}) {
+    const selected = settings(session);
+    const providerOptions = providers().map((p) => ({
+      id: p.id,
+      label: p.authMode === 'official'
+        ? `${p.name || '官方账号'}${isProviderReady(p) ? '' : ' (需重登)'}`
+        : (p.name && p.name !== p.id ? p.name : ''),
+      current: p.id === selected.provider,
+    }));
+    const sentAsCard = await getInteractionFeatures?.()?.sendProviderControlCard?.({
+      chatId: event.chat_id,
+      chatType: event.chat_type || '',
+      sourceMessageId: event.message_id || event.id || '',
+      markdownText,
+      providers: providerOptions,
+      currentProvider: selected.provider,
+      efforts: [...CLAUDE_EFFORTS],
+      currentEffort: selected.reasoning,
+      title,
+    });
+    if (!sentAsCard) await reply(markdownText);
   }
   function persistDefaults(patch, { enginePatch = null, providerMeta = null } = {}) {
     if (!config.claudeBotConfig) throw new Error('当前 Bot 没有可写的默认配置路径');
@@ -250,7 +302,8 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       if (!action) {
         const p = currentProvider(session);
         const modeLabel = p?.authMode === 'official' ? '官方订阅账号' : p?.baseUrl || '';
-        await reply(`当前 Claude 渠道：${p.name || p.id} (${p.id})\n${modeLabel}\n\n用法：/provider list、/provider <id>、/provider save <id>、/provider clear`); return true;
+        const text = `当前 Claude 渠道：${p.name || p.id} (${p.id})\n${modeLabel}\n\n用法：/provider list、/provider <id> [强度]、/provider save [id] [强度]、/provider clear`;
+        await sendProviderCardOrReply(event, session, text, reply); return true;
       }
       if (action === 'list' && !args[1]) {
         const listLines = providers().map((p) => {
@@ -259,7 +312,8 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
             : p.baseUrl;
           return `${p.id}${p.id === settings(session).provider ? ' ← 当前' : ''} · ${p.name || p.id} · ${tag}`;
         });
-        await reply(listLines.join('\n') || '尚无 Claude 渠道或官方账号'); return true;
+        const text = listLines.join('\n') || '尚无 Claude 渠道或官方账号';
+        await sendProviderCardOrReply(event, session, text, reply, { title: '🔌 Claude 渠道列表' }); return true;
       }
       if (['shortcuts', 'shortcut', 'bundles', 'bundle'].includes(action) || (action === 'list' && ['shortcuts', 'shortcut', 'bundles', 'bundle'].includes(args[1]))) {
         await reply('Claude 当前未配置旧渠道组合快捷方式。使用 /provider list 查看真实渠道与官方账号。'); return true;
@@ -277,11 +331,28 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
           : handoffMode === 'restored-original'
             ? '已恢复 Claude 引擎默认渠道，并无损恢复原原生会话'
             : '已恢复 Claude 引擎默认渠道、模型与强度';
-        await reply(modelStatus(session, clearTitle)); return true;
+        await sendProviderCardOrReply(event, session, modelStatus(session, clearTitle), reply); return true;
       }
       const persist = action === 'save';
-      const id = persist ? args[1] : args[0];
-      if (!id || args.length > (persist ? 2 : 1)) throw new Error('用法：/provider <id>；或 /provider save <id>');
+      const tailArgs = persist ? args.slice(1) : [...args];
+      if (persist && tailArgs.length === 0) {
+        const current = settings(session);
+        const p = currentProvider(session);
+        if (!p || !isProviderReady(p)) throw new Error('Claude 渠道或官方账号凭据不可用，请在客户端配置并登录/应用');
+        await onConfigChange?.(event.chat_id, 'provider-change');
+        persistDefaults(
+          { mode: 'claude', id: p.id, name: p.name, authMode: p.authMode || 'api-key',
+            ...(p.authMode === 'official' ? { accountAlias: p.accountAlias || p.id, authKind: p.authKind || 'oauth-token', authHome: p.authHome || '' } : {}),
+            baseUrl: p.baseUrl, envKey: p.envKey, wireApi: p.wireApi || 'anthropic-messages', model: current.model, reasoning: current.reasoning },
+          { enginePatch: { provider: p.id, model: current.model, modelProvider: p.id, reasoning: current.reasoning }, providerMeta: p },
+        );
+        session.providerOverride = ''; session.modelOverride = ''; session.reasoningOverride = '';
+        changed(session);
+        await sendProviderCardOrReply(event, session, modelStatus(session, '已将当前渠道、模型与强度保存为全部 Claude Bot 引擎默认'), reply); return true;
+      }
+      if (!tailArgs[0] || tailArgs.length > 2) throw new Error('用法：/provider <id> [强度]；或 /provider save [id] [强度]');
+      const id = tailArgs[0];
+      const requestedEffort = tailArgs[1] ? validEffort(tailArgs[1]) : null;
       const p = providers().find((item) => item.id === id);
       if (!p || !isProviderReady(p)) throw new Error('Claude 渠道或官方账号凭据不可用，请在客户端配置并登录/应用');
       await onConfigChange?.(event.chat_id, 'provider-change');
@@ -299,10 +370,14 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       }
       const modelCompatible = Boolean(prevSettings.model && targetModels.includes(prevSettings.model));
       const nextModel = modelCompatible ? prevSettings.model : (p.model || targetModels[0]);
-      const { efforts: allowedEfforts } = liveEffortsFor(nextModel, targetCaps);
-      const nextEffort = allowedEfforts.includes(prevSettings.reasoning)
-        ? prevSettings.reasoning
-        : (allowedEfforts.includes(p.effort) ? p.effort : (allowedEfforts.includes('high') ? 'high' : allowedEfforts[0] || 'high'));
+      const { efforts: allowedEfforts, fromLive } = liveEffortsFor(nextModel, targetCaps);
+      if (requestedEffort && fromLive && !allowedEfforts.includes(requestedEffort)) {
+        throw new Error(`模型 ${nextModel} 当前实时支持的思考强度为：${allowedEfforts.join('、')}`);
+      }
+      const nextEffort = requestedEffort
+        || (allowedEfforts.includes(prevSettings.reasoning)
+          ? prevSettings.reasoning
+          : (allowedEfforts.includes(p.effort) ? p.effort : (allowedEfforts.includes('high') ? 'high' : allowedEfforts[0] || 'high')));
       const compatNote = !modelCompatible && prevSettings.model && nextModel !== prevSettings.model
         ? `\n（原模型 \`${prevSettings.model}\` 不在目标渠道目录中，已自动切换为 \`${nextModel}\`）`
         : '';
@@ -330,16 +405,16 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
           : (persist
             ? '已切换并保存为全部 Claude Bot 引擎默认渠道'
             : '已切换当前会话渠道');
-      await reply(`${modelStatus(session, switchTitle)}${compatNote}`); return true;
+      await sendProviderCardOrReply(event, session, `${modelStatus(session, switchTitle)}${compatNote}`, reply); return true;
     }
     if (!['/model', '/effort'].includes(command.name)) return false;
     if (command.name === '/effort') {
-      if (!action || ['status', 'view'].includes(action)) { await reply(modelStatus(session)); return true; }
+      if (!action || ['status', 'view'].includes(action)) { await sendModelCardOrReply(event, session, modelStatus(session), reply); return true; }
       if (action === 'save') args.splice(0, 1, 'save', 'effort');
       else args.unshift('effort');
     }
     const op = (args[0] || '').toLowerCase();
-    if (!op || ['status', 'view'].includes(op)) { await reply(modelStatus(session)); return true; }
+    if (!op || ['status', 'view'].includes(op)) { await sendModelCardOrReply(event, session, modelStatus(session), reply); return true; }
     const provider = currentProvider(session);
     if (['list', 'refresh'].includes(op)) {
       let models = provider.models || [provider.model]; let notice = '';
@@ -374,14 +449,15 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       const sourceLabel = provider.authMode === 'official'
         ? (capRes.ok ? '原生 CLI 实时探测' : '已保存目录')
         : (capRes.ok ? '渠道实时 /v1/models + 原生 CLI 实时能力' : '渠道实时 /v1/models');
-      await reply([
+      const listText = [
         '**Claude 可用模型列表**',
         `当前模型：\`${activeModel}\` · 思考强度：\`${settings(session).reasoning}\` · 渠道：\`${provider.id}\` · 来源：${sourceLabel}${notice}`,
         '',
         formatted.join('\n'),
         '',
         '切换：`/model <模型ID> [强度]` · 测活：`/model test <模型ID>` · 设为默认：`/model save <模型ID> [强度]`',
-      ].join('\n')); return true;
+      ].join('\n');
+      await sendModelCardOrReply(event, session, listText, reply, { models, capMap, title: '🤖 Claude 模型列表' }); return true;
     }
     if (['capability', 'capabilities'].includes(op)) {
       const activeModel = settings(session).model;
@@ -424,7 +500,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     if (['clear', 'default', 'reset'].includes(op)) {
       await onConfigChange?.(event.chat_id, 'model-change');
       session.modelOverride = ''; session.reasoningOverride = ''; changed(session);
-      await reply(modelStatus(session, '已恢复 Claude 引擎默认模型与强度')); return true;
+      await sendModelCardOrReply(event, session, modelStatus(session, '已恢复 Claude 引擎默认模型与强度'), reply); return true;
     }
     const persist = op === 'save';
     if (persist) args.shift();
@@ -432,13 +508,14 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       const current = settings(session);
       await onConfigChange?.(event.chat_id, 'model-change');
       persistDefaults(
-        { mode: 'claude', id: provider.id, name: provider.name, baseUrl: provider.baseUrl,
-          envKey: provider.envKey, wireApi: 'anthropic-messages', model: current.model, reasoning: current.reasoning },
+        { mode: 'claude', id: provider.id, name: provider.name, authMode: provider.authMode || 'api-key',
+          ...(provider.authMode === 'official' ? { accountAlias: provider.accountAlias || provider.id, authKind: provider.authKind || 'oauth-token', authHome: provider.authHome || '' } : {}),
+          baseUrl: provider.baseUrl, envKey: provider.envKey, wireApi: provider.wireApi || 'anthropic-messages', model: current.model, reasoning: current.reasoning },
         { enginePatch: { model: current.model, modelProvider: provider.id, reasoning: current.reasoning } },
       );
       session.modelOverride = ''; session.reasoningOverride = '';
       changed(session);
-      await reply(modelStatus(session, '已保存为全部 Claude Bot 引擎默认模型与强度'));
+      await sendModelCardOrReply(event, session, modelStatus(session, '已保存为全部 Claude Bot 引擎默认模型与强度'), reply);
       return true;
     }
     const effortOnly = ['effort', 'reasoning'].includes((args[0] || '').toLowerCase());
@@ -447,7 +524,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       await onConfigChange?.(event.chat_id, 'effort-change');
       session.reasoningOverride = '';
       changed(session);
-      await reply(modelStatus(session, '已清除会话思考强度覆盖，恢复默认'));
+      await sendModelCardOrReply(event, session, modelStatus(session, '已清除会话思考强度覆盖，恢复默认'), reply);
       return true;
     }
     const model = effortOnly ? settings(session).model : args[0];
@@ -485,7 +562,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       if (!effortOnly) session.modelOverride = model;
       if (effort) session.reasoningOverride = effort;
     }
-    changed(session); await reply(modelStatus(session, persist ? '已切换并保存为全部 Claude Bot 引擎默认' : '已切换当前会话设置；下一轮生效')); return true;
+    changed(session); await sendModelCardOrReply(event, session, modelStatus(session, persist ? '已切换并保存为全部 Claude Bot 引擎默认' : '已切换当前会话设置；下一轮生效'), reply); return true;
   }
   return { handle };
 }

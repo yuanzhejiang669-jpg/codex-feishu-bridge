@@ -1,4 +1,12 @@
-import { DELETE_CONFIRM_ARG_PATTERN, SWITCH_SESSION_ARG_PATTERN } from "./cards/action-cards.mjs";
+import {
+  DELETE_CONFIRM_ARG_PATTERN,
+  EFFORT_ARG_SET,
+  FORM_SUBMIT_NAMES,
+  KEEP_EFFORT_SENTINEL,
+  MODEL_ID_ARG_PATTERN,
+  PROVIDER_ID_ARG_PATTERN,
+  SWITCH_SESSION_ARG_PATTERN,
+} from "./cards/action-cards.mjs";
 import { RUN_BUTTON_MARKER } from "./cards/run-card-buttons.mjs";
 
 // Each static button behaves as if the owner had typed `text` into the chat.
@@ -11,7 +19,12 @@ export const RUN_BUTTON_ACTIONS = Object.freeze({
   list: Object.freeze({ text: "/list", anchor: "📋 会话列表（来自卡片按钮）", shortDebounce: true }),
   status: Object.freeze({ text: "/status", anchor: "ℹ️ 查看状态（来自卡片按钮）", shortDebounce: true }),
   model_list: Object.freeze({ text: "/model list", anchor: "🤖 模型列表（来自卡片按钮）", shortDebounce: true }),
+  model_refresh: Object.freeze({ text: "/model refresh", anchor: "🔄 刷新模型列表（来自卡片按钮）", shortDebounce: true }),
+  clear_model: Object.freeze({ text: "/model clear", anchor: "↩️ 恢复默认模型与强度（来自卡片按钮）", shortDebounce: true }),
+  save_model_current: Object.freeze({ text: "/model save", anchor: "💾 保存当前模型与强度为全局默认（来自卡片按钮）", shortDebounce: true }),
   provider_list: Object.freeze({ text: "/provider list", anchor: "🔌 渠道列表（来自卡片按钮）", shortDebounce: true }),
+  clear_provider: Object.freeze({ text: "/provider clear", anchor: "↩️ 恢复默认渠道（来自卡片按钮）", shortDebounce: true }),
+  save_provider_current: Object.freeze({ text: "/provider save", anchor: "💾 保存当前渠道为全局默认（来自卡片按钮）", shortDebounce: true }),
   cron_list: Object.freeze({ text: "/cron list", anchor: "⏰ 定时任务列表（来自卡片按钮）", shortDebounce: true }),
   reset: Object.freeze({ text: "/reset", anchor: "🔄 清空当前会话上下文（来自卡片按钮）" }),
   queue: Object.freeze({ text: "/queue", anchor: "📥 查看等待队列（来自卡片按钮）", shortDebounce: true }),
@@ -19,7 +32,97 @@ export const RUN_BUTTON_ACTIONS = Object.freeze({
   help: Object.freeze({ text: "/help", anchor: "❓ 全部命令帮助（来自卡片按钮）", shortDebounce: true }),
 });
 
-export const SPECIAL_CARD_ACTIONS = Object.freeze(["more", "retry", "switch_session", "confirm_delete"]);
+export const SPECIAL_CARD_ACTIONS = Object.freeze([
+  "more",
+  "retry",
+  "switch_session",
+  "confirm_delete",
+  "set_effort",
+  "apply_model_form",
+  "apply_provider_form",
+]);
+
+const FORM_SUBMIT_MAP = new Map([
+  [FORM_SUBMIT_NAMES.model_p2p, { action: "apply_model_form", chatType: "p2p" }],
+  [FORM_SUBMIT_NAMES.model_group, { action: "apply_model_form", chatType: "group" }],
+  [FORM_SUBMIT_NAMES.provider_p2p, { action: "apply_provider_form", chatType: "p2p" }],
+  [FORM_SUBMIT_NAMES.provider_group, { action: "apply_provider_form", chatType: "group" }],
+]);
+
+function parseJsonObject(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function validateScope(raw) {
+  const scope = String(raw ?? "").trim().toLowerCase();
+  if (!scope || scope === "session") return "session";
+  if (scope === "save") return "save";
+  return null;
+}
+
+function validateOptionalEffort(raw) {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (!value || value === KEEP_EFFORT_SENTINEL) return "";
+  return EFFORT_ARG_SET.has(value) ? value : null;
+}
+
+function parseFormSubmitAction(event) {
+  const actionName = String(event?.action_name || "").trim();
+  const spec = FORM_SUBMIT_MAP.get(actionName);
+  if (!spec) return null;
+  const form = parseJsonObject(event?.form_value);
+  if (!form) return null;
+  const chatId = String(event?.chat_id || "").trim();
+  const runMessageId = String(event?.message_id || event?.event_id || "").trim();
+  if (!chatId || !runMessageId) return null;
+
+  const scope = validateScope(form.scope);
+  if (!scope) return null;
+  const effort = validateOptionalEffort(form.effort);
+  if (effort === null) return null;
+
+  if (spec.action === "apply_model_form") {
+    const model = String(form.model ?? "").trim();
+    if (model && !MODEL_ID_ARG_PATTERN.test(model)) return null;
+    if (!model && !effort && scope !== "save") return null;
+    const arg = `${scope}:${model}:${effort}`;
+    return {
+      action: spec.action,
+      arg,
+      form: { model, effort, scope },
+      runMessageId,
+      chatId,
+      chatType: spec.chatType,
+      cardMessageId: String(event?.message_id || ""),
+      operatorOpenId: String(event?.operator_id || ""),
+      eventId: String(event?.event_id || ""),
+    };
+  }
+
+  const provider = String(form.provider ?? "").trim();
+  if (provider && !PROVIDER_ID_ARG_PATTERN.test(provider)) return null;
+  if (!provider && scope !== "save") return null;
+  const arg = `${scope}:${provider}:${effort}`;
+  return {
+    action: spec.action,
+    arg,
+    form: { provider, effort, scope },
+    runMessageId,
+    chatId,
+    chatType: spec.chatType,
+    cardMessageId: String(event?.message_id || ""),
+    operatorOpenId: String(event?.operator_id || ""),
+    eventId: String(event?.event_id || ""),
+  };
+}
 
 function validateSpecialActionArg(action, rawArg) {
   const arg = String(rawArg ?? "").trim();
@@ -29,6 +132,10 @@ function validateSpecialActionArg(action, rawArg) {
   if (action === "confirm_delete") {
     return DELETE_CONFIRM_ARG_PATTERN.test(arg) && /\d/.test(arg) ? arg : null;
   }
+  if (action === "set_effort") {
+    const normalized = arg.toLowerCase();
+    return EFFORT_ARG_SET.has(normalized) ? normalized : null;
+  }
   return "";
 }
 
@@ -36,17 +143,14 @@ function validateSpecialActionArg(action, rawArg) {
 export function parseRunButtonAction(event) {
   const actionTag = String(event?.action_tag || "");
   if (actionTag !== "button" && actionTag !== "select_static") return null;
-  let value = event?.action_value;
-  if (typeof value === "string") {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      return null;
-    }
+  if (actionTag === "button" && FORM_SUBMIT_MAP.has(String(event?.action_name || "").trim())) {
+    return parseFormSubmitAction(event);
   }
-  if (!value || typeof value !== "object" || value.bridge !== RUN_BUTTON_MARKER) return null;
+  let value = parseJsonObject(event?.action_value);
+  if (!value || value.bridge !== RUN_BUTTON_MARKER) return null;
   const action = String(value.action || "");
   if (actionTag === "select_static" && action !== "switch_session") return null;
+  if (action === "apply_model_form" || action === "apply_provider_form") return null;
   const isStatic = Object.prototype.hasOwnProperty.call(RUN_BUTTON_ACTIONS, action);
   const isSpecial = SPECIAL_CARD_ACTIONS.includes(action);
   if (!isStatic && !isSpecial) return null;
@@ -158,7 +262,13 @@ export function createCardActionHandler({
     const staticSpec = Object.prototype.hasOwnProperty.call(RUN_BUTTON_ACTIONS, parsed.action)
       ? RUN_BUTTON_ACTIONS[parsed.action]
       : null;
-    const useShortDebounce = Boolean(staticSpec?.shortDebounce || parsed.action === "switch_session");
+    const useShortDebounce = Boolean(
+      staticSpec?.shortDebounce
+      || parsed.action === "switch_session"
+      || parsed.action === "set_effort"
+      || parsed.action === "apply_model_form"
+      || parsed.action === "apply_provider_form",
+    );
     const dedupeKey = `${parsed.runMessageId}:${parsed.action}${parsed.arg ? `:${parsed.arg}` : ""}`;
     if (seenRecently(dedupeKey, useShortDebounce ? shortDebounceMs : dedupeWindowMs)) {
       log("INFO", "card action deduped", { eventId: parsed.eventId, action: parsed.action, runMessageId: parsed.runMessageId });
@@ -192,6 +302,47 @@ export function createCardActionHandler({
       await dispatchSynthetic(parsed, {
         text: `/confirm delete ${parsed.arg}`,
         anchorText: `🗑️ 确认删除会话 ${parsed.arg}（来自卡片按钮）`,
+      });
+      return;
+    }
+
+    if (parsed.action === "set_effort") {
+      await dispatchSynthetic(parsed, {
+        text: `/model effort ${parsed.arg}`,
+        anchorText: `🧠 切换当前会话思考强度为 ${parsed.arg}（来自卡片按钮）`,
+      });
+      return;
+    }
+
+    if (parsed.action === "apply_model_form") {
+      const { model, effort, scope } = parsed.form || {};
+      const isSave = scope === "save";
+      let text = "";
+      if (model && effort) text = isSave ? `/model save ${model} ${effort}` : `/model ${model} ${effort}`;
+      else if (model) text = isSave ? `/model save ${model}` : `/model ${model}`;
+      else if (effort) text = isSave ? `/model save effort ${effort}` : `/model effort ${effort}`;
+      else text = "/model save";
+      const scopeLabel = isSave ? "全局默认" : "当前会话";
+      const detail = [model, effort].filter(Boolean).join(" · ") || "当前配置";
+      await dispatchSynthetic(parsed, {
+        text,
+        anchorText: `🤖 ${isSave ? "保存" : "切换"}${scopeLabel}模型设置：${detail}（来自卡片表单）`,
+      });
+      return;
+    }
+
+    if (parsed.action === "apply_provider_form") {
+      const { provider, effort, scope } = parsed.form || {};
+      const isSave = scope === "save";
+      let text = "";
+      if (provider && effort) text = isSave ? `/provider save ${provider} ${effort}` : `/provider ${provider} ${effort}`;
+      else if (provider) text = isSave ? `/provider save ${provider}` : `/provider ${provider}`;
+      else text = "/provider save";
+      const scopeLabel = isSave ? "全局默认" : "当前会话";
+      const detail = [provider, effort ? `强度 ${effort}` : ""].filter(Boolean).join(" · ") || "当前渠道";
+      await dispatchSynthetic(parsed, {
+        text,
+        anchorText: `🔌 ${isSave ? "保存" : "切换"}${scopeLabel}渠道：${detail}（来自卡片表单）`,
       });
       return;
     }

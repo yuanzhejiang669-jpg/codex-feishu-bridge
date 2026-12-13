@@ -6,6 +6,27 @@ const MAX_SELECT_OPTIONS = 100;
 const VALID_CHAT_TYPES = new Set(["p2p", "group"]);
 export const DELETE_CONFIRM_ARG_PATTERN = /^[0-9,\-\s]{1,64}$/;
 export const SWITCH_SESSION_ARG_PATTERN = /^[1-9]\d{0,3}$/;
+export const MODEL_ID_ARG_PATTERN = /^[A-Za-z0-9._:@\/-]{1,128}$/;
+export const PROVIDER_ID_ARG_PATTERN = /^[A-Za-z0-9._:@\/+-]{1,160}$/;
+export const EFFORT_ARG_VALUES = Object.freeze([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+]);
+export const EFFORT_ARG_SET = new Set(EFFORT_ARG_VALUES);
+export const KEEP_EFFORT_SENTINEL = "__keep__";
+export const FORM_SUBMIT_NAMES = Object.freeze({
+  model_p2p: "cfb_model_p2p",
+  model_group: "cfb_model_group",
+  provider_p2p: "cfb_provider_p2p",
+  provider_group: "cfb_provider_group",
+});
 
 function buttonColumn(label, type, value) {
   return {
@@ -29,6 +50,29 @@ function buttonRow(buttons) {
     flex_mode: "none",
     horizontal_spacing: "8px",
     columns: buttons.map(([label, type, value]) => buttonColumn(label, type, value)),
+  };
+}
+
+function weightedButtonRow(buttons) {
+  return {
+    tag: "column_set",
+    flex_mode: "none",
+    horizontal_spacing: "small",
+    columns: buttons.map(([label, type, value]) => ({
+      tag: "column",
+      width: "weighted",
+      weight: 1,
+      elements: [
+        {
+          tag: "button",
+          text: { tag: "plain_text", content: label },
+          type,
+          size: "small",
+          width: "fill",
+          behaviors: [{ type: "callback", value }],
+        },
+      ],
+    })),
   };
 }
 
@@ -210,6 +254,367 @@ export function buildDeleteConfirmCard({ markdownText, confirmSpec, chatId, chat
     },
   };
   return withinByteBudget(card) ? card : null;
+}
+
+function normalizeEffortList(values = []) {
+  const present = new Set();
+  for (const raw of Array.isArray(values) ? values : []) {
+    const val = String(raw || "").trim().toLowerCase();
+    if (EFFORT_ARG_SET.has(val)) present.add(val);
+  }
+  return EFFORT_ARG_VALUES.filter((effort) => present.has(effort));
+}
+
+function normalizeModelOptions(models = [], currentModel = "") {
+  const seen = new Set();
+  const options = [];
+  const active = String(currentModel || "").trim();
+
+  const pushEntry = (raw) => {
+    const id = String(typeof raw === "string" ? raw : (raw?.id || raw?.model || "")).trim();
+    if (!id || !MODEL_ID_ARG_PATTERN.test(id) || seen.has(id)) return;
+    seen.add(id);
+    const isCurrent = Boolean(raw?.current || (active && id === active));
+    const efforts = Array.isArray(raw?.efforts) ? normalizeEffortList(raw.efforts) : [];
+    const name = typeof raw === "object" && raw?.label && raw.label !== id ? String(raw.label).trim() : "";
+    const parts = [id];
+    if (isCurrent) parts.push("(当前)");
+    if (name && name.toLowerCase() !== id.toLowerCase()) parts.push(`· ${name}`);
+    else if (efforts.length) parts.push(`· ${efforts.join("/")}`);
+    options.push({
+      id,
+      current: isCurrent,
+      efforts,
+      label: clipOptionText(parts.join(" "), 48),
+    });
+  };
+
+  for (const item of Array.isArray(models) ? models : []) {
+    pushEntry(item);
+    if (options.length >= MAX_SELECT_OPTIONS) break;
+  }
+  if (active && MODEL_ID_ARG_PATTERN.test(active) && !seen.has(active)) {
+    options.unshift({
+      id: active,
+      current: true,
+      efforts: [],
+      label: clipOptionText(`${active} (当前)`, 48),
+    });
+    if (options.length > MAX_SELECT_OPTIONS) options.length = MAX_SELECT_OPTIONS;
+  }
+  return options;
+}
+
+function normalizeProviderOptions(providers = [], currentProvider = "") {
+  const seen = new Set();
+  const options = [];
+  const active = String(currentProvider || "").trim();
+
+  const pushEntry = (raw) => {
+    const id = String(typeof raw === "string" ? raw : (raw?.id || raw?.alias || "")).trim();
+    if (!id || !PROVIDER_ID_ARG_PATTERN.test(id) || seen.has(id)) return;
+    seen.add(id);
+    const isCurrent = Boolean(raw?.current || (active && id === active));
+    const name = typeof raw === "object" && raw?.label && raw.label !== id ? String(raw.label).trim() : "";
+    const parts = [id];
+    if (isCurrent) parts.push("(当前)");
+    if (name && name.toLowerCase() !== id.toLowerCase()) parts.push(`· ${name}`);
+    options.push({
+      id,
+      current: isCurrent,
+      label: clipOptionText(parts.join(" "), 48),
+    });
+  };
+
+  for (const item of Array.isArray(providers) ? providers : []) {
+    pushEntry(item);
+    if (options.length >= MAX_SELECT_OPTIONS) break;
+  }
+  if (active && PROVIDER_ID_ARG_PATTERN.test(active) && !seen.has(active)) {
+    options.unshift({
+      id: active,
+      current: true,
+      label: clipOptionText(`${active} (当前)`, 48),
+    });
+    if (options.length > MAX_SELECT_OPTIONS) options.length = MAX_SELECT_OPTIONS;
+  }
+  return options;
+}
+
+function effortButtonRows(efforts, currentEffort, base) {
+  if (!efforts.length) return [];
+  const active = String(currentEffort || "").trim().toLowerCase();
+  const hasLong = efforts.some((e) => e.length > 6);
+  const perRow = (!hasLong && efforts.length <= 4) ? efforts.length : 3;
+  const rows = [];
+  for (let i = 0; i < efforts.length; i += perRow) {
+    const slice = efforts.slice(i, i + perRow);
+    rows.push(weightedButtonRow(slice.map((effort) => [
+      effort,
+      effort === active ? "primary_filled" : "default",
+      { ...base, action: "set_effort", arg: effort },
+    ])));
+  }
+  return rows;
+}
+
+// Interactive Card JSON 2.0 for /model, /model list, /model refresh, /effort across all 3 engines.
+export function buildModelControlCard({
+  markdownText,
+  models = [],
+  currentModel = "",
+  efforts = [],
+  currentEffort = "",
+  title = "🤖 模型与思考强度",
+  chatId,
+  chatType,
+  sourceMessageId = "",
+} = {}) {
+  const safeChatId = String(chatId || "").trim();
+  const safeChatType = String(chatType || "").trim();
+  const text = String(markdownText || "").trim();
+  if (!safeChatId || !VALID_CHAT_TYPES.has(safeChatType) || !text) return null;
+
+  const activeModel = String(currentModel || "").trim();
+  const activeEffort = String(currentEffort || "").trim().toLowerCase();
+  const allModels = normalizeModelOptions(models, activeModel);
+  const quickEfforts = normalizeEffortList(efforts);
+  const formEfforts = normalizeEffortList([
+    ...quickEfforts,
+    activeEffort,
+    ...allModels.flatMap((m) => m.efforts || []),
+  ]);
+  if (!allModels.length && !formEfforts.length) return null;
+
+  const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: sourceMessageId || `model_${Date.now()}` });
+  const mdElements = markdownElements(text);
+  const submitName = safeChatType === "group" ? FORM_SUBMIT_NAMES.model_group : FORM_SUBMIT_NAMES.model_p2p;
+
+  const makeCard = (modelOpts) => {
+    const elements = [...mdElements];
+
+    if (quickEfforts.length) {
+      elements.push(noteMd("⚡ 当前模型快捷强度（点击即刻应用到当前会话）："));
+      elements.push(...effortButtonRows(quickEfforts, activeEffort, base));
+    }
+
+    const formElements = [];
+    if (modelOpts.length) {
+      const modelSelect = {
+        tag: "select_static",
+        name: "model",
+        width: "fill",
+        placeholder: { tag: "plain_text", content: `选择模型（共 ${modelOpts.length} 个）` },
+        options: modelOpts.map((item) => ({
+          text: { tag: "plain_text", content: item.label },
+          value: item.id,
+        })),
+      };
+      if (activeModel && modelOpts.some((item) => item.id === activeModel)) {
+        modelSelect.initial_option = activeModel;
+      }
+      formElements.push(modelSelect);
+    }
+
+    if (formEfforts.length) {
+      const effortOptions = [
+        { text: { tag: "plain_text", content: "思考强度：保持当前 / 自动" }, value: KEEP_EFFORT_SENTINEL },
+        ...formEfforts.map((effort) => ({
+          text: { tag: "plain_text", content: effort === activeEffort ? `思考强度：${effort} (当前)` : `思考强度：${effort}` },
+          value: effort,
+        })),
+      ];
+      formElements.push({
+        tag: "select_static",
+        name: "effort",
+        width: "fill",
+        placeholder: { tag: "plain_text", content: "选择思考强度" },
+        initial_option: formEfforts.includes(activeEffort) ? activeEffort : KEEP_EFFORT_SENTINEL,
+        options: effortOptions,
+      });
+    }
+
+    formElements.push({
+      tag: "select_static",
+      name: "scope",
+      width: "fill",
+      placeholder: { tag: "plain_text", content: "选择生效范围" },
+      initial_option: "session",
+      options: [
+        { text: { tag: "plain_text", content: "生效范围：仅当前会话（/model）" }, value: "session" },
+        { text: { tag: "plain_text", content: "生效范围：保存为全局默认（/model save）" }, value: "save" },
+      ],
+    });
+
+    formElements.push({
+      tag: "button",
+      name: submitName,
+      text: { tag: "plain_text", content: modelOpts.length ? "确认切换模型与强度" : "确认应用思考强度" },
+      type: "primary_filled",
+      size: "small",
+      width: "fill",
+      form_action_type: "submit",
+    });
+
+    elements.push({
+      tag: "form",
+      name: "cfb_model_form",
+      direction: "vertical",
+      elements: formElements,
+    });
+
+    elements.push(weightedButtonRow([
+      ["存为全局", "default", { ...base, action: "save_model_current" }],
+      ["恢复默认", "default", { ...base, action: "clear_model" }],
+      ["刷新列表", "default", { ...base, action: "model_refresh" }],
+    ]));
+
+    return {
+      schema: "2.0",
+      config: {
+        summary: { content: title },
+      },
+      header: {
+        title: { tag: "plain_text", content: title },
+        template: "blue",
+      },
+      body: { elements },
+    };
+  };
+
+  if (!allModels.length) {
+    const candidate = makeCard([]);
+    return withinByteBudget(candidate) ? candidate : null;
+  }
+
+  let limit = allModels.length;
+  while (limit > 0) {
+    const candidate = makeCard(allModels.slice(0, limit));
+    if (withinByteBudget(candidate)) return candidate;
+    limit = Math.floor(limit / 2);
+  }
+  const minimal = makeCard([]);
+  return withinByteBudget(minimal) ? minimal : null;
+}
+
+// Interactive Card JSON 2.0 for /provider and /provider list across all 3 engines.
+export function buildProviderControlCard({
+  markdownText,
+  providers = [],
+  currentProvider = "",
+  efforts = [],
+  currentEffort = "",
+  title = "🔌 渠道与默认设置",
+  chatId,
+  chatType,
+  sourceMessageId = "",
+} = {}) {
+  const safeChatId = String(chatId || "").trim();
+  const safeChatType = String(chatType || "").trim();
+  const text = String(markdownText || "").trim();
+  if (!safeChatId || !VALID_CHAT_TYPES.has(safeChatType) || !text) return null;
+
+  const activeProvider = String(currentProvider || "").trim();
+  const activeEffort = String(currentEffort || "").trim().toLowerCase();
+  const allProviders = normalizeProviderOptions(providers, activeProvider);
+  if (!allProviders.length) return null;
+
+  const formEfforts = normalizeEffortList([...efforts, activeEffort]);
+  const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: sourceMessageId || `provider_${Date.now()}` });
+  const mdElements = markdownElements(text);
+  const submitName = safeChatType === "group" ? FORM_SUBMIT_NAMES.provider_group : FORM_SUBMIT_NAMES.provider_p2p;
+
+  const makeCard = (providerOpts) => {
+    const formElements = [];
+    const providerSelect = {
+      tag: "select_static",
+      name: "provider",
+      width: "fill",
+      placeholder: { tag: "plain_text", content: `选择渠道 / 账号（共 ${providerOpts.length} 个）` },
+      options: providerOpts.map((item) => ({
+        text: { tag: "plain_text", content: item.label },
+        value: item.id,
+      })),
+    };
+    if (activeProvider && providerOpts.some((item) => item.id === activeProvider)) {
+      providerSelect.initial_option = activeProvider;
+    }
+    formElements.push(providerSelect);
+
+    if (formEfforts.length) {
+      formElements.push({
+        tag: "select_static",
+        name: "effort",
+        width: "fill",
+        placeholder: { tag: "plain_text", content: "切换后思考强度（可选）" },
+        initial_option: KEEP_EFFORT_SENTINEL,
+        options: [
+          { text: { tag: "plain_text", content: "思考强度：保持当前 / 自动" }, value: KEEP_EFFORT_SENTINEL },
+          ...formEfforts.map((effort) => ({
+            text: { tag: "plain_text", content: `思考强度：${effort}` },
+            value: effort,
+          })),
+        ],
+      });
+    }
+
+    formElements.push({
+      tag: "select_static",
+      name: "scope",
+      width: "fill",
+      placeholder: { tag: "plain_text", content: "选择生效范围" },
+      initial_option: "session",
+      options: [
+        { text: { tag: "plain_text", content: "生效范围：仅当前会话（/provider）" }, value: "session" },
+        { text: { tag: "plain_text", content: "生效范围：保存为全局默认（/provider save）" }, value: "save" },
+      ],
+    });
+
+    formElements.push({
+      tag: "button",
+      name: submitName,
+      text: { tag: "plain_text", content: "确认切换渠道" },
+      type: "primary_filled",
+      size: "small",
+      width: "fill",
+      form_action_type: "submit",
+    });
+
+    const elements = [
+      ...mdElements,
+      {
+        tag: "form",
+        name: "cfb_provider_form",
+        direction: "vertical",
+        elements: formElements,
+      },
+      weightedButtonRow([
+        ["存为全局", "default", { ...base, action: "save_provider_current" }],
+        ["恢复默认", "default", { ...base, action: "clear_provider" }],
+        ["模型列表", "default", { ...base, action: "model_list" }],
+      ]),
+    ];
+
+    return {
+      schema: "2.0",
+      config: {
+        summary: { content: title },
+      },
+      header: {
+        title: { tag: "plain_text", content: title },
+        template: "indigo",
+      },
+      body: { elements },
+    };
+  };
+
+  let limit = allProviders.length;
+  while (limit > 0) {
+    const candidate = makeCard(allProviders.slice(0, limit));
+    if (withinByteBudget(candidate)) return candidate;
+    limit = Math.floor(limit / 2);
+  }
+  return null;
 }
 
 export async function sendInteractiveCard(larkJsonWithData, { chatId, card, dedupeKey = "", log = () => {} } = {}) {
