@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 
 import { SnapshotCache } from "../src/snapshot-cache.mjs";
 import { runBrowserWorkflow } from "../src/workflow.mjs";
+import { readFile } from "node:fs/promises";
+import vm from "node:vm";
 
 function result(data, isError = false) {
   return {
@@ -38,6 +40,24 @@ const stopped = await runBrowserWorkflow([
 });
 assert.equal(stopped.stoppedAt, 0);
 assert.equal(stopped.results.length, 1);
+
+const batchFailed = await runBrowserWorkflow([{ tool: "browser_cdp_batch" }, { tool: "echo" }], {
+  invoke: async tool => tool === "browser_cdp_batch"
+    ? result({ ok: false, tabId: 4, results: [{ ok: false }] }, true) : result({ ok: true }),
+});
+assert.equal(batchFailed.stoppedAt, 0);
+assert.equal(batchFailed.results[0].data.results[0].ok, false);
+
+const serverSource = await readFile(new URL("../src/server.mjs", import.meta.url), "utf8");
+assert.ok(serverSource.includes('replace(/^\\$\\{[^}]+\\}$/, "")'));
+assert.ok(serverSource.includes("if (!ok) response.isError = true"));
+
+const background = await readFile(new URL("../extension/codex_browser_bridge/background.js", import.meta.url), "utf8");
+new vm.Script(background);
+assert.ok(background.includes("withTabDebuggerLock(tabId, debuggerDeadline(msg)"));
+assert.ok(background.includes("withTabDebuggerLock(tabId, deadline"));
+assert.ok(background.includes("beforeDeadline(deadline"));
+assert.ok(background.includes("await withTabDebuggerLock(tabId, deadline"));
 
 await assert.rejects(
   () => runBrowserWorkflow([{ tool: "browser_workflow" }], { invoke: async () => result({}) }),

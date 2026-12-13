@@ -20,7 +20,8 @@ const EXTENSION_BRIDGE_HOST = process.env.BROWSER_CONTROL_EXTENSION_HOST || "127
 const EXTENSION_BRIDGE_PORT = Number(process.env.BROWSER_CONTROL_EXTENSION_PORT || 18795);
 const DEFAULT_EXTENSION_BRIDGE_TOKEN = "<local-extension-token>";
 const CONFIG_EXTENSION_BRIDGE_TOKEN = readCodexConfigExtensionToken();
-const EXTENSION_BRIDGE_TOKEN = String(process.env.BROWSER_CONTROL_EXTENSION_TOKEN || CONFIG_EXTENSION_BRIDGE_TOKEN || DEFAULT_EXTENSION_BRIDGE_TOKEN);
+const envToken = (process.env.BROWSER_CONTROL_EXTENSION_TOKEN || "").trim().replace(/^\$\{[^}]+\}$/, "");
+const EXTENSION_BRIDGE_TOKEN = String(envToken || CONFIG_EXTENSION_BRIDGE_TOKEN || DEFAULT_EXTENSION_BRIDGE_TOKEN);
 const EXTENSION_BRIDGE_REQUIRE_TOKEN = process.env.BROWSER_CONTROL_EXTENSION_REQUIRE_TOKEN !== "0";
 const EXTENSION_BRIDGE_ALLOW_UNSAFE_CSP = process.env.BROWSER_CONTROL_ALLOW_UNSAFE_CSP === "1";
 const EXTENSION_ALLOW_MANAGEMENT = boolEnv(process.env.BROWSER_CONTROL_ALLOW_EXTENSION_MANAGEMENT);
@@ -1664,8 +1665,10 @@ async function resolveExtensionSessionForTool(args = {}) {
 
 async function extensionExecuteForTool(session, code, args = {}) {
   assertExtensionCommandAllowed(code);
-  if (!session?.proxy) return extensionExecute(session, code, args);
-  const timeoutMs = Number(args.timeoutMs || 15000);
+  const requested = Number(args.timeoutMs ?? code?.timeoutMs ?? 15000);
+  const timeoutMs = Number.isFinite(requested) ? Math.min(120000, Math.max(1000, requested)) : 15000;
+  if (code?.cmd === "cdp" || code?.cmd === "batch") code = { ...code, timeoutMs };
+  if (!session?.proxy) return extensionExecute(session, code, { ...args, timeoutMs });
   const response = await postExtensionBridge({
     cmd: "execute_js",
     sessionId: session.id,
@@ -2948,7 +2951,10 @@ async function runCdpBatch(cdp, commands, args = {}) {
 async function toolBrowserCdpBatch(args = {}) {
   return withTab(args, async (cdp, tab) => {
     const results = await runCdpBatch(cdp, args.commands, args);
-    return toolResult({ ok: results.every((item) => item.ok), tabId: tab.id, results });
+    const ok = results.every((item) => item.ok);
+    const response = toolResult({ ok, tabId: tab.id, results });
+    if (!ok) response.isError = true;
+    return response;
   });
 }
 

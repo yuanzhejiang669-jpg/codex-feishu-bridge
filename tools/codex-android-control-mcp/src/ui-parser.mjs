@@ -358,8 +358,9 @@ export class AndroidSnapshotCache {
   }
 
   get(snapshotId, deviceId = "") {
-    if (snapshotId && this.byId.has(snapshotId)) {
-      return this.byId.get(snapshotId);
+    if (snapshotId) {
+      const entry = this.byId.get(snapshotId);
+      return entry && (!deviceId || entry.device_id === deviceId) ? entry : null;
     }
     if (deviceId && this.latestByDevice.has(deviceId)) {
       return this.latestByDevice.get(deviceId);

@@ -740,10 +740,16 @@ function sendUpdateState(value) {
 
 async function prepareUpdateInstall(restartNames, targetVersion) {
   return operationCoordinator.runExclusive("prepare-update-install", async () => {
+    try {
+      writeRecoveryMarker(managedDataRoot(), restartNames, targetVersion);
+    } catch (error) {
+      updateInstallPending = false;
+      throw error;
+    }
     updateInstallPending = true;
-    writeRecoveryMarker(managedDataRoot(), restartNames, targetVersion);
     const stoppedNames = [];
     try {
+      await recoverySupervisor?.stop?.();
       for (const name of restartNames) {
         await stopManagedBot(name, supervisorOptions());
         stoppedNames.push(name);
@@ -863,7 +869,7 @@ function managedBotForAction(name) {
 
 function feishuConsoleUrl(appId, section, brand = "feishu") {
   if (!/^cli_[A-Za-z0-9]+$/.test(String(appId || ""))) throw new Error("飞书 App ID 无效");
-  const suffix = section === "event" ? "event" : section === "bot" ? "bot" : "permission";
+  const suffix = section === "baseinfo" ? "baseinfo" : section === "event" ? "event" : section === "bot" ? "bot" : "permission";
   const host = String(brand || "").toLowerCase() === "lark" ? "open.larksuite.com" : "open.feishu.cn";
   return `https://${host}/app/${encodeURIComponent(appId)}/${suffix}`;
 }
@@ -1089,7 +1095,7 @@ async function requestDesktopQuit(requestedMode = "full") {
       cancelTrayWindowReleaseTimer();
       stopLegacyAdoptionTimer();
       stopProviderConfigurationTimer();
-      recoverySupervisor?.stop();
+      await recoverySupervisor?.stop?.();
       updaterService?.stop();
       if (plan.onlineNames.length > 0) {
         await stopAllManagedBotsOnQuit({
@@ -1159,6 +1165,8 @@ function createTray() {
 
 function createManagedRecoverySupervisor() {
   const supervisor = createRecoverySupervisor({
+    wrapTick: (runTick) => operationCoordinator.runExclusive("recovery-tick", runTick, { pause: false }),
+    onError: (error) => console.warn("recovery tick failed", error),
     inspectBots: async () => inspectManagedBots(managedDataRoot(), runtimeLocalAppData()),
     startBot: async (name) => {
       await loadState();
@@ -1167,8 +1175,6 @@ function createManagedRecoverySupervisor() {
       return result;
     },
   });
-  const rawTick = supervisor.tick.bind(supervisor);
-  supervisor.tick = () => operationCoordinator.runExclusive("recovery-tick", rawTick, { pause: false });
   return supervisor;
 }
 
@@ -1779,7 +1785,7 @@ if (!singleInstance) {
     });
     ipcMain.handle("desktop:open-feishu-console", async (_event, input) => {
       const bot = managedBotForAction(input?.name);
-      const section = input?.section === "event" ? "event" : input?.section === "bot" ? "bot" : "permission";
+      const section = input?.section === "baseinfo" ? "baseinfo" : input?.section === "event" ? "event" : input?.section === "bot" ? "bot" : "permission";
       await shell.openExternal(feishuConsoleUrl(bot.appId, section, bot.brand));
       return { ok: true, section };
     });
@@ -2001,7 +2007,7 @@ if (!singleInstance) {
     }
     stopLegacyAdoptionTimer();
     stopProviderConfigurationTimer();
-    recoverySupervisor?.stop();
+    void recoverySupervisor?.stop?.();
     updaterService?.stop();
     const proxyStatus = protocolProxyService?.snapshot().status;
     if (!proxyStoppedForQuit && new Set(["online", "starting"]).has(proxyStatus)) {

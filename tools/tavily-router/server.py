@@ -13,7 +13,7 @@ router = TavilyRouter()
 @mcp.tool()
 def tavily_search(
     query: str,
-    search_depth: str = 'advanced',
+    search_depth: str = 'basic',
     max_results: int = 5,
     include_answer: bool = True,
     include_raw_content: bool = False,

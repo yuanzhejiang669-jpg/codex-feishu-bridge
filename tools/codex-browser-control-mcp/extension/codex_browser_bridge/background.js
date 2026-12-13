@@ -129,11 +129,12 @@ async function handleCookies(msg, sender) {
 
 async function handleBatch(msg, sender) {
   const R = [];
-  let attached = null;
+  const deadline = debuggerDeadline(msg);
   const resolve$N = (params) => JSON.parse(JSON.stringify(params || {}).replace(/"\$(\d+)\.([^"]+)"/g,
     (_, i, path) => { let v = R[+i]; for (const k of path.split('.')) v = v[k]; return JSON.stringify(v); }));
   try {
-    for (const c of msg.commands) {
+    for (let i = 0; i < msg.commands.length; i++) {
+      const c = msg.commands[i];
       if (c.tabId === undefined && msg.tabId !== undefined) c.tabId = msg.tabId;
       if (c.cmd === 'cookies') {
         R.push(await handleCookies(c, sender));
@@ -142,51 +143,76 @@ async function handleBatch(msg, sender) {
         R.push({ ok: true, data: tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId })) });
       } else if (c.cmd === 'cdp') {
         const tabId = c.tabId || msg.tabId || sender.tab?.id;
-        if (attached !== tabId) {
-          if (attached) { await chrome.debugger.detach({ tabId: attached }); attached = null; }
-          await chrome.debugger.attach({ tabId }, '1.3');
-          attached = tabId;
-        }
-        R.push(await chrome.debugger.sendCommand({ tabId }, c.method, resolve$N(c.params)));
+        await withTabDebuggerLock(tabId, deadline, async send => {
+          while (true) {
+            const command = msg.commands[i];
+            R.push(await send(command.method, resolve$N(command.params)));
+            const next = msg.commands[i + 1];
+            if (next?.cmd !== 'cdp' || (next.tabId || msg.tabId || sender.tab?.id) !== tabId) break;
+            i++;
+          }
+        });
       } else {
         R.push({ ok: false, error: 'unknown cmd: ' + c.cmd });
       }
     }
-    if (attached) await chrome.debugger.detach({ tabId: attached });
     return { ok: true, results: R };
   } catch (e) {
-    if (attached) try { await chrome.debugger.detach({ tabId: attached }); } catch (_) {}
     return { ok: false, error: e.message, results: R };
   }
 }
 
 // Serialize chrome.debugger attach/send/detach per tabId to prevent concurrent CDP collisions.
 const tabDebuggerQueues = new Map();
-function withTabDebuggerLock(tabId, fn) {
+function debuggerDeadline(msg) {
+  const ms = Number(msg.timeoutMs ?? 15000);
+  return Date.now() + (Number.isFinite(ms) ? Math.min(120000, Math.max(1000, ms)) : 15000);
+}
+
+async function beforeDeadline(deadline, run) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error('CDP timeout');
+  let timer;
+  try {
+    return await Promise.race([run(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('CDP timeout')), remaining);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function withTabDebuggerLock(tabId, deadline, fn) {
   const key = Number(tabId);
   const prev = tabDebuggerQueues.get(key) || Promise.resolve();
-  const next = prev.catch(() => {}).then(() => fn());
-  const cleanup = next.finally(() => {
+  const next = prev.then(async () => {
+    if (Date.now() >= deadline) throw new Error('CDP timeout waiting for tab');
+    try {
+      await beforeDeadline(deadline, () => chrome.debugger.attach({ tabId }, '1.3'));
+      return await fn((method, params) => beforeDeadline(deadline,
+        () => chrome.debugger.sendCommand({ tabId }, method, params)));
+    } finally {
+      const detach = chrome.debugger.detach({ tabId }).catch(() => {});
+      if (Date.now() < deadline) await beforeDeadline(deadline, () => detach);
+    }
+  });
+  const cleanup = next.catch(() => {}).finally(() => {
     if (tabDebuggerQueues.get(key) === cleanup) tabDebuggerQueues.delete(key);
   });
   tabDebuggerQueues.set(key, cleanup);
-  return next;
+  // Expired waiters must leave the previous owner's queue intact.
+  return beforeDeadline(deadline, () => next);
 }
 
 async function handleCDP(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
-  return await withTabDebuggerLock(tabId, async () => {
-    try {
-      await chrome.debugger.attach({ tabId }, '1.3');
-      const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
-      await chrome.debugger.detach({ tabId });
-      return { ok: true, data: result };
-    } catch (e) {
-      try { await chrome.debugger.detach({ tabId }); } catch (_) {}
-      return { ok: false, error: e.message };
-    }
-  });
+  try {
+    const data = await withTabDebuggerLock(tabId, debuggerDeadline(msg), send => send(msg.method, msg.params || {}));
+    return { ok: true, data };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
 }
 // Filter out chrome:// and other internal tabs that can't be scripted
 const isScriptable = url => url && /^https?:/.test(url);
@@ -335,11 +361,9 @@ async function handleWsExec(data) {
       console.log('[CodexBridge-WS] CDP fallback for tab', tabId);
       const wrappedCode = buildCdpScript(data.code);
       try {
-        await chrome.debugger.attach({ tabId }, '1.3');
-        const cdpRes = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+        const cdpRes = await withTabDebuggerLock(tabId, debuggerDeadline(data), send => send('Runtime.evaluate', {
           expression: wrappedCode, awaitPromise: true, returnByValue: true
-        });
-        await chrome.debugger.detach({ tabId });
+        }));
         if (cdpRes.exceptionDetails) {
           const desc = cdpRes.exceptionDetails.exception?.description || 'CDP Error';
           res = { ok: false, error: { name: 'Error', message: desc, stack: desc } };
@@ -347,7 +371,6 @@ async function handleWsExec(data) {
           res = cdpRes.result.value;
         }
       } catch (cdpErr) {
-        try { await chrome.debugger.detach({ tabId }); } catch (_) {}
         res = { ok: false, error: { name: 'Error', message: 'CDP fallback failed: ' + cdpErr.message, stack: '' } };
       }
     }

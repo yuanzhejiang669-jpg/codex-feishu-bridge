@@ -16,7 +16,6 @@ export const RUN_BUTTON_ACTIONS = Object.freeze({
   stop: Object.freeze({ text: "/stop", anchor: "⏹ 停止当前任务（来自卡片按钮）", requireActive: true }),
   stop_queue: Object.freeze({ text: "/stop queue", anchor: "⏹ 停止当前任务并清空本聊天队列（来自卡片按钮）", requireActive: true }),
   continue: Object.freeze({ text: "继续", anchor: "▶️ 继续（来自卡片按钮）" }),
-  new: Object.freeze({ text: "/new", anchor: "🆕 新会话（来自卡片按钮）" }),
   compact: Object.freeze({ text: "/compact", anchor: "🗜️ 压缩上下文（来自卡片按钮）" }),
   list: Object.freeze({ text: "/list", anchor: "📋 会话列表（来自卡片按钮）", shortDebounce: true }),
   status: Object.freeze({ text: "/status", anchor: "ℹ️ 查看状态（来自卡片按钮）", shortDebounce: true }),
@@ -29,12 +28,14 @@ export const RUN_BUTTON_ACTIONS = Object.freeze({
   save_provider_current: Object.freeze({ text: "/provider save", anchor: "💾 保存当前渠道为全局默认（来自卡片按钮）", shortDebounce: true }),
   cron_list: Object.freeze({ text: "/cron list", anchor: "⏰ 定时任务列表（来自卡片按钮）", shortDebounce: true }),
   reset: Object.freeze({ text: "/reset", anchor: "🔄 清空当前会话上下文（来自卡片按钮）" }),
+  new: Object.freeze({ text: "/new", anchor: "🆕 新会话（来自卡片按钮）" }),
   queue: Object.freeze({ text: "/queue", anchor: "📥 查看等待队列（来自卡片按钮）", shortDebounce: true }),
   clear_queue: Object.freeze({ text: "/clearqueue", anchor: "🧹 清空本聊天等待队列（来自卡片按钮）", shortDebounce: true }),
   help: Object.freeze({ text: "/help", anchor: "❓ 全部命令帮助（来自卡片按钮）", shortDebounce: true }),
 });
 
 export const SPECIAL_CARD_ACTIONS = Object.freeze([
+  "reset_request", "reset_confirm", "reset_cancel",
   "more",
   "retry",
   "switch_session",
@@ -193,6 +194,7 @@ export function createCardActionHandler({
   enqueueSynthetic,
   notify,
   sendQuickActionsPanel = null,
+  sendResetConfirmCard = null,
   getRunPrompt = null,
   log = () => {},
   now = () => Date.now(),
@@ -200,6 +202,7 @@ export function createCardActionHandler({
   shortDebounceMs = 3_000,
 } = {}) {
   const recent = new Map();
+  const resetConfirmations = new Map();
 
   function seenRecently(key, windowMs) {
     const t = now();
@@ -279,6 +282,38 @@ export function createCardActionHandler({
       || parsed.action === "apply_model_form"
       || parsed.action === "apply_provider_form",
     );
+    if (parsed.action === "reset_request") {
+      for (const [key, value] of resetConfirmations) if (value.expiresAt < now()) resetConfirmations.delete(key);
+      if (resetConfirmations.size >= 200) resetConfirmations.delete(resetConfirmations.keys().next().value);
+      resetConfirmations.set(parsed.runMessageId, { chatId: parsed.chatId, expiresAt: now() + 2 * 60_000 });
+      const sent = await sendResetConfirmCard?.({ chatId: parsed.chatId, chatType: parsed.chatType, runMessageId: parsed.runMessageId });
+      if (sent === false) {
+        resetConfirmations.delete(parsed.runMessageId);
+        await notify(parsed.chatId, "确认卡片发送失败，请直接发送 /reset。", parsed.cardMessageId || parsed.runMessageId);
+      }
+      return;
+    }
+    if (parsed.action === "reset_cancel") {
+      const confirmation = resetConfirmations.get(parsed.runMessageId);
+      if (!confirmation || confirmation.chatId !== parsed.chatId || confirmation.expiresAt < now()) {
+        resetConfirmations.delete(parsed.runMessageId);
+        await notify(parsed.chatId, "清空确认已过期，请重新点击“清空重置”。", parsed.cardMessageId || parsed.runMessageId);
+        return;
+      }
+      resetConfirmations.delete(parsed.runMessageId);
+      await notify(parsed.chatId, "已取消清空会话。", parsed.cardMessageId || parsed.runMessageId);
+      return;
+    }
+    if (parsed.action === "reset_confirm") {
+      const confirmation = resetConfirmations.get(parsed.runMessageId);
+      resetConfirmations.delete(parsed.runMessageId);
+      if (!confirmation || confirmation.chatId !== parsed.chatId || confirmation.expiresAt < now()) {
+        await notify(parsed.chatId, "清空确认已过期，请重新点击“清空重置”。", parsed.cardMessageId || parsed.runMessageId);
+        return;
+      }
+      await dispatchSynthetic(parsed, { text: "/reset", anchorText: "🔄 清空当前会话上下文（来自确认卡片）" });
+      return;
+    }
     const dedupeKey = `${parsed.runMessageId}:${parsed.action}${parsed.arg ? `:${parsed.arg}` : ""}`;
     if (seenRecently(dedupeKey, useShortDebounce ? shortDebounceMs : dedupeWindowMs)) {
       log("INFO", "card action deduped", { eventId: parsed.eventId, action: parsed.action, runMessageId: parsed.runMessageId });

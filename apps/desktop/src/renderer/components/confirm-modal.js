@@ -64,11 +64,13 @@ export function openConfirmModal(options = {}) {
                   id="confirm-input-${escapeHtml(field.name)}"
                   type="${escapeHtml(field.type || "text")}"
                   data-confirm-input="${escapeHtml(field.name)}"
+                  ${Array.isArray(field.options) && field.options.length ? `list="confirm-list-${escapeHtml(field.name)}"` : ""}
                   value="${escapeHtml(field.value || "")}"
                   placeholder="${escapeHtml(field.placeholder || "")}"
                   ${field.autocomplete ? `autocomplete="${escapeHtml(field.autocomplete)}"` : ""}
                   ${field.required ? "required" : ""}
                 />
+                ${Array.isArray(field.options) && field.options.length ? `<datalist id="confirm-list-${escapeHtml(field.name)}">${field.options.map((option) => `<option value="${escapeHtml(option)}"></option>`).join("")}</datalist>` : ""}
                 ${field.hint ? `<span class="field-hint">${escapeHtml(field.hint)}</span>` : ""}
               </div>
             `).join("")}

@@ -235,7 +235,7 @@ def retry_after_seconds(detail: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def cooldown_until(category: str, record: dict[str, Any], detail: str = "") -> tuple[float, dict[str, Any] | None]:
+def cooldown_until(category: str, record: dict[str, Any], detail: str = "", prefetched_usage: dict[str, Any] | None = None) -> tuple[float, dict[str, Any] | None]:
     current = now()
     if category == "rate_limit":
         seconds = retry_after_seconds(detail)
@@ -243,7 +243,7 @@ def cooldown_until(category: str, record: dict[str, Any], detail: str = "") -> t
     if category == "transient":
         return current + policy_seconds("transient_error_cooldown_seconds", 30), None
     if category == "credits_exhausted":
-        usage = query_credit_usage(record)
+        usage = prefetched_usage if prefetched_usage is not None else query_credit_usage(record)
         period_end = parse_timestamp(usage.get("billingPeriodEnd")) if usage.get("ok") else None
         if period_end and period_end > current:
             return period_end + 60, usage
@@ -314,6 +314,7 @@ def _run_firecrawl_locked(args: list[str], timeout: int = 120) -> dict[str, Any]
             stdout, stderr, exit_code, category = "", sanitize(str(exc), extra_secrets=(record["api_key"],)), -1, "transient"
         attempt = {"alias": record["alias"], "exitCode": exit_code, "reason": category, "stderrTail": sanitize(stderr, extra_secrets=(record["api_key"],))}
         attempts.append(attempt)
+        usage = query_credit_usage(record) if exit_code != 0 and category == "credits_exhausted" else None
         def record_attempt(state: dict[str, Any]) -> None:
             key_state = state.setdefault("keys", {}).setdefault(record["alias"], {})
             key_state.update({"last_used_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "last_exit_code": exit_code, "last_reason": category, "last_error_tail": sanitize(stderr, extra_secrets=(record["api_key"],))})
@@ -322,9 +323,9 @@ def _run_firecrawl_locked(args: list[str], timeout: int = 120) -> dict[str, Any]
                 key_state.pop("credit_status", None)
                 state["cursor"] = (int(record["position"]) + 1) % max(1, len(records))
                 return
-            key_state["cooldown_until"], usage = cooldown_until(category, record, stderr + "\n" + stdout)
-            if usage is not None:
-                key_state["credit_status"] = usage
+            key_state["cooldown_until"], stored_usage = cooldown_until(category, record, stderr + "\n" + stdout, prefetched_usage=usage)
+            if stored_usage is not None:
+                key_state["credit_status"] = stored_usage
         mutate_state(record_attempt)
         if exit_code == 0:
             return {"ok": True, "used_key_alias": record["alias"], "attempts": attempts, "stdout": stdout, "stderr": sanitize(stderr, extra_secrets=(record["api_key"],)), "next_retry_at": None}

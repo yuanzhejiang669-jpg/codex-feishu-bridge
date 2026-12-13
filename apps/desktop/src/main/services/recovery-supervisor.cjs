@@ -6,13 +6,15 @@ function createRecoverySupervisor(options) {
   const records = new Map();
   let timer = null;
   let inFlight = false;
+  let stopped = false;
+  let inFlightPromise = null;
 
   function snapshot() {
     return Object.fromEntries([...records.entries()].map(([name, value]) => [name, { ...value }]));
   }
 
-  async function tick() {
-    if (inFlight) return { action: "busy" };
+  async function runTick() {
+    if (stopped || inFlight) return { action: "busy" };
     inFlight = true;
     try {
       const bots = await options.inspectBots();
@@ -47,6 +49,7 @@ function createRecoverySupervisor(options) {
           lastError: "",
         });
         try {
+          if (stopped) return { action: "stopped" };
           await options.startBot(bot.name);
           records.set(bot.name, {
             status: "healthy",
@@ -76,16 +79,30 @@ function createRecoverySupervisor(options) {
     }
   }
 
+  function tick() {
+    if (stopped) return Promise.resolve({ action: "stopped" });
+    if (inFlightPromise) return inFlightPromise;
+    const work = Promise.resolve().then(() => options.wrapTick ? options.wrapTick(runTick) : runTick());
+    inFlightPromise = work.catch((error) => {
+      try { options.onError?.(error); } catch {}
+      return { action: "failed", error: String(error?.message || error) };
+    }).finally(() => { inFlightPromise = null; });
+    return inFlightPromise;
+  }
+
   function start() {
     if (timer) return;
+    stopped = false;
     timer = setInterval(() => { void tick(); }, intervalMs);
     timer.unref?.();
     void tick();
   }
 
   function stop() {
+    stopped = true;
     if (timer) clearInterval(timer);
     timer = null;
+    return inFlightPromise ? inFlightPromise.catch(() => {}) : Promise.resolve();
   }
 
   return { snapshot, start, stop, tick };

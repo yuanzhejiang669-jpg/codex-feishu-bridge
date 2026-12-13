@@ -56,6 +56,34 @@ class FirecrawlRouterTest(unittest.TestCase):
         self.assertEqual(1, server.load_state()["cursor"])
         self.assertFalse(list(server.STATE_PATH.parent.glob("*.tmp")))
 
+    def test_credits_exhausted_queries_usage_outside_state_lock(self) -> None:
+        exhausted = subprocess.CompletedProcess(args=["firecrawl"], returncode=1,
+                                                stdout="", stderr="insufficient credits")
+        success = subprocess.CompletedProcess(args=["firecrawl"], returncode=0,
+                                              stdout='{"data":"ok"}', stderr="")
+        lock_held_during_usage: list[bool] = []
+        original_mutate = server.mutate_state
+        in_mutate = {"active": False}
+
+        def tracked_mutate(fn):
+            in_mutate["active"] = True
+            try:
+                return original_mutate(fn)
+            finally:
+                in_mutate["active"] = False
+
+        def fake_usage(record, timeout=20):
+            lock_held_during_usage.append(in_mutate["active"])
+            return {"ok": True, "remainingCredits": 0, "planCredits": 500, "billingPeriodEnd": server.now() + 3600}
+
+        with patch.object(server.shutil, "which", return_value="firecrawl"), \
+                patch.object(server.subprocess, "run", side_effect=[exhausted, success]), \
+                patch.object(server, "mutate_state", side_effect=tracked_mutate), \
+                patch.object(server, "query_credit_usage", side_effect=fake_usage):
+            result = server.run_firecrawl(["scrape", "https://example.com"], timeout=2)
+        self.assertTrue(result["ok"])
+        self.assertEqual([False], lock_held_during_usage)
+
 
 if __name__ == "__main__":
     unittest.main()

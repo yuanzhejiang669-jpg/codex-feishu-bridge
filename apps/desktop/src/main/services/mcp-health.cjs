@@ -1,7 +1,18 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const execFileAsync = promisify(execFile);
+const probeSlots = 3;
+let runningProbes = 0;
+const probeQueue = [];
+async function boundedExec(command, args, options) {
+  if (runningProbes >= probeSlots) await new Promise((resolve) => probeQueue.push(resolve));
+  runningProbes += 1;
+  try { return await execFileAsync(command, args, options); }
+  finally { runningProbes -= 1; probeQueue.shift()?.(); }
+}
 const TOML = require("smol-toml");
 const { isWindowsStoreCodexCommand } = require("./windows-store-codex.cjs");
 const { discoverAdbBinary, parseAdbDevicesOutput } = require("./android-phone.cjs");
@@ -56,7 +67,7 @@ function findPythonScriptArg(entry) {
   return "";
 }
 
-function checkPythonSyntax(scriptPath, pythonCommand = "") {
+async function checkPythonSyntax(scriptPath, pythonCommand = "") {
   if (!scriptPath || !fs.existsSync(scriptPath)) {
     return { ok: false, detail: `脚本不存在：${scriptPath || "未配置"}` };
   }
@@ -66,10 +77,13 @@ function checkPythonSyntax(scriptPath, pythonCommand = "") {
   ].filter(Boolean);
   for (const cmd of candidates) {
     const args = cmd === "py" ? ["-3", "-m", "py_compile", scriptPath] : ["-m", "py_compile", scriptPath];
-    const res = spawnSync(cmd, args, { windowsHide: true, encoding: "utf8", timeout: 5_000 });
-    if (res.error && res.error.code === "ENOENT") continue;
-    if (res.status === 0) return { ok: true, detail: `脚本存在且 Python 语法通过（${path.basename(scriptPath)}）` };
-    return { ok: false, detail: `Python 语法检查失败：${String(res.stderr || res.stdout || "").trim().slice(0, 200)}` };
+    try {
+      await boundedExec(cmd, args, { windowsHide: true, encoding: "utf8", timeout: 5_000, maxBuffer: 1024 * 1024 });
+      return { ok: true, detail: `脚本存在且 Python 语法通过（${path.basename(scriptPath)}）` };
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      return { ok: false, detail: `Python 语法检查失败：${String(error.stderr || error.stdout || error.message || "").trim().slice(0, 200)}` };
+    }
   }
   return { ok: true, detail: `脚本存在（${path.basename(scriptPath)}；当前环境未找到 python 命令执行编译检查）` };
 }
@@ -246,10 +260,8 @@ async function probeMcpHealth(options = {}) {
       let onlineDevices = 0;
       if (adbPath && !options.skipAdbProbe) {
         try {
-          const res = spawnSync(adbPath, ["devices", "-l"], { windowsHide: true, encoding: "utf8", timeout: 2_500 });
-          if (res.status === 0) {
-            onlineDevices = parseAdbDevicesOutput(res.stdout).filter((d) => d.online).length;
-          }
+          const res = await boundedExec(adbPath, ["devices", "-l"], { windowsHide: true, encoding: "utf8", timeout: 2_500, maxBuffer: 1024 * 1024 });
+          onlineDevices = parseAdbDevicesOutput(res.stdout).filter((d) => d.online).length;
         } catch {}
       }
       servers.push({
@@ -279,7 +291,7 @@ async function probeMcpHealth(options = {}) {
       const scriptArg = findPythonScriptArg(primary) || fallbackScript;
       const pyCheck = options.skipPythonCompile
         ? { ok: Boolean(scriptArg && fs.existsSync(scriptArg)), detail: scriptArg && fs.existsSync(scriptArg) ? `脚本存在（${path.basename(scriptArg)}）` : `脚本不存在：${scriptArg || "未配置"}` }
-        : checkPythonSyntax(scriptArg, command);
+        : await checkPythonSyntax(scriptArg, command);
       servers.push({
         name,
         engines,

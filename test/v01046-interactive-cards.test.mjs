@@ -9,6 +9,7 @@ import { createCardActionHandler, parseRunButtonAction } from "../src/feishu/car
 import {
   buildDeleteConfirmCard,
   buildQuickActionsCard,
+  buildResetConfirmCard,
   buildSessionListCard,
 } from "../src/feishu/cards/action-cards.mjs";
 import {
@@ -113,6 +114,43 @@ test("v0.10.47 action-cards: /list renders select_static dropdown covering all n
   assert.deepEqual(rowPairs(delCard.body.elements), [["确认删除 1-3, 5:confirm_delete:1-3, 5"]]);
   assert.equal(buildDeleteConfirmCard({ markdownText: "x", confirmSpec: "1; rm -rf", chatId: "oc_chat", chatType: "p2p" }), null);
   assert.equal(buildDeleteConfirmCard({ markdownText: "x", confirmSpec: "abc", chatId: "oc_chat", chatType: "p2p" }), null);
+});
+
+test("v0.10.59 quick actions use three equal mobile columns and require a chat-bound reset confirmation", async () => {
+  const panel = buildQuickActionsCard({ chatId: "oc_chat", chatType: "p2p", runMessageId: "om_run" });
+  const rows = panel.body.elements.filter((e) => e.tag === "column_set");
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    assert.equal(row.columns.length, 3);
+    for (const column of row.columns) {
+      assert.equal(column.width, "weighted");
+      assert.equal(column.weight, 1);
+      assert.ok(column.elements[0].text.content.length <= 4);
+    }
+  }
+  const actions = rows.flatMap((row) => row.columns.map((c) => c.elements[0])).map((b) => b.behaviors[0].value.action);
+  assert.ok(actions.includes("stop"));
+  assert.ok(actions.includes("provider_list"));
+  assert.equal(rows.flatMap((r) => r.columns).flatMap((c) => c.elements).find((b) => b.text.content === "清空重置").type, "danger");
+  const confirm = buildResetConfirmCard({ chatId: "oc_chat", chatType: "p2p", runMessageId: "om_run" });
+  assert.match(confirm.header.title.content, /确认清空当前会话上下文/);
+  assert.deepEqual(confirm.body.elements[0].columns.map((c) => c.elements[0].behaviors[0].value.action), ["reset_confirm", "reset_cancel"]);
+
+  let now = 100;
+  const sent = [];
+  const handle = createCardActionHandler({ isOwner: async () => true, isRunActive: () => false,
+    sendAnchor: async () => ({ messageId: "synthetic", chatId: "oc_chat" }), enqueueSynthetic: (v) => sent.push(v),
+    notify: async () => {}, sendResetConfirmCard: async () => true, now: () => now });
+  const event = (action, chatId = "oc_chat") => ({ action_tag: "button", action_value: { bridge: RUN_BUTTON_MARKER, action, run_message_id: "om_run", chat_id: "oc_chat", chat_type: "p2p" }, chat_id: chatId, operator_id: "ou_owner", event_id: action });
+  await handle(event("reset_request"));
+  await handle(event("reset_confirm", "oc_other"));
+  assert.equal(sent.length, 0);
+  await handle(event("reset_confirm"));
+  assert.equal(sent.at(-1).text, "/reset");
+  await handle(event("reset_request"));
+  now += 121_000;
+  await handle(event("reset_confirm"));
+  assert.equal(sent.length, 1);
 });
 
 test("v0.10.47 card-actions: parses select_static option for switch_session, guards stop_queue/retry, and short-debounces clear_queue", async () => {

@@ -310,7 +310,7 @@ def _capture_window(hwnd: int, client_area: bool = False):
     try:
         bitmap.CreateCompatibleBitmap(mfc_dc, width, height)
         save_dc.SelectObject(bitmap)
-        ok = windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 3)
+        ok = windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)  # PW_RENDERFULLCONTENT
         if not ok:
             return ImageGrab.grab(bbox=(left, top, right, bottom))
         bmpinfo = bitmap.GetInfo()
@@ -1480,6 +1480,8 @@ def codex_desktop_control_workflow(
     observe_bbox: list[int] | None = None,
     change_threshold: int = 12,
     capture_failure_evidence: bool = True,
+    timeout_seconds: float | None = 120.0,
+    step_timeout_seconds: float | None = 30.0,
 ) -> dict[str, Any]:
     """Execute up to 50 desktop actions in order in one MCP call.
 
@@ -1507,10 +1509,12 @@ def codex_desktop_control_workflow(
         result = _execute_workflow(
             steps,
             _workflow_dispatch,
+            timeout_seconds=timeout_seconds,
+            step_timeout_seconds=step_timeout_seconds,
             continue_on_error=continue_on_error,
             on_step_failure=_on_failure if capture_failure_evidence else None,
         )
-        if before is not None:
+        if before is not None and not result.get('timed_out'):
             after = _capture_screen(_normalize_bbox(observe_bbox))
             result['difference'] = _compare_images(before, after, threshold=change_threshold)
         return result

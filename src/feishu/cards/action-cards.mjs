@@ -112,26 +112,47 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "" } = 
     },
     body: {
       elements: [
-        buttonRow([
+        weightedButtonRow([
+          ["停止", "danger", { ...base, action: "stop" }],
           ["会话列表", "primary_filled", { ...base, action: "list" }],
-          ["压缩上下文", "default", { ...base, action: "compact" }],
+          ["模型列表", "default", { ...base, action: "model_list" }],
+        ]),
+        weightedButtonRow([
+          ["渠道列表", "default", { ...base, action: "provider_list" }],
+          ["压缩会话", "default", { ...base, action: "compact" }],
           ["查看状态", "default", { ...base, action: "status" }],
         ]),
-        buttonRow([
-          ["模型列表", "default", { ...base, action: "model_list" }],
+        weightedButtonRow([
           ["定时任务", "default", { ...base, action: "cron_list" }],
-          ["清空重置", "default", { ...base, action: "reset" }],
-        ]),
-        buttonRow([
           ["查看队列", "default", { ...base, action: "queue" }],
           ["清空队列", "default", { ...base, action: "clear_queue" }],
+        ]),
+        weightedButtonRow([
+          ["清空重置", "danger", { ...base, action: "reset_request" }],
           ["全部帮助", "default", { ...base, action: "help" }],
+          ["新会话", "default", { ...base, action: "new" }],
         ]),
         noteMd("带参数命令需手动输入：/switch <序号> · /delete <区间> · /steer <补充> · /cron add <时间> <提示词>"),
       ],
     },
   };
   return withinByteBudget(card) ? card : null;
+}
+
+export function buildResetConfirmCard({ chatId, chatType, runMessageId = "" } = {}) {
+  const safeChatId = String(chatId || "").trim();
+  const safeChatType = String(chatType || "").trim();
+  if (!safeChatId || !VALID_CHAT_TYPES.has(safeChatType)) return null;
+  const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: runMessageId || `reset_${Date.now()}` });
+  return {
+    schema: "2.0",
+    config: { summary: { content: "⚠️ 清空会话确认" } },
+    header: { title: { tag: "plain_text", content: "⚠️ 确认清空当前会话上下文？" }, template: "orange" },
+    body: { elements: [weightedButtonRow([
+      ["确认清空", "danger", { ...base, action: "reset_confirm" }],
+      ["取消", "default", { ...base, action: "reset_cancel" }],
+    ])] },
+  };
 }
 
 function normalizeSwitchOptions({ switchOptions = [], switchIndexes = [] } = {}) {

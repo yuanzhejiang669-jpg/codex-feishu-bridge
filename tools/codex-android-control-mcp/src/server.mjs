@@ -494,6 +494,7 @@ export function createAndroidMcpRuntime(options = {}) {
       case "android_act": {
         const snap = cache.get(args.snapshot_id, args.device_id);
         if (!snap) {
+          if (args.snapshot_id) throw new Error("快照已过期或不属于当前设备，请重新调用 android_snapshot。");
           throw new Error("未找到可用的手机快照，请先调用 android_snapshot 获取界面元素 [e1..eN]。");
         }
         const element = snap.by_ref.get(String(args.ref || "").trim());

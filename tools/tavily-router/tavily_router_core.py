@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -64,7 +65,7 @@ class TavilyRouter:
         self.state_path = Path(state_path) if state_path else DEFAULT_STATE_PATH
         self._lock = threading.RLock()
 
-    def search(self, *, query: str, search_depth: str = "advanced", max_results: int = 5,
+    def search(self, *, query: str, search_depth: str = "basic", max_results: int = 5,
                include_answer: bool = True, include_raw_content: bool = False,
                include_images: bool = False, timeout: float = 30.0) -> dict[str, Any]:
         query = query.strip()
@@ -123,23 +124,34 @@ class TavilyRouter:
             limit = max(1, min(int(refresh_limit), 10))
             stale = [alias for alias in state["order"] if pool[alias].enabled and pool[alias].api_key
                      and self._usage_is_stale(state["key_status"][alias])]
-            for alias in stale[:limit]:
+            to_refresh = stale[:limit]
+
+            def refresh_usage(alias: str):
                 try:
-                    usage = self._perform_usage_request(pool[alias].api_key, timeout=timeout)
+                    return alias, self._perform_usage_request(pool[alias].api_key, timeout=timeout), None
+                except urllib.error.HTTPError as exc:
+                    return alias, None, exc
+                except Exception as exc:
+                    return alias, None, exc
+
+            completed = []
+            if to_refresh:
+                with ThreadPoolExecutor(max_workers=min(5, len(to_refresh))) as executor:
+                    completed = list(executor.map(refresh_usage, to_refresh))
+            for alias, usage, error in completed:
+                if error is None:
                     self._mutate_state(pool, lambda current, alias=alias, usage=usage:
                                        self._record_usage(current, alias, usage))
                     refresh_attempts.append({"alias": alias, "status": "success"})
-                except urllib.error.HTTPError as exc:
-                    body = exc.read().decode("utf-8", errors="replace")
-                    category = self._categorize_http_error(exc.code, body)
+                elif isinstance(error, urllib.error.HTTPError):
+                    body = error.read().decode("utf-8", errors="replace")
+                    category = self._categorize_http_error(error.code, body)
                     refresh_attempts.append({"alias": alias, "status": category,
-                                             "http_status": exc.code,
-                                             "retry_after_seconds": self._retry_after_seconds(exc.headers)})
-                    if exc.code == 429:
-                        break
-                except Exception as exc:
+                                             "http_status": error.code,
+                                             "retry_after_seconds": self._retry_after_seconds(error.headers)})
+                else:
                     refresh_attempts.append({"alias": alias, "status": "transient_error",
-                                             "detail": self.sanitize(str(exc), pool, extra_secrets=(pool[alias].api_key,), max_chars=500)})
+                                             "detail": self.sanitize(str(error), pool, extra_secrets=(pool[alias].api_key,), max_chars=500)})
         state = self._state_snapshot(pool)
         current = datetime.now(timezone.utc)
         keys = []

@@ -7,6 +7,7 @@ import {
   buildModelControlCard,
   buildProviderControlCard,
   buildQuickActionsCard,
+  buildResetConfirmCard,
   buildSessionListCard,
   sendInteractiveCard,
 } from "../feishu/cards/action-cards.mjs";
@@ -78,6 +79,12 @@ export function createInteractionFeatures(runtime) {
       dedupeKey: `quick-panel:${eventId || `${chatId}:${runMessageId}:${Date.now()}`}`,
       log,
     });
+  }
+  async function sendResetConfirmCardAction({ chatId, chatType, runMessageId = "" } = {}) {
+    if (!features.cardButtons) return false;
+    const card = buildResetConfirmCard({ chatId, chatType, runMessageId });
+    if (!card) return false;
+    return sendInteractiveCard(runtime.larkJsonWithData, { chatId, card, dedupeKey: `reset-confirm:${chatId}:${runMessageId}`, log });
   }
 
   async function sendSessionListCard({
@@ -222,6 +229,7 @@ export function createInteractionFeatures(runtime) {
     enqueueSynthetic,
     notify,
     sendQuickActionsPanel,
+    sendResetConfirmCard: sendResetConfirmCardAction,
     getRunPrompt,
     log,
   });

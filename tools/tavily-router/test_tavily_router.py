@@ -116,6 +116,24 @@ class TavilyRouterTest(unittest.TestCase):
         self.assertEqual("quota_exhausted", state["key_status"]["a"]["last_result"])
         self.assertEqual(["b"], self.router._ordered_available_aliases(pool, state))
 
+    def test_default_search_depth_is_basic_and_fresh_refresh_handles_empty_stale(self) -> None:
+        seen_payloads: list[dict] = []
+
+        def fake_request(api_key, *, payload, timeout):
+            seen_payloads.append(payload)
+            return {"results": [{"title": "ok"}]}
+
+        with patch.object(self.router, "_perform_request", side_effect=fake_request):
+            self.router.search(query="hello")
+        self.assertEqual("basic", seen_payloads[0]["search_depth"])
+
+        usage = {"account": {"current_plan": "Researcher", "plan_usage": 10, "plan_limit": 1000}}
+        with patch.object(self.router, "_perform_usage_request", return_value=usage):
+            first = self.router.pool_status(refresh=True)
+            second = self.router.pool_status(refresh=True)
+        self.assertEqual(2, len(first["refresh_attempts"]))
+        self.assertEqual([], second["refresh_attempts"])
+
 
 if __name__ == "__main__":
     unittest.main()

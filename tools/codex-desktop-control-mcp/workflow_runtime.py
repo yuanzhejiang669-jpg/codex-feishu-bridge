@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Callable
 
 
@@ -96,6 +97,8 @@ def execute_workflow(
     dispatch: Callable[[str, dict[str, Any]], dict[str, Any]],
     *,
     continue_on_error: bool = False,
+    timeout_seconds: float | None = 120.0,
+    step_timeout_seconds: float | None = 30.0,
     on_step_failure: Callable[[int, str, dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(steps, list) or not steps:
@@ -104,6 +107,12 @@ def execute_workflow(
         raise ValueError(f'workflow supports at most {MAX_WORKFLOW_STEPS} steps')
 
     started = time.monotonic()
+    def bounded(value, default):
+        return value if value and math.isfinite(value) and value > 0 else default
+
+    deadline = started + bounded(timeout_seconds, 120.0)
+    step_limit = bounded(step_timeout_seconds, 30.0)
+    timed_out = False
     results: list[dict[str, Any]] = []
     for index, step in enumerate(steps):
         if not isinstance(step, dict):
@@ -116,10 +125,21 @@ def execute_workflow(
             raise ValueError(f'step {index} arguments must be an object')
         arguments = resolve_workflow_refs(raw_arguments, results)
         step_started = time.monotonic()
+        end = min(deadline, step_started + step_limit)
+        executor = ThreadPoolExecutor(max_workers=1)
         try:
-            result = dispatch(action, arguments)
+            future = executor.submit(dispatch, action, arguments) if time.monotonic() < end else None
+            if future is None or not wait([future], timeout=max(0, end - time.monotonic())).done:
+                timed_out = True
+                scope = 'workflow' if end == deadline else 'step'
+                result = {'ok': False, 'code': 'TIMEOUT', 'error': f'{scope} timeout at step {index} ({action})'}
+            else:
+                result = future.result()
         except Exception as exc:
             result = {'ok': False, 'code': 'TOOL_ERROR', 'error': str(exc)}
+        finally:
+            # A context manager would wait for a blocked native call on exit.
+            executor.shutdown(wait=False, cancel_futures=True)
         if not isinstance(result, dict):
             result = {
                 'ok': False,
@@ -141,7 +161,7 @@ def execute_workflow(
             except Exception:
                 pass
         results.append(item)
-        if not item['ok'] and not continue_on_error:
+        if timed_out or (not item['ok'] and not continue_on_error):
             break
 
     completed = len(results) == len(steps)
@@ -149,6 +169,7 @@ def execute_workflow(
     return {
         'ok': ok,
         'completed': completed,
+        'timed_out': timed_out,
         'requested_steps': len(steps),
         'executed_steps': len(results),
         'elapsed_ms': int((time.monotonic() - started) * 1000),

@@ -107,6 +107,7 @@ export function renderBotsView(container, actions = {}) {
             <option value="busy" ${store.botFilters.status === "busy" ? "selected" : ""}>运行中</option>
             <option value="offline" ${store.botFilters.status === "offline" ? "selected" : ""}>离线</option>
             <option value="non-full-auth" ${store.botFilters.status === "non-full-auth" ? "selected" : ""}>非完全授权</option>
+            <option value="no-direct-api" ${store.botFilters.status === "no-direct-api" ? "selected" : ""}>未开飞书直连</option>
           </select>
           <input class="input input-sm input-search" id="bot-search" type="search" value="${escapeHtml(store.botFilters.search)}" placeholder="搜索名称 / ID / 渠道 / 目录" aria-label="搜索 Bot" />
         </div>
@@ -123,6 +124,9 @@ export function renderBotsView(container, actions = {}) {
           <div class="inline-actions">
             <button class="btn btn-sm" type="button" id="select-all-bots-button">全选当前筛选</button>
             <button class="btn btn-sm" type="button" id="clear-all-bots-button">取消选择</button>
+            <button class="btn btn-sm" type="button" id="batch-start-bots-button">批量启动所选</button>
+            <button class="btn btn-sm" type="button" id="batch-stop-bots-button">批量停止所选</button>
+            <button class="btn btn-sm" type="button" id="batch-model-bots-button">批量改模型</button>
             <button class="btn btn-primary btn-sm" type="button" id="safe-restart-bots-button">安全重启所选 (${selectedNames.length})</button>
             <button class="btn btn-danger btn-sm" type="button" id="force-restart-bots-button">强制重启所选 (${selectedNames.length})</button>
           </div>
@@ -204,7 +208,7 @@ export function renderBotsView(container, actions = {}) {
                   <td class="col-provider">
                     <div class="cell-stack">
                       <span class="truncate" title="${escapeHtml(`${providerId}${modelName ? ` / ${modelName}` : ""}`)}">${escapeHtml(providerId)}${modelName ? ` · <span class="mono">${escapeHtml(modelName)}</span>` : ""}</span>
-                      <div class="inline-actions">${fullAuth ? `<span class="pill pill-ok">完全授权</span>` : `<span class="pill pill-warn">需审批</span>`}${enabledFeatureTags.map((tag) => `<span class="pill pill-busy">${escapeHtml(tag)}</span>`).join("")}</div>
+                      <div class="inline-actions">${fullAuth ? `<span class="pill pill-ok">完全授权</span>` : `<span class="pill pill-warn">需审批</span>`}${bot.directApiConfigured ? `<span class="pill pill-ok">飞书直连</span>` : ""}${enabledFeatureTags.map((tag) => `<span class="pill pill-busy">${escapeHtml(tag)}</span>`).join("")}</div>
                     </div>
                   </td>
                   <td class="col-workspace">
@@ -320,6 +324,58 @@ export function renderBotsView(container, actions = {}) {
     btn.disabled = true;
     btn.textContent = "处理中...";
     await restartSelected(names, false, actions);
+  });
+
+  // Safe restart selected
+  container.querySelector("#batch-start-bots-button")?.addEventListener("click", async () => {
+    const selected = allBots.filter((b) => selectedManagedBotNames().includes(b.name) && !b.online);
+    let ok = 0, failed = 0;
+    for (const bot of selected) { try { await api.startBot(bot.name); ok++; } catch { failed++; } }
+    showToast(`批量启动完成：成功 ${ok}，失败 ${failed}，跳过在线 ${selectedManagedBotNames().length - selected.length}`, failed ? "error" : "ok");
+    await actions.onRefresh?.({ force: false });
+  });
+  container.querySelector("#batch-stop-bots-button")?.addEventListener("click", () => {
+    const names = selectedManagedBotNames().filter((name) => allBots.find((b) => b.name === name)?.online);
+    if (!names.length) {
+      showToast("所选 Bot 均已离线", "info");
+      return;
+    }
+    const busy = allBots.filter((b) => names.includes(b.name) && Number(b.activeRunCount || 0) > 0).length;
+    openConfirmModal({ dialogId: "batch-stop-dialog", confirmButtonId: "batch-stop-confirm", title: `批量停止所选 ${names.length} 个 Bot`, description: "停止所选在线 Bot。", warning: busy ? `其中 ${busy} 个 Bot 有活动任务。` : "", details: [["目标 Bot", names.join("、")]], danger: busy > 0, confirmLabel: "确认停止", onConfirm: async () => {
+      let ok = 0, failed = 0; for (const name of names) { try { await api.stopBot(name); ok++; } catch { failed++; } }
+      showToast(`批量停止完成：成功 ${ok}，失败 ${failed}`, failed ? "error" : "ok"); await actions.onRefresh?.({ force: false });
+    } });
+  });
+  container.querySelector("#batch-model-bots-button")?.addEventListener("click", async () => {
+    const names = selectedManagedBotNames();
+    const selected = allBots.filter((b) => names.includes(b.name));
+    const engines = [...new Set(selected.map((b) => normalizeEngine(b.engine)))];
+    if (engines.length !== 1) return showToast("请先筛选并选择同一引擎的 Bot，例如点击 Antigravity 筛选后全选。", "error");
+    const desktopState = store.desktopState || {};
+    const modelSuggestions = engines[0] === "claude"
+      ? [...(desktopState.claudeProviders?.allProviders || []), ...(desktopState.claudeProviders?.providers || [])].flatMap((p) => p.models || [])
+      : engines[0] === "antigravity"
+        ? (desktopState.antigravityConfiguration?.providers || []).flatMap((p) => p.models || [])
+        : (desktopState.modelSources?.accounts || []).flatMap((a) => a.models || []);
+    openConfirmModal({ dialogId: "batch-model-dialog", confirmButtonId: "batch-model-confirm", title: `批量修改 ${engines[0]} 模型`, description: `将配置应用到 ${selected.length} 个所选 Bot（留空字段保持原值不变）。`, inputs: [
+      { name: "model", label: "模型 ID（可选）", placeholder: "留空保持各 Bot 当前模型", autocomplete: "off", options: [...new Set(modelSuggestions.map((m) => typeof m === "string" ? m : m.id || m.modelId || "").filter(Boolean))] },
+      { name: "reasoning", label: "思考强度（可选）", placeholder: "例如 low、medium、high、xhigh、ultra", autocomplete: "off" },
+    ], confirmLabel: "应用配置", onConfirm: async (values) => {
+      const model = String(values.model || "").trim();
+      const reasoning = String(values.reasoning || "").trim();
+      if (!model && !reasoning) {
+        showToast("请至少填写模型 ID 或思考强度", "warn");
+        return;
+      }
+      let ok = 0, failed = 0;
+      for (const bot of selected) {
+        const payload = { name: bot.name };
+        if (model) payload.model = model;
+        if (reasoning) payload.reasoning = reasoning;
+        try { await api.updateBotConfig(payload); ok++; } catch { failed++; }
+      }
+      showToast(`批量改模型完成：成功 ${ok}，失败 ${failed}`, failed ? "error" : "ok"); await actions.onRefresh?.({ force: false });
+    } });
   });
 
   // Safe restart selected

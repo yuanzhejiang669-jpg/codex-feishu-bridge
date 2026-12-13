@@ -6,6 +6,7 @@ import { showToast } from "./toast.js";
 let previousFocus = null;
 let refreshCallback = null;
 let larkAuthBotName = "";
+let logRefreshTimer = null;
 const readinessCache = new Map();
 const liveProbeCache = new Map();
 const logState = {
@@ -14,6 +15,7 @@ const logState = {
   loading: false,
   data: null,
   error: "",
+  autoRefresh: false,
 };
 
 export function configureBotDrawer({ onRefresh } = {}) {
@@ -26,6 +28,8 @@ export function isBotDrawerOpen() {
 
 export function openBotDrawer(botName, tab = "config", focusField = "") {
   if (!botName) return;
+  stopLogRefresh();
+  logState.autoRefresh = false;
   previousFocus = document.activeElement;
   logState.data = null;
   logState.error = "";
@@ -43,6 +47,8 @@ export function openBotDrawer(botName, tab = "config", focusField = "") {
 }
 
 export function closeBotDrawer() {
+  stopLogRefresh();
+  logState.autoRefresh = false;
   const backdrop = document.getElementById("bot-drawer");
   if (backdrop) {
     backdrop.classList.remove("open");
@@ -57,6 +63,11 @@ export function closeBotDrawer() {
     }
   }
   previousFocus = null;
+}
+
+function stopLogRefresh() {
+  if (logRefreshTimer) clearInterval(logRefreshTimer);
+  logRefreshTimer = null;
 }
 
 async function loadReadiness(botName) {
@@ -175,7 +186,8 @@ function renderConfigTab(bot, state) {
         </div>
         <div class="field form-span-2">
           <label for="cfg-model">默认模型（留空使用原生默认）</label>
-          <input class="input" id="cfg-model" name="model" value="${escapeHtml(currentModel)}" placeholder="例如 gemini-4-neon 或留空" />
+          <div class="inline-actions"><input class="input" id="cfg-model" name="model" list="cfg-agy-model-list" value="${escapeHtml(currentModel)}" placeholder="例如 gemini-4-neon 或留空" /><button class="btn btn-sm" type="button" id="btn-drawer-probe-antigravity">刷新实时模型与强度</button></div>
+          <datalist id="cfg-agy-model-list"></datalist>
         </div>
       </div>
     `;
@@ -241,7 +253,7 @@ function renderConfigTab(bot, state) {
     const currentAlias = bot.openaiAccount || "";
     const currentModel = bot.provider?.model || "";
     const currentReasoning = bot.provider?.reasoning || "";
-    const codexEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const codexEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
     const cacheKey = `codex:${currentAlias || bot.codexHome || "default"}`;
     const cachedProbe = liveProbeCache.get(cacheKey) || null;
     const liveModels = cachedProbe?.models || [];
@@ -270,7 +282,7 @@ function renderConfigTab(bot, state) {
         </div>
         <div class="field">
           <label for="cfg-model">默认模型（可选，留空跟随配置）</label>
-          <input class="input" id="cfg-model" name="model" list="cfg-codex-model-list" value="${escapeHtml(currentModel)}" placeholder="例如 gpt-5.6-sol 或留空" />
+          <input class="input" id="cfg-model" name="model" list="cfg-codex-model-list" value="${escapeHtml(currentModel)}" placeholder="例如 gpt-6.3-astra 或留空" />
           <datalist id="cfg-codex-model-list">${liveModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.displayName || "")}</option>`).join("")}</datalist>
         </div>
         <div class="field">
@@ -352,6 +364,7 @@ function renderConfigTab(bot, state) {
             <button class="btn btn-sm" type="button" id="btn-cfg-console-event">打开事件与回调</button>
             <button class="btn btn-sm" type="button" id="btn-cfg-console-bot">打开机器人菜单</button>
             <button class="btn btn-sm" type="button" id="btn-cfg-console-perm">打开权限管理</button>
+            <button class="btn btn-sm" type="button" id="btn-cfg-console-baseinfo">打开飞书凭证页</button>
           </div>
         </div>
       </div>
@@ -364,6 +377,7 @@ function renderConfigTab(bot, state) {
           <div class="field"><input class="input" id="cfg-lark-secret" type="password" autocomplete="off" placeholder="粘贴飞书 App Secret（留空不改）" /></div>
           <div class="inline-actions">
             <button class="btn btn-sm btn-primary" type="button" id="btn-lark-secret-save">校验并启用</button>
+            <button class="btn btn-sm" type="button" id="btn-lark-console-baseinfo">打开飞书凭证页</button>
             ${bot.directApiConfigured ? '<button class="btn btn-sm" type="button" id="btn-lark-secret-clear">清除密钥</button>' : ""}
           </div>
         </div>
@@ -452,13 +466,15 @@ function renderLogsTab(bot) {
         ${logState.loading ? "读取中..." : "刷新日志"}
       </button>
       <button class="btn btn-sm" type="button" id="btn-log-copy" ${!data?.text ? "disabled" : ""}>复制日志</button>
+      <input class="input" id="log-filter-input" aria-label="筛选日志" placeholder="筛选关键词或级别" />
+      <label class="checkbox-row"><input type="checkbox" id="log-auto-refresh" ${logState.autoRefresh ? "checked" : ""} /><span>自动刷新 (3s)</span></label>
     </div>
     ${logState.error ? `<div class="alert-row danger"><div class="alert-text">${escapeHtml(logState.error)}</div></div>` : ""}
     ${data ? `
       <div class="field-hint mono">
         ${escapeHtml(data.filePath || "")} ${data.updatedAt ? `· 更新于 ${escapeHtml(data.updatedAt)}` : ""} ${data.truncated ? "· 已截断至末尾 256 KiB" : ""}
       </div>
-      <pre class="log-box" id="log-viewer-box">${escapeHtml(data.exists ? (data.text || "（日志文件当前为空）") : "（日志文件尚未生成）")}</pre>
+        <pre class="log-box" id="log-viewer-box">${escapeHtml(data.exists ? (data.text || "（日志文件当前为空）") : "（日志文件尚未生成）")}</pre>
     ` : `<pre class="log-box" id="log-viewer-box">${logState.loading ? "正在加载并脱敏日志..." : "点击“刷新日志”读取最近运行日志（自动脱敏密钥）。"}</pre>`}
   `;
 }
@@ -535,6 +551,7 @@ export function renderBotDrawer() {
   backdrop.querySelectorAll("[data-dtab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const nextTab = btn.dataset.dtab;
+      if (nextTab !== "logs") { stopLogRefresh(); logState.autoRefresh = false; }
       setState({ drawerTab: nextTab, drawerFocusField: "" });
       if (nextTab === "readiness") void loadReadiness(bot.name);
       if (nextTab === "logs") void loadLogs(bot.name);
@@ -595,6 +612,28 @@ export function renderBotDrawer() {
   });
 
   const probeClaudeBtn = backdrop.querySelector("#btn-drawer-probe-claude");
+  const probeAntigravityBtn = backdrop.querySelector("#btn-drawer-probe-antigravity");
+  probeAntigravityBtn?.addEventListener("click", async () => {
+    probeAntigravityBtn.disabled = true;
+    probeAntigravityBtn.textContent = "探测中...";
+    try {
+      const res = await api.antigravityListModels({ providerId: backdrop.querySelector("#cfg-provider")?.value || bot.provider?.id || "official" });
+      liveProbeCache.set(`antigravity:${backdrop.querySelector("#cfg-provider")?.value || bot.provider?.id || "official"}`, res);
+      const modelId = (m) => typeof m === "string" ? m : m.id || m.modelId || m.model || "";
+      const models = (res.models || []).map(modelId).filter(Boolean);
+      const datalist = backdrop.querySelector("#cfg-agy-model-list");
+      if (datalist) datalist.innerHTML = models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+      const input = backdrop.querySelector("#cfg-model");
+      const chosen = input?.value?.trim() || models[0] || "";
+      const match = (res.models || []).find((m) => modelId(m) === chosen);
+      const levels = match?.supportedEfforts?.length ? match.supportedEfforts : match?.supportedReasoningEfforts?.length ? match.supportedReasoningEfforts : match?.efforts?.length ? match.efforts : ["low", "medium", "high", "xhigh"];
+      const reasoning = backdrop.querySelector("#cfg-reasoning");
+      if (reasoning) { const previous = reasoning.value; const value = levels.includes(previous) ? previous : levels[0]; reasoning.innerHTML = levels.map((e) => `<option value="${escapeHtml(e)}" ${e === value ? "selected" : ""}>${escapeHtml(e)}</option>`).join(""); }
+      if (input && !input.value && chosen) input.value = chosen;
+      showToast(`已实时刷新 ${models.length} 个 Antigravity 模型`, "ok");
+    } catch (error) { showToast(formatIpcError(error), "error"); }
+    finally { probeAntigravityBtn.disabled = false; probeAntigravityBtn.textContent = "刷新实时模型与强度"; }
+  });
   probeClaudeBtn?.addEventListener("click", async () => {
     const provSelect = backdrop.querySelector("#cfg-provider");
     const providerId = provSelect?.value || bot.provider?.id || "";
@@ -726,6 +765,20 @@ export function renderBotDrawer() {
           + levels.map((e) => `<option value="${escapeHtml(e)}" ${e === prev ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
       }
     });
+  } else if (engine === "antigravity") {
+    const modelInput = backdrop.querySelector("#cfg-model");
+    const reasoningSelect = backdrop.querySelector("#cfg-reasoning");
+    modelInput?.addEventListener("change", () => {
+      const providerId = backdrop.querySelector("#cfg-provider")?.value || bot.provider?.id || "official";
+      const models = liveProbeCache.get(`antigravity:${providerId}`)?.models || [];
+      const selected = models.find((m) => (typeof m === "string" ? m : m.id || m.modelId || m.model) === modelInput.value.trim());
+      const levels = selected?.supportedEfforts?.length ? selected.supportedEfforts : selected?.supportedReasoningEfforts?.length ? selected.supportedReasoningEfforts : selected?.efforts?.length ? selected.efforts : ["low", "medium", "high", "xhigh"];
+      if (reasoningSelect) {
+        const current = reasoningSelect.value;
+        const selectedEffort = levels.includes(current) ? current : levels[0];
+        reasoningSelect.innerHTML = levels.map((effort) => `<option value="${escapeHtml(effort)}" ${effort === selectedEffort ? "selected" : ""}>${escapeHtml(effort)}</option>`).join("");
+      }
+    });
   }
 
   const updateFeatureSummaryUi = () => {
@@ -766,6 +819,10 @@ export function renderBotDrawer() {
     } catch (error) {
       showToast(formatIpcError(error), "error");
     }
+  });
+  for (const selector of ["#btn-cfg-console-baseinfo", "#btn-lark-console-baseinfo"]) backdrop.querySelector(selector)?.addEventListener("click", async () => {
+    try { await api.openFeishuConsole({ name: bot.name, section: "baseinfo" }); }
+    catch (error) { showToast(formatIpcError(error), "error"); }
   });
 
   const saveBtn = backdrop.querySelector("#btn-drawer-save");
@@ -1031,6 +1088,20 @@ export function renderBotDrawer() {
   backdrop.querySelector("#log-lines-select")?.addEventListener("change", (event) => {
     logState.lines = Number(event.target.value) || 200;
     void loadLogs(bot.name);
+  });
+  backdrop.querySelector("#log-filter-input")?.addEventListener("input", (event) => {
+    const box = backdrop.querySelector("#log-viewer-box");
+    if (!box || !logState.data) return;
+    const query = event.target.value.trim().toLowerCase();
+    box.textContent = (logState.data.text || "").split(/\r?\n/).filter((line) => !query || line.toLowerCase().includes(query)).join("\n");
+  });
+  backdrop.querySelector("#log-auto-refresh")?.addEventListener("change", (event) => {
+    logState.autoRefresh = event.target.checked;
+    stopLogRefresh();
+    if (event.target.checked) logRefreshTimer = setInterval(() => {
+      if (store.drawerTab === "logs" && store.activeDrawerBotName === bot.name) void loadLogs(bot.name);
+      else stopLogRefresh();
+    }, 3000);
   });
   backdrop.querySelector("#btn-log-refresh")?.addEventListener("click", () => void loadLogs(bot.name));
   backdrop.querySelector("#btn-log-copy")?.addEventListener("click", async () => {

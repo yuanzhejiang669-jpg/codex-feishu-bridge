@@ -82,6 +82,7 @@ export function getFilteredBots(state = store.desktopState, filters = store.botF
     if (statusFilter === "busy" && !(bot.online && Number(bot.activeRunCount || 0) > 0)) return false;
     if (statusFilter === "offline" && bot.online) return false;
     if (statusFilter === "non-full-auth" && isBotFullAutoAuth(bot)) return false;
+    if (statusFilter === "no-direct-api" && bot.directApiConfigured) return false;
     if (query) {
       const hay = [
         bot.label,

@@ -203,6 +203,12 @@ test("runtime & workflow: snapshot diff cache, ref action, $0.result chaining, a
   assert.equal(s1.ok, true);
   assert.equal(s1.count, 4);
   assert.equal(s1.sensitive_screen, true); // password field present
+  const cacheCheck = new AndroidSnapshotCache(1);
+  const firstEntry = cacheCheck.store({ deviceId: "device-a" }).entry;
+  assert.equal(cacheCheck.get(firstEntry.snapshot_id, "device-b"), null);
+  cacheCheck.store({ deviceId: "device-a" });
+  assert.equal(cacheCheck.get(firstEntry.snapshot_id, "device-a"), null);
+  assert.equal(cacheCheck.get("", "device-a").device_id, "device-a");
 
   // Second snapshot with diff_only=true -> unchanged omits elements
   const s2 = await runtime.dispatch("android_snapshot", { diff_only: true });

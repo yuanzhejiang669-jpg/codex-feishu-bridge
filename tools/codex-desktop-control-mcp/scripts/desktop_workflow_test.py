@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+from threading import Event
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -18,6 +20,38 @@ def require(condition: bool, message: str) -> None:
 
 
 def main() -> None:
+    import server
+
+    gui, ui, dll = MagicMock(), MagicMock(), MagicMock()
+    gui.GetWindowRect.return_value = (100, 200, 180, 270)
+    bitmap = ui.CreateBitmap.return_value
+    bitmap.GetInfo.return_value = {'bmWidth': 80, 'bmHeight': 70}
+    bitmap.GetBitmapBits.return_value = bytes([0, 0, 255, 0]) * (80 * 70)
+    with patch.multiple(server, IS_MACOS=False, IS_LINUX=False,
+                        _import_win32=lambda: (None, None, gui, ui, None, dll),
+                        _client_rect_on_screen=lambda _: (105, 232, 175, 265),
+                        _is_probably_blank_image=lambda _: False), patch.object(Image.Image, 'crop', autospec=True) as crop:
+        require(server._capture_window(7).size == (80, 70), 'full window bounds')
+        crop.assert_not_called()
+        server._capture_window(7, client_area=True)
+        require(crop.call_count == 1 and crop.call_args.args[1] == (5, 32, 75, 65), 'client crop')
+        require([c.args[2] for c in dll.user32.PrintWindow.call_args_list] == [2, 2], 'PrintWindow flags')
+
+    for total, step, scope in [(0.05, 1, 'workflow'), (1, 0.05, 'step')]:
+        gate, failure = Event(), MagicMock(return_value=None)
+        try:
+            out = execute_workflow([{'action': 'block'}, {'action': 'skip'}],
+                                   lambda *_: gate.wait(2), timeout_seconds=total,
+                                   step_timeout_seconds=step, continue_on_error=True, on_step_failure=failure)
+            error = out['results'][0]['result']
+            require(out['timed_out'] and not out['ok'] and out['executed_steps'] == 1, str(out))
+            require(error['code'] == 'TIMEOUT' and scope in error['error'] and out['elapsed_ms'] < 1000, str(out))
+            failure.assert_called_once_with(0, 'block', error)
+        finally:
+            gate.set()
+    require(execute_workflow([{'action': 'ok'}], lambda *_: {'ok': True},
+                             timeout_seconds=None, step_timeout_seconds=0)['ok'], 'timeout defaults')
+
     before = Image.new('RGB', (100, 80), 'white')
     after = before.copy()
     ImageDraw.Draw(after).rectangle([20, 10, 39, 29], fill='black')

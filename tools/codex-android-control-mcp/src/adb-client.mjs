@@ -455,8 +455,12 @@ export function createAdbClient(options = {}) {
     return writeSavedEndpoints([ep, ...existing]);
   }
 
+  const failedEndpoints = new Map();
   async function reconnectSavedEndpoints({ timeoutMs = 3_500 } = {}) {
-    const candidates = readSavedEndpoints();
+    const allCandidates = readSavedEndpoints();
+    const cooling = allCandidates.filter(ep => (failedEndpoints.get(ep) || 0) > Date.now());
+    const candidates = allCandidates.filter(ep => !cooling.includes(ep));
+    if (!candidates.length) candidates.push(...allCandidates);
     const attempts = [];
     for (const ep of candidates) {
       const idx = ep.lastIndexOf(":");
@@ -466,12 +470,17 @@ export function createAdbClient(options = {}) {
         const { stdout, stderr } = await runAdb(["connect", ep], { timeout: timeoutMs });
         const output = `${stdout}\n${stderr}`.trim();
         const ok = /connected to|already connected/i.test(output) && !/cannot connect|failed to connect|unable to connect/i.test(output);
-        attempts.push({ endpoint: ep, ok, output });
+        attempts.push({ endpoint: ep, ok, output: output.replace(/[\r\n]+/g, " ").slice(0, 320) });
         if (ok) {
+          failedEndpoints.delete(ep);
+          rememberEndpoint(ep);
           return { ok: true, connected_endpoint: ep, host, port, attempts };
         }
+        failedEndpoints.set(ep, Date.now() + 60_000);
       } catch (error) {
-        attempts.push({ endpoint: ep, ok: false, output: String(error?.message || error).slice(0, 160) });
+        const output = String(error?.message || error).replace(/[\r\n]+/g, " ").slice(0, 320);
+        attempts.push({ endpoint: ep, ok: false, output });
+        failedEndpoints.set(ep, Date.now() + 60_000);
       }
     }
     return { ok: false, connected_endpoint: "", attempts };
@@ -480,6 +489,7 @@ export function createAdbClient(options = {}) {
   async function resolveSerial(requestedSerial = "") {
     let devices = await listDevices();
     let online = devices.filter((d) => d.online);
+    let reconnectResult = null;
     if (requestedSerial) {
       let exact = devices.find((d) => d.serial === requestedSerial);
       if ((!exact || !exact.online) && autoReconnectEnabled && requestedSerial.includes(":")) {
@@ -494,8 +504,8 @@ export function createAdbClient(options = {}) {
       return exact.serial;
     }
     if (online.length === 0 && autoReconnectEnabled) {
-      const rec = await reconnectSavedEndpoints();
-      if (rec.ok) {
+      reconnectResult = await reconnectSavedEndpoints();
+      if (reconnectResult.ok) {
         devices = await listDevices();
         online = devices.filter((d) => d.online);
       }
@@ -506,16 +516,20 @@ export function createAdbClient(options = {}) {
       }
       const saved = readSavedEndpoints();
       const hint = saved.length
-        ? `（已尝试自动重连 ${saved.join(", ")} 均未响应；请确认手机无线调试或 5555 持久端口已开启，或插一下 USB 线重新激活 5555）`
+        ? `（自动重连失败：${(reconnectResult?.attempts || []).map(a => `${a.endpoint}: ${a.output}`).join("; ") || saved.join(", ")}；请确认手机无线调试或 5555 持久端口已开启，或插一下 USB 线重新激活 5555）`
         : "请先通过 USB 或 android_pair / android_connect 连接手机。";
       throw new Error(`未检测到在线 Android 设备。${hint}`);
     }
     if (online.length === 1) return online[0].serial;
     // If the exact same phone is attached over both USB and wireless tcpip, prefer low-latency USB cleanly
     const usbOnline = online.filter((d) => !d.wireless);
-    const sameModel = online.every((d) => d.model && d.model === online[0].model);
-    if (usbOnline.length === 1 && sameModel) {
-      return usbOnline[0].serial;
+    if (usbOnline.length === 1 && online.length === 2) {
+      const wireless = online.find(d => d.wireless);
+      try {
+        const a = (await runAdb(["-s", usbOnline[0].serial, "shell", "getprop", "ro.serialno"], { timeout: 3000 })).stdout.trim();
+        const b = (await runAdb(["-s", wireless.serial, "shell", "getprop", "ro.serialno"], { timeout: 3000 })).stdout.trim();
+        if (a && b && a === b) return usbOnline[0].serial;
+      } catch {}
     }
     throw new Error(`检测到多台在线设备（${online.map((d) => d.serial).join(", ")}），请通过 device_id 参数明确指定目标设备。`);
   }
@@ -557,8 +571,9 @@ export function createAdbClient(options = {}) {
     const online = devices.filter((d) => d.online);
     let targetSerial = serial;
     if (!targetSerial) {
-      const usbFirst = online.find((d) => !d.wireless);
-      targetSerial = usbFirst ? usbFirst.serial : await resolveSerial("");
+      const usbOnline = online.filter(d => !d.wireless);
+      if (usbOnline.length > 1) throw new Error(`检测到多台 USB 设备（${usbOnline.map(d => d.serial).join(", ")}），请通过 device_id 明确指定目标设备。`);
+      targetSerial = usbOnline.length === 1 ? usbOnline[0].serial : await resolveSerial("");
     }
     const targetDevice = online.find((d) => d.serial === targetSerial);
     const viaUsb = Boolean(targetDevice && !targetDevice.wireless);
@@ -739,9 +754,18 @@ export function createAdbClient(options = {}) {
 
   async function clearFocusedInput(serial, count = 24) {
     const n = Math.max(1, Math.min(80, Math.round(Number(count || 24))));
-    await runAdb(["-s", serial, "shell", "input", "keyevent", "KEYCODE_MOVE_END"], { timeout: 6_000 }).catch(() => {});
-    const args = ["-s", serial, "shell", "input", "keyevent", ...Array(n).fill("KEYCODE_DEL")];
-    await runAdb(args, { timeout: 10_000 });
+    try {
+      await runAdb(["-s", serial, "shell", "input", "keycombination", "113", "29"], { timeout: 6_000 });
+    } catch {
+      try {
+        await runAdb(["-s", serial, "shell", "input", "keyevent", "KEYCODE_CTRL_LEFT", "KEYCODE_A"], { timeout: 6_000 });
+      } catch {
+        await runAdb(["-s", serial, "shell", "input", "keyevent", "KEYCODE_MOVE_END"], { timeout: 6_000 }).catch(() => {});
+        await runAdb(["-s", serial, "shell", "input", "keyevent", ...Array(n).fill("KEYCODE_DEL")], { timeout: 10_000 });
+        return;
+      }
+    }
+    await runAdb(["-s", serial, "shell", "input", "keyevent", "KEYCODE_DEL"], { timeout: 6_000 });
   }
 
   async function inputText(serial, text, { clearFirst = false, pressEnter = false } = {}) {
@@ -764,9 +788,10 @@ export function createAdbClient(options = {}) {
             await runAdb(["-s", serial, "shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"], { timeout: 5_000 }).catch(() => {});
           }
           const b64 = Buffer.from(value, "utf8").toString("base64");
-          await runAdb(["-s", serial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64], { timeout: 10_000 });
-          if (needSwitch) {
-            await runAdb(["-s", serial, "shell", "ime", "set", prevIme], { timeout: 5_000 }).catch(() => {});
+          try {
+            await runAdb(["-s", serial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64], { timeout: 10_000 });
+          } finally {
+            if (needSwitch) await runAdb(["-s", serial, "shell", "ime", "set", prevIme], { timeout: 5_000 }).catch(() => {});
           }
           method = "adb_keyboard_b64";
         } else {

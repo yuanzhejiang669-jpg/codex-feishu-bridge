@@ -410,7 +410,10 @@ function createProtocolProxyService(options) {
       outgoing.destroy();
       releaseRequest();
     });
-    res.once("close", releaseRequest);
+    res.once("close", () => {
+      if (!res.writableEnded) outgoing.destroy();
+      releaseRequest();
+    });
     outgoing.once("error", (error) => {
       releaseRequest();
       if (!res.headersSent) sendJson(res, 502, { error: { message: error.message, type: "proxy_error" } });
@@ -488,7 +491,18 @@ function createProtocolProxyService(options) {
     if (runtime.restartTimer) clearTimeout(runtime.restartTimer);
     runtime.restartTimer = null;
     if (runtime.gateway?.listening) {
-      await new Promise((resolve) => runtime.gateway.close(resolve));
+      let drainTimer;
+      await Promise.race([
+        new Promise((resolve) => runtime.gateway.close(resolve)),
+        new Promise((resolve) => {
+          drainTimer = setTimeout(() => {
+            runtime.gateway.closeAllConnections?.();
+            resolve();
+          }, Math.max(0, Number(options.closeDrainTimeoutMs ?? 3_000)));
+          drainTimer.unref?.();
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
     }
     await stopChild(runtime.inner);
     runtime.status = "stopped";
