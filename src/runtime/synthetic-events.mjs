@@ -39,10 +39,14 @@ export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, se
   const content = String(text || "").trim();
   if (!content) throw new Error("synthetic event text is empty");
   const messageId = anchor?.messageId || `synthetic_action_${eventId || randomUUID()}`;
+  const normalizedEventId = String(eventId || "").trim();
+  const syntheticEventId = normalizedEventId
+    ? (normalizedEventId.startsWith(`synthetic_${source}_`) ? normalizedEventId : `synthetic_${source}_${normalizedEventId}`)
+    : `synthetic_${source}_${messageId}`;
   return {
     synthetic: true,
     synthetic_source: source,
-    event_id: eventId || `synthetic_${source}_${messageId}`,
+    event_id: syntheticEventId,
     message_id: messageId,
     ...(replyToMessageId && { reply_to_message_id: replyToMessageId }),
     chat_id: anchor?.chatId || "",

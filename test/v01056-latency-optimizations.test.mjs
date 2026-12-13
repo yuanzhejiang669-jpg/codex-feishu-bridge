@@ -6,6 +6,8 @@ import { createCardActionHandler } from "../src/feishu/card-actions.mjs";
 import { RUN_BUTTON_MARKER } from "../src/feishu/cards/run-card-buttons.mjs";
 import { createManagedCardClass } from "../src/feishu/cards/managed-card.mjs";
 import { buildSyntheticEvent } from "../src/runtime/synthetic-events.mjs";
+import { createInteractionFeatures } from "../src/runtime/interaction-features.mjs";
+import { createSeenEventsStore } from "../src/runtime/seen-events.mjs";
 import { createClaudeCommands } from "../src/claude/commands.mjs";
 import { createAntigravityBridge, pendingProbeCleanups } from "../src/antigravity/bridge-runner.mjs";
 import { createSessionInventory } from "../src/sessions/inventory.mjs";
@@ -125,10 +127,19 @@ test("card controls dispatch directly with distinct click identities while conti
   await click("model_refresh", "e2", "om_card");
   assert.equal(dispatched.length, 2);
   assert.notEqual(dispatched[0].eventId, dispatched[1].eventId);
-  assert.equal(buildSyntheticEvent({
-    source: "card", anchor: { messageId: "om_direct", chatId: "oc" }, chatType: "p2p",
-    senderOpenId: "ou_owner", senderUnionId: "on_owner", text: "/model list",
-  }).sender_union_id, "on_owner");
+  const directBuilt = buildSyntheticEvent({
+    source: "card",
+    anchor: dispatched[0].anchor,
+    eventId: dispatched[0].eventId,
+    replyToMessageId: dispatched[0].replyToMessageId,
+    chatType: "p2p",
+    senderOpenId: "ou_owner",
+    senderUnionId: "on_owner",
+    text: "/model list",
+  });
+  assert.equal(directBuilt.sender_union_id, "on_owner");
+  assert.equal(directBuilt.event_id, "synthetic_card_e1", "prefixed synthetic event_id must never collide with raw card.action.trigger event_id in rememberEvent");
+  assert.notEqual(directBuilt.event_id, "e1");
   const count = dispatched.length;
   await click("status", "e3", "om_card", "ou_other");
   assert.equal(dispatched.length, count);
@@ -333,4 +344,54 @@ test("Codex loadCodexThreadResumeInfoMap batches SQLite queries and read-only /m
   });
   await router.handleCommand({ chat_id: "oc_1", chat_type: "p2p", message_id: "om_1" }, { name: "/model", rest: "" });
   assert.equal(syncCalls, 0, "read-only /model skips heavy syncChatSessionsWithCodex");
+});
+
+test("v0.10.57 regression: direct card button synthetic event never self-dedupes against raw card.action.trigger event_id", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-v01057-dedupe-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const locksDir = path.join(dir, "locks");
+  fs.mkdirSync(locksDir, { recursive: true });
+  const { rememberEvent } = createSeenEventsStore({
+    seenPath: path.join(dir, "seen.json"),
+    eventLocksDir: locksDir,
+    instanceName: "v01057-test",
+  });
+  const enqueued = [];
+  const controller = createInteractionFeatures({
+    CONFIG: { features: { cardButtons: true }, stateDir: dir, eventKeys: [], ownerOpenId: "ou_owner" },
+    log: () => {},
+    activeOwnerFile: () => path.join(dir, "owner.json"),
+    larkClient: { resolveUserUnionId: async () => "" },
+    larkJsonWithData: async () => { throw new Error("direct control button must not send anchor"); },
+    sendText: async () => {},
+    sendMarkdown: async () => {},
+    eventDispatcher: { enqueue: (ev) => enqueued.push(ev) },
+    activeRuns: { runs: {} },
+    shutdownCallbacks: new Set(),
+  });
+  t.after(() => controller.dispose());
+
+  const rawEventId = "evt_live_click_001";
+  // Step 1: lifecycle.mjs records raw card.action.trigger event_id before calling routeSideEvent
+  assert.equal(rememberEvent(rawEventId, "om_card"), false);
+  // Step 2: routeSideEvent dispatches direct synthetic command without anchor
+  const value = { bridge: RUN_BUTTON_MARKER, v: 1, run_message_id: "om_run", chat_id: "oc_chat", chat_type: "p2p", action: "model_list" };
+  assert.equal(controller.routeSideEvent("card.action.trigger", {
+    event_id: rawEventId,
+    action_tag: "button",
+    action_value: JSON.stringify(value),
+    chat_id: "oc_chat",
+    message_id: "om_card",
+    operator_id: "ou_owner",
+    operator_union_id: "on_owner",
+  }), true);
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].event_id, `synthetic_card_${rawEventId}`);
+  assert.equal(enqueued[0].sender_union_id, "on_owner");
+  // Step 3: handleOutOfBandCommand checks rememberEvent on the synthetic event — MUST NOT self-dedupe!
+  assert.equal(rememberEvent(enqueued[0].event_id, enqueued[0].message_id), false);
+  // Step 4: genuine replay of the same synthetic event IS deduped
+  assert.equal(rememberEvent(enqueued[0].event_id, enqueued[0].message_id), true);
 });

@@ -170,7 +170,7 @@ test("v0.10.44 controller: card.action.trigger is routed end-to-end and never qu
   assert.equal(lark.length, 0, "control button skips anchor send");
   assert.equal(enqueued.length, 1);
   assert.equal(enqueued[0].synthetic, true);
-  assert.equal(enqueued[0].event_id, "evt_card");
+  assert.equal(enqueued[0].event_id, "synthetic_card_evt_card");
   assert.equal(enqueued[0].message_id, "synthetic_action_evt_card");
   assert.equal(enqueued[0].reply_to_message_id, "om_card");
   assert.deepEqual(JSON.parse(enqueued[0].content), { text: "/stop" });
