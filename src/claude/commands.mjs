@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+
 import path from 'node:path';
 import { readJsonFile, writeJsonFileAtomicSync } from '../utils/json.mjs';
 import { claudeSessionArtifacts } from './session-deletion.mjs';
@@ -73,6 +75,14 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
   onConfigChange = null, onProviderSwitched = null, hasWarm = null, hasBackground = null, backgroundTaskCount = null,
   getInteractionFeatures = null }) {
   const dataRoot = claudeDataRootFromConfig(config);
+  const MODEL_LIST_TTL_MS = 5 * 60_000;
+  const modelListCache = new Map();
+  let catalogGeneration = 0;
+  function modelListCacheKey(provider) {
+    const credential = provider.envKey && process.env[provider.envKey];
+    const credHash = credential ? createHash('sha256').update(credential).digest('hex').slice(0, 12) : '';
+    return [provider.id, provider.authMode, provider.accountId || '', String(provider.baseUrl || '').replace(/\/+$/, ''), credHash, catalogGeneration].join('|');
+  }
   function currentProvider(session) { return providers().find((p) => p.id === settings(session).provider); }
   function isProviderReady(p) {
     if (!p) return false;
@@ -252,7 +262,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
         return Array.isArray(refreshed) ? refreshed : (refreshed?.models || provider.models || [provider.model]);
       }
       if (!probeCapabilities) return provider.models || [provider.model];
-      const probed = await probeCapabilities(provider, { forceRefresh: true });
+      const probed = await probeCapabilities(provider, { forceRefresh });
       return probed.models?.length ? probed.models : (provider.models || [provider.model]);
     }
     if (refreshModels) return refreshModels(provider);
@@ -269,9 +279,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     try { body = await response.json(); } catch { throw new Error('渠道 /models 未返回有效 JSON'); }
     const models = (body.data || body.models || []).map((m) => typeof m === 'string' ? m : m.id).filter((m) => typeof m === 'string' && m);
     if (!models.length) throw new Error('渠道 /models 没有返回模型');
-    if (probeCapabilities && forceRefresh) {
-      await probeCapabilities(provider, { forceRefresh: true }).catch(() => {});
-    }
+
     return [...new Set(models)];
   }
   async function fetchLiveCapabilities(provider, { forceRefresh = false } = {}) {
@@ -410,6 +418,8 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
             baseUrl: p.baseUrl, envKey: p.envKey, wireApi: p.wireApi || 'anthropic-messages', model: current.model, reasoning: current.reasoning },
           { enginePatch: { provider: p.id, model: current.model, modelProvider: p.id, reasoning: current.reasoning }, providerMeta: p },
         );
+        catalogGeneration += 1;
+        modelListCache.clear();
         session.providerOverride = ''; session.modelOverride = ''; session.reasoningOverride = '';
         changed(session);
         await sendProviderCardOrReply(event, session, providerStatus(session, '已将当前渠道、模型与强度保存为全部 Claude Bot 引擎默认'), reply); return true;
@@ -452,6 +462,8 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
             baseUrl: p.baseUrl, envKey: p.envKey, wireApi: p.wireApi || 'anthropic-messages', model: nextModel, reasoning: nextEffort },
           { enginePatch: { provider: p.id, model: nextModel, modelProvider: p.id, reasoning: nextEffort }, providerMeta: p },
         );
+        catalogGeneration += 1;
+        modelListCache.clear();
         session.providerOverride = ''; session.modelOverride = ''; session.reasoningOverride = '';
       } else {
         session.providerOverride = p.id; session.modelOverride = nextModel; session.reasoningOverride = nextEffort;
@@ -482,10 +494,25 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     const provider = currentProvider(session);
     if (['list', 'refresh'].includes(op)) {
       let models = provider.models || [provider.model]; let notice = '';
-      const force = op === 'refresh' || op === 'list';
+      const force = op === 'refresh';
+      const key = modelListCacheKey(provider);
+      const cached = !force && modelListCache.get(key);
+      const hit = cached && now() - cached.fetchedAt < MODEL_LIST_TTL_MS;
       let capRes = { ok: false, modelCapabilities: provider.modelCapabilities || {} };
-      try {
-        models = await fetchModels(provider, { forceRefresh: force });
+      if (hit) {
+        ({ models, capRes } = cached);
+      } else try {
+        if (provider.authMode === 'official' && !refreshModels) {
+          capRes = await fetchLiveCapabilities(provider, { forceRefresh: force });
+          if (capRes.models.length) models = capRes.models;
+          if (!capRes.ok && probeCapabilities) throw new Error(capRes.error);
+        } else {
+          [models, capRes] = await Promise.all([
+            fetchModels(provider, { forceRefresh: force }),
+            fetchLiveCapabilities(provider, { forceRefresh: force }),
+          ]);
+        }
+        modelListCache.set(key, { models, capRes, fetchedAt: now() });
         if (provider.authMode !== 'official' && config.claudeProviderCatalog && fs.existsSync(config.claudeProviderCatalog)) {
           // Hold the shared cross-process lock around catalog read-modify-write so desktop & bridge edits never clobber each other.
           const lockDir = path.join(path.dirname(config.claudeProviderCatalog), 'claude-providers.lock');
@@ -502,7 +529,6 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
           }
         }
       } catch (error) { notice = `\n查询失败：${error.message}；以下使用已保存的模型列表。`; }
-      capRes = await fetchLiveCapabilities(provider, { forceRefresh: op === 'refresh' });
       const capMap = capRes.modelCapabilities || provider.modelCapabilities || {};
       const activeModel = settings(session).model;
       const sourceLabel = provider.authMode === 'official'
@@ -510,7 +536,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
         : (capRes.ok ? '渠道实时 /v1/models + 原生 CLI 实时能力' : '渠道实时 /v1/models');
       const summaryMd = modelStatus(session, '', { capMap });
       const catalogView = formatCompactModelCatalog({
-        sourceLabel,
+        sourceLabel: hit ? sourceLabel + '（缓存）' : sourceLabel,
         models: models.map((m) => {
           const cap = lookupClaudeModelCapability(m, capMap);
           return {

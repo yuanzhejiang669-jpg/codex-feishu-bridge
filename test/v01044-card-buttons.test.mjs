@@ -93,12 +93,22 @@ function handlerHarness({ owner = true, active = true } = {}) {
 test("v0.10.44 card actions: buttons behave like the owner typing the command", async () => {
   const h = handlerHarness();
   await h.click("stop");
-  assert.equal(h.anchors[0].receiveIdType, "chat_id");
-  assert.equal(h.anchors[0].receiveId, "oc_chat");
-  assert.match(h.anchors[0].text, /停止/);
-  assert.deepEqual(h.synthetic[0], { source: "card", anchor: { messageId: "om_anchor_1", chatId: "oc_chat" }, chatType: "group", senderOpenId: "ou_owner", text: "/stop" });
+  assert.equal(h.anchors.length, 0, "control button dispatches directly without sending an anchor");
+  assert.deepEqual(h.synthetic[0], {
+    source: "card",
+    anchor: { messageId: "synthetic_action_evt_stop_0_0_0", chatId: "oc_chat" },
+    eventId: "evt_stop_0_0_0",
+    replyToMessageId: "om_card",
+    chatType: "group",
+    senderOpenId: "ou_owner",
+    senderUnionId: "",
+    text: "/stop",
+  });
 
   await h.click("continue");
+  assert.equal(h.anchors[0].receiveIdType, "chat_id");
+  assert.equal(h.anchors[0].receiveId, "oc_chat");
+  assert.match(h.anchors[0].text, /继续/);
   await h.click("new");
   assert.deepEqual(h.synthetic.map((item) => item.text), ["/stop", "继续", "/new"]);
 
@@ -157,10 +167,12 @@ test("v0.10.44 controller: card.action.trigger is routed end-to-end and never qu
     event_id: "evt_card", action_tag: "button", action_value: JSON.stringify(value), chat_id: "oc_chat", message_id: "om_card", operator_id: "ou_owner",
   }), true);
   await settle();
-  assert.equal(lark.length, 1);
+  assert.equal(lark.length, 0, "control button skips anchor send");
   assert.equal(enqueued.length, 1);
   assert.equal(enqueued[0].synthetic, true);
-  assert.equal(enqueued[0].event_id, "synthetic_card_om_anchor_1");
+  assert.equal(enqueued[0].event_id, "evt_card");
+  assert.equal(enqueued[0].message_id, "synthetic_action_evt_card");
+  assert.equal(enqueued[0].reply_to_message_id, "om_card");
   assert.deepEqual(JSON.parse(enqueued[0].content), { text: "/stop" });
 
   const off = fakeRuntime(t, { cardButtons: false });

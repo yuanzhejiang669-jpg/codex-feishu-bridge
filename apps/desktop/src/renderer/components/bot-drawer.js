@@ -355,6 +355,19 @@ function renderConfigTab(bot, state) {
           </div>
         </div>
       </div>
+      <div class="card">
+        <div class="card-header">
+          <div><h3 class="card-title">飞书直连加速</h3><div class="card-sub">仅使用系统安全存储本地加密保存，不落盘明文，新 Bot 自动启用。</div></div>
+          <span class="pill ${bot.directApiConfigured ? "pill-ok" : "pill-neutral"}">${bot.directApiConfigured ? "已启用（15x 提速）" : "未配置（走 lark-cli）"}</span>
+        </div>
+        <div class="card-body item-list">
+          <div class="field"><input class="input" id="cfg-lark-secret" type="password" autocomplete="off" placeholder="粘贴飞书 App Secret（留空不改）" /></div>
+          <div class="inline-actions">
+            <button class="btn btn-sm btn-primary" type="button" id="btn-lark-secret-save">校验并启用</button>
+            ${bot.directApiConfigured ? '<button class="btn btn-sm" type="button" id="btn-lark-secret-clear">清除密钥</button>' : ""}
+          </div>
+        </div>
+      </div>
     </form>
 
     <div class="card">
@@ -756,12 +769,43 @@ export function renderBotDrawer() {
   });
 
   const saveBtn = backdrop.querySelector("#btn-drawer-save");
+  backdrop.querySelector("#btn-lark-secret-save")?.addEventListener("click", async (event) => {
+    const secretInput = backdrop.querySelector("#cfg-lark-secret");
+    if (!secretInput?.value) return showToast("请输入飞书 App Secret。", "error");
+    event.currentTarget.disabled = true;
+    try {
+      const res = await api.saveLarkSecret({ name: bot.name, appSecret: secretInput.value });
+      secretInput.value = "";
+      const msg = res?.applied === "queued-idle-reload"
+        ? "飞书直连密钥已保存；Bot 当前有在途任务，将在空闲后自动重启生效。"
+        : res?.applied === "restarted"
+          ? "飞书直连已启用并已平滑重启 Bot。"
+          : "飞书直连已启用（Bot 下次启动时生效）。";
+      showToast(msg, "ok");
+      await refreshCallback?.({ force: false });
+    } catch (error) { showToast(formatIpcError(error), "error"); }
+    finally { event.currentTarget.disabled = false; }
+  });
+  backdrop.querySelector("#btn-lark-secret-clear")?.addEventListener("click", async () => {
+    try {
+      const res = await api.clearLarkSecret({ name: bot.name });
+      const msg = res?.applied === "queued-idle-reload"
+        ? "飞书直连密钥已清除；Bot 将在空闲后自动重启回退 lark-cli。"
+        : res?.applied === "restarted"
+          ? "飞书直连密钥已清除并已平滑重启 Bot。"
+          : "飞书直连密钥已清除。";
+      showToast(msg, "ok");
+      await refreshCallback?.({ force: false });
+    } catch (error) { showToast(formatIpcError(error), "error"); }
+  });
   saveBtn?.addEventListener("click", async () => {
     const form = backdrop.querySelector("#drawer-config-form");
     if (!form) return;
     const payload = { name: bot.name };
     const labelInput = form.querySelector("#cfg-label");
     if (labelInput) payload.label = labelInput.value.trim();
+    const autoStartInput = form.querySelector("#cfg-autostart");
+    if (autoStartInput) payload.autoStart = Boolean(autoStartInput.checked);
     if (engine === "antigravity" || engine === "claude") {
       const perm = form.querySelector("#cfg-perm-mode");
       const prov = form.querySelector("#cfg-provider");
@@ -797,9 +841,11 @@ export function renderBotDrawer() {
         ? "配置已保存并自动平滑重启 Bot。"
         : res.applied === "queued-idle-reload"
           ? "配置已保存；Bot 当前有在途任务，已加入空闲重载队列。"
+          : res.applied === "saved-metadata"
+            ? "显示设置已保存，无需重启 Bot。"
           : "配置已保存（Bot 当前离线，下次启动时生效）。";
       showToast(statusMsg, "ok");
-      await refreshCallback?.({ force: true });
+      await refreshCallback?.({ force: res.applied !== "saved-metadata" });
     } catch (error) {
       showToast(formatIpcError(error), "error");
       saveBtn.disabled = false;

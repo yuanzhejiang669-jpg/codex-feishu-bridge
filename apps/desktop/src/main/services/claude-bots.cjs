@@ -1,3 +1,4 @@
+const { saveRegistrationSecret } = require("./lark-secret-store.cjs");
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -108,6 +109,7 @@ async function createClaudeBot(raw, credentials, options, helpers) {
       ['profile', 'add', '--name', preview.bot.profile, '--app-id', appId, '--brand', preview.bot.brand, '--app-secret-stdin'],
       { input: appSecret, profileHome });
     profileAdded = true;
+    saveRegistrationSecret(transaction, appSecret, options.encryptSecret);
     const config = { schemaVersion: 2, ...preview.bot, provider, appId,
       claude: { permissionMode: 'bypassPermissions' }, permissionPolicy: publicPermissionPolicy(),
       state: 'configured', createdAt: new Date().toISOString() };

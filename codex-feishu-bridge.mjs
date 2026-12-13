@@ -7,6 +7,7 @@ import { createClaudeBridge } from "./src/claude/bridge-runner.mjs";
 import { createAntigravityBridge } from "./src/antigravity/bridge-runner.mjs";
 import { fileURLToPath } from "node:url";
 import {
+  applyDefaultLarkCliRuntimeEnv,
   normalizeRunMode,
   parseDurationMs,
   parseEventKeys,
@@ -25,6 +26,7 @@ import {
   messageIdOf,
 } from "./src/feishu/events.mjs";
 import { createLarkClient } from "./src/feishu/lark-cli.mjs";
+import { canSkipMessageEnrich } from "./src/feishu/message-enrich.mjs";
 import {
   parseEventCommand,
   prepareCardEvent,
@@ -97,6 +99,7 @@ function safeRelativePath(value, fallback) {
 const { acceptedEfforts, capabilityOutcomeLines, loadRegistry: loadReasoningRegistry, mapReasoningEffort, reviewStatus: reasoningReviewStatus } = modelReasoning;
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+applyDefaultLarkCliRuntimeEnv(process.env);
 const DEFAULT_TOOLS = resolveDefaultTools();
 const DEFAULT_DATA_ROOT = resolveDefaultDataRoot();
 const LARK_PROFILE = String(process.env.CODEX_FEISHU_LARK_PROFILE || process.env.LARK_CLI_PROFILE || "").trim();
@@ -159,10 +162,10 @@ const CONFIG = {
   codexReasoning: process.env.CODEX_FEISHU_REASONING || "",
   codexTimeoutMs: parseDurationMs(process.env.CODEX_FEISHU_CODEX_TIMEOUT_MS, 0),
   codexIdleTimeoutMs: parseDurationMs(process.env.CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS, 60 * 60_000),
-  appServerIdleTtlMs: parseDurationMs(process.env.CODEX_FEISHU_APP_SERVER_IDLE_TTL_MS, 15 * 60_000),
-  antigravityIdleTtlMs: parseDurationMs(process.env.ANTIGRAVITY_IDLE_TTL_MS, 10 * 60_000),
+  appServerIdleTtlMs: parseDurationMs(process.env.CODEX_FEISHU_APP_SERVER_IDLE_TTL_MS, 30 * 60_000),
+  antigravityIdleTtlMs: parseDurationMs(process.env.ANTIGRAVITY_IDLE_TTL_MS, 30 * 60_000),
   antigravityErrorStallMs: parseDurationMs(process.env.CODEX_FEISHU_ANTIGRAVITY_ERROR_STALL_MS, 15_000),
-  claudeIdleTtlMs: parseDurationMs(process.env.CLAUDE_IDLE_TTL_MS, 10 * 60_000),
+  claudeIdleTtlMs: parseDurationMs(process.env.CLAUDE_IDLE_TTL_MS, 30 * 60_000),
   claudeUpstreamTimeoutMs: parseDurationMs(process.env.CODEX_FEISHU_CLAUDE_UPSTREAM_TIMEOUT_MS, 0),
   claudeUpstreamNoticeMs: parseDurationMs(process.env.CODEX_FEISHU_CLAUDE_UPSTREAM_NOTICE_MS, 3 * 60_000),
   claudeApiTimeoutMs: parseDurationMs(process.env.CODEX_FEISHU_CLAUDE_API_TIMEOUT_MS, 20 * 60_000),
@@ -382,6 +385,10 @@ function delay(ms) {
 }
 
 const larkClient = createLarkClient({
+  workspace: CONFIG.workspace,
+  appId: process.env.FEISHU_APP_ID,
+  appSecret: process.env.FEISHU_APP_SECRET,
+  brand: process.env.FEISHU_BRAND,
   larkCli: CONFIG.larkCli,
   larkProfileHome: CONFIG.larkProfileHome,
   runTool,
@@ -1004,11 +1011,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   // Fast path: fresh unqueued plain-text messages already carry full chat/sender/content payload;
   // skipping the redundant `im +messages-mget` subprocess saves ~1.5-2.5s on every idle turn.
   const canSkipEnrich = rawEvent?.synthetic === true || !dispatchControl.wasQueued
-    && rawEvent?.message_type === "text"
-    && Boolean(rawEvent?.chat_id && rawEvent?.chat_type && rawEvent?.sender_id)
-    && typeof rawEvent?.content === "string"
-    && rawEvent.content.trim().length > 0
-    && !/img_|file_key|<card/i.test(rawEvent.content);
+    && (typeof canSkipMessageEnrich === "function" ? canSkipMessageEnrich(rawEvent, { wasQueued: false }) : false);
   let event = prepareCardEvent(canSkipEnrich ? rawEvent : await enrichEvent(rawEvent));
   if (event?.recalled || isMessageRecalled(messageId)) {
     rememberRecalledMessage(messageId, { chatId: chatIdOf(event), eventId: eventIdOf(event), reason: event?.recallReason || "preflight" });
@@ -1267,7 +1270,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     try {
       const opened = await ManagedCard.open(
         chatId,
-        CONFIG.replyToMessage || CONFIG.useThreadReply ? messageId : "",
+        CONFIG.replyToMessage || CONFIG.useThreadReply ? event.reply_to_message_id || (/^om_/.test(messageId) ? messageId : "") : "",
         renderRunCard(cardState),
         messageId,
       );

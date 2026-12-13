@@ -11,6 +11,7 @@ const { resolveBotFeatures } = require("./bot-features.cjs");
 const { inspectProviderCatalog } = require("./provider-manager.cjs");
 const { readDesktopSettings } = require("./desktop-settings.cjs");
 const { withNodeEnvProxy } = require("./proxy-fetch.cjs");
+const { hasLarkSecret, readLarkSecret } = require("./lark-secret-store.cjs");
 
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 
@@ -56,6 +57,7 @@ function buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identiti
     const featureState = resolveBotFeatures(localAppData, bot.name);
     return {
       ...bot,
+      directApiConfigured: hasLarkSecret(bot.configPath),
       runtimeRoot,
       processId,
       backends,
@@ -118,8 +120,8 @@ function inspectManagedBots(dataRoot, localAppData) {
   return buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identities);
 }
 
-async function inspectManagedBotsAsync(dataRoot, localAppData) {
-  const bots = readManagedBots(dataRoot);
+async function inspectManagedBotsAsync(dataRoot, localAppData, name) {
+  const bots = readManagedBots(dataRoot).filter((bot) => !name || bot.name === name);
   const owners = collectBridgeOwners(bots, localAppData);
   const identities = new Map();
   const uncachedNames = [];
@@ -244,6 +246,8 @@ function processEnvironment(options, bot = null) {
     CODEX_FEISHU_OPENAI_ACCOUNTS_ROOT: path.join(options.defaultCodexHome || path.join(os.homedir(), ".codex"), "bridge-openai-accounts"),
     CODEX_FEISHU_OPENAI_DEFAULT_ACCOUNT: bot?.openaiAccount || "",
     LARK_CLI_BIN: options.larkCliPath,
+    LARKSUITE_CLI_NO_UPDATE_NOTIFIER: process.env.LARKSUITE_CLI_NO_UPDATE_NOTIFIER ?? "1",
+    LARKSUITE_CLI_NO_SKILLS_NOTIFIER: process.env.LARKSUITE_CLI_NO_SKILLS_NOTIFIER ?? "1",
     ...(configuredOwnerId ? { CODEX_FEISHU_OWNER_OPEN_ID: configuredOwnerId } : {}),
     ...(/^on_[A-Za-z0-9]+$/.test(configuredOwnerId) ? { CODEX_FEISHU_OWNER_UNION_ID: configuredOwnerId } : {}),
     ...(configuredIdleTimeoutMs !== "" ? { CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS: configuredIdleTimeoutMs } : {}),
@@ -301,6 +305,20 @@ function processEnvironment(options, bot = null) {
       const desktopClaude = path.join(options.userHome, '.claude');
       if (fs.existsSync(desktopClaude)) environment.CLAUDE_DESKTOP_HOME = desktopClaude;
     }
+  }
+  for (const key of Object.keys(environment)) {
+    if (/^FEISHU_(APP_ID|APP_SECRET|BRAND)$/i.test(key)) delete environment[key];
+  }
+  if (bot?.appId?.trim() && options.decryptSecret) {
+    try {
+      const dir = bot.configPath || path.join(options.dataRoot, "managed-bots", bot.name);
+      const secret = readLarkSecret(dir, options.decryptSecret);
+      if (secret) {
+        environment.FEISHU_APP_ID = bot.appId.trim();
+        environment.FEISHU_APP_SECRET = secret;
+        environment.FEISHU_BRAND = bot.brand || "feishu";
+      }
+    } catch { console.warn("WARN 飞书直连解密失败，已回退到 lark-cli"); }
   }
   return withNodeEnvProxy(environment);
 }
@@ -668,6 +686,44 @@ function setManagedBotAutoStart(name, enabled, options) {
 
 const pendingBotStarts = new Map();
 
+const runtimeCache = new Map();
+
+function runtimeMtime(file) {
+  try { return fs.statSync(file).mtimeMs; } catch { return null; }
+}
+
+function runtimeKey(engine, options) {
+  return JSON.stringify([options.dataRoot, options.userHome, engine, options[engine + "Path"] || ""]);
+}
+
+async function probeRuntime(engine, options) {
+  const key = runtimeKey(engine, options);
+  const cached = runtimeCache.get(key);
+  if (cached?.pending) return cached.pending;
+  if (cached && cached.until > Date.now() && cached.mtime === runtimeMtime(cached.runtime.runtimePath)) {
+    return cached.runtime;
+  }
+  const entry = {};
+  runtimeCache.set(key, entry);
+  entry.pending = Promise.resolve().then(() => {
+    if (engine === "codex") return options.resolveCodex();
+    const inspect = engine === "claude" ? options.inspectClaudeRuntime || inspectClaudeRuntime
+      : options.inspectAntigravityRuntime || inspectAntigravityRuntime;
+    return inspect({ userHome: options.userHome, [engine + "Path"]: options[engine + "Path"] });
+  });
+  try {
+    const runtime = await entry.pending;
+    const mtime = runtimeMtime(runtime.runtimePath);
+    if (mtime !== null && (engine === "codex" ? runtime.runtimeFound : runtime.available)) {
+      Object.assign(entry, { runtime, mtime, until: Date.now() + 30_000 });
+    }
+    return runtime;
+  } finally {
+    delete entry.pending;
+    if (!entry.runtime && runtimeCache.get(key) === entry) runtimeCache.delete(key);
+  }
+}
+
 async function startManagedBot(name, options) {
   const key = JSON.stringify([path.resolve(options.dataRoot), path.resolve(options.localAppData), name]);
   if (pendingBotStarts.has(key)) return pendingBotStarts.get(key);
@@ -679,19 +735,29 @@ async function startManagedBot(name, options) {
 
 async function startManagedBotOnce(name, options) {
   const bot = findManagedBot(name, options);
-  const current = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData)).find((item) => item.name === name);
+  const current = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData, name)).find((item) => item.name === name);
   if (current?.online) return current;
-  // Resolve again for every start: a long-lived desktop may have a stale snapshot.
   const engine = normalizeEngine(bot.engine);
+  const cacheKey = runtimeKey(engine, options);
+  try {
+    return await launchBot(bot, engine, options);
+  } catch (error) {
+    runtimeCache.delete(cacheKey);
+    throw error;
+  }
+}
+
+async function launchBot(bot, engine, options) {
+  const { name } = bot;
   if (engine === 'antigravity') {
-    const runtime = await (options.inspectAntigravityRuntime || inspectAntigravityRuntime)({ userHome: options.userHome, antigravityPath: options.antigravityPath });
+    const runtime = await probeRuntime(engine, options);
     if (!runtime.available) throw new Error(runtime.error);
     options = { ...options, antigravityPath: runtime.runtimePath };
   } else if (engine === 'claude') {
-    const runtime = await inspectClaudeRuntime({ userHome: options.userHome, claudePath: options.claudePath });
+    const runtime = await probeRuntime(engine, options);
     options = { ...options, claudePath: runtime.runtimePath, claudeAvailable: runtime.available };
   } else if (options.resolveCodex) {
-    const runtime = await options.resolveCodex();
+    const runtime = await probeRuntime(engine, options);
     options = { ...options, codexPath: runtime.runtimePath || '', codexSource: runtime.runtimeSource || '', codexAvailable: runtime.runtimeFound === true };
   }
   if (!fs.existsSync(options.nodePath) || !fs.existsSync(options.larkCliPath)) {
@@ -705,7 +771,7 @@ async function startManagedBotOnce(name, options) {
 
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
-    const state = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData)).find((item) => item.name === name);
+    const state = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData, name)).find((item) => item.name === name);
     if (state?.online) return state;
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
@@ -714,7 +780,7 @@ async function startManagedBotOnce(name, options) {
 
 async function stopManagedBot(name, options) {
   const bot = findManagedBot(name, options);
-  const current = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData)).find((item) => item.name === name);
+  const current = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData, name)).find((item) => item.name === name);
   if (!current?.online) return current;
   if (current.activeRunCount > 0 && !options.force) {
     const error = new Error(`Bot 仍有 ${current.activeRunCount} 个活动任务，已拒绝停止`);
@@ -723,7 +789,7 @@ async function stopManagedBot(name, options) {
     throw error;
   }
   await stopManagedBotDirect(current, options);
-  return (await inspectManagedBotsAsync(options.dataRoot, options.localAppData)).find((item) => item.name === name);
+  return (await inspectManagedBotsAsync(options.dataRoot, options.localAppData, name)).find((item) => item.name === name);
 }
 
 async function stopManagedBotAndDisableAutoStart(name, options) {
@@ -760,11 +826,11 @@ async function restartSelectedManagedBots(options) {
     .map((bot) => ({ name: bot.name, activeRunCount: Number(bot.activeRunCount || 0) }));
   const targets = force ? onlineBots : onlineBots.filter((bot) => Number(bot.activeRunCount || 0) === 0);
   if (targets.some((bot) => normalizeEngine(bot.engine) === 'codex') && options.resolveCodex) {
-    const runtime = await options.resolveCodex();
+    const runtime = await probeRuntime("codex", options);
     if (!runtime.runtimeFound) throw new Error('新 Codex 后端不可用，未停止任何 Bot：' + (runtime.error || '未检测到 CLI'));
   }
   if (targets.some((bot) => normalizeEngine(bot.engine) === 'claude')) {
-    const runtime = await (options.inspectClaudeRuntime || inspectClaudeRuntime)({ userHome: options.userHome, claudePath: options.claudePath });
+    const runtime = await probeRuntime("claude", options);
     if (!runtime.available) throw new Error('Claude Code CLI 不可用，未停止任何 Bot');
   }
   const restarted = [];
@@ -780,35 +846,36 @@ async function restartSelectedManagedBots(options) {
     skippedActive,
     skippedOffline,
   });
-  for (let index = 0; index < targets.length; index += 1) {
-    const bot = targets[index];
+  let completed = 0;
+  const queue = targets.values();
+  async function restartOne(bot) {
     try {
       const latest = (await Promise.resolve(inspectBots())).find((item) => item.name === bot.name);
       if (!latest?.online) {
         if (!skippedOffline.some((item) => item.name === bot.name)) skippedOffline.push({ name: bot.name });
-        onProgress({ stage: "skipped-offline", name: bot.name, completed: index + 1, total: targets.length });
-        continue;
+        onProgress({ stage: "skipped-offline", name: bot.name, completed: ++completed, total: targets.length });
+        return;
       }
       if (!force && Number(latest.activeRunCount || 0) > 0) {
         skippedActive.push({ name: bot.name, activeRunCount: Number(latest.activeRunCount || 0) });
-        onProgress({ stage: "skipped-active", name: bot.name, completed: index + 1, total: targets.length });
-        continue;
+        onProgress({ stage: "skipped-active", name: bot.name, completed: ++completed, total: targets.length });
+        return;
       }
-      onProgress({ stage: "stopping", name: bot.name, completed: index, total: targets.length });
+      onProgress({ stage: "stopping", name: bot.name, completed, total: targets.length });
       await stopBot(bot.name, { force });
       if (force) {
         const cleared = Number(await Promise.resolve(clearActiveRuns(bot.name))) || 0;
         clearedActiveRuns.push({ name: bot.name, count: cleared });
       }
-      onProgress({ stage: "starting", name: bot.name, completed: index, total: targets.length });
+      onProgress({ stage: "starting", name: bot.name, completed, total: targets.length });
       await startBot(bot.name);
       restarted.push(bot.name);
-      onProgress({ stage: "restarted", name: bot.name, completed: index + 1, total: targets.length });
+      onProgress({ stage: "restarted", name: bot.name, completed: ++completed, total: targets.length });
     } catch (error) {
       if (!force && error?.code === "BOT_ACTIVE") {
         skippedActive.push({ name: bot.name, activeRunCount: Number(error.activeRunCount || 0) });
-        onProgress({ stage: "skipped-active", name: bot.name, completed: index + 1, total: targets.length });
-        continue;
+        onProgress({ stage: "skipped-active", name: bot.name, completed: ++completed, total: targets.length });
+        return;
       }
       let recoveryError = "";
       try {
@@ -826,9 +893,12 @@ async function restartSelectedManagedBots(options) {
         recovered: recovered.includes(bot.name),
         recoveryError,
       });
-      onProgress({ stage: "failed", name: bot.name, completed: index + 1, total: targets.length });
+      onProgress({ stage: "failed", name: bot.name, completed: ++completed, total: targets.length });
     }
   }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(16, options.concurrency || 6, targets.length)) }, async () => {
+    for (const bot of queue) await restartOne(bot);
+  }));
 
   return {
     mode: force ? "force" : "safe",
@@ -855,6 +925,7 @@ async function restartOnlineManagedBots(options) {
 }
 
 module.exports = {
+  probeRuntime,
   directBridgeEnvironment,
   inspectManagedBots,
   inspectManagedBotsAsync,

@@ -272,14 +272,15 @@ test('ENG-AGY-002: /model status uses zero subprocesses, /model list uses zero-M
   assert.equal(fs.readFileSync(runtimePath, 'utf8'), originalRuntime);
   assert.match(replies.at(-1), /gemini-4-neon/);
 
-  // 3) Both /model list and /model refresh perform live read-only probes (no stale cache); /model status still uses 0 subprocesses
+  // 3) /model list hits 10m cache (0 extra subprocesses); /model refresh forces a fresh live read-only probe; /model status still uses 0 subprocesses
   await bridge.handleCommand(event, { name: '/model', rest: 'list' });
+  assert.equal(createClientCalls, 1);
+  assert.match(replies.at(-1), /实时只读探针（缓存）/);
+  await bridge.handleCommand(event, { name: '/model', rest: 'refresh' });
   assert.equal(createClientCalls, 2);
   assert.match(replies.at(-1), /实时只读探针/);
-  await bridge.handleCommand(event, { name: '/model', rest: 'refresh' });
-  assert.equal(createClientCalls, 3);
   await bridge.handleCommand(event, { name: '/model', rest: 'status' });
-  assert.equal(createClientCalls, 3);
+  assert.equal(createClientCalls, 2);
 
   // 4) /effort rejects option outside cached thought_level; /effort clear restores default
   await assert.rejects(bridge.handleCommand(event, { name: '/effort', rest: 'max' }), /可用选项/);

@@ -117,6 +117,18 @@ export function createCodexSidebarSync(deps = {}) {
     return sqliteExecTransaction(dbPath, statementsWithParams);
   }
 
+  async function loadCodexThreadRecordsMap(threadIds, dbPath = codexStateDbPath) {
+    const ids = [...new Set((threadIds || []).map(id => String(id || "").trim()).filter(Boolean))];
+    const records = new Map();
+    for (let offset = 0; offset < ids.length; offset += 500) {
+      const chunk = ids.slice(offset, offset + 500);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = sqliteQueryAll(dbPath, `select * from threads where id in (${placeholders});`, chunk);
+      for (const row of rows) records.set(row.id, row);
+    }
+    return records;
+  }
+
   async function loadCodexThreadRecord(threadId) {
     return await loadCodexThreadRecordFromDb(threadId, codexStateDbPath);
   }
@@ -1158,6 +1170,7 @@ export function createCodexSidebarSync(deps = {}) {
     sqliteExec,
     sqliteExecChecked,
     loadCodexThreadRecord,
+    loadCodexThreadRecordsMap,
     loadCodexThreadRecordFromDb,
     updateCodexThreadTitleInDb,
     codexThreadBelongsToThisBridge,

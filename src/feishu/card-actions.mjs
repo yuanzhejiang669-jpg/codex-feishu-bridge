@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import {
+
   DELETE_CONFIRM_ARG_PATTERN,
   EFFORT_ARG_SET,
   FORM_SUBMIT_NAMES,
@@ -104,6 +106,7 @@ function parseFormSubmitAction(event) {
       cardMessageId: String(event?.message_id || ""),
       operatorOpenId: String(event?.operator_id || ""),
       eventId: String(event?.event_id || ""),
+      operatorUnionId: String(event?.operator_union_id || event?.operator?.union_id || ""),
     };
   }
 
@@ -121,6 +124,7 @@ function parseFormSubmitAction(event) {
     cardMessageId: String(event?.message_id || ""),
     operatorOpenId: String(event?.operator_id || ""),
     eventId: String(event?.event_id || ""),
+    operatorUnionId: String(event?.operator_union_id || event?.operator?.union_id || ""),
   };
 }
 
@@ -168,6 +172,7 @@ export function parseRunButtonAction(event) {
   const chatType = String(value.chat_type || "");
   if (!runMessageId || !chatId || !["p2p", "group"].includes(chatType)) return null;
   if (event?.chat_id && String(event.chat_id) !== chatId) return null;
+  const operatorUnionId = String(event?.operator_union_id || event?.operator?.union_id || "").trim();
   return {
     action,
     ...(arg ? { arg } : {}),
@@ -176,6 +181,7 @@ export function parseRunButtonAction(event) {
     chatType,
     cardMessageId: String(event?.message_id || ""),
     operatorOpenId: String(event?.operator_id || ""),
+    ...(operatorUnionId ? { operatorUnionId } : {}),
     eventId: String(event?.event_id || ""),
   };
 }
@@ -207,7 +213,9 @@ export function createCardActionHandler({
   }
 
   async function dispatchSynthetic(parsed, { text, anchorText }) {
-    const anchor = await sendAnchor({
+    const direct = new Set(["model_list", "model_refresh", "provider_list", "set_effort", "apply_model_form", "apply_provider_form", "save_model_current", "clear_model", "save_provider_current", "clear_provider", "list", "switch_session", "status", "help", "cron_list", "queue", "clear_queue", "stop", "stop_queue"]);
+    const useDirect = direct.has(parsed.action);
+    const anchor = useDirect ? { messageId: `synthetic_action_${parsed.eventId || randomUUID()}`, chatId: parsed.chatId } : await sendAnchor({
       receiveIdType: "chat_id",
       receiveId: parsed.chatId,
       text: anchorText,
@@ -216,8 +224,10 @@ export function createCardActionHandler({
     enqueueSynthetic({
       source: "card",
       anchor,
+      ...(useDirect && { eventId: parsed.eventId, replyToMessageId: parsed.cardMessageId }),
       chatType: parsed.chatType,
       senderOpenId: parsed.operatorOpenId,
+      senderUnionId: parsed.operatorUnionId || "",
       text,
     });
     log("INFO", "card action dispatched", {

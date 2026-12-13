@@ -40,6 +40,7 @@ const { createRecoverySupervisor } = require("./services/recovery-supervisor.cjs
 const { queueAllManagedBotsReload, readDesktopSettings, setOwnerOpenId, writeDesktopSettings } = require("./services/desktop-settings.cjs");
 const { updateManagedBotConfig } = require("./services/bot-config-editor.cjs");
 const { readBotLogs } = require("./services/bot-logs.cjs");
+const { writeLarkSecret, deleteLarkSecret, verifyFeishuAppSecret } = require("./services/lark-secret-store.cjs");
 const { probeMcpHealth } = require("./services/mcp-health.cjs");
 const {
   configureAndroidMcp,
@@ -122,6 +123,7 @@ const capturePath = process.env.CFB_DESKTOP_CAPTURE_PATH || "";
 const captureSetup = process.env.CFB_DESKTOP_CAPTURE_SETUP === "1";
 const captureView = String(process.env.CFB_DESKTOP_CAPTURE_VIEW || "").trim();
 const captureReadiness = process.env.CFB_DESKTOP_CAPTURE_READINESS === "1";
+const captureDrawerTab = process.env.CFB_DESKTOP_CAPTURE_DRAWER_TAB || "";
 const captureProviderRemoval = process.env.CFB_DESKTOP_CAPTURE_PROVIDER_REMOVAL === "1";
 const captureDataRoot = capturePath
   ? String(process.env.CFB_DESKTOP_CAPTURE_DATA_ROOT || "").trim()
@@ -346,6 +348,12 @@ function supervisorOptions() {
       assertSecureStorage(safeStorage, process.platform);
       return safeStorage.decryptString(value);
     },
+  };
+}
+
+function larkSecretOptions() {
+  return {
+    encryptSecret: (value) => { assertSecureStorage(safeStorage, process.platform); return safeStorage.encryptString(value); },
   };
 }
 
@@ -758,7 +766,10 @@ async function initializeDesktopRuntime(initialStatePromise) {
         await bootstrapAutoStartBots({
           inspectBots: () => inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData()),
           startBot: (name) => startManagedBot(name, supervisorOptions()),
-          concurrency: 4,
+          concurrency: (() => {
+            const raw = String(process.env.CFB_AUTOSTART_CONCURRENCY || "").trim();
+            return raw && Number.isFinite(Number(raw)) ? Math.max(1, Math.min(16, Math.floor(Number(raw)))) : 8;
+          })(),
           shouldAbort: () => isQuitting || updateInstallPending,
         });
         if (!isQuitting && !updateInstallPending) {
@@ -1144,9 +1155,25 @@ function createWindow({ showOnReady = false } = {}) {
             await mainWindow.webContents.executeJavaScript(`document.querySelector('[data-bot-detail]')?.click(); setTimeout(() => document.querySelector('[data-dtab="readiness"]')?.click(), 150);`);
             await new Promise((resolve) => setTimeout(resolve, 1500));
           }
+          if (captureDrawerTab) {
+            await mainWindow.webContents.executeJavaScript('(() => { const el = document.querySelector("#view-bots [data-bot-detail]") || document.querySelector("[data-bot-detail]"); el?.click(); })()');
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            await mainWindow.webContents.executeJavaScript(`(() => { document.querySelector('[data-dtab="${captureDrawerTab}"]')?.click(); })()`);
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            if (captureDrawerTab === "config") {
+              await mainWindow.webContents.executeJavaScript('document.querySelector("#cfg-lark-secret")?.scrollIntoView({ block: "center" });');
+              await new Promise((resolve) => setTimeout(resolve, 150));
+            }
+          }
           if (captureProviderRemoval) {
             await mainWindow.webContents.executeJavaScript('document.querySelector(".provider-remove")?.click();');
             await new Promise((resolve) => setTimeout(resolve, 800));
+          }
+          if (captureDrawerTab || captureReadiness) {
+            mainWindow.setOpacity(0);
+            mainWindow.showInactive();
+            await mainWindow.webContents.executeJavaScript('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+            await new Promise((resolve) => setTimeout(resolve, 100));
           }
           const image = await mainWindow.webContents.capturePage();
           fs.mkdirSync(path.dirname(capturePath), { recursive: true });
@@ -1414,7 +1441,7 @@ if (!singleInstance) {
           legacyAdoptionOptions(),
         );
         scheduleLegacyAdoptionCheck();
-        await loadState({ force: true });
+        await loadState({ force: false });
         return result;
       });
     });
@@ -1619,7 +1646,7 @@ if (!singleInstance) {
       assertStartupReady();
       return operationCoordinator.runExclusive("apply-managed-removal", async () => {
         const result = await applyManagedRemoval(input, removalOptions());
-        await loadState({ force: true });
+        await loadState({ force: false });
         return result;
       });
     });
@@ -1738,13 +1765,85 @@ if (!singleInstance) {
           queueCodexBotReload,
         });
         scheduleProviderConfigurationCheck();
-        await loadState({ force: true });
+        await loadState({ force: false });
         return result;
+      });
+    });
+    ipcMain.handle("bot:saveLarkSecret", async (_event, input) => {
+      assertStartupReady();
+      return operationCoordinator.runExclusive("save-lark-secret", async () => {
+        const name = String(input?.name || "").trim();
+        const appSecret = String(input?.appSecret || "").trim();
+        const bot = readManagedBots(managedDataRoot()).find((item) => item.name === name);
+        if (!bot?.appId) throw new Error("Bot App ID 不存在");
+        await verifyFeishuAppSecret({ appId: bot.appId, appSecret, brand: bot.brand });
+        writeLarkSecret(path.dirname(bot.configPath), appSecret, larkSecretOptions().encryptSecret);
+        const state = inspectManagedBots(managedDataRoot(), runtimeLocalAppData()).find((item) => item.name === name);
+        let applied = "saved-offline";
+        if (state?.online && state.activeRunCount > 0) {
+          if (bot.engine === "claude" || bot.engine === "antigravity") queueClaudeReconfiguration(managedDataRoot(), [name], bot.engine);
+          else queueCodexBotReload(managedDataRoot(), [name]);
+          applied = "queued-idle-reload";
+        } else if (state?.online) {
+          try {
+            await stopManagedBot(name, supervisorOptions());
+            await startManagedBot(name, supervisorOptions());
+            applied = "restarted";
+          } catch (error) {
+            if (error?.code === "BOT_ACTIVE") {
+              if (bot.engine === "claude" || bot.engine === "antigravity") queueClaudeReconfiguration(managedDataRoot(), [name], bot.engine);
+              else queueCodexBotReload(managedDataRoot(), [name]);
+              applied = "queued-idle-reload";
+            } else {
+              throw error;
+            }
+          }
+        }
+        await loadState({ force: false });
+        return { ok: true, applied };
+      });
+    });
+    ipcMain.handle("bot:clearLarkSecret", async (_event, input) => {
+      assertStartupReady();
+      return operationCoordinator.runExclusive("clear-lark-secret", async () => {
+        const name = String(input?.name || "").trim();
+        const bot = readManagedBots(managedDataRoot()).find((item) => item.name === name);
+        if (!bot) throw new Error("找不到受管 Bot");
+        deleteLarkSecret(path.dirname(bot.configPath));
+        const state = inspectManagedBots(managedDataRoot(), runtimeLocalAppData()).find((item) => item.name === name);
+        let applied = "saved-offline";
+        if (state?.online && state.activeRunCount > 0) {
+          if (bot.engine === "claude" || bot.engine === "antigravity") queueClaudeReconfiguration(managedDataRoot(), [name], bot.engine);
+          else queueCodexBotReload(managedDataRoot(), [name]);
+          applied = "queued-idle-reload";
+        } else if (state?.online) {
+          try {
+            await stopManagedBot(name, supervisorOptions());
+            await startManagedBot(name, supervisorOptions());
+            applied = "restarted";
+          } catch (error) {
+            if (error?.code === "BOT_ACTIVE") {
+              if (bot.engine === "claude" || bot.engine === "antigravity") queueClaudeReconfiguration(managedDataRoot(), [name], bot.engine);
+              else queueCodexBotReload(managedDataRoot(), [name]);
+              applied = "queued-idle-reload";
+            } else {
+              throw error;
+            }
+          }
+        }
+        await loadState({ force: false });
+        return { ok: true, applied };
       });
     });
     ipcMain.handle("desktop:read-bot-logs", (_event, input) => readBotLogs(input || {}, {
       dataRoot: managedDataRoot(),
       localAppData: runtimeLocalAppData(),
+      sensitiveValues: (() => {
+        try {
+          const bot = readManagedBots(managedDataRoot()).find((item) => item.name === input?.name);
+          return bot ? [require("./services/lark-secret-store.cjs").readLarkSecret(path.dirname(bot.configPath), supervisorOptions().decryptSecret)] : [];
+        } catch { return []; }
+      })(),
     }));
     ipcMain.handle("desktop:retry-workspace-factory-bot", async (_event, input) => {
       assertStartupReady();

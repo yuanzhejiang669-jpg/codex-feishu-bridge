@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { durationConfigLabel } from "../config/env.mjs";
@@ -1137,6 +1138,9 @@ export function createCommandRouter(deps = {}) {
   }
 
   const cachedModelsByProvider = new Map();
+  const MODEL_LIST_TTL_MS = 5 * 60_000;
+  const modelListCache = new Map();
+  let catalogGeneration = 0;
 
   function commandArgs(rest) {
     return String(rest || "").trim().split(/\s+/).filter(Boolean);
@@ -1465,6 +1469,10 @@ export function createCommandRouter(deps = {}) {
         }
       }
       const switchBinding = await providerSwitcher.switch(session, target, defaults);
+      if (persist) {
+        catalogGeneration += 1;
+        modelListCache.clear();
+      }
       if (target.liveReasoningCapabilities) {
         session.liveReasoningCapabilities = { ...(session.liveReasoningCapabilities || {}), ...target.liveReasoningCapabilities };
         saveSessions();
@@ -1598,10 +1606,10 @@ export function createCommandRouter(deps = {}) {
   }
 
   async function handleModelCommand(chatId, rest, messageId, chatType = "") {
-    await syncChatSessionsWithCodex(chatId);
-    const session = getSession(chatId);
     let args = commandArgs(rest);
     const action = String(args[0] || "").toLowerCase();
+    if (!["", "status", "view", "list", "refresh"].includes(action)) await syncChatSessionsWithCodex(chatId);
+    const session = getSession(chatId);
 
     if (!args.length || action === "status" || action === "view") {
       await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session), "model-status", messageId, chatType);
@@ -1632,7 +1640,7 @@ export function createCommandRouter(deps = {}) {
 
     if (action === "list" || action === "refresh") {
       try {
-        const listData = await modelListData(session);
+        const listData = await modelListData(session, { forceRefresh: action === "refresh" });
         await sendModelCardOrMarkdown(chatId, session, listData.summaryMarkdown, "model-list", messageId, chatType, {
           listedModels: listData.models,
           title: "🤖 Codex 模型列表",
@@ -1794,7 +1802,6 @@ export function createCommandRouter(deps = {}) {
     const trimmed = String(rest || "").trim();
     const lower = trimmed.toLowerCase();
     if (!trimmed || lower === "status" || lower === "view") {
-      await syncChatSessionsWithCodex(chatId);
       const session = getSession(chatId);
       let liveLookup = null;
       let listedModels = null;
@@ -1991,9 +1998,16 @@ export function createCommandRouter(deps = {}) {
     ].filter(Boolean).join("\n");
   }
 
-  async function modelListData(session) {
+  async function modelListData(session, { forceRefresh = false } = {}) {
     const settings = effectiveSessionSettings(session);
-    const result = await listCurrentProviderModels(session);
+    const provider = deps.findCodexProvider?.(settings.provider) || settings;
+    const apiKey = provider.envKey ? process.env[provider.envKey] : provider.apiKey;
+    const credHash = apiKey ? createHash("sha256").update(apiKey).digest("hex").slice(0, 12) : "";
+    const key = [provider.id || settings.provider, provider.baseUrl, credHash, catalogGeneration, settings.accountAlias].join("|");
+    const cached = !forceRefresh && modelListCache.get(key);
+    const hit = cached && Date.now() - cached.fetchedAt < MODEL_LIST_TTL_MS;
+    const result = hit ? cached.result : await listCurrentProviderModels(session);
+    if (!hit) modelListCache.set(key, { fetchedAt: Date.now(), result: { models: result.models, source: result.source } });
     const models = Array.isArray(result.models) ? result.models : [];
     const providerKey = settings.accountAlias || settings.provider || "openai";
     if (models.length) cachedModelsByProvider.set(providerKey, models);
@@ -2034,7 +2048,7 @@ export function createCommandRouter(deps = {}) {
 
     const summaryMarkdown = modelStatusMarkdown(session);
     const catalogView = formatCompactModelCatalog({
-      sourceLabel,
+      sourceLabel: hit ? sourceLabel + "（缓存）" : sourceLabel,
       models: normalizedList,
       currentModel: settings.model || "",
       extraVerifiedModels: extraVerified,

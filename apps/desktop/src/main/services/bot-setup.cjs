@@ -1,3 +1,4 @@
+const { saveRegistrationSecret } = require("./lark-secret-store.cjs");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -256,6 +257,7 @@ async function createManagedBot(raw, credentials, options) {
       "--app-id", appId, "--brand", preview.bot.brand, "--app-secret-stdin",
     ], { input: appSecret, profileHome });
     profileAdded = true;
+    saveRegistrationSecret(transactionRoot, appSecret, options.encryptSecret);
 
     const config = {
       schemaVersion: 1,

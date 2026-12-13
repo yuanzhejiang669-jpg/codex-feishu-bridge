@@ -48,6 +48,7 @@ import {
 } from '../providers/context-handoff.mjs';
 
 const { readCatalog, readJson, atomicJson, readEngineDefaults, writeEngineDefaults, selectProvider, assertOfficialAccount, EFFORTS, NATIVE_MODES } = configuration;
+export const pendingProbeCleanups = new Set();
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
 const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
 const ANTIGRAVITY_RESULT_ERROR_RE = /^\s*⚠\uFE0F?\s*(?:agent executor error:|UNAUTHENTICATED\b|PERMISSION_DENIED\b|RESOURCE_EXHAUSTED\b|INTERNAL\b|UNAVAILABLE\b|DEADLINE_EXCEEDED\b|INVALID_ARGUMENT\b|FAILED_PRECONDITION\b|CANCELLED\b|UNKNOWN\b|ABORTED\b|DATA_LOSS\b|[^\n]{0,80}\(code\s*(?:4\d\d|5\d\d)\))/iu;
@@ -239,11 +240,12 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   const clients = new Set(); const permissions = new Map(); const listViews = new Map(); const deleteViews = new Map();
   const backgroundSessions = new Map();
   const warmSessions = new Map();
+  const WARM_SESSION_LIMIT = 1;
   const modelCatalogCache = new Map();
-  const MODEL_CATALOG_TTL_MS = 5 * 60_000;
+  const MODEL_CATALOG_TTL_MS = 10 * 60_000;
   const IDLE_TTL_MS = config.antigravityIdleTtlMs !== undefined
     ? Math.max(0, Number(config.antigravityIdleTtlMs) || 0)
-    : 10 * 60_000;
+    : 30 * 60_000;
   const ERROR_STALL_MS = config.antigravityErrorStallMs !== undefined
     ? Math.max(0, Number(config.antigravityErrorStallMs) || 0)
     : 15_000;
@@ -793,6 +795,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }, IDLE_TTL_MS);
     entry.timer.unref?.();
     warmSessions.set(chatId, entry);
+    while (warmSessions.size > WARM_SESSION_LIMIT) {
+      const oldest = warmSessions.keys().next().value;
+      void retireWarmSession(oldest, 'capacity');
+    }
     client.closedPromise?.then(() => {
       if (warmSessions.get(chatId) === entry) {
         void retireWarmSession(chatId, 'process-exited');
@@ -1131,6 +1137,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           syncAntigravityCompaction(session, target, state);
           saveSessions();
           const observedCatalog = extractAntigravityModelCatalog(opened.models, opened.configOptions);
+          if (observedCatalog.baseModels.length) rememberCatalog(catalogCacheKey(provider), opened, observedCatalog);
           atomicJson(runtimePath, { engine: 'antigravity', version: client.runtime.agentInfo?.version,
             sessionId: opened.sessionId, pid: client.child?.pid, provider: selected.provider,
             accountId: selected.accountAlias, models: opened.models, configOptions: opened.configOptions,
@@ -1321,6 +1328,19 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
   }
 
+  function rememberCatalog(key, result, catalog, fetchedAt = Date.now()) {
+    const entry = {
+      models: result.models || { availableModels: [] },
+      configOptions: result.configOptions || [],
+      modes: result.modes || null,
+      thoughtLevels: catalog.thoughtLevels,
+      catalog,
+      fetchedAt,
+    };
+    modelCatalogCache.set(key, entry);
+    return entry;
+  }
+
   async function probeModelsReadOnly(session, event, { forceRefresh = false } = {}) {
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
@@ -1328,6 +1348,15 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     const cached = modelCatalogCache.get(cacheKey);
     if (!forceRefresh && cached && Date.now() - cached.fetchedAt < MODEL_CATALOG_TTL_MS) {
       return { ...cached, fromCache: true };
+    }
+    if (!forceRefresh) {
+      const runtime = readJson(runtimePath, null);
+      const fetchedAt = Date.parse(runtime?.observedAt);
+      if (runtime?.provider === provider.id && (runtime.accountId || '') === (provider.accountId || '')
+          && Date.now() - fetchedAt < MODEL_CATALOG_TTL_MS) {
+        const catalog = extractAntigravityModelCatalog(runtime.models, runtime.configOptions);
+        if (catalog.baseModels.length) return { ...rememberCatalog(cacheKey, runtime, catalog, fetchedAt), fromCache: true };
+      }
     }
     let releaseAccount;
     let client;
@@ -1342,29 +1371,25 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const result = await client.openSession({ sessionId: '', mcpServers: [] });
       probedSessionId = String(result?.sessionId || '').trim();
       const catalog = extractAntigravityModelCatalog(result.models, result.configOptions);
-      const entry = {
-        models: result.models || { availableModels: [] },
-        configOptions: result.configOptions || [],
-        modes: result.modes || null,
-        thoughtLevels: catalog.thoughtLevels,
-        catalog,
-        fetchedAt: Date.now(),
-      };
-      modelCatalogCache.set(cacheKey, entry);
+      const entry = rememberCatalog(cacheKey, result, catalog);
       return { ...entry, fromCache: false };
     } finally {
-      clients.delete(client);
-      await client?.close();
-      if (probedSessionId && config.antigravityHome && probeAppDataDir) {
+      const cleanup = (async () => {
+        try { await client?.close(); } catch {}
+        clients.delete(client);
         try {
-          deleteAntigravityNativeConversation({
-            geminiDir: config.antigravityHome,
-            appDataDir: probeAppDataDir,
-            conversationId: probedSessionId,
-          });
-        } catch {}
-      }
-      releaseAccount?.();
+          if (probedSessionId && config.antigravityHome && probeAppDataDir) {
+            deleteAntigravityNativeConversation({
+              geminiDir: config.antigravityHome,
+              appDataDir: probeAppDataDir,
+              conversationId: probedSessionId,
+            });
+          }
+        } catch {} finally { releaseAccount?.(); }
+      })();
+      pendingProbeCleanups.add(cleanup);
+      const forget = () => pendingProbeCleanups.delete(cleanup);
+      cleanup.then(forget, forget);
     }
   }
 
@@ -2238,9 +2263,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         let sourceNote = '本地已观测目录';
         if (!activeJobs.has(event.chat_id)) {
           try {
-            const probed = await probeModelsReadOnly(session, event, { forceRefresh: true });
+            const probed = await probeModelsReadOnly(session, event, { forceRefresh: false });
             liveCatalog = probed.catalog || extractAntigravityModelCatalog(probed.models, probed.configOptions);
-            sourceNote = '实时只读探针';
+            sourceNote = probed.fromCache ? '实时只读探针（缓存）' : '实时只读探针';
           } catch (error) {
             sourceNote = `本地缓存（实时探针暂不可用：${String(error?.message || error).slice(0, 120)}）`;
           }
@@ -2255,12 +2280,12 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         return true;
       }
       if (['list', 'refresh'].includes(sub)) {
-        const result = await probeModelsReadOnly(session, event, { forceRefresh: true });
+        const result = await probeModelsReadOnly(session, event, { forceRefresh: sub === 'refresh' });
         const catalog = result.catalog || extractAntigravityModelCatalog(result.models, result.configOptions);
         const info = displayModelInfo(session, catalog);
         const summaryMd = modelStatusMarkdown(session, '', catalog);
         const catalogView = formatCompactModelCatalog({
-          sourceLabel: '实时只读探针',
+          sourceLabel: result.fromCache ? '实时只读探针（缓存）' : '实时只读探针',
           models: catalog.baseModels.map((item) => ({
             id: item.id,
             name: item.name,
@@ -2380,7 +2405,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     // Advertised native slash commands and Skills are handled by the regular task queue.
     return false;
   }
-  function close() {
+  async function close() {
     for (const entry of warmSessions.values()) {
       entry.retired = true;
       clearTimeout(entry.timer);
@@ -2393,6 +2418,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       releaseEntryLeases(entry);
     }
     backgroundSessions.clear();
+    if (pendingProbeCleanups.size) await Promise.allSettled([...pendingProbeCleanups]);
     for (const client of clients) { client.interrupt(); client.close(); }
     for (const pending of permissions.values()) { clearTimeout(pending.timer); pending.resolve(false); }
     clients.clear(); permissions.clear();

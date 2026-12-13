@@ -192,7 +192,7 @@ test("failed manual stop restores the previous auto-start setting", async () => 
   }
 });
 
-test("restarts online idle Bots sequentially and skips active Bots", async () => {
+test("restarts online idle Bots with bounded concurrency and skips active Bots", async () => {
   const calls = [];
   const progress = [];
   const result = await restartOnlineManagedBots({
@@ -209,8 +209,8 @@ test("restarts online idle Bots sequentially and skips active Bots", async () =>
 
   assert.deepEqual(calls, [
     "stop:assistant-1",
-    "start:assistant-1",
     "stop:assistant-4",
+    "start:assistant-1",
     "start:assistant-4",
   ]);
   assert.deepEqual(result.restarted, ["assistant-1", "assistant-4"]);
@@ -636,9 +636,10 @@ test("starts and stops through the direct macOS launcher contract", async () => 
     const stopped = await stopManagedBot("assistant-1", options);
     assert.equal(stopped.online, false);
     await startManagedBot('assistant-1', options);
-    assert.equal(discoveries, 2, 'every restart must resolve again');
+    assert.equal(discoveries, 1, 'restart within 30s reuses cached runtime probe while binary mtime is unchanged');
     await stopManagedBot('assistant-1', options);
   } finally {
+    await stopManagedBot('assistant-1', { ...value, platform: process.platform === "win32" ? "linux" : "darwin", force: true }).catch(() => {});
     fs.rmSync(value.root, { recursive: true, force: true });
   }
 });

@@ -1,3 +1,4 @@
+const { saveRegistrationSecret } = require("./lark-secret-store.cjs");
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -135,6 +136,7 @@ async function createAntigravityBot(raw, credentials, options, helpers) {
       ['profile', 'add', '--name', preview.bot.profile, '--app-id', credentials.appId, '--brand', preview.bot.brand, '--app-secret-stdin'],
       { input: credentials.appSecret, profileHome: path.join(options.dataRoot, 'profile-home') });
     profileAdded = true;
+    saveRegistrationSecret(transaction, credentials.appSecret, options.encryptSecret);
     const config = { schemaVersion: 2, ...preview.bot, provider, antigravity: { permissionMode },
       appId: credentials.appId, state: 'configured', createdAt: new Date().toISOString(), autoStart: false,
       permissionPolicy: require('./permission-policy.cjs').publicPermissionPolicy() };

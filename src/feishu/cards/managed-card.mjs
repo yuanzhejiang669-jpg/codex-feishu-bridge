@@ -5,6 +5,7 @@ export function createManagedCardClass({
   idempotencyKey,
   useThreadReply = false,
   cardThrottleMs = 400,
+  larkCliJson = null,
   log = () => {},
 } = {}) {
   function sequenceFloor() {
@@ -34,7 +35,7 @@ export function createManagedCardClass({
     }
 
     static async open(chatId, replyToMessageId, initialCard, idempotencyBase) {
-      const created = await larkJsonWithData([
+      const created = await (larkCliJson || larkJsonWithData)([
         "api",
         "POST",
         "/open-apis/cardkit/v1/cards",
@@ -90,22 +91,30 @@ export function createManagedCardClass({
       }
 
       const messageId = findDeepKey(sent, "message_id") || "";
-      return new ManagedCard(cardId, messageId);
+      const card = new ManagedCard(cardId, messageId);
+      card.lastFlushAt = 0;
+      return card;
     }
 
     update(card) {
       if (this.closed) return;
       this.pendingCard = card;
       if (this.pendingTimer || this.inFlight) return;
+      const wait = this.lastFlushAt ? Math.max(0, cardThrottleMs - (Date.now() - this.lastFlushAt)) : 0;
+      if (wait === 0) return void this.flush();
       this.pendingTimer = setTimeout(() => {
         this.pendingTimer = null;
         void this.flush();
-      }, cardThrottleMs);
+      }, wait);
     }
 
     async flush(card) {
       if (this.closed) return this.lastFlushOk;
       if (card) this.pendingCard = card;
+      return this.flushPending();
+    }
+
+    async flushPending({ allowClosed = false } = {}) {
       if (this.pendingTimer) {
         clearTimeout(this.pendingTimer);
         this.pendingTimer = null;
@@ -113,11 +122,13 @@ export function createManagedCardClass({
       if (this.inFlight) {
         await this.inFlight.catch(() => {});
       }
+      if (this.closed && !allowClosed) return this.lastFlushOk;
       if (!this.pendingCard) return true;
 
       const next = this.pendingCard;
       this.pendingCard = null;
       this.inFlight = (async () => {
+        this.lastFlushAt = Date.now();
         let sequence = this.nextSequence();
         try {
           await this.putCard(next, sequence);
@@ -172,8 +183,7 @@ export function createManagedCardClass({
 
     close() {
       this.closed = true;
-      if (this.pendingTimer) clearTimeout(this.pendingTimer);
-      this.pendingTimer = null;
+      return this.drainPromise ??= this.flushPending({ allowClosed: true });
     }
   };
 }

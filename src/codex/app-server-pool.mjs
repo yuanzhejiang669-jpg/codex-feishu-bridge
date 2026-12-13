@@ -1,7 +1,7 @@
 export function createAppServerPool({
   createClient,
   maxSize = 1,
-  idleTtlMs = 15 * 60_000,
+  idleTtlMs = 30 * 60_000,
   log = () => {},
   now = () => Date.now(),
   setTimer = setTimeout,

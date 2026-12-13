@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { idempotencyKey } from "../feishu/cards/primitives.mjs";
 import { findDeepKey } from "../utils/json.mjs";
 
@@ -29,20 +30,22 @@ export async function sendAnchorMessage(larkJsonWithData, { receiveIdType, recei
 
 // The returned object looks like a plain-text im.message.receive_v1 event from the owner.
 // `synthetic: true` makes handleEvent skip enrichEvent (which would overwrite content with the anchor text).
-export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, senderUnionId = "", text } = {}) {
+export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, senderUnionId = "", text, eventId = "", replyToMessageId = "" } = {}) {
   if (!SYNTHETIC_SOURCES.includes(source)) throw new Error(`unknown synthetic source: ${source}`);
-  if (!anchor?.messageId || !anchor?.chatId) throw new Error("synthetic event needs a real anchor message");
+  if ((!anchor?.messageId || !anchor?.chatId) && !replyToMessageId) throw new Error("synthetic event needs a real anchor message or reply target");
   if (!["p2p", "group"].includes(chatType)) throw new Error(`synthetic chat_type must be p2p or group, got: ${chatType}`);
   const sender = String(senderOpenId || "").trim();
   if (!sender) throw new Error("synthetic event needs the owner's open_id as sender");
   const content = String(text || "").trim();
   if (!content) throw new Error("synthetic event text is empty");
+  const messageId = anchor?.messageId || `synthetic_action_${eventId || randomUUID()}`;
   return {
     synthetic: true,
     synthetic_source: source,
-    event_id: `synthetic_${source}_${anchor.messageId}`,
-    message_id: anchor.messageId,
-    chat_id: anchor.chatId,
+    event_id: eventId || `synthetic_${source}_${messageId}`,
+    message_id: messageId,
+    ...(replyToMessageId && { reply_to_message_id: replyToMessageId }),
+    chat_id: anchor?.chatId || "",
     chat_type: chatType,
     sender_id: sender,
     sender_union_id: String(senderUnionId || "").trim(),

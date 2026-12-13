@@ -2,7 +2,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { normalizeEngine } = require("./agent-engines.cjs");
-const { restoreBotFeatures, writeBotFeatures } = require("./bot-features.cjs");
+const { restoreBotFeatures, resolveBotFeatures, writeBotFeatures } = require("./bot-features.cjs");
 const { readCatalog: readClaudeCatalog, listOfficialClaudeProviders, EFFORTS: CLAUDE_EFFORTS } = require("./claude-providers.cjs");
 const { queueClaudeReconfiguration } = require("./claude-reconfiguration.cjs");
 const { queueCodexBotReload } = require("./codex-reconfiguration.cjs");
@@ -44,12 +44,22 @@ async function updateManagedBotConfig(input = {}, options = {}) {
   const originalRaw = fs.readFileSync(configPath, "utf8");
   const current = JSON.parse(originalRaw.replace(/^\uFEFF/, ""));
   const engine = normalizeEngine(current.engine);
+  const runtimeBefore = JSON.stringify({
+    openaiAccount: current.openaiAccount || "",
+    provider: current.provider,
+    claude: current.claude,
+    antigravity: current.antigravity,
+    features: resolveBotFeatures(options.localAppData, name, { env: options.env || process.env }).features,
+  });
   const next = structuredClone(current);
 
   if (Object.prototype.hasOwnProperty.call(input, "label") && input.label !== undefined) {
     const label = String(input.label || "").trim();
     if (!label) throw new Error("Bot 显示名称不能为空");
     next.label = label.slice(0, 100);
+  }
+  if (Object.prototype.hasOwnProperty.call(input, "autoStart") && input.autoStart !== undefined) {
+    next.autoStart = input.autoStart === true;
   }
 
   let claudeSettingsWrite = null;
@@ -207,11 +217,20 @@ async function updateManagedBotConfig(input = {}, options = {}) {
     ...(featuresWrite ? { features: featuresWrite.features, featureFilePath: featuresWrite.filePath } : {}),
   };
 
+  const runtimeChanged = runtimeBefore !== JSON.stringify({
+    openaiAccount: next.openaiAccount || "",
+    provider: next.provider,
+    claude: next.claude,
+    antigravity: next.antigravity,
+    features: featuresWrite?.features || resolveBotFeatures(options.localAppData, name, { env: options.env || process.env }).features,
+  });
+
   const bots = typeof options.inspectBots === "function" ? await options.inspectBots() : [];
   const runtimeBot = bots.find((item) => item.name === name);
   if (!runtimeBot || !runtimeBot.online) {
     return { ok: true, bot: botResult, applied: "saved-offline" };
   }
+  if (!runtimeChanged) return { ok: true, bot: botResult, applied: "saved-metadata" };
   if (Number(runtimeBot.activeRunCount || 0) > 0) {
     if (engine === "claude" || engine === "antigravity") {
       queueClaudeReconfiguration(options.dataRoot, [name], engine);

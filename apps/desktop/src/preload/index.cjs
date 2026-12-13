@@ -36,6 +36,8 @@ contextBridge.exposeInMainWorld("bridgeDesktop", Object.freeze({
   openPath: (value) => ipcRenderer.invoke("desktop:open-path", value),
   copyPath: (value) => ipcRenderer.invoke("desktop:copy-path", value),
   previewBot: (value) => ipcRenderer.invoke("desktop:preview-bot", value),
+  saveLarkSecret: (value) => ipcRenderer.invoke("bot:saveLarkSecret", value),
+  clearLarkSecret: (value) => ipcRenderer.invoke("bot:clearLarkSecret", value),
   createBot: (value) => ipcRenderer.invoke("desktop:create-bot", value),
   previewLegacyAdoption: (value) => ipcRenderer.invoke("desktop:preview-legacy-adoption", value),
   applyLegacyAdoption: (value) => ipcRenderer.invoke("desktop:apply-legacy-adoption", value),

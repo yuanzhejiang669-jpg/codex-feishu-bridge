@@ -10,8 +10,11 @@ const STREAM_FILES = Object.freeze({
   acp: "antigravity-acp.log",
 });
 
-function redactLogText(text) {
+function redactLogText(text, sensitiveValues = []) {
   let out = String(text || "");
+  for (const secret of sensitiveValues) {
+    if (typeof secret === "string" && secret) out = out.split(secret).join("[REDACTED]");
+  }
   out = out.replace(/\b(?:sk|fc|tvly)-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
   out = out.replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1[REDACTED]");
   out = out.replace(/(\b(?:app_secret|appSecret|api[_-]?key|access_token|refresh_token|client_secret|authorization)\b["']?\s*[:=]\s*["']?)[^\s"',;}\]]+/gi, "$1[REDACTED]");
@@ -97,7 +100,7 @@ function readBotLogs(input = {}, options = {}) {
     filePath,
     exists: true,
     truncated,
-    text: redactLogText(tailLines.join("\n")),
+    text: redactLogText(tailLines.join("\n"), options.sensitiveValues || []),
     updatedAt: lstat.mtime ? lstat.mtime.toISOString() : "",
   };
 }

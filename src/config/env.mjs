@@ -4,8 +4,9 @@ import path from "node:path";
 import installedRuntime from '../codex/installed-runtime.cjs';
 
 export function resolveDefaultTools() {
-  const installed = installedRuntime.resolveInstalledRuntime();
-  const installedTool = installed.runtimeFound ? { command: installed.runtimePath, argsPrefix: [] } : null;
+  const skipProbe = process.env.CODEX_CLI_BIN?.trim() || /^(antigravity|claude)$/i.test(process.env.CODEX_FEISHU_ENGINE?.trim());
+  const installed = skipProbe ? null : installedRuntime.resolveInstalledRuntime();
+  const installedTool = installed?.runtimeFound ? { command: installed.runtimePath, argsPrefix: [] } : null;
   if (process.platform !== "win32") {
     return {
       larkCli: { command: "lark-cli", argsPrefix: [] },
@@ -17,8 +18,10 @@ export function resolveDefaultTools() {
   const npmRoot = path.join(appData, "npm", "node_modules");
   const larkEntry = path.join(npmRoot, "@larksuite", "cli", "scripts", "run.js");
   const codexEntry = path.join(npmRoot, "@openai", "codex", "bin", "codex.js");
+  const larkExe = [path.dirname(process.execPath), ...(process.env.PATH || "").split(path.delimiter)]
+    .filter(Boolean).map(dir => path.join(dir.replace(/^"|"$/g, ""), "lark-cli.exe")).find(fs.existsSync);
   return {
-    larkCli: fs.existsSync(larkEntry)
+    larkCli: larkExe ? { command: larkExe, argsPrefix: [] } : fs.existsSync(larkEntry)
       ? { command: process.execPath, argsPrefix: [larkEntry] }
       : { command: "cmd.exe", argsPrefix: ["/d", "/s", "/c", "lark-cli.cmd"] },
     codexCli: installedTool || (fs.existsSync(codexEntry)
@@ -107,10 +110,25 @@ export function resolveLarkProfileHome(env = process.env) {
   return String(env?.CODEX_FEISHU_LARK_PROFILE_HOME || "").trim();
 }
 
+export function applyDefaultLarkCliRuntimeEnv(targetEnv = process.env) {
+  if (!targetEnv || typeof targetEnv !== "object") return targetEnv;
+  if (!String(targetEnv.LARKSUITE_CLI_NO_UPDATE_NOTIFIER ?? "").trim()) {
+    targetEnv.LARKSUITE_CLI_NO_UPDATE_NOTIFIER = "1";
+  }
+  if (!String(targetEnv.LARKSUITE_CLI_NO_SKILLS_NOTIFIER ?? "").trim()) {
+    targetEnv.LARKSUITE_CLI_NO_SKILLS_NOTIFIER = "1";
+  }
+  return targetEnv;
+}
+
 export function buildLarkCliEnv(larkProfileHome, baseEnv = process.env) {
   const home = String(larkProfileHome || "").trim();
   if (!home) return baseEnv;
-  return { ...baseEnv, USERPROFILE: home, HOME: home };
+  return {
+    ...baseEnv,
+    USERPROFILE: home,
+    HOME: home,
+  };
 }
 
 export function resolveLarkEventLockScope(profile, options = {}) {

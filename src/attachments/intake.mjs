@@ -5,6 +5,7 @@ import {
   messageIdOf,
   messageTypeOf,
 } from "../feishu/events.mjs";
+import { canSkipMessageEnrich } from "../feishu/message-enrich.mjs";
 
 export const ATTACHMENT_ONLY_MESSAGE_TYPES = Object.freeze(new Set([
   "image",
@@ -229,7 +230,7 @@ export function createAttachmentIntake(deps = {}) {
           log("INFO", "recalled attachment skipped before enrich", { messageId, chatId: resolvedChatId });
           return;
         }
-        const event = await enrichEvent(rawEvent);
+        const event = canSkipMessageEnrich(rawEvent, { wasQueued: enqueueSeq > 0 }) ? rawEvent : await enrichEvent(rawEvent);
         if (enqueueSeq > 0 && !event.enqueueSeq) event.enqueueSeq = enqueueSeq;
         if (event?.recalled || isMessageRecalled(messageId) || pendingAttachmentStore.isDownloadCancelled(messageId)) {
           const cid = chatIdOf(event) || resolvedChatId;

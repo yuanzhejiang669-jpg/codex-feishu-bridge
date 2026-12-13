@@ -94,6 +94,7 @@ export function createAttachmentManager(deps = {}) {
     const result = await runLark([
       "im",
       "+messages-mget",
+      "--no-reactions",
       "--as",
       "bot",
       "--message-ids",
@@ -118,7 +119,7 @@ export function createAttachmentManager(deps = {}) {
 
     try {
       const parsed = JSON.parse(result.stdout);
-      const msg = parsed?.data?.messages?.[0];
+      const msg = parsed?.data?.messages?.[0] ?? parsed?.data?.items?.[0] ?? parsed?.messages?.[0];
       if (!msg) return event;
       if (messageRecordLooksRecalled(msg)) {
         return {
@@ -131,7 +132,7 @@ export function createAttachmentManager(deps = {}) {
       return {
         ...event,
         chat_id: msg.chat_id || event.chat_id,
-        content: msg.content ?? event.content,
+        content: msg.content ?? msg.body?.content ?? event.content,
         message_type: msg.msg_type || event.message_type,
         sender_id: msg.sender?.id || event.sender_id,
         sender_union_id: msg.sender?.union_id || event.sender_union_id || event.event?.sender?.sender_id?.union_id || "",

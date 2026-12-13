@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { parseJsonLoose } from "../utils/json.mjs";
 import { buildLarkCliEnv } from "../config/env.mjs";
+import { createDirectApi } from "./direct-api.mjs";
 import {
   cardMarkdownContent,
   containsMarkdownTable,
@@ -11,8 +12,58 @@ import {
   markdownElements,
 } from "./cards/primitives.mjs";
 
+async function directRequest(api, args, options, workspace) {
+  const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+  if (flag("--as") !== "bot") return null;
+  const [group, command, route] = args;
+  if (group === "api") {
+    const endpoint = `${command} ${route}`;
+    if (!/^(?:POST \/open-apis\/(?:im\/v1\/messages(?:\/[\w-]+\/reply)?|cardkit\/v1\/cards)|PUT \/open-apis\/cardkit\/v1\/cards\/[\w-]+|DELETE \/open-apis\/im\/v1\/messages\/[\w-]+|GET \/open-apis\/(?:contact\/v3\/users\/ou_\w+|im\/v1\/messages\/mget))$/.test(endpoint)) return null;
+    const data = flag("--data");
+    if (data?.startsWith("@")) return null;
+    const params = flag("--params");
+    const query = params ? "?" + new URLSearchParams(JSON.parse(params)) : "";
+    const body = data ? JSON.parse(data === "-" ? options.stdin : data) : undefined;
+    return api.request(route + query, { ...options, method: command, body });
+  }
+  if (group !== "im") return null;
+  const messages = "/open-apis/im/v1/messages";
+  if (command === "+messages-mget") {
+    return api.request(`${messages}/mget?card_msg_content_type=raw_card_content&message_ids=${encodeURIComponent(flag("--message-ids"))}`, options);
+  }
+  if (command === "+messages-resources-download") {
+    const id = encodeURIComponent(flag("--message-id"));
+    const key = encodeURIComponent(flag("--file-key"));
+    return api.request(`${messages}/${id}/resources/${key}?type=${encodeURIComponent(flag("--type"))}`, {
+      ...options, output: path.resolve(options.cwd || workspace, flag("--output")),
+    });
+  }
+  if (command === "images" && route === "create" && flag("--file")?.startsWith("image=")) {
+    const file = path.resolve(options.cwd || workspace, flag("--file").slice(6));
+    const body = new FormData();
+    body.set("image_type", "message");
+    body.set("image", await fs.openAsBlob(file), path.basename(file));
+    return api.request("/open-apis/im/v1/images", { ...options, method: "POST", body });
+  }
+  if (["+messages-" + "send", "+messages-" + "reply"].includes(command) && flag("--content")) {
+    const reply = command === "+messages-" + "reply";
+    const body = {
+      msg_type: flag("--msg-type"), content: flag("--content"), uuid: flag("--idempotency-key"),
+      ...(!reply && { receive_id: flag("--chat-id") }),
+      ...(reply && args.includes("--reply-in-thread") && { reply_in_thread: true }),
+    };
+    return api.request(messages + (reply ? `/${encodeURIComponent(flag("--message-id"))}/reply` : "?receive_id_type=chat_id"), {
+      ...options, method: "POST", body,
+    });
+  }
+  return null;
+}
+
 export function createLarkClient({
   larkCli,
+  workspace = process.cwd(),
+  appId, appSecret, brand,
+  directApi = createDirectApi({ appId, appSecret, brand }),
   larkProfileHome = "",
   runTool,
   delay,
@@ -25,6 +76,14 @@ export function createLarkClient({
   log = () => {},
 } = {}) {
   async function runLark(args, options = {}) {
+    if (directApi) {
+      const result = await directRequest(directApi, args, options, workspace);
+      if (result) return result;
+    }
+    return runCli(args, options);
+  }
+
+  async function runCli(args, options) {
     const attempts = options.attempts ?? 3;
     let last;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -38,7 +97,7 @@ export function createLarkClient({
       });
       if (last.code === 0) return last;
       if (attempt < attempts && isTransientLarkError(last)) {
-        await delay(1500 * attempt);
+        await delay(attempt === 1 ? 400 : 1000);
         continue;
       }
       return last;
@@ -230,7 +289,10 @@ export function createLarkClient({
   }
 
   async function larkJson(args, options = {}) {
-    const result = await runLark(args, options);
+    return parseResult(await runLark(args, options));
+  }
+
+  function parseResult(result) {
     if (result.code !== 0) {
       throw new Error(`lark-cli failed (${result.code}): ${result.stderr || result.stdout}`);
     }
@@ -243,6 +305,10 @@ export function createLarkClient({
       return larkJson([...args, "--data", payload], options);
     }
 
+    if (directApi) {
+      const result = await directRequest(directApi, [...args, "--data", payload], options, workspace);
+      if (result) return parseResult(result);
+    }
     const dataFile = await writeLarkDataFile(payload);
     try {
       return await larkJson([...args, "--data", `@${path.basename(dataFile)}`], {
@@ -319,7 +385,8 @@ export function createLarkClient({
             return candidate;
           }
         }
-        unionIdCache.set(id, { unionId: "", expiresAt: Date.now() + UNION_ID_NEGATIVE_TTL_MS });
+        const denied = /403|99991672|99991679|permission|forbidden|权限/i.test(`${result.stderr} ${result.stdout}`);
+        unionIdCache.set(id, { unionId: "", expiresAt: Date.now() + (denied ? 600_000 : UNION_ID_NEGATIVE_TTL_MS) });
         return "";
       } catch (error) {
         log("WARN", "failed to resolve Feishu user union_id", {

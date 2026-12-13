@@ -51,13 +51,17 @@ export function createSessionInventory(deps = {}) {
     serviceTierForTurnSettings,
     getChatState,
     getSession,
-    saveSessions,
     sessions,
     chatEventContexts,
     stats,
     isOwnerDm,
   } = deps;
   const claudeBridge = deps.claudeBridge;
+  let resumeInfoCache = new Map();
+  function saveSessions(...args) {
+    resumeInfoCache = new Map();
+    return deps.saveSessions(...args);
+  }
   const antigravityBridge = deps.antigravityBridge;
 
   const shorten = (...args) => deps.shorten(...args);
@@ -426,9 +430,27 @@ export function createSessionInventory(deps = {}) {
   async function loadCodexThreadResumeInfoMap(threadIds) {
     const ids = [...new Set((threadIds || []).map((value) => String(value || "").trim()).filter(Boolean))];
     const map = new Map();
-    for (const id of ids) {
-      map.set(id, await loadCodexThreadResumeInfo(id));
+    const cache = resumeInfoCache;
+    const now = Date.now();
+    for (const [id, entry] of cache) if (entry.expiresAt <= now) cache.delete(id);
+    const missing = ids.filter(id => !cache.has(id));
+    if (missing.length) {
+      let records = new Map();
+      if (fs.existsSync(codexStateDbPath)) {
+        if (typeof deps.loadCodexThreadRecordsMap === "function") {
+          records = await deps.loadCodexThreadRecordsMap(missing);
+        } else {
+          for (const id of missing) {
+            const record = await loadCodexThreadRecord(id);
+            if (record) records.set(id, record);
+          }
+        }
+      }
+      for (const id of missing) {
+        cache.set(id, { info: codexThreadResumeInfoFromRecord(id, records.get(id)), expiresAt: now + 10_000 });
+      }
     }
+    for (const id of ids) map.set(id, cache.get(id).info);
     return map;
   }
 

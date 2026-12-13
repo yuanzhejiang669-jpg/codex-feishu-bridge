@@ -136,10 +136,11 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   const commandJobs = new Set();
   const listViews = new Map();
   const warmSessions = new Map();
+  const WARM_SESSION_LIMIT = 1;
   const backgroundSessions = new Map();
   const IDLE_TTL_MS = config.claudeIdleTtlMs !== undefined
     ? Math.max(0, Number(config.claudeIdleTtlMs) || 0)
-    : 10 * 60_000;
+    : 30 * 60_000;
   const BG_FLUSH_QUIET_MS = Math.max(100, Number(config.claudeBackgroundFlushQuietMs ?? 3_500) || 3_500);
   const BG_RESULT_FLUSH_MS = Math.max(50, Number(config.claudeBackgroundResultFlushMs ?? 250) || 250);
   const BG_EMPTY_SETTLE_MS = Math.max(200, Number(config.claudeBackgroundEmptySettleMs ?? 3_000) || 3_000);
@@ -498,6 +499,10 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }, IDLE_TTL_MS);
     entry.timer.unref?.();
     warmSessions.set(chatId, entry);
+    while (warmSessions.size > WARM_SESSION_LIMIT) {
+      const oldest = warmSessions.keys().next().value;
+      void retireWarmSession(oldest, 'capacity');
+    }
     client.closedPromise?.then(() => {
       if (warmSessions.get(chatId) === entry) {
         void retireWarmSession(chatId, 'process-exited');
