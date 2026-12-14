@@ -8,10 +8,13 @@ import { messageIdOf, messageTypeOf } from "./events.mjs";
 import { formatRecentHistory } from "../codex/prompt.mjs";
 import { parseJsonLoose } from "../utils/json.mjs";
 import {
+  detectAttachmentFormatFromFile,
+  detectImageFormatFromFile,
   formatAttachmentFailurePromptNote,
   isPromotableImageFile,
   mediaKindFromFile,
   mediaMimeType,
+  visionImageMimeType,
 } from "../attachments/vision-guard.mjs";
 
 const DEFAULT_ATTACHMENT_DOWNLOAD_CONCURRENCY = 6;
@@ -419,6 +422,41 @@ export function createAttachmentManager(deps = {}) {
     event.attachmentFailures.push(failure);
   }
 
+  function ensureImageFileExtension(filePath) {
+    const detected = detectImageFormatFromFile(filePath);
+    const existingMime = visionImageMimeType(filePath);
+    if (existingMime) {
+      return { path: filePath, mimeType: detected?.mimeType || existingMime };
+    }
+    if (!detected?.ext) {
+      return { path: filePath, mimeType: "" };
+    }
+    const targetPath = `${filePath}${detected.ext}`;
+    try {
+      fs.renameSync(filePath, targetPath);
+      return { path: targetPath, mimeType: detected.mimeType };
+    } catch {
+      return { path: filePath, mimeType: detected.mimeType };
+    }
+  }
+
+  function ensureExtensionlessAttachmentExtension(filePath, expectedMediaKind = "") {
+    if (path.extname(String(filePath || ""))) {
+      return { path: filePath, mimeType: "", kind: "" };
+    }
+    const detected = detectAttachmentFormatFromFile(filePath, { expectedMediaKind });
+    if (!detected?.ext) {
+      return { path: filePath, mimeType: "", kind: "" };
+    }
+    const targetPath = `${filePath}${detected.ext}`;
+    try {
+      fs.renameSync(filePath, targetPath);
+      return { path: targetPath, mimeType: detected.mimeType, kind: detected.kind };
+    } catch {
+      return { path: filePath, mimeType: detected.mimeType, kind: detected.kind };
+    }
+  }
+
   async function downloadImageAttachments(event, options = {}) {
     const messageId = event.message_id || event.id;
     const msgType = messageTypeOf(event);
@@ -475,7 +513,7 @@ export function createAttachmentManager(deps = {}) {
       }
 
       const payload = parseJsonLoose(result.stdout);
-      const savedPath = downloadedAttachmentPath(payload, relOutput);
+      let savedPath = downloadedAttachmentPath(payload, relOutput);
       if (!fs.existsSync(savedPath)) {
         log("WARN", "image download reported success without a saved file", {
           messageId,
@@ -490,6 +528,8 @@ export function createAttachmentManager(deps = {}) {
         });
         return null;
       }
+      const normalizedImage = ensureImageFileExtension(savedPath);
+      savedPath = normalizedImage.path;
       let sizeBytes = Number(payload?.data?.size_bytes || 0);
       if (!sizeBytes) {
         try {
@@ -504,6 +544,7 @@ export function createAttachmentManager(deps = {}) {
         fileKey,
         messageId,
         path: savedPath,
+        ...(normalizedImage.mimeType ? { mimeType: normalizedImage.mimeType } : {}),
         sizeBytes,
         receivedAt: Date.now(),
         ...(enqueueSeq > 0 ? { enqueueSeq } : {}),
@@ -598,7 +639,7 @@ export function createAttachmentManager(deps = {}) {
       }
 
       const payload = parseJsonLoose(result.stdout);
-      const savedPath = downloadedAttachmentPath(payload, relOutput);
+      let savedPath = downloadedAttachmentPath(payload, relOutput);
       if (!fs.existsSync(savedPath)) {
         log("WARN", "file download reported success without a saved file", {
           messageId,
@@ -647,18 +688,34 @@ export function createAttachmentManager(deps = {}) {
         return null;
       }
 
+      const detectedImage = !effectiveMediaKind ? detectImageFormatFromFile(savedPath) : null;
       const promotedImage = !effectiveMediaKind && (
         isPromotableImageFile(savedPath, sizeBytes)
         || isPromotableImageFile(entry.fileName, sizeBytes)
+        || (Boolean(detectedImage) && isPromotableImageFile(`file${detectedImage.ext}`, sizeBytes))
       );
-      const effectiveMimeType = effectiveMediaKind
-        ? (mediaMimeType(savedPath) || mediaMimeType(entry.fileName) || (effectiveMediaKind === "video" ? "video/mp4" : "audio/ogg"))
+      let finalMediaKind = effectiveMediaKind;
+      let finalMimeType = finalMediaKind
+        ? (mediaMimeType(savedPath) || mediaMimeType(entry.fileName) || (finalMediaKind === "video" ? "video/mp4" : "audio/ogg"))
         : "";
+      if (promotedImage) {
+        const normalizedImage = ensureImageFileExtension(savedPath);
+        savedPath = normalizedImage.path;
+        if (normalizedImage.mimeType) finalMimeType = normalizedImage.mimeType;
+      } else {
+        const normalizedOther = ensureExtensionlessAttachmentExtension(savedPath, finalMediaKind);
+        savedPath = normalizedOther.path;
+        if (normalizedOther.mimeType) finalMimeType = normalizedOther.mimeType;
+        if (!finalMediaKind && (normalizedOther.kind === "audio" || normalizedOther.kind === "video")) {
+          finalMediaKind = normalizedOther.kind;
+        }
+      }
+      const effectiveMimeType = finalMimeType;
       return {
-        type: promotedImage ? "image" : (effectiveMediaKind || "file"),
+        type: promotedImage ? "image" : (finalMediaKind || "file"),
         sourceKind: entry.sourceKind || "file",
         ...(promotedImage ? { promotedFromFile: true } : {}),
-        ...(effectiveMediaKind ? { mediaKind: effectiveMediaKind } : {}),
+        ...(finalMediaKind ? { mediaKind: finalMediaKind } : {}),
         ...(entry.duration ? { duration: entry.duration } : {}),
         ...(effectiveMimeType ? { mimeType: effectiveMimeType } : {}),
         fileKey: entry.fileKey,

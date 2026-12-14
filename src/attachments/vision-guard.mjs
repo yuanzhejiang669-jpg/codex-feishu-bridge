@@ -44,6 +44,149 @@ export function visionImageMimeType(filePathOrName = "") {
   return VISION_IMAGE_MIME_TYPES[ext] || "";
 }
 
+export function detectImageFormatFromBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 3) return null;
+  if (
+    buffer.length >= 8
+    && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47
+    && buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+  ) {
+    return { ext: ".png", mimeType: "image/png" };
+  }
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { ext: ".jpg", mimeType: "image/jpeg" };
+  }
+  if (
+    buffer.length >= 6
+    && buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38
+    && (buffer[4] === 0x37 || buffer[4] === 0x39) && buffer[5] === 0x61
+  ) {
+    return { ext: ".gif", mimeType: "image/gif" };
+  }
+  if (
+    buffer.length >= 12
+    && buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46
+    && buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50
+  ) {
+    return { ext: ".webp", mimeType: "image/webp" };
+  }
+  return null;
+}
+
+export function detectImageFormatFromFile(filePath = "") {
+  const target = String(filePath || "").trim();
+  if (!target) return null;
+  let fd = null;
+  try {
+    fd = fs.openSync(target, "r");
+    const header = Buffer.alloc(12);
+    const bytesRead = fs.readSync(fd, header, 0, 12, 0);
+    return detectImageFormatFromBuffer(header.subarray(0, bytesRead));
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+export function detectAttachmentFormatFromBuffer(buffer, { expectedMediaKind = "" } = {}) {
+  const image = detectImageFormatFromBuffer(buffer);
+  if (image) return { ...image, kind: "image" };
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return null;
+
+  // PDF: %PDF-
+  if (
+    buffer.length >= 5
+    && buffer[0] === 0x25 && buffer[1] === 0x50 && buffer[2] === 0x44 && buffer[3] === 0x46 && buffer[4] === 0x2d
+  ) {
+    return { ext: ".pdf", mimeType: "application/pdf", kind: "document" };
+  }
+  // Ogg / Opus (Feishu voice messages)
+  if (buffer[0] === 0x4f && buffer[1] === 0x67 && buffer[2] === 0x67 && buffer[3] === 0x53) {
+    return { ext: ".ogg", mimeType: "audio/ogg", kind: "audio" };
+  }
+  // WAV: RIFF....WAVE
+  if (
+    buffer.length >= 12
+    && buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46
+    && buffer[8] === 0x57 && buffer[9] === 0x41 && buffer[10] === 0x56 && buffer[11] === 0x45
+  ) {
+    return { ext: ".wav", mimeType: "audio/wav", kind: "audio" };
+  }
+  // FLAC: fLaC
+  if (buffer[0] === 0x66 && buffer[1] === 0x4c && buffer[2] === 0x61 && buffer[3] === 0x43) {
+    return { ext: ".flac", mimeType: "audio/flac", kind: "audio" };
+  }
+  // AMR: #!AMR
+  if (
+    buffer.length >= 5
+    && buffer[0] === 0x23 && buffer[1] === 0x21 && buffer[2] === 0x41 && buffer[3] === 0x4d && buffer[4] === 0x52
+  ) {
+    return { ext: ".amr", mimeType: "audio/amr", kind: "audio" };
+  }
+  // MP3: ID3 tag or MPEG audio sync word (only when expected audio or ID3 header)
+  if (buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33) {
+    return { ext: ".mp3", mimeType: "audio/mpeg", kind: "audio" };
+  }
+  if (
+    expectedMediaKind === "audio"
+    && buffer[0] === 0xff && (buffer[1] === 0xfb || buffer[1] === 0xf3 || buffer[1] === 0xf2)
+  ) {
+    return { ext: ".mp3", mimeType: "audio/mpeg", kind: "audio" };
+  }
+  // ISO BMFF (MP4 / M4A / MOV / 3GP): ....ftyp<brand>
+  if (
+    buffer.length >= 12
+    && buffer[4] === 0x66 && buffer[5] === 0x74 && buffer[6] === 0x79 && buffer[7] === 0x70
+  ) {
+    const brand = buffer.subarray(8, 12).toString("ascii");
+    if (brand === "M4A " || brand === "M4B " || expectedMediaKind === "audio") {
+      return { ext: ".m4a", mimeType: "audio/mp4", kind: "audio" };
+    }
+    if (brand === "qt  ") {
+      return { ext: ".mov", mimeType: "video/quicktime", kind: "video" };
+    }
+    if (brand.startsWith("3gp")) {
+      return { ext: ".3gp", mimeType: "video/3gpp", kind: "video" };
+    }
+    return { ext: ".mp4", mimeType: "video/mp4", kind: "video" };
+  }
+  // EBML (WebM / MKV) when Feishu marks it as media/video
+  if (
+    expectedMediaKind === "video"
+    && buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3
+  ) {
+    return { ext: ".webm", mimeType: "video/webm", kind: "video" };
+  }
+  return null;
+}
+
+export function detectAttachmentFormatFromFile(filePath = "", options = {}) {
+  const target = String(filePath || "").trim();
+  if (!target) return null;
+  let fd = null;
+  try {
+    fd = fs.openSync(target, "r");
+    const header = Buffer.alloc(16);
+    const bytesRead = fs.readSync(fd, header, 0, 16, 0);
+    return detectAttachmentFormatFromBuffer(header.subarray(0, bytesRead), options);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+export function resolveVisionImageMimeType(filePath = "", fileName = "") {
+  const detected = filePath ? detectImageFormatFromFile(filePath) : null;
+  if (detected?.mimeType) return detected.mimeType;
+  return visionImageMimeType(filePath) || visionImageMimeType(fileName);
+}
+
 export function mediaMimeType(filePathOrName = "") {
   const ext = path.extname(String(filePathOrName || "")).toLowerCase();
   return MEDIA_VIDEO_MIME_TYPES[ext] || MEDIA_AUDIO_MIME_TYPES[ext] || "";
@@ -82,8 +225,11 @@ export function partitionVisionAttachments(attachments = [], options = {}) {
   for (const attachment of Array.isArray(attachments) ? attachments : []) {
     if (!attachment?.path) continue;
     const isImage = attachment.type === "image";
-    const mimeType = isImage ? (visionImageMimeType(attachment.path) || visionImageMimeType(attachment.fileName)) : "";
-    if (isImage && mimeType && fs.existsSync(attachment.path)) {
+    const exists = isImage && fs.existsSync(attachment.path);
+    const mimeType = exists
+      ? (resolveVisionImageMimeType(attachment.path, attachment.fileName) || (attachment.mimeType && Object.values(VISION_IMAGE_MIME_TYPES).includes(attachment.mimeType) ? attachment.mimeType : ""))
+      : "";
+    if (isImage && mimeType && exists) {
       let size = 0;
       try {
         size = fs.statSync(attachment.path).size;
