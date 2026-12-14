@@ -7,6 +7,18 @@ import { setTimeout as sleep } from "node:timers/promises";
 const authPath = "/open-apis/auth/v3/tenant_access_token/internal";
 const apps = new Map();
 
+async function saveBufferResource(buffer, target) {
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  const temp = `${target}.${randomUUID()}.part`;
+  try {
+    await fs.promises.writeFile(temp, buffer, { flag: "wx" });
+    await fs.promises.rename(temp, target);
+    return { data: { saved_path: target, size_bytes: buffer.length } };
+  } finally {
+    await fs.promises.rm(temp, { force: true });
+  }
+}
+
 async function saveResource(response, target, signal) {
   await fs.promises.mkdir(path.dirname(target), { recursive: true });
   const temp = `${target}.${randomUUID()}.part`;
@@ -40,23 +52,50 @@ export function createDirectApi({
   const state = apps.get(key);
 
   async function exchange(route, { method, body, output, token }, deadline, timeoutMs, attempts) {
+    const multipart = body instanceof FormData;
+    const canRetryTransport = method === "GET" || method === "DELETE" || method === "PUT" || multipart || Boolean(body?.uuid);
     for (let attempt = 0; ; attempt++) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error("Feishu deadline exceeded");
       const signal = AbortSignal.timeout(Math.min(timeoutMs, remaining));
-      const multipart = body instanceof FormData;
-      const response = await fetchImpl(origin + route, {
-        method, signal, redirect: "error",
-        headers: {
-          ...(token && { Authorization: `Bearer ${token}` }),
-          ...(body && !multipart && { "Content-Type": "application/json" }),
-        },
-        body: multipart ? body : JSON.stringify(body),
-      });
-      if (output && response.ok && !/application\/json/i.test(response.headers.get("content-type"))) {
-        return { payload: await saveResource(response, output, signal) };
+      let response;
+      let payload = null;
+      try {
+        response = await fetchImpl(origin + route, {
+          method, signal, redirect: "error",
+          headers: {
+            ...(token && { Authorization: `Bearer ${token}` }),
+            ...(body && !multipart && { "Content-Type": "application/json" }),
+          },
+          body: multipart ? body : JSON.stringify(body),
+        });
+        if (output && response.ok) {
+          const contentType = String(response.headers.get("content-type") || "");
+          const hasDisposition = Boolean(response.headers.get("content-disposition"));
+          if (hasDisposition || !/application\/json/i.test(contentType)) {
+            return { payload: await saveResource(response, output, signal) };
+          }
+          // Without Content-Disposition, an application/json 200 could be either a real .json file
+          // attachment or a Feishu OpenAPI JSON error (which carries a non-zero numeric `code`).
+          const rawBytes = Buffer.from(await response.arrayBuffer());
+          let parsedJson = null;
+          try { parsedJson = JSON.parse(rawBytes.toString("utf8")); } catch {}
+          if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson) && typeof parsedJson.code === "number" && parsedJson.code !== 0) {
+            payload = parsedJson;
+          } else {
+            return { payload: await saveBufferResource(rawBytes, output) };
+          }
+        } else {
+          payload = await response.json().catch(() => null);
+        }
+      } catch (error) {
+        const wait = retryDelay(null, attempt);
+        if (canRetryTransport && attempt + 1 < attempts && Date.now() + wait < deadline) {
+          await delay(wait);
+          continue;
+        }
+        throw error;
       }
-      const payload = await response.json().catch(() => null);
       const status = response.status;
       const code = Number(payload?.code || 0);
       if (response.ok && !code && payload) return { payload };

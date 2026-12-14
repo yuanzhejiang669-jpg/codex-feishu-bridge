@@ -1,4 +1,4 @@
-import { idempotencyKey, markdownElements, noteMd } from "./primitives.mjs";
+import { idempotencyKey, markdownElements, noteMd, sliceSafeUtf16, truncateCardTextByBytes } from "./primitives.mjs";
 import { RUN_BUTTON_MARKER } from "./run-card-buttons.mjs";
 
 const MAX_ACTION_CARD_BYTES = 28_000;
@@ -92,7 +92,7 @@ function withinByteBudget(card) {
 
 function clipOptionText(text, max = 48) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+  return clean.length > max ? `${sliceSafeUtf16(clean, Math.max(0, max - 1))}…` : clean;
 }
 
 // Preserved for backward compatibility with older cards that still carry a `[更多]` button.
@@ -113,7 +113,7 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "" } = 
     body: {
       elements: [
         weightedButtonRow([
-          ["停止", "danger", { ...base, action: "stop" }],
+          ["停止", "danger", { ...base, action: "stop", scope: "chat" }],
           ["会话列表", "primary_filled", { ...base, action: "list" }],
           ["模型列表", "default", { ...base, action: "model_list" }],
         ]),
@@ -206,7 +206,7 @@ export function buildSessionListCard({
 
   const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: sourceMessageId || `list_${Date.now()}` });
   const mdElements = markdownElements(text);
-  const makeCard = (opts) => ({
+  const makeCard = (bodyMdElements, opts) => ({
     schema: "2.0",
     config: {
       summary: { content: "📋 会话列表" },
@@ -217,7 +217,7 @@ export function buildSessionListCard({
     },
     body: {
       elements: [
-        ...mdElements,
+        ...bodyMdElements,
         {
           tag: "select_static",
           width: "fill",
@@ -235,12 +235,26 @@ export function buildSessionListCard({
     },
   });
 
-  // Fit within Feishu's 28 KB card budget by gracefully trimming tail options if the list is huge.
+  // Fit within Feishu's 28 KB card budget by trimming tail options first, then shrinking markdown body
+  // so long session lists still render an interactive switcher instead of dropping to plain markdown.
   let limit = allOptions.length;
   while (limit > 0) {
-    const candidate = makeCard(allOptions.slice(0, limit));
+    const candidate = makeCard(mdElements, allOptions.slice(0, limit));
     if (withinByteBudget(candidate)) return candidate;
     limit = Math.floor(limit / 2);
+  }
+  let mdBudget = 20_000;
+  while (mdBudget >= 512) {
+    const trimmedMd = markdownElements(
+      truncateCardTextByBytes(text, mdBudget, "\n\n...(会话列表较长，请直接使用下方下拉框切换)"),
+    );
+    let optLimit = allOptions.length;
+    while (optLimit > 0) {
+      const candidate = makeCard(trimmedMd, allOptions.slice(0, optLimit));
+      if (withinByteBudget(candidate)) return candidate;
+      optLimit = Math.floor(optLimit / 2);
+    }
+    mdBudget = Math.floor(mdBudget / 2);
   }
   return null;
 }

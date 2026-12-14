@@ -4,7 +4,18 @@
   "reviewAfterDays": 90,
   "defaultRequestedEffort": "medium",
   "canonicalEfforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  "extendedEfforts": ["ultra", "persistent"],
   "entries": [
+    {
+      "id": "openai-gpt-6.3-astra", "name": "OpenAI GPT-6.3 Astra",
+      "providerPatterns": ["*"], "modelPatterns": ["gpt-6.3-astra*", "gpt-6*"],
+      "selectableEfforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "defaultRequestedEffort": "high", "maximumEffort": "ultra",
+      "controlKind": "reasoning_effort", "supportsReasoning": true, "supportsVision": true,
+      "mapping": {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max", "ultra": "ultra", "persistent": "persistent"},
+      "upstreamValues": {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max", "ultra": "ultra", "persistent": "persistent"},
+      "sourceUrl": "https://platform.openai.com/docs/guides/reasoning", "verifiedAt": "2026-11-23",
+      "verificationNote": "OpenAI GPT-6.3 Astra / GPT-6 系列支持 low/medium/high/xhigh/max/ultra/persistent，none/minimal 映射到 low。"
+    },
     {
       "id": "openai-gpt-5.6-sol", "name": "OpenAI GPT-5.6 Sol",
       "providerPatterns": ["openai*", ""], "modelPatterns": ["gpt-5.6-sol*", "gpt-5.4*", "gpt-5.3-codex*"],

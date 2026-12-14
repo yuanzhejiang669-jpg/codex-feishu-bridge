@@ -102,15 +102,20 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
   function rememberList(event, items) {
     cleanup(); lists.set(keyFor(event), { items: snapshot(items), expiresAt: now() + ttl });
   }
-  function selection(text) {
+  function selection(text, knownItems = null) {
+    const trimmed = String(text || '').trim();
+    if (knownItems && trimmed.length >= 6 && !/[\s,，、]/.test(trimmed)
+      && knownItems.some((item) => item.id === trimmed || item.nativeId === trimmed)) {
+      return { target: trimmed };
+    }
     // Bound range expansion before calling the shared parser, including confirms
     // whose original indices may no longer exist in the current list.
-    for (const token of String(text || '').split(/[\s,，、]+/)) {
+    for (const token of trimmed.split(/[\s,，、]+/)) {
       if (/^\d+(?:[-~～]\d+)?$/.test(token) && token.split(/[-~～]/).some((part) => Number(part) > 10_000)) {
         throw new Error('会话序号超出范围');
       }
     }
-    const parsed = parseDeleteSelectionSpec(text);
+    const parsed = parseDeleteSelectionSpec(trimmed);
     if (parsed.error) throw new Error(parsed.error === 'empty' ? '请输入会话序号或 ID' : parsed.error);
     return parsed;
   }
@@ -176,13 +181,13 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
         if (!command.rest.trim()) {
           await reply('用法：/delete <序号或ID>，支持 /delete 1 2、/delete 1-3。先 /list 或 /list all 查看会话，删除需要按预览二次确认。'); return true;
         }
-        const parsed = selection(command.rest);
         const accessCtx = ctxFor(event);
         const visibleChat = getChatState(event.chat_id, accessCtx);
         const visibleIds = new Set(visibleChat.sessions.map((row) => row.id));
         const rawList = lists.get(key)?.items || snapshot(visibleChat.sessions);
         const canAccessNative = isOwnerDmContext(accessCtx);
         const list = rawList.filter((item) => (item.kind === 'native' ? canAccessNative : visibleIds.has(item.id)));
+        const parsed = selection(command.rest, list);
         let items;
         if (parsed.indexes) {
           items = parsed.indexes.map((index) => {

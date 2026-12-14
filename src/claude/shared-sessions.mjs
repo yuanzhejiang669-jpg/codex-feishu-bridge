@@ -124,6 +124,15 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
   if (!isAntigravity && config.claudeDesktopHome) {
     allowedHomes.add(homeKey(config.claudeDesktopHome));
   }
+  function isAllowedHome(home) {
+    if (!home) return false;
+    const key = homeKey(home);
+    if (allowedHomes.has(key)) return true;
+    for (const origin of sources()) allowedHomes.add(homeKey(origin.home));
+    if (isAntigravity && config.antigravityDesktopGeminiDir) allowedHomes.add(homeKey(config.antigravityDesktopGeminiDir));
+    if (!isAntigravity && config.claudeDesktopHome) allowedHomes.add(homeKey(config.claudeDesktopHome));
+    return allowedHomes.has(key);
+  }
   function readCatalog() {
     const pool = read(catalogFile, { schemaVersion: 2, sessions: {}, deleted: {} });
     if (![1, 2].includes(pool.schemaVersion) || !pool.sessions || Array.isArray(pool.sessions) || !pool.deleted) {
@@ -242,7 +251,7 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
         const delta = changes(baseline, value);
         const allowHomeBind = (!current.sessions[item.id][nativeField] || delta[nativeField] === '')
           && delta[homeField]
-          && allowedHomes.has(homeKey(delta[homeField]));
+          && isAllowedHome(delta[homeField]);
         // Ownership and access-control scope are fixed at creation; selecting a session never migrates them.
         for (const key of ['id', 'scopeType', 'ownerOpenId', 'ownerUnionId', 'originChatId', workspaceField, originField]) delete delta[key];
         if (!allowHomeBind) delete delta[homeField];
@@ -289,10 +298,7 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
   }
   function sessionHome(session) {
     const home = path.resolve(session[homeField] || configuredHome);
-    if (!allowedHomes.has(homeKey(home))) for (const origin of sources()) allowedHomes.add(homeKey(origin.home));
-    if (isAntigravity && config.antigravityDesktopGeminiDir) allowedHomes.add(homeKey(config.antigravityDesktopGeminiDir));
-    if (!isAntigravity && config.claudeDesktopHome) allowedHomes.add(homeKey(config.claudeDesktopHome));
-    if (!allowedHomes.has(homeKey(home))) throw new Error(`共享会话的原生 Home 不属于已配置 ${label} Bot`);
+    if (!isAllowedHome(home)) throw new Error(`共享会话的原生 Home 不属于已配置 ${label} Bot`);
     return home;
   }
   function bindNativeSession(chatId, seed = {}, accessCtx = null) {
@@ -300,7 +306,7 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
     const chat = getChatState(chatId, ctx);
     const nativeId = String(seed[nativeField] || '').trim();
     const targetHome = path.resolve(seed[homeField] || configuredHome);
-    if (targetHome && !allowedHomes.has(homeKey(targetHome))) {
+    if (targetHome && !isAllowedHome(targetHome)) {
       throw new Error(`目标原生会话 Home 未受信任：${targetHome}`);
     }
     if (nativeId) {

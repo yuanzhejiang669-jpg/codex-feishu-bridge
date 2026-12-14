@@ -174,9 +174,11 @@ export function parseRunButtonAction(event) {
   if (!runMessageId || !chatId || !["p2p", "group"].includes(chatType)) return null;
   if (event?.chat_id && String(event.chat_id) !== chatId) return null;
   const operatorUnionId = String(event?.operator_union_id || event?.operator?.union_id || "").trim();
+  const chatScoped = value.scope === "chat";
   return {
     action,
     ...(arg ? { arg } : {}),
+    ...(chatScoped ? { chatScoped: true } : {}),
     runMessageId,
     chatId,
     chatType,
@@ -247,7 +249,7 @@ export function createCardActionHandler({
       log("INFO", "card action ignored: not a bridge run button", { eventId: event?.event_id, actionTag: event?.action_tag });
       return;
     }
-    if (!(await isOwner({ openId: parsed.operatorOpenId }))) {
+    if (!(await isOwner({ openId: parsed.operatorOpenId, unionId: parsed.operatorUnionId || "" }))) {
       log("WARN", "card action rejected: operator is not the bot owner", { eventId: parsed.eventId, operator: parsed.operatorOpenId });
       return;
     }
@@ -277,16 +279,27 @@ export function createCardActionHandler({
       : null;
     const useShortDebounce = Boolean(
       staticSpec?.shortDebounce
+      || parsed.chatScoped
       || parsed.action === "switch_session"
       || parsed.action === "set_effort"
       || parsed.action === "apply_model_form"
       || parsed.action === "apply_provider_form",
     );
     if (parsed.action === "reset_request") {
+      const reqKey = `reset_request:${parsed.chatId}:${parsed.cardMessageId || parsed.runMessageId}`;
+      if (seenRecently(reqKey, shortDebounceMs)) {
+        log("INFO", "card action deduped", { eventId: parsed.eventId, action: parsed.action });
+        return;
+      }
       for (const [key, value] of resetConfirmations) if (value.expiresAt < now()) resetConfirmations.delete(key);
       if (resetConfirmations.size >= 200) resetConfirmations.delete(resetConfirmations.keys().next().value);
       resetConfirmations.set(parsed.runMessageId, { chatId: parsed.chatId, expiresAt: now() + 2 * 60_000 });
-      const sent = await sendResetConfirmCard?.({ chatId: parsed.chatId, chatType: parsed.chatType, runMessageId: parsed.runMessageId });
+      const sent = await sendResetConfirmCard?.({
+        chatId: parsed.chatId,
+        chatType: parsed.chatType,
+        runMessageId: parsed.runMessageId,
+        eventId: parsed.eventId,
+      });
       if (sent === false) {
         resetConfirmations.delete(parsed.runMessageId);
         await notify(parsed.chatId, "确认卡片发送失败，请直接发送 /reset。", parsed.cardMessageId || parsed.runMessageId);
@@ -314,13 +327,13 @@ export function createCardActionHandler({
       await dispatchSynthetic(parsed, { text: "/reset", anchorText: "🔄 清空当前会话上下文（来自确认卡片）" });
       return;
     }
-    const dedupeKey = `${parsed.runMessageId}:${parsed.action}${parsed.arg ? `:${parsed.arg}` : ""}`;
+    const dedupeKey = `${parsed.runMessageId}:${parsed.action}${parsed.chatScoped ? ":chat" : ""}${parsed.arg ? `:${parsed.arg}` : ""}`;
     if (seenRecently(dedupeKey, useShortDebounce ? shortDebounceMs : dedupeWindowMs)) {
       log("INFO", "card action deduped", { eventId: parsed.eventId, action: parsed.action, runMessageId: parsed.runMessageId });
       return;
     }
 
-    if (staticSpec?.requireActive && !isRunActive(parsed.runMessageId)) {
+    if (staticSpec?.requireActive && !isRunActive(parsed.runMessageId, parsed.chatScoped ? parsed.chatId : "")) {
       await notify(parsed.chatId, "这个任务已经结束，无需停止。", parsed.cardMessageId || parsed.runMessageId);
       return;
     }

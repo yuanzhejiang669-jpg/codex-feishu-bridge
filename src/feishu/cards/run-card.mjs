@@ -581,7 +581,7 @@ export function createRunCardRenderer(deps = {}) {
     }
 
     if (state.terminal === "running") {
-      elements.push(noteMd(renderFooterText(state.footer, elapsed)));
+      elements.push(noteMd(renderFooterText(state.footer, elapsed, state.meta?.engine)));
     } else if (state.terminal === "interrupted") {
       elements.push(noteMd(`已停止 · ${elapsed}`));
     } else if (state.terminal === "error") {
@@ -683,26 +683,55 @@ export function createRunCardRenderer(deps = {}) {
       }
     }
 
-    // Shrink remaining body markdown element(s) cleanly with fence closure + overflow capture
+    // Shrink remaining body markdown element(s) cleanly with fence closure + overflow capture,
+    // verifying actual JSON-serialized card bytes (including JSON escaping expansion) after each cut.
+    const shrinkElementToFit = (element, elementIndex) => {
+      const original = element.content;
+      const origBytes = Buffer.byteLength(original, "utf8");
+      let currentTotal = Buffer.byteLength(JSON.stringify(card), "utf8");
+      if (currentTotal <= budget) return "";
+      let targetElemBytes = Math.max(96, origBytes - (currentTotal - budget) - 128);
+      let lastOverflow = "";
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const cut = truncateWithOverflowByBytes(original, targetElemBytes, suffix);
+        element.content = cardMarkdownContent(cut.text);
+        lastOverflow = cut.overflow || "";
+        currentTotal = Buffer.byteLength(JSON.stringify(card), "utf8");
+        if (currentTotal <= budget) break;
+        const stillOver = currentTotal - budget;
+        const nextTarget = Math.max(96, targetElemBytes - Math.max(128, stillOver + 64));
+        if (nextTarget >= targetElemBytes) break;
+        targetElemBytes = nextTarget;
+      }
+      if (elementIndex === 0 && Buffer.byteLength(JSON.stringify(card), "utf8") > budget && element.content !== suffix.trim()) {
+        element.content = suffix.trim();
+        lastOverflow = original;
+      }
+      return lastOverflow;
+    };
+
     for (let i = bodyMdIndices.length - 1; i >= 0; i -= 1) {
       const element = elements[bodyMdIndices[i]];
-      const currentTotal = Buffer.byteLength(JSON.stringify(card), "utf8");
-      if (currentTotal <= budget) break;
-      const excess = currentTotal - budget;
-      const elemBytes = Buffer.byteLength(element.content, "utf8");
-      const targetElemBytes = Math.max(128, elemBytes - excess - 128);
-      const cut = truncateWithOverflowByBytes(element.content, targetElemBytes, suffix);
-      element.content = cardMarkdownContent(cut.text);
-      if (captureOverflow && cut.overflow) {
-        overflowParts.unshift(cut.overflow);
+      if (Buffer.byteLength(JSON.stringify(card), "utf8") <= budget) break;
+      const overflow = shrinkElementToFit(element, i);
+      if (captureOverflow && overflow) {
+        overflowParts.unshift(overflow);
       }
     }
 
     // If trailing segments were dropped without modifying the last kept segment, append a clear pointer note
+    // and re-verify the 28KB budget so the pointer note itself never pushes the card over budget.
     if (captureOverflow && overflowParts.length > 0 && bodyMdIndices.length > 0) {
-      const lastKept = elements[bodyMdIndices[bodyMdIndices.length - 1]];
+      const lastKeptPos = bodyMdIndices.length - 1;
+      const lastKept = elements[bodyMdIndices[lastKeptPos]];
       if (lastKept && !lastKept.content.includes("剩余内容续发在下方")) {
-        lastKept.content = `${lastKept.content}${suffix}`;
+        const beforeSuffix = lastKept.content;
+        lastKept.content = `${beforeSuffix}${suffix}`;
+        if (Buffer.byteLength(JSON.stringify(card), "utf8") > budget) {
+          lastKept.content = beforeSuffix;
+          const extraOverflow = shrinkElementToFit(lastKept, lastKeptPos);
+          if (extraOverflow) overflowParts.unshift(extraOverflow);
+        }
       }
       onOverflow?.(overflowParts.join("\n\n"));
     }
@@ -1404,11 +1433,18 @@ export function createRunCardRenderer(deps = {}) {
     return value.length > max ? `${value.slice(0, max)}...` : value;
   }
 
-  function renderFooterText(footer, elapsed) {
+  function engineDisplayName(engine) {
+    if (engine === "antigravity") return "Antigravity";
+    if (engine === "claude") return "Claude Code";
+    return "Codex";
+  }
+
+  function renderFooterText(footer, elapsed, engine = CONFIG?.engine) {
+    const label = engineDisplayName(engine);
     if (footer === "compacting") return `正在压缩上下文 · ${elapsed}`;
     if (footer === "recovering") return `正在从断流处继续 · ${elapsed}`;
-    if (footer === "reconnecting") return `Codex 连接中断，正在重连 · ${elapsed}`;
-    if (footer === "waiting") return `Codex 仍在处理，暂无新输出 · ${elapsed}`;
+    if (footer === "reconnecting") return `${label} 连接中断，正在重连 · ${elapsed}`;
+    if (footer === "waiting") return `${label} 仍在处理，暂无新输出 · ${elapsed}`;
     if (footer === "tool_running") return `正在调用工具 · ${elapsed}`;
     if (footer === "streaming") return `正在输出 · ${elapsed}`;
     return `正在思考 · ${elapsed}`;
@@ -1482,19 +1518,7 @@ export function createRunCardRenderer(deps = {}) {
 
   function cardTitle(state) {
     if (state.goalMode) return nativeGoalCardTitle(state);
-    if (state.goalMode) {
-      const goal = normalizeGoal(state.goal || state.session.lastGoal);
-      if (state.terminal === "error") return "Codex goal 失败";
-      if (state.terminal === "interrupted") return "Codex goal 已停止";
-      if (goal?.status === "complete") return "Codex goal 已完成";
-      if (goal?.status === "paused") return "Codex goal 已暂停";
-      if (goal?.status === "blocked") return "Codex goal 受阻";
-      if (goal?.status === "usageLimited") return "Codex goal 使用量受限";
-      if (goal?.status === "budgetLimited") return "Codex goal 预算受限";
-      if (state.terminal === "done") return "Codex goal 已结束";
-      return "Codex goal 进行中";
-    }
-    const engine = state.meta?.engine === 'antigravity' ? 'Antigravity' : state.meta?.engine === 'claude' ? 'Claude Code' : 'Codex';
+    const engine = engineDisplayName(state.meta?.engine);
     if (state.terminal === "error") return state.failure?.label || `${engine} 处理失败`;
     if (state.terminal === "interrupted") return `${engine} 已停止`;
     if (state.terminal === "done") return `${engine} 已完成`;

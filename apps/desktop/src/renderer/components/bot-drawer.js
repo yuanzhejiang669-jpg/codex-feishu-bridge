@@ -253,7 +253,7 @@ function renderConfigTab(bot, state) {
     const currentAlias = bot.openaiAccount || "";
     const currentModel = bot.provider?.model || "";
     const currentReasoning = bot.provider?.reasoning || "";
-    const codexEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    const codexEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
     const cacheKey = `codex:${currentAlias || bot.codexHome || "default"}`;
     const cachedProbe = liveProbeCache.get(cacheKey) || null;
     const liveModels = cachedProbe?.models || [];

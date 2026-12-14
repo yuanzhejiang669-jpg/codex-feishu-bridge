@@ -199,7 +199,7 @@ export function createCommandRouter(deps = {}) {
         await sendMarkdown(chatId, await contextMarkdown(chatId), "context", messageId);
         return;
       case "/goal":
-        await handleGoalCommand(chatId, command.rest, messageId);
+        await handleGoalCommand(chatId, command.rest, messageId, event.chat_type || "");
         return;
       case "/provider":
         await handleProviderCommand(chatId, command.rest, messageId, event.chat_type || "");
@@ -1042,7 +1042,7 @@ export function createCommandRouter(deps = {}) {
     );
   }
 
-  async function handleGoalCommand(chatId, rest, messageId) {
+  async function handleGoalCommand(chatId, rest, messageId, chatType = "") {
     await syncChatSessionsWithCodex(chatId);
     const session = getSession(chatId);
     const text = String(rest || "").trim();
@@ -1090,7 +1090,7 @@ export function createCommandRouter(deps = {}) {
         }
         const goal = activeRun
           ? await updateGoalRunGoal(activeRun, { status: "active" })
-          : (await startGoalRun(chatId, { chat_id: chatId, message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal resume` }) }, session, { status: "active" })).goal;
+          : (await startGoalRun(chatId, { chat_id: chatId, ...(chatType ? { chat_type: chatType } : {}), message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal resume` }) }, session, { status: "active" })).goal;
         if (activeRun) await sendMarkdown(chatId, goalMarkdown(session, goal, "已恢复 Codex goal"), "goal-resume", messageId);
         return;
       }
@@ -1115,7 +1115,7 @@ export function createCommandRouter(deps = {}) {
         }
       }
       if (!activeRun) {
-        goal = (await startGoalRun(chatId, { chat_id: chatId, message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal ${text}` }) }, session, { objective: text, status: "active" })).goal;
+        goal = (await startGoalRun(chatId, { chat_id: chatId, ...(chatType ? { chat_type: chatType } : {}), message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal ${text}` }) }, session, { objective: text, status: "active" })).goal;
       }
       if (activeRun) await sendMarkdown(chatId, goalMarkdown(session, goal, "已更新 Codex goal"), "goal-set", messageId);
     } catch (error) {
@@ -1470,6 +1470,8 @@ export function createCommandRouter(deps = {}) {
       }
       const switchBinding = await providerSwitcher.switch(session, target, defaults);
       if (persist) {
+        if (defaults?.values?.model) CONFIG.codexModel = defaults.values.model;
+        if (defaults?.values?.model_reasoning_effort) CONFIG.codexReasoning = defaults.values.model_reasoning_effort;
         catalogGeneration += 1;
         modelListCache.clear();
       }
@@ -1698,8 +1700,10 @@ export function createCommandRouter(deps = {}) {
           return;
         }
         await writeCodexConfigValue("model", curSettings.model);
+        CONFIG.codexModel = curSettings.model;
         if (curSettings.requestedReasoning) {
           await writeCodexConfigValue("model_reasoning_effort", curSettings.requestedReasoning);
+          CONFIG.codexReasoning = curSettings.requestedReasoning;
         }
         session.modelOverride = "";
         session.reasoningOverride = "";
@@ -1727,7 +1731,10 @@ export function createCommandRouter(deps = {}) {
         }
         const curSettings = effectiveSessionSettings(session);
         await validateReasoningSelectionLive(session, curSettings.provider, curSettings.model, effort);
-        if (persist) await writeCodexConfigValue("model_reasoning_effort", effort);
+        if (persist) {
+          await writeCodexConfigValue("model_reasoning_effort", effort);
+          CONFIG.codexReasoning = effort;
+        }
         setSessionOverride(session, "reasoningOverride", effort);
         await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session, persist ? "已切换并保存 reasoning。" : "已切换当前会话 reasoning。"), "model-effort", messageId, chatType);
         return;
@@ -1740,7 +1747,8 @@ export function createCommandRouter(deps = {}) {
         return;
       }
       if (args[1] && !effort) {
-        await sendText(chatId, "推理强度只能是：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。", "model-effort-invalid", messageId);
+        const supportedList = [...REASONING_EFFORTS].map((item) => `\`${item}\``).join("、");
+        await sendText(chatId, `推理强度只能是：${supportedList}。`, "model-effort-invalid", messageId);
         return;
       }
       await assertCurrentProviderModelAvailable(session, model);
@@ -1776,12 +1784,18 @@ export function createCommandRouter(deps = {}) {
         session.modelOverride = "";
       } else {
         session.modelOverride = model;
-        if (persist) await writeCodexConfigValue("model", model);
+        if (persist) {
+          await writeCodexConfigValue("model", model);
+          CONFIG.codexModel = model;
+        }
       }
       session.providerBundleOverride = "";
       if (effort) {
         session.reasoningOverride = effort;
-        if (persist) await writeCodexConfigValue("model_reasoning_effort", effort);
+        if (persist) {
+          await writeCodexConfigValue("model_reasoning_effort", effort);
+          CONFIG.codexReasoning = effort;
+        }
       }
       session.updatedAt = Date.now();
       saveSessions();
@@ -1900,7 +1914,7 @@ export function createCommandRouter(deps = {}) {
       extraLines.push(`上游映射：实际参数 \`${mapping.effectiveEffort}\` → 上游语义 \`${mapping.upstreamValue}\``);
     }
     const speedLabel = displayServiceTier(settings.serviceTier) || "标准";
-    const sandboxLabel = CONFIG.sandbox || "默认";
+    const sandboxLabel = CONFIG.codexSandbox || CONFIG.sandbox || "默认";
     return formatModelStatusSummary({
       notice,
       sessionTitle: session.title || "未命名会话",
@@ -2252,7 +2266,9 @@ export function createCommandRouter(deps = {}) {
     }
 
     terminateProcessTree(job.pid, false);
-    setTimeout(() => terminateProcessTree(job.pid, true), 5000).unref?.();
+    setTimeout(() => {
+      if (activeCodexJobs.get(targetChatId) === job && job.pid) terminateProcessTree(job.pid, true);
+    }, 5000).unref?.();
     if (job.finished) await Promise.race([job.finished, delay(15_000)]);
     return activeCodexJobs.get(targetChatId) !== job;
   }

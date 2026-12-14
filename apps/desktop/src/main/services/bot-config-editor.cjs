@@ -13,7 +13,7 @@ const sourceEngineRoot = process.resourcesPath && fs.existsSync(path.join(proces
 const antigravityConfig = require(path.join(sourceEngineRoot, "src", "antigravity", "configuration.cjs"));
 
 const CLAUDE_PERMISSION_MODES = new Set(["bypassPermissions", "manual"]);
-const CODEX_EFFORTS = new Set(["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const CODEX_EFFORTS = new Set(["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
 function atomicWriteJson(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });

@@ -69,7 +69,14 @@ export function createManagedCardClass({
         try {
           sent = await larkJson(args, { timeoutMs: 12_000, attempts: 1 });
         } catch (error) {
-          log("WARN", "card reply failed; falling back to chat send", { error: String(error.message || error) });
+          const errMsg = String(error?.message || error);
+          const ambiguousOutcome = /timeout|timed out|ETIMEDOUT|ECONNRESET|socket hang up|deadline exceeded|Feishu write outcome unknown|aborted/i.test(errMsg);
+          if (ambiguousOutcome) {
+            // Do not fall back to +messages-send with a different idempotency key when the reply outcome is unknown,
+            // as Feishu may already have delivered the replied card.
+            throw error;
+          }
+          log("WARN", "card reply failed; falling back to chat send", { error: errMsg });
         }
       }
 
@@ -119,7 +126,7 @@ export function createManagedCardClass({
         clearTimeout(this.pendingTimer);
         this.pendingTimer = null;
       }
-      if (this.inFlight) {
+      while (this.inFlight) {
         await this.inFlight.catch(() => {});
       }
       if (this.closed && !allowClosed) return this.lastFlushOk;

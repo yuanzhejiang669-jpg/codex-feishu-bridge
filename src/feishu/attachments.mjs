@@ -434,20 +434,28 @@ export function createAttachmentManager(deps = {}) {
     const limiter = limiterForEvent(event);
     const settled = await mapWithLimiter(keys, limiter, async (fileKey, index) => {
       const relOutput = relAttachmentPath(messageId, fileKey, index);
-      const result = await runLark([
-        "im",
-        "+messages-resources-download",
-        "--as",
-        "bot",
-        "--message-id",
-        messageId,
-        "--file-key",
-        fileKey,
-        "--type",
-        "image",
-        "--output",
-        relOutput,
-      ], { timeoutMs: 120_000, attempts: DEFAULT_ATTACHMENT_DOWNLOAD_ATTEMPTS });
+      let result;
+      try {
+        result = await runLark([
+          "im",
+          "+messages-resources-download",
+          "--as",
+          "bot",
+          "--message-id",
+          messageId,
+          "--file-key",
+          fileKey,
+          "--type",
+          "image",
+          "--output",
+          relOutput,
+        ], { timeoutMs: 120_000, attempts: DEFAULT_ATTACHMENT_DOWNLOAD_ATTEMPTS });
+      } catch (error) {
+        const detail = String(error?.message || error).slice(0, 1200);
+        log("WARN", "image download threw unexpectedly", { messageId, fileKey, error: detail });
+        recordAttachmentFailure(event, { kind: "image", fileKey, fileName: fileKey, reason: "download_failed", detail: detail.slice(0, 300) });
+        return null;
+      }
 
       if (result.code !== 0) {
         const detail = (result.stderr || result.stdout || "").slice(0, 1200);
@@ -535,20 +543,40 @@ export function createAttachmentManager(deps = {}) {
       const relOutput = relAttachmentPath(messageId, entry.fileKey, index, entry.fileName);
       const isMediaEntry = Boolean(entry.mediaKind || mediaKindFromFile(entry.fileName));
       const failureKind = entry.mediaKind || mediaKindFromFile(entry.fileName) || "file";
-      const result = await runLark([
-        "im",
-        "+messages-resources-download",
-        "--as",
-        "bot",
-        "--message-id",
-        messageId,
-        "--file-key",
-        entry.fileKey,
-        "--type",
-        "file",
-        "--output",
-        relOutput,
-      ], { timeoutMs: isMediaEntry ? 300_000 : 180_000, attempts: DEFAULT_ATTACHMENT_DOWNLOAD_ATTEMPTS });
+      let result;
+      try {
+        result = await runLark([
+          "im",
+          "+messages-resources-download",
+          "--as",
+          "bot",
+          "--message-id",
+          messageId,
+          "--file-key",
+          entry.fileKey,
+          "--type",
+          "file",
+          "--output",
+          relOutput,
+        ], { timeoutMs: isMediaEntry ? 300_000 : 180_000, attempts: DEFAULT_ATTACHMENT_DOWNLOAD_ATTEMPTS });
+      } catch (error) {
+        const detail = String(error?.message || error).slice(0, 1200);
+        log("WARN", "file download threw unexpectedly", {
+          messageId,
+          fileKey: entry.fileKey,
+          fileName: entry.fileName,
+          mediaKind: entry.mediaKind || "",
+          error: detail,
+        });
+        recordAttachmentFailure(event, {
+          kind: failureKind,
+          fileKey: entry.fileKey,
+          fileName: entry.fileName,
+          reason: "download_failed",
+          detail: detail.slice(0, 300),
+        });
+        return null;
+      }
 
       if (result.code !== 0) {
         const detail = (result.stderr || result.stdout || "").slice(0, 1200);
@@ -660,10 +688,22 @@ export function createAttachmentManager(deps = {}) {
     const sharedLimiter = createConcurrencyLimiter(downloadConcurrency());
     eventLimiters.set(event, sharedLimiter);
     try {
-      const [images, files] = await Promise.all([
+      const [imageRes, fileRes] = await Promise.allSettled([
         downloadImageAttachments(event),
         downloadFileAttachments(event),
       ]);
+      const images = imageRes.status === "fulfilled" ? imageRes.value : [];
+      const files = fileRes.status === "fulfilled" ? fileRes.value : [];
+      if (imageRes.status === "rejected") {
+        const detail = String(imageRes.reason?.message || imageRes.reason || "").slice(0, 300);
+        log("WARN", "image attachment batch failed unexpectedly", { messageId: event.message_id || event.id, error: detail });
+        recordAttachmentFailure(event, { kind: "image", reason: "download_failed", detail });
+      }
+      if (fileRes.status === "rejected") {
+        const detail = String(fileRes.reason?.message || fileRes.reason || "").slice(0, 300);
+        log("WARN", "file attachment batch failed unexpectedly", { messageId: event.message_id || event.id, error: detail });
+        recordAttachmentFailure(event, { kind: "file", reason: "download_failed", detail });
+      }
       return [...images, ...files];
     } finally {
       eventLimiters.delete(event);

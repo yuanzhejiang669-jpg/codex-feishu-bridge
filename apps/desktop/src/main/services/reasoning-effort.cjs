@@ -30,11 +30,15 @@ function resolveModelCapabilities({ provider = "", model = "" } = {}) {
 }
 
 const REASONING_EFFORTS = Object.freeze(reasoningRegistry().canonicalEfforts);
+const ALL_REASONING_EFFORTS = Object.freeze([
+  ...REASONING_EFFORTS,
+  ...(reasoningRegistry().extendedEfforts || []),
+]);
 
 function normalizeReasoningEffort(value, fallback = "medium") {
   const normalized = String(value || fallback).trim().toLowerCase() || fallback;
-  if (!REASONING_EFFORTS.includes(normalized)) {
-    throw new Error(`推理强度只支持：${REASONING_EFFORTS.join("、")}`);
+  if (!ALL_REASONING_EFFORTS.includes(normalized)) {
+    throw new Error(`推理强度只支持：${ALL_REASONING_EFFORTS.join("、")}`);
   }
   return normalized;
 }

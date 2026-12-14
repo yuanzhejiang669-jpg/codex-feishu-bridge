@@ -519,6 +519,7 @@ function directBridgeEnvironment(bot, codexHome, options, paths) {
     CODEX_FEISHU_SANDBOX: "danger-full-access",
     CODEX_FEISHU_RUN_MODE: "app-server",
     CODEX_FEISHU_EVENT_KEYS: "im.message.receive_v1",
+    CODEX_FEISHU_MODEL: String(bot.provider?.model || ""),
     CODEX_FEISHU_REASONING: String(bot.provider?.reasoning || ""),
     CODEX_FEISHU_CODEX_TIMEOUT_MS: "0",
     CODEX_FEISHU_LIST_LIMIT: "100",

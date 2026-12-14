@@ -1673,13 +1673,17 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         await reply('用法：`/delete <序号或ID>`，支持批量与区间（例如 `/delete 1 3-14`、`/delete 2,5-8`）。请先 `/list` 或 `/list all` 查看序号。');
         return true;
       }
-      for (const token of rawSpec.split(/[\s,，、]+/)) {
-        if (/^\d+(?:[-~～]\d+)?$/.test(token) && token.split(/[-~～]/).some((part) => Number(part) > 10_000)) {
-          await reply('会话序号超出范围，请先发送 `/list` 或 `/list all` 查看有效序号。');
-          return true;
+      const directIdMatch = rawSpec.length >= 6 && !/[\s,，、]/.test(rawSpec)
+        && chat.sessions.some((item) => item.id === rawSpec || item.antigravitySessionId === rawSpec);
+      if (!directIdMatch) {
+        for (const token of rawSpec.split(/[\s,，、]+/)) {
+          if (/^\d+(?:[-~～]\d+)?$/.test(token) && token.split(/[-~～]/).some((part) => Number(part) > 10_000)) {
+            await reply('会话序号超出范围，请先发送 `/list` 或 `/list all` 查看有效序号。');
+            return true;
+          }
         }
       }
-      const parsed = parseDeleteSelectionSpec(rawSpec);
+      const parsed = directIdMatch ? { target: rawSpec } : parseDeleteSelectionSpec(rawSpec);
       if (parsed.error) {
         await reply(parsed.error === 'empty' ? '请输入会话序号或 ID。' : parsed.error);
         return true;

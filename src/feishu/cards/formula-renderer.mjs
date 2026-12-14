@@ -1253,7 +1253,7 @@ function containsMarkdownTable(text) {
     if (!lines[index - 1].includes("|")) continue;
     const delimiter = lines[index].trim().replace(/^\|/, "").replace(/\|$/, "");
     const cells = delimiter.split("|").map((cell) => cell.trim());
-    if (cells.length >= 2 && cells.every((cell) => /^:?-{3,}:?$/.test(cell))) return true;
+    if (cells.length >= 2 && cells.every((cell) => /^:?-{1,}:?$/.test(cell))) return true;
   }
   return false;
 }

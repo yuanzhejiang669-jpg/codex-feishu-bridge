@@ -438,7 +438,10 @@ const ManagedCard = createManagedCardClass({
   log,
 });
 const MODEL_REASONING_REGISTRY = loadReasoningRegistry();
-const REASONING_EFFORTS = new Set(MODEL_REASONING_REGISTRY.canonicalEfforts);
+const REASONING_EFFORTS = new Set([
+  ...MODEL_REASONING_REGISTRY.canonicalEfforts,
+  ...(MODEL_REASONING_REGISTRY.extendedEfforts || []),
+]);
 const MIN_SIDEBAR_RECONCILE_INTERVAL_MS = 5_000;
 const PROVIDER_MODEL_LIST_TIMEOUT_MS = 30_000;
 const PROVIDER_MODEL_TEST_TIMEOUT_MS = 60_000;

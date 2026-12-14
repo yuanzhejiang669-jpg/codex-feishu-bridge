@@ -80,11 +80,16 @@ export function createInteractionFeatures(runtime) {
       log,
     });
   }
-  async function sendResetConfirmCardAction({ chatId, chatType, runMessageId = "" } = {}) {
+  async function sendResetConfirmCardAction({ chatId, chatType, runMessageId = "", eventId = "" } = {}) {
     if (!features.cardButtons) return false;
     const card = buildResetConfirmCard({ chatId, chatType, runMessageId });
     if (!card) return false;
-    return sendInteractiveCard(runtime.larkJsonWithData, { chatId, card, dedupeKey: `reset-confirm:${chatId}:${runMessageId}`, log });
+    return sendInteractiveCard(runtime.larkJsonWithData, {
+      chatId,
+      card,
+      dedupeKey: `reset-confirm:${eventId || `${chatId}:${runMessageId}:${Date.now()}`}`,
+      log,
+    });
   }
 
   async function sendSessionListCard({
@@ -224,7 +229,14 @@ export function createInteractionFeatures(runtime) {
 
   const handleCardAction = createCardActionHandler({
     isOwner,
-    isRunActive: (runMessageId) => Boolean(runtime.activeRuns?.runs?.[runMessageId]),
+    isRunActive: (runMessageId, chatId = "") => {
+      const runs = runtime.activeRuns?.runs || {};
+      if (runs[runMessageId]) return true;
+      if (chatId) {
+        return Object.values(runs).some((entry) => entry && entry.chatId === chatId);
+      }
+      return false;
+    },
     sendAnchor,
     enqueueSynthetic,
     notify,

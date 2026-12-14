@@ -24,7 +24,7 @@ function waitForChildClose(child, timeoutMs) {
   });
 }
 
-export function createBridgeLifecycle(deps = {}) {
+export function createBridgeLifecycle(deps = {}, options = {}) {
   const {
     CONFIG,
     log,
@@ -133,26 +133,34 @@ export function createBridgeLifecycle(deps = {}) {
     }
   }
 
-  function startEventConsumer(eventKey) {
+  function startEventConsumer(eventKey, attempt = 0) {
+    if (shuttingDown) return;
+    const spawnImpl = options.spawnProcess || spawn;
+    const backoffBaseMs = Math.max(50, Number(options.optionalConsumerBackoffBaseMs ?? 2000));
+    const healthyResetMs = Math.max(100, Number(options.optionalConsumerHealthyMs ?? 60_000));
     const eventArgs = [...CONFIG.larkCli.argsPrefix, "event", "consume", eventKey, "--as", "bot"];
-    const child = spawn(CONFIG.larkCli.command, eventArgs, {
+    const child = spawnImpl(CONFIG.larkCli.command, eventArgs, {
       cwd: CONFIG.workspace,
       env: buildLarkCliEnv(CONFIG.larkProfileHome, process.env),
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    activeChildren.set(child.pid, { child, label: `${CONFIG.larkCli.command} ${eventArgs.join(" ")}` });
+    const startedAt = Date.now();
+    if (child.pid) {
+      activeChildren.set(child.pid, { child, label: `${CONFIG.larkCli.command} ${eventArgs.join(" ")}` });
+    }
 
-    shutdownCallbacks.add(async () => {
+    const stopChild = async () => {
       try {
-        child.stdin.end();
+        child.stdin?.end();
       } catch {}
       if (needsGracefulStop(eventKey)) await waitForChildClose(child, 4000);
       try {
         child.kill("SIGTERM");
       } catch {}
-      setTimeout(() => terminateProcessTree(child.pid, true), 5000).unref?.();
-    });
+      if (child.pid) setTimeout(() => terminateProcessTree(child.pid, true), 5000).unref?.();
+    };
+    shutdownCallbacks.add(stopChild);
 
     const stdoutRl = readline.createInterface({ input: child.stdout });
     stdoutRl.on("line", (line) => {
@@ -211,24 +219,48 @@ export function createBridgeLifecycle(deps = {}) {
     });
 
     const isPrimaryEventKey = eventKey === "im.message.receive_v1" || (Array.isArray(CONFIG.eventKeys) && CONFIG.eventKeys.length <= 1);
+    let restartScheduled = false;
+    const scheduleOptionalRestart = () => {
+      if (shuttingDown || restartScheduled) return;
+      restartScheduled = true;
+      const nextAttempt = (Date.now() - startedAt) >= healthyResetMs ? 0 : attempt;
+      const delayMs = Math.min(60_000, backoffBaseMs * (2 ** Math.min(nextAttempt, 5)));
+      let timer = null;
+      const cancelTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = null;
+      };
+      shutdownCallbacks.add(cancelTimer);
+      timer = setTimeout(() => {
+        timer = null;
+        shutdownCallbacks.delete(cancelTimer);
+        if (!shuttingDown) startEventConsumer(eventKey, nextAttempt + 1);
+      }, delayMs);
+      timer.unref?.();
+    };
 
     child.on("error", (error) => {
+      if (child.pid) activeChildren.delete(child.pid);
+      shutdownCallbacks.delete(stopChild);
       if (isPrimaryEventKey) {
         log("ERROR", "event consumer spawn failed", { eventKey, error: String(error.stack || error) });
         shutdown(1);
       } else {
         log("WARN", "optional event consumer spawn failed; continuing with primary consumer", { eventKey, error: String(error.message || error) });
+        scheduleOptionalRestart();
       }
     });
 
     child.on("close", (code) => {
-      activeChildren.delete(child.pid);
+      if (child.pid) activeChildren.delete(child.pid);
+      shutdownCallbacks.delete(stopChild);
       if (!shuttingDown) {
         if (isPrimaryEventKey) {
           log("ERROR", "event consumer stopped unexpectedly", { eventKey, code });
           shutdown(code || 1);
         } else {
           log("WARN", "optional event consumer exited; continuing with primary consumer", { eventKey, code });
+          scheduleOptionalRestart();
         }
       }
     });

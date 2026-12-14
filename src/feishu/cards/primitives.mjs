@@ -163,8 +163,8 @@ function transformPlainProseSegment(segment) {
   //    - `img_xxx`: keep native Feishu image syntax
   //    - `https?://...`: convert to clickable link `[图片: alt](url)` so CardKit never fails with 200570
   //    - local/file/other targets: convert to readable backtick text
-  let out = segment.replace(/!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g, (full, alt, target) => {
-    const cleanTarget = String(target || "").trim();
+  let out = segment.replace(/!\[([^\]\r\n]*)\]\((?:<([^>\r\n]+)>|((?:[^()\r\n]|\([^()\r\n]*\))+))\)/g, (full, alt, angleTarget, parenTarget) => {
+    const cleanTarget = String(angleTarget ?? parenTarget ?? "").trim();
     if (isFeishuNativeImageTarget(cleanTarget)) return full;
     const label = String(alt || "").trim();
     if (/^https?:\/\//i.test(cleanTarget)) {
@@ -175,7 +175,9 @@ function transformPlainProseSegment(segment) {
   });
 
   // 2) Local `file:///` links: `[name.docx](file:///C:/...)` -> readable backticked label + path
-  out = out.replace(/\[([^\]\r\n]+)\]\((file:\/\/\/[^)\s\r\n]+)\)/gi, (_full, label, uri) => {
+  //    Supports `<file:///...>` angle brackets, spaces, and balanced parentheses like `Program Files (x86)`.
+  out = out.replace(/\[([^\]\r\n]+)\]\((?:<(file:\/\/\/[^>\r\n]+)>|(file:\/\/\/(?:[^()\r\n]|\([^()\r\n]*\))+))\)/gi, (_full, label, angleUri, parenUri) => {
+    const uri = angleUri || parenUri;
     const decoded = decodeFileUri(uri);
     const cleanLabel = String(label || "").trim();
     if (!cleanLabel || cleanLabel === decoded || decoded.endsWith(`\\${cleanLabel}`) || decoded.endsWith(`/${cleanLabel}`)) {
@@ -236,8 +238,8 @@ function isTableDelimiterLine(line) {
   if (!expanded.includes("-") || !expanded.includes("|")) return false;
   const trimmed = expanded.replace(/^\|/, "").replace(/\|$/, "");
   const cells = trimmed.split("|").map((cell) => cell.trim());
-  return cells.length >= 1 && cells.some((cell) => /^:?-{3,}:?$/.test(cell))
-    && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+  return cells.length >= 1 && cells.some((cell) => /^:?-{1,}:?$/.test(cell))
+    && cells.every((cell) => /^:?-{1,}:?$/.test(cell));
 }
 
 function looksLikeTableRow(line) {
@@ -281,6 +283,7 @@ function normalizeTablesDividersAndLists(entries) {
   let inOrderedList = false;
   let orderedListInterrupted = false;
   let sawBlankAfterList = false;
+  let afterHoistedBlock = false;
 
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
@@ -288,20 +291,22 @@ function normalizeTablesDividersAndLists(entries) {
 
     if (inFence) {
       output.push(line);
-      if (isFenceCloseLine(line, inFence)) inFence = null;
+      if (isFenceCloseLine(line, inFence)) {
+        inFence = null;
+        if (entry.hoistedBlock) afterHoistedBlock = true;
+      }
       continue;
     }
 
     const open = parseFenceOpenLine(line);
     if (open) {
-      if (inOrderedList && entry.hoistedBlock) {
-        orderedListInterrupted = true;
-      } else if (inOrderedList) {
+      if (inOrderedList) {
         orderedListInterrupted = true;
       }
       inFence = open;
       output.push(line);
       sawBlankAfterList = false;
+      afterHoistedBlock = false;
       continue;
     }
 
@@ -325,6 +330,42 @@ function normalizeTablesDividersAndLists(entries) {
       }
       i = end;
       sawBlankAfterList = false;
+      afterHoistedBlock = true;
+      continue;
+    }
+
+    // Hoist indented blockquotes (e.g. `  > quote` inside a list item) to top-level `> quote`,
+    // because Feishu Card 2.0 markdown silently swallows indented blockquotes.
+    const expandedLine = expandLeadingTabs(line);
+    const indentedQuoteMatch = expandedLine.match(/^[ ]+((?:>[ ]?)+)(.*)$/);
+    if (indentedQuoteMatch) {
+      let end = i;
+      while (end + 1 < entries.length && !parseFenceOpenLine(entries[end + 1].text)) {
+        const nextExpanded = expandLeadingTabs(entries[end + 1].text);
+        if (/^[ ]+((?:>[ ]?)+)/.test(nextExpanded)) {
+          end += 1;
+        } else {
+          break;
+        }
+      }
+      if (inOrderedList) orderedListInterrupted = true;
+      if (output.length > 0 && output[output.length - 1].trim() !== "") {
+        output.push("");
+      }
+      for (let q = i; q <= end; q += 1) {
+        const qExpanded = expandLeadingTabs(entries[q].text);
+        const qMatch = qExpanded.match(/^[ ]+((?:>[ ]?)+)(.*)$/);
+        const prefix = (qMatch?.[1] || "> ").replace(/[ ]+$/, " ");
+        const normalizedPrefix = prefix.endsWith(">") ? `${prefix} ` : prefix;
+        const body = transformProsePreservingInlineCode(qMatch?.[2] ?? "");
+        output.push(body ? `${normalizedPrefix}${body}` : normalizedPrefix.trimEnd());
+      }
+      if (end + 1 < entries.length && entries[end + 1].text.trim() !== "") {
+        output.push("");
+      }
+      i = end;
+      sawBlankAfterList = false;
+      afterHoistedBlock = true;
       continue;
     }
 
@@ -335,30 +376,43 @@ function normalizeTablesDividersAndLists(entries) {
       continue;
     }
 
-    // Prevent accidental Setext heading when `text` is immediately followed by `---` or `===`
-    if (/^[ \t]*(?:-{3,}|={3,})[ \t]*$/.test(line)) {
+    // Prevent a 4+-space nested list immediately following a hoisted fence/table/blockquote
+    // from being parsed as an indented code block after the inserted blank line.
+    let workingLine = line;
+    if (afterHoistedBlock) {
+      const deepListMatch = expandedLine.match(/^[ ]{4,}((?:[-+*]|\d{1,9}[.)])[ \t]+.*)$/);
+      if (deepListMatch) {
+        workingLine = `  ${deepListMatch[1]}`;
+      }
+      afterHoistedBlock = false;
+    }
+
+    // Prevent accidental Setext heading when `text` is immediately followed by `-`, `--`, `---`, `=`, `==`, `===`
+    if (/^[ \t]*(?:-+|=+)[ \t]*$/.test(workingLine)) {
       const prev = output.length > 0 ? output[output.length - 1] : "";
-      if (prev && prev.trim() !== "" && !/^[ \t]*(?:#|>|---|===)/.test(prev)) {
+      if (prev && prev.trim() !== "" && !/^[ \t]*(?:#|>|-+|=+)/.test(prev)) {
         output.push("");
       }
-      output.push(line.trim());
-      inOrderedList = false;
-      orderedListInterrupted = false;
-      sawBlankAfterList = false;
+      output.push(workingLine.trim());
+      if (/^(?:-{3,}|={3,})$/.test(workingLine.trim())) {
+        inOrderedList = false;
+        orderedListInterrupted = false;
+        sawBlankAfterList = false;
+      }
       continue;
     }
 
     // Headings reset ordered list tracking
-    if (/^[ \t]*#{1,6}[ \t]+/.test(line)) {
+    if (/^[ \t]*#{1,6}[ \t]+/.test(workingLine)) {
       inOrderedList = false;
       orderedListInterrupted = false;
       sawBlankAfterList = false;
-      output.push(transformProsePreservingInlineCode(line));
+      output.push(transformProsePreservingInlineCode(workingLine));
       continue;
     }
 
-    // Top-level ordered list item: lock numbering as `**N.** ` if a hoisted fence/table broke list continuity
-    const orderedMatch = line.match(/^([ ]{0,1})(\d{1,9})\.([ \t]+)(.*)$/);
+    // Top-level ordered list item: lock numbering as `**N.** ` if a hoisted fence/table/quote broke list continuity
+    const orderedMatch = workingLine.match(/^([ ]{0,1})(\d{1,9})\.([ \t]+)(.*)$/);
     if (orderedMatch) {
       const lead = orderedMatch[1];
       const num = Number(orderedMatch[2]);
@@ -381,13 +435,13 @@ function normalizeTablesDividersAndLists(entries) {
     }
 
     // Non-indented prose paragraph after a blank line exits ordered list tracking
-    if (inOrderedList && sawBlankAfterList && !/^[ \t]+/.test(line) && !/^[ \t]*[-+*][ \t]+/.test(line)) {
+    if (inOrderedList && sawBlankAfterList && !/^[ \t]+/.test(workingLine) && !/^[ \t]*[-+*][ \t]+/.test(workingLine)) {
       inOrderedList = false;
       orderedListInterrupted = false;
       sawBlankAfterList = false;
     }
 
-    output.push(transformProsePreservingInlineCode(line));
+    output.push(transformProsePreservingInlineCode(workingLine));
   }
 
   return output;
@@ -401,7 +455,7 @@ export function cardMarkdownContent(content, _options = {}) {
   const emitFenceBlock = (fence) => {
     const innerText = fence.lines.join("\n");
     const maxInner = maxBacktickRun(innerText);
-    const useTilde = fence.markerChar === "~" && maxInner >= 3;
+    const useTilde = fence.markerChar === "~" && (maxInner >= 3 || fence.info.includes("`"));
     const outFence = useTilde
       ? "~".repeat(Math.max(3, fence.markerLen))
       : "`".repeat(Math.max(3, fence.markerLen, maxInner + 1));
@@ -532,7 +586,7 @@ function fenceStateUpTo(lines) {
   return activeFence;
 }
 
-function sliceSafeUtf16(text, maxChars) {
+export function sliceSafeUtf16(text, maxChars) {
   if (text.length <= maxChars) return text;
   let end = Math.max(0, maxChars);
   if (end > 0) {
@@ -575,30 +629,40 @@ export function truncateWithOverflowByBytes(text, maxBytes, suffix = "\n\n...(�
     }
   }
 
-  let cutIndex = low;
-  let rawHead = sliceSafeUtf16(value, cutIndex);
+  let rawHead = sliceSafeUtf16(value, low);
+  let cutIndex = rawHead.length;
   const lastNewline = rawHead.lastIndexOf("\n");
   if (lastNewline > rawHead.length * 0.6) {
     cutIndex = lastNewline;
     rawHead = value.slice(0, cutIndex);
   }
-  const headTrimmed = rawHead.trimEnd();
-  const rawTail = value.slice(cutIndex).trimStart();
 
-  const openFence = fenceStateUpTo(headTrimmed.split(/\r?\n/));
-  const fenceLine = openFence ? openFence.markerChar.repeat(openFence.markerLen) : "";
-  const closer = openFence ? `\n${fenceLine}` : "";
-  const reopen = openFence && rawTail ? `${fenceLine}${openFence.info}\n` : "";
+  const buildSplit = (splitAt) => {
+    const headSlice = sliceSafeUtf16(value, splitAt);
+    const safeSplitAt = headSlice.length;
+    const headTrimmed = headSlice.trimEnd();
+    const openFence = fenceStateUpTo(headTrimmed.split(/\r?\n/));
+    const tailSlice = value.slice(safeSplitAt);
+    const rawTail = openFence
+      ? tailSlice.replace(/^(?:\r?\n)+/, "")
+      : tailSlice.trimStart();
+    const fenceLine = openFence ? openFence.markerChar.repeat(openFence.markerLen) : "";
+    const closer = openFence ? `\n${fenceLine}` : "";
+    const reopen = openFence && rawTail ? `${fenceLine}${openFence.info}\n` : "";
+    const head = `${headTrimmed}${closer}${suffix}`;
+    return { head, overflow: rawTail ? `${reopen}${rawTail}` : "", safeSplitAt };
+  };
 
-  let head = `${headTrimmed}${closer}${suffix}`;
-  if (Buffer.byteLength(head, "utf8") > limit) {
-    const trimmedShorter = sliceSafeUtf16(headTrimmed, Math.max(0, headTrimmed.length - 16)).trimEnd();
-    head = `${trimmedShorter}${closer}${suffix}`;
+  let split = buildSplit(cutIndex);
+  while (Buffer.byteLength(split.head, "utf8") > limit && cutIndex > 0) {
+    const excess = Buffer.byteLength(split.head, "utf8") - limit;
+    cutIndex = Math.max(0, split.safeSplitAt - Math.max(16, Math.ceil(excess / 2)));
+    split = buildSplit(cutIndex);
   }
 
   return {
-    text: head,
-    overflow: rawTail ? `${reopen}${rawTail}` : "",
+    text: split.head,
+    overflow: split.overflow,
     truncated: true,
   };
 }
@@ -636,10 +700,13 @@ export function splitText(text, maxChars) {
     let cut = rest.lastIndexOf("\n", searchLimit);
     if (cut < searchLimit * 0.5) cut = searchLimit;
 
-    let head = sliceSafeUtf16(rest, cut).trimEnd();
-    let tail = rest.slice(cut).trimStart();
-
+    const headSlice = sliceSafeUtf16(rest, cut);
+    const safeCut = headSlice.length || Math.min(rest.length, cut);
+    let head = headSlice.trimEnd();
     const openFence = fenceStateUpTo(head.split(/\r?\n/));
+    const tailRaw = rest.slice(safeCut);
+    let tail = openFence ? tailRaw.replace(/^(?:\r?\n)+/, "") : tailRaw.trimStart();
+
     if (openFence && tail) {
       const fenceLine = openFence.markerChar.repeat(openFence.markerLen);
       const reopenLine = `${fenceLine}${openFence.info}`;
