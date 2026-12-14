@@ -263,7 +263,7 @@ npm --prefix apps/desktop run dist:win
 ```
 确认以下四项全部通过：
 1. `apps/desktop/out/Codex-Feishu-Bridge-Setup-<version>.exe` 产出正常；
-2. `checksums-win.txt` 生成且 `verify:release` 退出码 `0`；
+2. `checksums-windows.txt` 与 `checksums.txt` 生成且 `verify:release` 退出码 `0`；
 3. 解包态运行 `Codex Feishu Bridge.exe --smoke-test` 退出码 `0`；
 4. `git status` 确认无未预期的临时文件、密钥或构建脏文件混入暂存区。
 

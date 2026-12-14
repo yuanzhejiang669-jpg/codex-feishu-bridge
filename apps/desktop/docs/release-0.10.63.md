@@ -33,4 +33,4 @@
 - 根仓库 `npm run check`：**509 / 509** 全部通过。
 - 桌面端 `npm --prefix apps/desktop run check`：**346 / 346** 通过（3 项非 Windows 跳过，含新增 6 项 `apps/desktop/test/v01063-final-audit-fixes.test.cjs` 用例）。
 - L4 全仓静态扫描：**167 / 167** 生产 JS/CJS/MJS 零语法错误、**28 / 28** `.ps1` AST 零错误、**339** 个 `async` 函数 `missingAwait = 0`、**85 / 85** IPC 三端 1:1 匹配。
-- Windows 安装包构建：`npm --prefix apps/desktop run dist:win` + `checksums` + `verify:release` + `--smoke-test`（退出码 `0`）全绿。
+- Windows 安装包构建：`npm --prefix apps/desktop run dist:win` + `checksums` + `verify:release` + `--smoke-test`（退出码 `0`）全绿，产出 `Codex-Feishu-Bridge-Setup-0.10.63.exe`（`141.4 MB` / `148,293,657` 字节）。
