@@ -10,12 +10,23 @@
 
 ## 快捷触发指令（发给 AI Agent 时可直接复用）
 
+### 模板 A：全量体检与升级前验收（L0–L4）
+
 ```text
 请严格按照仓库中的 docs/audit-and-upgrade-checklist.md 从 L0 到 L4 逐层检查当前客户端：
-1. 先跑完静态全检（100% 生产文件语法 + PS1 AST + async 漏 await 扫描 + IPC 三端对齐 + API 返回结构核对）；
-2. 逐层核查核心链路、桌面管理层、前端交互与本机运行态遥测；
+1. 先跑完 L4 第 1 步静态全检（100% 生产文件语法 + PS1 AST + async 漏 await + IPC 三端对齐 + 热路径速度防回退）与第 1.5 步本机运行态速度/直连体检；
+2. 逐层核查核心链路、速度基线、桌面管理层、前端交互与本机运行态遥测；
 3. 按 P0 / P1 / P2 / P3 分级输出带精确 file:line 实证的报告，严禁编造误报；
 4. 若需要升级发版，须先出最小修复方案，获批后再执行编码、补回归测试、打包、静默升级与 GitHub 同步。
+```
+
+### 模板 B：专项测速与慢响应排查（只读归因）
+
+```text
+请严格按照 docs/audit-and-upgrade-checklist.md 的 L1.5 与 L4 第 1.5 步做一次只读测速与慢响应归因：
+1. 运行 L4 第 1.5 步脚本采集本机版本、直连密钥覆盖率、cardOpenMs 分布、内存基线与近 24 小时断流重试；
+2. 对照最近一次慢回复的 codex-feishu-bridge.log 与对应引擎日志（如 antigravity-acp.log.*），按「客户端 Bridge / 正常冷启动 / 上游代理断流 / 模型高思考与长会话」四段精确拆解耗时；
+3. 用通俗大白话说明根因与最快提速建议，不误改客户端代码。
 ```
 
 ---
@@ -91,6 +102,35 @@
 - [ ] **长任务空闲超时（无总时长硬顶）**：三引擎统一响应 `CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS`（默认 60 分钟，可设 120/240 分钟或 0 关闭），仅连续无进展超时才中止；Claude 超过 3 分钟无新流式事件只提示不强杀。
 - [ ] **跨渠道/跨模型平滑切换**：跨渠道切换正确执行上下文承接或无损回切；切模型未显式指定强度时自动适配新模型支持的最高兼容档位（`pickCompatibleEffort`）；第三方中转 `upstream_error` 准确分类提示。
 
+### L1.5 端到端速度、延迟防回退与慢响应归因
+
+客户端的「响应速度体验」是与正确性同等重要的日常指标，每次升级与排障都必须按以下量化基线与归因框架核查：
+
+#### 1) 关键链路量化延迟基线
+
+| 阶段 / 链路 | 满血直连正常基线 | 回退 / 异常告警线 | 代码与日志锚点 |
+| --- | --- | --- | --- |
+| 飞书卡片打开（`cardOpenMs`，与模型并行） | `400–1300 ms`（2 次直连 HTTPS） | `> 2500 ms` 或 `parallelWithCodex: false` | `codex-feishu-bridge.mjs` / `src/feishu/cards/managed-card.mjs` |
+| 飞书单次更卡 / 悬浮按钮回包 / 小附件下载 | `< 300 ms`（直连 HTTPS） | `> 1500 ms`（疑似退回 `lark-cli.exe` 子进程） | `src/feishu/direct-api.mjs` / `src/feishu/lark-cli.mjs` |
+| 本地斜杠命令（`/status` `/model` `/provider` `/list`） | `< 500 ms`（本地快路径直回，不进 LLM） | `> 2000 ms` | `src/commands/router.mjs` |
+| 热会话命中投递（Bridge 收消息 → 送入引擎） | `< 300 ms` | `> 2000 ms` | `app-server-pool.mjs` / `claude/bridge-runner.mjs` / `antigravity/bridge-runner.mjs` |
+| 冷启动首次唤醒（空闲超 30 分钟后） | `3–8 s`（含鉴权 + MCP 预载） | `> 15 s` | `antigravity-acp.log.*` / `codex-feishu-bridge.log` |
+| 首包刷卡等待（Leading-Edge） | `0 ms`（首包立即刷出，后续节流 `400 ms`） | 首包出现 `400 ms+` 空等 | `src/feishu/cards/managed-card.mjs`（`card.lastFlushAt = 0`） |
+| 桌面端 + 20 个常驻 Bot 合计内存 | `< 1.0 GB`（稳定基线约 `600 MB`） | 空闲状态持续攀升 `> 1.8 GB` | Windows 进程工作集统计（`L4 第 1.5 步`） |
+
+#### 2) 热路径防速度回退红线（升级必查）
+- [ ] **禁止热路径同步阻塞**：`src/feishu/direct-api.mjs`、`src/feishu/cards/managed-card.mjs`、`src/feishu/card-actions.mjs`、`src/runtime/event-dispatcher.mjs` 绝不引入 `execFileSync` / `execSync` / `spawnSync` 或额外串行 `lark-cli.exe` 探测。
+- [ ] **建卡与推理严格并行**：`codex-feishu-bridge.mjs` 建卡保持 `parallelWithCodex: true`，避免卡片创建往返耗时叠加到模型首字延迟（TTFT）之前。
+- [ ] **首包直发与公式纯异步**：`ManagedCard` 保持 `lastFlushAt = 0` 实现首包 Leading-Edge 零等待；KaTeX/Playwright 公式图片渲染异步升级，不阻塞文字首包。
+- [ ] **热池参数不回退**：三引擎默认空闲保活保持 `30 * 60_000`（30 分钟）且单 Bot 热会话上限为 `1`（`WARM_SESSION_LIMIT = 1` / `appServerPoolSize = 1`），兼顾瞬时响应与内存可控。
+- [ ] **高频查询缓存生效**：`union_id` 缓存（正结果 `24h` / 负结果 `60s` / 拒权 `10min`）、`tenant_access_token` 单飞缓存与 Antigravity 模型目录 `10 分钟` 缓存均保持有效。
+
+#### 3) 慢响应四段归因对照表（避免误判客户端 Bug）
+- [ ] **第一段 · 客户端 Bridge 慢**：若 `cardOpenMs > 2500ms`、在线 Bot 缺失 `lark-secret.bin` 退回慢速 `lark-cli`、或热会话命中却投递 `> 2s` → **客户端问题，需排查修复**。
+- [ ] **第二段 · 正常冷启动**：距上一条回复超过 `30 分钟` 触发重拉进程（正常耗时 `3–8 秒`）→ **属预期省内存回收行为**，仅当冷启动 `> 15 秒` 时排查 MCP 启动慢。
+- [ ] **第三段 · 梯子 / 上游网络断流重试**：若引擎日志出现精准 `60s` `stream reading error: unexpected EOF, retrying in 4s`、`ETIMEDOUT` 或 `429`（单次可白耗 `60–80 秒`）→ **代理节点长连接超时或上游抖动，换稳节点即可，切勿误改客户端**。
+- [ ] **第四段 · 高思考档位与超长历史上下文**：长期开启 `XHigh` / `ultra` 深度思考或单一会话累积数十轮超长历史导致首字思考时间过长 → **日常切换 `High`/`Medium` 或新话题使用 `/new`**。
+
 ---
 
 ## L2 — 桌面客户端与三引擎跨层契约层（历史 P2 最高发区域）
@@ -125,6 +165,11 @@
 ### L2.6 外部工具链与 MCP 治理
 - [ ] **跨引擎 MCP 矩阵与隔离**：`codex_browser_control`（Edge 扩展桥 `:18795`）、`cloakbrowser`（按 Bot 自动隔离 `PLAYWRIGHT_MCP_USER_DATA_DIR`）、`codex_desktop_control`、`codex_android_control`（严格支付/银行/密码硬拦截）、`feishu_bridge` MCP 探针无副作用且零外网消费。
 - [ ] **Windows Store Codex 自愈**：`windows-store-codex.cjs` 自动修复失效的 `WindowsApps\OpenAI.Codex_*` `node_repl` 路径且写入前经 `TOML.parse` 校验。
+
+### L2.7 构建产物、自动更新与历史配置迁移
+- [ ] **无损配置迁移（`data-migrations.cjs` / `capability-migration.cjs`）**：新版本首次启动自动兼容旧版 `bot.json`、加密密钥（`lark-secret.bin`）、会话记录与代理配置，不清空已有 Bot 或破坏权限设置。
+- [ ] **更新器与活跃任务保护（`updater.cjs` / `update-recovery.cjs` / `linux-release-updater.cjs`）**：检查更新正确消费 `latest.yml` 与校验和；存在活跃对话时延迟安装/重启，绝不强杀在途任务；更新异常具备恢复与回退路径。
+- [ ] **跨平台发布产物对齐**：Windows NSIS（`Setup.exe` / `.blockmap` / `latest.yml` / `checksums-windows.txt`）与 Linux（`.deb` / `checksums-linux.txt`）及合并 `checksums.txt` 版本号与 `verify:release` 校验全部一致。
 
 ---
 
@@ -233,6 +278,32 @@ const missingHandlers = [...invoked].filter((c) => !handled.has(c));
 const orphanHandlers = [...handled].filter((c) => !invoked.has(c));
 
 const reg = require(path.join(repo, 'src', 'config', 'model-reasoning.cjs')).loadRegistry();
+const speedGuardIssues = [];
+const bridgeEntrySrc = contents.get(path.join(repo, 'codex-feishu-bridge.mjs')) || '';
+for (const key of ['appServerIdleTtlMs', 'antigravityIdleTtlMs', 'claudeIdleTtlMs']) {
+  if (!new RegExp(`${key}:\\s*parseDurationMs\\([^\\n]*30\\s*\\*\\s*60_000`).test(bridgeEntrySrc)) {
+    speedGuardIssues.push(`WARM_TTL_DEFAULT_CHANGED:${key}`);
+  }
+}
+if (!/parallelWithCodex:\s*true/.test(bridgeEntrySrc)) {
+  speedGuardIssues.push('CARD_OPEN_NOT_PARALLEL');
+}
+const managedCardSrc = contents.get(path.join(repo, 'src', 'feishu', 'cards', 'managed-card.mjs')) || '';
+if (!/card\.lastFlushAt\s*=\s*0;/.test(managedCardSrc)) {
+  speedGuardIssues.push('MANAGED_CARD_LEADING_EDGE_MISSING');
+}
+for (const hotRel of [
+  path.join('src', 'feishu', 'direct-api.mjs'),
+  path.join('src', 'feishu', 'cards', 'managed-card.mjs'),
+  path.join('src', 'feishu', 'card-actions.mjs'),
+  path.join('src', 'runtime', 'event-dispatcher.mjs'),
+]) {
+  const hotSrc = contents.get(path.join(repo, hotRel)) || '';
+  if (/\b(?:execFileSync|execSync|spawnSync)\s*\(/.test(hotSrc)) {
+    speedGuardIssues.push(`SYNC_SUBPROCESS_IN_HOT_PATH:${hotRel}`);
+  }
+}
+
 console.log(JSON.stringify({
   prodJsFiles: files.length,
   syntaxErrors,
@@ -242,11 +313,109 @@ console.log(JSON.stringify({
   ipcInvoked: invoked.size,
   missingHandlers,
   orphanHandlers,
+  speedGuardIssues,
   reasoningRegistryVersion: reg.registryVersion,
   reasoningEntries: reg.entries.length,
 }, null, 2));
-if (syntaxErrors || missingAwait || missingHandlers.length || orphanHandlers.length) process.exit(1);
+if (syntaxErrors || missingAwait || missingHandlers.length || orphanHandlers.length || speedGuardIssues.length) process.exit(1);
 '@ | & node - $repo
+```
+
+### 第 1.5 步：一键本机速度、直连覆盖率与断流归因体检（只读，约 5 秒）
+
+在 Windows PowerShell 5.1 中运行（纯只读，不重启任何 Bot、不修改任何文件）：
+
+```powershell
+$installedExe = 'C:\Users\a\AppData\Local\Programs\Codex Feishu Bridge\Codex Feishu Bridge.exe'
+$dataRoot     = 'C:\Users\a\AppData\Local\CodexFeishuBridgeDesktop'
+$managedRoot  = Join-Path $dataRoot 'managed-bots'
+$runtimeRoot  = Join-Path $dataRoot 'runtime-localappdata\CodexFeishuBridge\instances'
+
+$installedVer = if (Test-Path -LiteralPath $installedExe) { (Get-Item -LiteralPath $installedExe).VersionInfo.ProductVersion } else { 'NOT_INSTALLED' }
+$deskProcs = @(Get-Process 'Codex Feishu Bridge' -ErrorAction SilentlyContinue)
+$botProcs  = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '*codex-feishu-bridge.mjs*' })
+$deskMem   = ($deskProcs | Measure-Object WorkingSet64 -Sum).Sum
+$botMem    = ($botProcs  | Measure-Object WorkingSetSize -Sum).Sum
+$totalMemMb = [math]::Round((([double]$deskMem + [double]$botMem) / 1MB), 1)
+
+$onlineBots = 0; $onlineWithSecret = 0; $missingSecretBots = @()
+$cardOpenSamples = @(); $parallelHits = 0
+$cutoff = (Get-Date).AddHours(-24)
+$eofDrops24h = 0; $rate429Drops24h = 0; $timeoutDrops24h = 0
+
+if (Test-Path -LiteralPath $managedRoot) {
+  foreach ($dir in Get-ChildItem -LiteralPath $managedRoot -Directory | Sort-Object Name) {
+    $name = $dir.Name
+    $pidPath = Join-Path (Join-Path (Join-Path $runtimeRoot $name) 'state') 'bridge.pid'
+    $isOnline = $false
+    if (Test-Path -LiteralPath $pidPath) {
+      $pText = ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($pidPath))).Trim()
+      if ($pText -match '^\d+$' -and (Get-Process -Id ([int]$pText) -ErrorAction SilentlyContinue)) { $isOnline = $true }
+    }
+    if ($isOnline) {
+      $onlineBots++
+      if (Test-Path -LiteralPath (Join-Path $dir.FullName 'lark-secret.bin')) { $onlineWithSecret++ }
+      else { $missingSecretBots += $name }
+    }
+
+    $logDir = Join-Path (Join-Path $runtimeRoot $name) 'logs'
+    $bridgeLog = Join-Path $logDir 'codex-feishu-bridge.log'
+    if (Test-Path -LiteralPath $bridgeLog) {
+      foreach ($line in (Get-Content -LiteralPath $bridgeLog -Tail 250 -ErrorAction SilentlyContinue)) {
+        if ($line -match '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)') {
+          try {
+            $ts = [DateTimeOffset]::Parse($Matches[1]).LocalDateTime
+            if ($ts -ge $cutoff) {
+              if ($line -match '"cardOpenMs":(\d+)') {
+                $cardOpenSamples += [int]$Matches[1]
+                if ($line -match '"parallelWithCodex":true') { $parallelHits++ }
+              }
+              if ($line -match 'unexpected EOF') { $eofDrops24h++ }
+              if ($line -match '\b429\b|rate.?limit') { $rate429Drops24h++ }
+              if ($line -match 'ETIMEDOUT|timed out|deadline exceeded') { $timeoutDrops24h++ }
+            }
+          } catch {}
+        }
+      }
+    }
+    if (Test-Path -LiteralPath $logDir) {
+      foreach ($acp in (Get-ChildItem -LiteralPath $logDir -Filter 'antigravity-acp.log.*' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $cutoff })) {
+        foreach ($line in (Get-Content -LiteralPath $acp.FullName -ErrorAction SilentlyContinue)) {
+          if ($line -match 'unexpected EOF') { $eofDrops24h++ }
+          if ($line -match 'status[= ]429|\bRESOURCE_EXHAUSTED\b') { $rate429Drops24h++ }
+          if ($line -match 'deadline exceeded|context deadline|ETIMEDOUT') { $timeoutDrops24h++ }
+        }
+      }
+    }
+  }
+}
+
+$sortedOpen = @($cardOpenSamples | Sort-Object)
+$cnt = $sortedOpen.Count
+$p50 = if ($cnt -gt 0) { $sortedOpen[[math]::Floor(($cnt - 1) * 0.50)] } else { $null }
+$p95 = if ($cnt -gt 0) { $sortedOpen[[math]::Floor(($cnt - 1) * 0.95)] } else { $null }
+
+[pscustomobject]@{
+  installedVersion   = $installedVer
+  desktopProcs       = $deskProcs.Count
+  onlineBots         = $onlineBots
+  directApiSecrets   = "$onlineWithSecret/$onlineBots"
+  missingSecretBots  = $missingSecretBots
+  totalMemoryMb      = $totalMemMb
+  recentCardOpen     = [pscustomobject]@{
+    samples             = $cnt
+    minMs               = if ($cnt -gt 0) { $sortedOpen[0] } else { $null }
+    p50Ms               = $p50
+    p95Ms               = $p95
+    maxMs               = if ($cnt -gt 0) { $sortedOpen[$cnt - 1] } else { $null }
+    parallelRatePercent = if ($cnt -gt 0) { [math]::Round(($parallelHits * 100.0) / $cnt, 1) } else { $null }
+  }
+  upstreamDrops24h   = [pscustomobject]@{
+    unexpectedEof = $eofDrops24h
+    rateLimit429  = $rate429Drops24h
+    timeout       = $timeoutDrops24h
+  }
+} | ConvertTo-Json -Depth 4
 ```
 
 ### 第 2 步：全量自动化测试（必须 100% 绿灯）
@@ -274,6 +443,7 @@ npm --prefix apps/desktop run dist:win
    - 已安装程序版本（`FileVersionInfo.ProductVersion`）与目标版本一致；
    - `20/20`（或本机全部开启自启的）受管 Bot 全部在线且无异常崩溃重启；
    - 进程总内存占用在合理基线内（无泄漏、无多余僵尸进程）；
+   - 运行 `L4 第 1.5 步` 核对直连密钥覆盖率 `100%`、`cardOpenMs` P50 与总内存未出现速度/资源回退；
    - 本机配置目录、加密密钥（`lark-secret.bin`）、会话记录与工作区 100% 保留无损。
 
 ### 第 5 步：GitHub 全目标同步（对齐 `AGENTS.md`）
