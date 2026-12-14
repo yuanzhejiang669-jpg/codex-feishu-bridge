@@ -170,6 +170,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.61 更新说明（Antigravity 30 分钟热保活平滑降级、Codex 手机端 persistent 完整展示与上游中转异常识别）](apps/desktop/docs/release-0.10.61.md)**
 - **[v0.10.60 更新说明（飞书 Card 2.0 排版/直连/按钮自愈、快捷面板修复与 Codex 模型/ultra 闭环）](apps/desktop/docs/release-0.10.60.md)**
 - [v0.10.59 更新说明（桌面底盘加固、多 Bot 批量操作、手机快捷防误触与工具链全面修复）](apps/desktop/docs/release-0.10.59.md)
 - [v0.10.50 – v0.10.58 更新说明（飞书直连加速、统一交互卡片、Android 无线控制、待重载闭环与卡片降噪）](apps/desktop/docs/release-0.10.58.md)

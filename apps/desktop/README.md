@@ -1,6 +1,6 @@
 # Codex Feishu Bridge Desktop
 
-The integrated three-engine desktop console manages **Codex CLI**, **Claude Code CLI**, and **Antigravity CLI (ACP)** Bots, provider credentials, shared MCP/Skills libraries, Android wireless ADB control, and optional encrypted Feishu Direct HTTPS API acceleration. See the [dual-engine guide](docs/dual-engine.md), the [v0.10.60 release notes](docs/release-0.10.60.md), the [v0.10.59 release notes](docs/release-0.10.59.md), and the [v0.10.50–v0.10.58 release notes](docs/release-0.10.58.md).
+The integrated three-engine desktop console manages **Codex CLI**, **Claude Code CLI**, and **Antigravity CLI (ACP)** Bots, provider credentials, shared MCP/Skills libraries, Android wireless ADB control, and optional encrypted Feishu Direct HTTPS API acceleration. See the [dual-engine guide](docs/dual-engine.md), the [v0.10.61 release notes](docs/release-0.10.61.md), the [v0.10.60 release notes](docs/release-0.10.60.md), the [v0.10.59 release notes](docs/release-0.10.59.md), and the [v0.10.50–v0.10.58 release notes](docs/release-0.10.58.md).
 
 Windows, macOS, and Ubuntu desktop distribution for Codex Feishu Bridge. The packaged app is the recommended user-facing installation; root-level PowerShell scripts and the web control panel remain advanced compatibility tools.
 

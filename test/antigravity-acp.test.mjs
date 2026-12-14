@@ -499,7 +499,7 @@ test('Antigravity ACP keepalive: preserves live worker across background tasks, 
   assert.equal(bridge.hasBackground('chat-bg'), true);
   assert.equal(activeFixture.client.closed, false);
 
-  // 3) Background task completes and wakes the agent out-of-turn -> automatically delivered to Feishu & auto-retired!
+  // 3) Background task completes and wakes the agent out-of-turn -> delivered to Feishu & smoothly demoted to warm!
   activeFixture.send({ method: 'session/update', params: { sessionId: 'native-session', update: { sessionUpdate: 'tool_call_update', toolCallId: 'bg-task-1', status: 'completed' } } });
   activeFixture.send({ method: 'session/update', params: { sessionId: 'native-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '数据集已就绪，已启动两张 4090 训练。' } } } });
   activeFixture.send({ method: 'session/update', params: { sessionId: 'native-session', update: { sessionUpdate: 'usage_update', used: 2048, size: 1048576 } } });
@@ -513,7 +513,8 @@ test('Antigravity ACP keepalive: preserves live worker across background tasks, 
   assert.match(sentMessages[0].text, /Antigravity 后台任务进展/);
   assert.match(sentMessages[0].text, /已启动两张 4090 训练/);
   assert.equal(bridge.hasBackground('chat-bg'), false);
-  assert.equal(activeFixture.client.closed, true);
+  assert.equal(bridge.hasWarm('chat-bg'), true);
+  assert.equal(activeFixture.client.closed, false);
   assert.ok(session.messages.some((m) => m.role === 'assistant' && m.content.includes('4090')));
 });
 

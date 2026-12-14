@@ -1186,11 +1186,14 @@ export function createCommandRouter(deps = {}) {
       }
     } catch {}
     const liveCap = session?.liveReasoningCapabilities?.[`${providerKey}\0${settings.model}`];
+    const cap = settings.reasoningMapping?.capability;
     const capEfforts = Array.isArray(liveCap?.efforts) && liveCap.efforts.length
       ? liveCap.efforts
-      : (typeof acceptedEfforts === "function" && settings.reasoningMapping?.capability && MODEL_REASONING_REGISTRY
-        ? acceptedEfforts(settings.reasoningMapping.capability, MODEL_REASONING_REGISTRY)
-        : []);
+      : (Array.isArray(cap?.selectableEfforts) && cap.selectableEfforts.length
+        ? cap.selectableEfforts
+        : (typeof acceptedEfforts === "function" && cap && MODEL_REASONING_REGISTRY
+          ? acceptedEfforts(cap, MODEL_REASONING_REGISTRY)
+          : []));
     const efforts = capEfforts.length ? capEfforts : ["low", "medium", "high", "xhigh", "max"];
     return {
       models: modelOptions,

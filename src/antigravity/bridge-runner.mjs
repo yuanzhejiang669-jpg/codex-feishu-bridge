@@ -611,6 +611,37 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return true;
   }
 
+  async function demoteBackgroundToWarm(chatId, entry) {
+    if (!entry || entry.retired || backgroundSessions.get(chatId) !== entry) return false;
+    backgroundSessions.delete(chatId);
+    entry.retired = true;
+    clearBackgroundTimers(entry);
+    await flushBackgroundBuffer(entry);
+    releaseEntryLeases(entry);
+    if (
+      IDLE_TTL_MS > 0
+      && !entry.client.closed
+      && !entry.client.stopped
+      && entry.session?.antigravitySessionId
+      && typeof entry.client.prompt === 'function'
+      && !activeJobs.has(chatId)
+      && !backgroundSessions.has(chatId)
+    ) {
+      parkWarmSession({
+        chatId,
+        session: entry.session,
+        client: entry.client,
+        target: entry.target,
+        fingerprint: entry.fingerprint,
+        nativeStamp: nativeConversationStamp(entry.target, entry.session.antigravitySessionId),
+      });
+    } else {
+      clients.delete(entry.client);
+      try { await entry.client.close(); } catch {}
+    }
+    return true;
+  }
+
   function parkBackgroundSession({ chatId, session, client, target, selected, fingerprint, releaseAccount, releaseSession, replyMessageId, event }) {
     const entry = {
       chatId,
@@ -692,7 +723,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       } else {
         entry.idleStreak += 1;
         if (entry.idleStreak >= 2) {
-          void retireBackgroundSession(chatId, 'background-completed', { interrupt: false, flush: true });
+          void demoteBackgroundToWarm(chatId, entry);
         }
       }
     }, BG_POLL_MS);

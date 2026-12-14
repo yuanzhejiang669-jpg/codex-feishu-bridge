@@ -152,6 +152,16 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
       suggestion: '原会话和工作区已保留。请在渠道恢复后继续；如果反复发生，需要服务商检查网关和后端。' };
   }
 
+  if (/"type"\s*:\s*"upstream_error"|\bupstream_error\b|\bupstream\s+request\s+failed\b/i.test(detail)) {
+    return {
+      ...base,
+      kind: 'upstream_http',
+      label: '上游服务/中转异常',
+      message: '模型服务商或第三方中转网关返回上游请求失败（非 Bridge 客户端故障）。',
+      suggestion: '原会话和工作区已保留。可直接点击「重试」，或点「渠道列表」切换到官方账号/其他渠道后重试。',
+    };
+  }
+
   if (
     ["EACCES", "EBUSY", "EPERM"].includes(errorCode)
     || /\b(?:eacces|ebusy|eperm):/.test(lower)
