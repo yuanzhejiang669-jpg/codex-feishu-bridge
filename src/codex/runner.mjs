@@ -251,11 +251,23 @@ export function createCodexRunner(deps = {}) {
     if (!needsClient) {
       return await prepareThreadContinuation({ client: null, ...continuationOptions });
     }
-    const client = startAppServerClient(snapshot);
+    const lease = await acquireSessionAppServerLease(snapshot);
+    const client = lease.client;
+    let discardClient = false;
     try {
-      await initializeAppServerClient(client);
+      const initialization = await lease.ensureInitialized(initializeAppServerClient);
+      if (initialization.warm) await synchronizeAppServerAccount(client);
+      client.drainNotifications?.();
       return await prepareThreadContinuation({ client, ...continuationOptions });
-    } finally { await client.stop(); }
+    } catch (error) {
+      discardClient = true;
+      throw error;
+    } finally {
+      await lease.release({
+        discard: discardClient || client.closed,
+        reason: discardClient ? "continuation-failed" : "continuation-completed",
+      });
+    }
   }
 
   function sourceThreadIsBusy(threadId) {
@@ -372,10 +384,52 @@ export function createCodexRunner(deps = {}) {
     return createBaseRunWatchdog(label, onTimeout, { totalMs, idleMs });
   }
 
+  async function acquireSessionAppServerLease(snapshot) {
+    if (appServerPool && typeof appServerPool.acquire === "function") {
+      return await appServerPool.acquire(snapshot);
+    }
+    const client = startAppServerClient(snapshot);
+    let initialized = false;
+    let initializationResult = null;
+    let released = false;
+    return {
+      client,
+      initializedBeforeAcquire: false,
+      get initialized() {
+        return initialized;
+      },
+      get initializationResult() {
+        return initializationResult;
+      },
+      async ensureInitialized(initialize) {
+        if (initialized) {
+          return { result: initializationResult, warm: true, durationMs: 0 };
+        }
+        const startedAt = Date.now();
+        initializationResult = await initialize(client);
+        initialized = true;
+        return {
+          result: initializationResult,
+          warm: false,
+          durationMs: Math.max(0, Date.now() - startedAt),
+        };
+      },
+      async release() {
+        if (released) return;
+        released = true;
+        await client.stop();
+      },
+    };
+  }
+
   async function compactAppServerThread(session) {
-    const client = startAppServerClient(runtimeOptionsForSession(session));
+    const snapshot = runtimeOptionsForSession(session);
+    const lease = await acquireSessionAppServerLease(snapshot);
+    const client = lease.client;
     const startedAt = Date.now();
+    let discardClient = false;
     const watchdog = createRunWatchdog("codex app-server compaction", () => {
+      discardClient = true;
       void client.stop();
       setTimeout(() => terminateProcessTree(client.child?.pid, true), 5000).unref?.();
     });
@@ -384,11 +438,14 @@ export function createCodexRunner(deps = {}) {
       log("INFO", "starting codex app-server compaction", {
         sessionId: session.id,
         threadId: session.codexThreadId || "",
+        appServerWarm: lease.initializedBeforeAcquire,
         timeoutMs: CONFIG.codexTimeoutMs,
         idleTimeoutMs: CONFIG.codexIdleTimeoutMs,
       });
 
-      await initializeAppServerClient(client);
+      const initialization = await lease.ensureInitialized(initializeAppServerClient);
+      if (initialization.warm) await synchronizeAppServerAccount(client);
+      client.drainNotifications?.();
       watchdog.touch();
       const resumed = { thread: { id: await startOrResumeAppServerThread(client, session) } };
       watchdog.touch();
@@ -423,9 +480,15 @@ export function createCodexRunner(deps = {}) {
 
       markSessionCompacted(session);
       return { threadId, durationMs: Date.now() - startedAt };
+    } catch (error) {
+      discardClient = true;
+      throw error;
     } finally {
       watchdog.clear();
-      await client.stop();
+      await lease.release({
+        discard: discardClient || client.closed,
+        reason: discardClient ? "compact-failed" : "compact-completed",
+      });
     }
   }
 
@@ -437,9 +500,14 @@ export function createCodexRunner(deps = {}) {
       throw new Error("当前会话还没有创建 Codex 原生 thread。");
     }
 
-    const client = startAppServerClient(runtimeOptionsForSession(session));
+    const snapshot = runtimeOptionsForSession(session);
+    const lease = await acquireSessionAppServerLease(snapshot);
+    const client = lease.client;
+    let discardClient = false;
     try {
-      await initializeAppServerClient(client);
+      const initialization = await lease.ensureInitialized(initializeAppServerClient);
+      if (initialization.warm) await synchronizeAppServerAccount(client);
+      client.drainNotifications?.();
       const threadId = await startOrResumeAppServerThread(client, session);
       if (threadId && threadId !== session.codexThreadId) {
         session.codexThreadId = threadId;
@@ -447,8 +515,14 @@ export function createCodexRunner(deps = {}) {
         saveSessions();
       }
       return await fn(client, threadId);
+    } catch (error) {
+      discardClient = true;
+      throw error;
     } finally {
-      await client.stop();
+      await lease.release({
+        discard: discardClient || client.closed,
+        reason: discardClient ? "thread-op-failed" : "thread-op-completed",
+      });
     }
   }
 
@@ -935,7 +1009,9 @@ export function createCodexRunner(deps = {}) {
   async function runGoalLoop(run, goalPatch) {
     const { chatId, messageId, session, state } = run;
     const startedAt = Date.now();
-    const client = startAppServerClient(runtimeOptionsForSession(session));
+    const snapshot = runtimeOptionsForSession(session);
+    const lease = await acquireSessionAppServerLease(snapshot);
+    const client = lease.client;
     run.client = client;
     const activeJob = {
       pid: client.child.pid,
@@ -955,14 +1031,19 @@ export function createCodexRunner(deps = {}) {
     activeJob.finished = new Promise((resolve) => { finishJob = resolve; });
     activeCodexJobs.set(chatId, activeJob);
 
+    let discardClient = false;
     const watchdog = createRunWatchdog("codex app-server goal", () => {
+      discardClient = true;
       void client.stop();
       setTimeout(() => terminateProcessTree(client.child?.pid, true), 5000).unref?.();
     });
 
     try {
       appendHistory(session, "user", `/goal ${goalPatch.objective || run.goal?.objective || ""}`.trim());
-      const initialized = await initializeAppServerClient(client);
+      const initialization = await lease.ensureInitialized(initializeAppServerClient);
+      if (initialization.warm) await synchronizeAppServerAccount(client);
+      const initialized = initialization.result;
+      client.drainNotifications?.();
       watchdog.touch();
       state.meta.runtimeUserAgent = initialized.userAgent || "";
 
@@ -1074,6 +1155,7 @@ export function createCodexRunner(deps = {}) {
       appendHistory(session, "assistant", finalText);
       stats.answered += 1;
     } catch (error) {
+      discardClient = true;
       settleGoalRunReady(run, error);
       if (stoppedJobs.has(messageId) || stoppedJobs.has(run.rootMessageId)) {
         markRunInterrupted(state);
@@ -1110,7 +1192,10 @@ export function createCodexRunner(deps = {}) {
       const currentRun = activeGoalRuns.get(chatId);
       if (currentRun === run) activeGoalRuns.delete(chatId);
       if (run.activeRunRecorded) clearActiveRunSafely(messageId, "goal-finally");
-      await client.stop();
+      await lease.release({
+        discard: discardClient || client.closed || run.detached,
+        reason: discardClient ? "goal-failed" : "goal-completed",
+      });
       finishJob();
     }
   }

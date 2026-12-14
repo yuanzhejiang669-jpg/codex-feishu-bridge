@@ -28,6 +28,7 @@ export function createAppServerPool({
       accountAlias: options.accountAlias || "",
       identity: identityFor(options),
       busy: false,
+      stopping: false,
       initialized: false,
       initializationResult: null,
       idleTimer: null,
@@ -52,25 +53,31 @@ export function createAppServerPool({
   }
 
   async function stopEntry(entry, reason) {
-    if (!removeEntry(entry)) return;
+    if (!entry || !entries.has(entry) || entry.stopping) return;
+    entry.stopping = true;
+    cancelIdleTimer(entry);
     log("INFO", "app-server pool stopping client", {
       pid: entry.client?.child?.pid || 0,
       reason,
       ageMs: Math.max(0, now() - entry.createdAt),
     });
-    await entry.client?.stop?.();
+    try {
+      await entry.client?.stop?.();
+    } finally {
+      entries.delete(entry);
+    }
   }
 
   function reusableEntry(options = {}) {
     for (const entry of entries) {
-      if (!entry.busy && !entry.client?.closed && entry.identity === identityFor(options)) return entry;
+      if (!entry.busy && !entry.stopping && !entry.client?.closed && entry.identity === identityFor(options)) return entry;
     }
     return null;
   }
 
   function pruneClosedEntries() {
     for (const entry of [...entries]) {
-      if (!entry.busy && entry.client?.closed) removeEntry(entry);
+      if (!entry.busy && !entry.stopping && entry.client?.closed) removeEntry(entry);
     }
   }
 
@@ -133,18 +140,18 @@ export function createAppServerPool({
     };
   }
 
-  function acquire(options = {}) {
-    if (closed) return Promise.reject(new Error("App-server pool is closed"));
+  async function acquire(options = {}) {
+    if (closed) throw new Error("App-server pool is closed");
     pruneClosedEntries();
     const reusable = reusableEntry(options);
-    if (reusable) return Promise.resolve(createLease(reusable));
-    retireMismatchedIdle(options);
+    if (reusable) return createLease(reusable);
+    const retired = retireMismatchedIdle(options);
+    if (retired) {
+      await retired;
+      return acquire(options);
+    }
     if (entries.size < capacity) {
-      try {
-        return Promise.resolve(createLease(createEntry(options)));
-      } catch (error) {
-        return Promise.reject(error);
-      }
+      return createLease(createEntry(options));
     }
     return new Promise((resolve, reject) => {
       waiters.push({ resolve, reject, options, queuedAt: now() });
@@ -160,7 +167,13 @@ export function createAppServerPool({
     pruneClosedEntries();
     while (waiters.length) {
       let entry = reusableEntry(waiters[0].options);
-      if (!entry) retireMismatchedIdle(waiters[0].options);
+      if (!entry) {
+        const retired = retireMismatchedIdle(waiters[0].options);
+        if (retired) {
+          void retired.then(dispatchWaiters);
+          return;
+        }
+      }
       if (!entry && entries.size < capacity) {
         const waiter = waiters.shift();
         try {
@@ -178,13 +191,13 @@ export function createAppServerPool({
   }
 
   function retireMismatchedIdle(options) {
-    if (entries.size < capacity) return;
+    if (entries.size < capacity) return null;
     for (const entry of entries) {
-      if (!entry.busy && entry.identity !== identityFor(options)) {
-        void stopEntry(entry, "configuration-identity-changed");
-        return;
+      if (!entry.busy && !entry.stopping && entry.identity !== identityFor(options)) {
+        return stopEntry(entry, "configuration-identity-changed");
       }
     }
+    return null;
   }
 
   async function closeAll(reason = "shutdown") {

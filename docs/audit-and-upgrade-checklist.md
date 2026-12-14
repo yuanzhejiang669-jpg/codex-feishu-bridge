@@ -104,7 +104,7 @@
 - [ ] **首包直发与节流刷卡（`src/feishu/cards/managed-card.mjs` / `run-card.mjs`）**：首包 Leading-Edge 立即发出（`card.lastFlushAt = 0`，无 400ms 空等）；流式刷卡 Promise 链使用 `.catch(() => {}).then(...)` 防单次失败毒化后续更新；终态严守飞书 Card 2.0 28 KB 字节预算与 UTF-16 安全截断（不劈裂 Emoji 代理项）。
 - [ ] **终态卡片降噪**：普通回复完成后的卡片底部仅保留单条蓝色折叠条（`**N 个步骤已完成**`，最多保留最近 20 条明细），不自动展开红色报错卡片。
 - [ ] **Markdown 与公式排版（`primitives.mjs` / `formula-renderer.mjs`）**：缩进引用、窄表格、围栏代码块、`file:///` 路径与 KaTeX/Playwright 公式异步升级正常；公式临时 PNG 必在 `finally` 清理且浏览器有空闲关闭定时器。
-- [ ] **悬浮卡片按钮与交互表单（`action-cards.mjs` / `card-actions.mjs` / `synthetic-events.mjs`）**：合成事件 `event_id` 必带唯一前缀（`synthetic_*`）不与原始事件撞车；Card 2.0 `form` 提交按钮仅用 `form_action_type: "submit"` 不写冲突 `behaviors`；手机端思考强度按钮对称分排防截断；⚡ 面板「停止」按聊天维度生效，运行卡片「停止」精准停对应 run。
+- [ ] **悬浮卡片按钮与交互表单（`action-cards.mjs` / `card-actions.mjs` / `synthetic-events.mjs`）**：合成事件 `event_id` 必带唯一前缀（`synthetic_*`）不与原始事件撞车；Card 2.0 `form` 提交按钮仅用 `form_action_type: "submit"` 不写冲突 `behaviors`；手机端思考强度按钮对称分排防截断；⚡ 面板「停止」按聊天维度生效，运行卡片「停止」精准停对应 run；`compact` 按钮启用短防抖（`shortDebounce: true`），防单次失败后 10 分钟内无法在同张卡片重试（`v0.10.64` 教训）。
 
 ### L1.3 附件、图片与原生视觉防伪专项
 - [ ] **无后缀文件魔数识别（`src/feishu/attachments.mjs`）**：飞书直连下载的无后缀图片/音视频/PDF 自动读取文件头魔数补齐扩展名与真实 `mimeType`；文件消息里的无后缀图片自动晋升为视觉图片；多附件下载使用 `Promise.allSettled` 保留兄弟附件。
@@ -117,7 +117,7 @@
 - [ ] **纯附件暂存与 `/steer` 竞态**：纯图片/文件静默暂存，后续普通消息或 `/steer` 原子认领；`/clearqueue` / `/clearqueueall` 推进代次（`steer-generation.mjs`）并清理未消费附件。
 
 ### L1.4 三引擎执行器、全量 31 个斜杠命令、`/cron` 与防静默降级
-- [ ] **30 分钟热会话保活与上限**：Codex / Claude / Antigravity 统一保持 `30 * 60_000`（30 分钟）空闲热保活（`codex-feishu-bridge.mjs:165-168`），单 Bot 最多 1 个热会话；Antigravity 后台观察退出平滑降级入热池（`demoteBackgroundToWarm`）；切模型/渠道/权限模式或 `/new`/`/reset` 立即退休旧热进程。
+- [ ] **30 分钟热会话保活、单写者互斥与热池强制复用（`v0.10.64` 教训）**：Codex / Claude / Antigravity 统一保持 `30 * 60_000`（30 分钟）空闲热保活（`codex-feishu-bridge.mjs:165-168`），单 Bot 最多 1 个热会话；Antigravity 后台观察退出平滑降级入热池（`demoteBackgroundToWarm`）；切模型/渠道/权限模式或 `/new`/`/reset` 立即退休旧热进程，且 `app-server-pool.mjs` 在退休旧空闲进程时必须 `await stop()` 退出后再拉起新进程。**Codex 单写者红线**：新版 Codex CLI 对单 thread 强制独占写锁（`already has an active writer`），因此 `src/codex/runner.mjs` 中所有操作已有 thread 的路径（`runCodexAppServer`、`compactAppServerThread`、`withAppServerThread`、`runGoalLoop`、`prepareProviderBinding`）必须统一经 `appServerPool` 复用同一热进程，严禁绕过热池另起第二个 `codex app-server`（由 `L4 第 1 步` 自动扫描强制拦截）。
 - [ ] **全量 31 个斜杠命令与别名全覆盖（对照 `src/commands/parser.mjs`）**：
   - 会话管理（11）：`/new`、`/reset`、`/list`、`/sessions`、`/switch`、`/rename`、`/delete`、`/del`、`/rm`、`/confirm`（`/confirm delete`）、`/compact`
   - 状态与控制（10）：`/help`、`/how`、`/status`、`/now`、`/context`、`/stop`、`/stopall`、`/queue`、`/clearqueue`、`/clearqueueall`
@@ -410,6 +410,28 @@ for (const hotRel of [
   if (/\b(?:execFileSync|execSync|spawnSync)\s*\(/.test(hotSrc)) speedGuardIssues.push(`SYNC_SUBPROCESS_IN_HOT_PATH:${hotRel}`);
 }
 
+// L1.4 Codex 热池强制复用 & 卡片按钮短防抖红线（防 v0.10.64 already has an active writer 复发）
+const poolGuardIssues = [];
+const codexRunnerSrc = contents.get(path.join(repo, 'src', 'codex', 'runner.mjs')) || '';
+for (const [fnName, nextName] of [
+  ['prepareProviderBinding', 'sourceThreadIsBusy'],
+  ['compactAppServerThread', 'withAppServerThread'],
+  ['withAppServerThread', 'getAppServerGoal'],
+  ['runGoalLoop', 'withConfigClient'],
+  ['runCodexAppServer', 'appServerNotificationThreadId'],
+]) {
+  const s = codexRunnerSrc.indexOf(`async function ${fnName}(`);
+  const e = s >= 0 ? codexRunnerSrc.indexOf(`function ${nextName}(`, s + 1) : -1;
+  if (s < 0 || e <= s) poolGuardIssues.push(`CODEX_RUNNER_FN_MISSING:${fnName}`);
+  else if (/\bstartAppServerClient\s*\(/.test(codexRunnerSrc.slice(s, e))) {
+    poolGuardIssues.push(`APP_SERVER_POOL_BYPASS:${fnName}`);
+  }
+}
+const cardActionsSrc = contents.get(path.join(repo, 'src', 'feishu', 'card-actions.mjs')) || '';
+if (!/compact:\s*Object\.freeze\(\{[^}]*shortDebounce:\s*true/.test(cardActionsSrc)) {
+  poolGuardIssues.push('CARD_COMPACT_MISSING_SHORT_DEBOUNCE');
+}
+
 const reg = require(path.join(repo, 'src', 'config', 'model-reasoning.cjs')).loadRegistry();
 console.log(JSON.stringify({
   scannedJsFiles: files.length,
@@ -422,10 +444,11 @@ console.log(JSON.stringify({
   secretLeaks,
   suspiciousUntracked: untracked,
   speedGuardIssues,
+  poolGuardIssues,
   reasoningRegistryVersion: reg.registryVersion,
   reasoningEntries: reg.entries.length,
 }, null, 2));
-if (syntaxErrors || missingAwait || ipcIssues.length || secretLeaks.length || untracked.length || speedGuardIssues.length) process.exit(1);
+if (syntaxErrors || missingAwait || ipcIssues.length || secretLeaks.length || untracked.length || speedGuardIssues.length || poolGuardIssues.length) process.exit(1);
 '@ | & node - $repo
 ```
 
@@ -675,6 +698,7 @@ npm --prefix apps/desktop run dist:win
 - [ ] **悬浮卡片按钮实测**：点击 `模型列表` / `渠道列表` / 思考强度按钮，验证无去重吞点击、手机端无截断、切换后真实生效（Codex 复核 `turn_context.effort` 未退化为 `none`）；
 - [ ] **原生视觉防伪实测**：发送一张**不含任何文字、需要辨认颜色与空间位置的测试图**，核实三引擎均原生直收图片并答对颜色/位置（严禁 OCR 冒充）；切换第三方渠道后再发图复验一次；
 - [ ] **核心控制命令实测**：实测 `/steer`、运行中 `/stop`、`/cron` 新增与删除，确认无死锁、无残留进程。
+- [ ] **热会话期内 `/compact` 与卡片按钮重试实测（`v0.10.64` 专项）**：在 Codex Bot 刚聊完一轮（30 分钟热池仍保活）时，立即点击卡片「压缩」按钮，验证直接复用热池完成压缩且不报 `already has an active writer`；同时验证超过 3 秒后可在同张卡片重按「压缩」不锁死。
 
 ### L5.2 压力、突发与长期资源趋势监测
 - [ ] **并发与突发**：多 Bot 同时并发对话或连续发送多张图片/消息排队时，不互相锁死、不串会话；

@@ -171,7 +171,8 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.63 更新说明（全仓 167 文件二轮深审 5 P2 + 3 P3 收官清零与 L0–L4 审计规范）](apps/desktop/docs/release-0.10.63.md)**
+- **[v0.10.64 更新说明（修复 Codex 热会话 `/compact` 写锁冲突 `already has an active writer`、卡片「压缩」按钮防误锁与 L1/L4/L5 热池检查红线）](apps/desktop/docs/release-0.10.64.md)**
+- [v0.10.63 更新说明（全仓 167 文件二轮深审 5 P2 + 3 P3 收官清零与 L0–L4 审计规范）](apps/desktop/docs/release-0.10.63.md)
 - [v0.10.62 更新说明（飞书无后缀图片魔数识别补扩展名与三引擎视觉原生直传）](apps/desktop/docs/release-0.10.62.md)
 - **[v0.10.61 更新说明（Antigravity 30 分钟热保活平滑降级、Codex 手机端 persistent 完整展示与上游中转异常识别）](apps/desktop/docs/release-0.10.61.md)**
 - **[v0.10.60 更新说明（飞书 Card 2.0 排版/直连/按钮自愈、快捷面板修复与 Codex 模型/ultra 闭环）](apps/desktop/docs/release-0.10.60.md)**

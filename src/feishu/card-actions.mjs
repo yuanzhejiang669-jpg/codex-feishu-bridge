@@ -16,7 +16,7 @@ export const RUN_BUTTON_ACTIONS = Object.freeze({
   stop: Object.freeze({ text: "/stop", anchor: "⏹ 停止当前任务（来自卡片按钮）", requireActive: true }),
   stop_queue: Object.freeze({ text: "/stop queue", anchor: "⏹ 停止当前任务并清空本聊天队列（来自卡片按钮）", requireActive: true }),
   continue: Object.freeze({ text: "继续", anchor: "▶️ 继续（来自卡片按钮）" }),
-  compact: Object.freeze({ text: "/compact", anchor: "🗜️ 压缩上下文（来自卡片按钮）" }),
+  compact: Object.freeze({ text: "/compact", anchor: "🗜️ 压缩上下文（来自卡片按钮）", shortDebounce: true }),
   list: Object.freeze({ text: "/list", anchor: "📋 会话列表（来自卡片按钮）", shortDebounce: true }),
   status: Object.freeze({ text: "/status", anchor: "ℹ️ 查看状态（来自卡片按钮）", shortDebounce: true }),
   model_list: Object.freeze({ text: "/model list", anchor: "🤖 模型列表（来自卡片按钮）", shortDebounce: true }),
