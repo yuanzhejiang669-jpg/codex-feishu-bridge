@@ -734,14 +734,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   function botConfiguration() {
     if (!config.claudeBotConfig) return {};
-    return JSON.parse(fs.readFileSync(config.claudeBotConfig, 'utf8'));
+    return JSON.parse(fs.readFileSync(config.claudeBotConfig, 'utf8').replace(/^\uFEFF/, ''));
   }
 
   function providers() {
     const apiProviders = [];
     if (config.claudeProviderCatalog && fs.existsSync(config.claudeProviderCatalog)) {
       try {
-        const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8'));
+        const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8').replace(/^\uFEFF/, ''));
         if (Array.isArray(catalog.providers)) apiProviders.push(...catalog.providers);
       } catch {}
     }
@@ -819,7 +819,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     let flushPromise = Promise.resolve();
     const flush = () => {
       clearTimeout(flushTimer); flushTimer = null;
-      flushPromise = flushPromise.then(() => onState?.(state));
+      flushPromise = flushPromise.catch(() => {}).then(() => onState?.(state));
       return flushPromise;
     };
     const schedule = () => { if (!flushTimer) flushTimer = setTimeout(() => { void flush().catch(() => {}); }, 100); };

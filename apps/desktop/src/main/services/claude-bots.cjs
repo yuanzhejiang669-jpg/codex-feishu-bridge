@@ -9,6 +9,13 @@ const sourceEngineRoot = process.resourcesPath && fs.existsSync(path.join(proces
 const { readClaudeEngineDefaults } = require(path.join(sourceEngineRoot, 'src', 'claude', 'defaults.cjs'));
 
 const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$/;
+const CLAUDE_PERMISSION_MODES = new Set(['bypassPermissions', 'manual']);
+
+function normalizeClaudePermissionMode(rawMode) {
+  const mode = String(rawMode || 'bypassPermissions').trim() || 'bypassPermissions';
+  if (!CLAUDE_PERMISSION_MODES.has(mode)) throw new Error('Claude 权限模式无效');
+  return mode;
+}
 
 function providerReference(raw, options) {
   const defaults = options?.dataRoot ? readClaudeEngineDefaults(options.dataRoot) : {};
@@ -87,6 +94,7 @@ async function createClaudeBot(raw, credentials, options, helpers) {
   const preview = previewClaudeBot(raw, options, helpers.readManagedBots(options.dataRoot).map((bot) => bot.name));
   if (!preview.available) throw new Error(preview.conflict);
   const provider = providerReference(raw, options);
+  const permissionMode = normalizeClaudePermissionMode(raw.permissionMode);
   const appId = String(credentials?.appId || '').trim();
   const appSecret = String(credentials?.appSecret || '').trim();
   if (!/^cli_[A-Za-z0-9]+$/.test(appId) || !appSecret) throw new Error('飞书应用凭据无效');
@@ -111,7 +119,7 @@ async function createClaudeBot(raw, credentials, options, helpers) {
     profileAdded = true;
     saveRegistrationSecret(transaction, appSecret, options.encryptSecret);
     const config = { schemaVersion: 2, ...preview.bot, provider, appId,
-      claude: { permissionMode: 'bypassPermissions' }, permissionPolicy: publicPermissionPolicy(),
+      claude: { permissionMode }, permissionPolicy: publicPermissionPolicy(),
       state: 'configured', createdAt: new Date().toISOString() };
     fs.writeFileSync(path.join(transaction, 'bot.json'), JSON.stringify(config, null, 2)+'\n', 'utf8');
     fs.mkdirSync(path.dirname(destination), { recursive: true });
@@ -130,6 +138,7 @@ function previewClaudeFactory(raw, options, existing) {
   const count = Number(raw.count ?? 10); const baseIndex = Number(raw.baseIndex ?? 1);
   if (!Number.isInteger(count) || count < 1 || count > 16 || !Number.isInteger(baseIndex) || baseIndex < 1 || baseIndex > 999) throw new Error('Bot 数量或起始序号无效');
   const provider = providerReference(raw, options);
+  const permissionMode = normalizeClaudePermissionMode(raw.permissionMode);
   const spaceName = String(raw.spaceName || 'Claude').slice(0,80);
   const slug = String(raw.slug || 'claude');
   if (!/^[a-z0-9][a-z0-9-]{0,59}$/.test(slug)) throw new Error('空间 slug 无效');
@@ -143,7 +152,7 @@ function previewClaudeFactory(raw, options, existing) {
   }
   if (new Set(bots.map((bot) => bot.name)).size !== bots.length) throw new Error('Claude Bot 名称模板生成重复标识');
   return { factory: { engine: 'claude', count, baseIndex, spaceName, slug, providerId: provider.id,
-    model: provider.model, reasoning: provider.reasoning, providerReference: provider,
+    model: provider.model, reasoning: provider.reasoning, permissionMode, providerReference: provider,
     namePattern: raw.namePattern || 'claude-{index}', labelPattern: raw.labelPattern || 'Claude {index}',
     codexHome: path.join(options.dataRoot, 'claude-homes') }, bots,
     available: bots.every((bot) => !bot.conflicts.length) };

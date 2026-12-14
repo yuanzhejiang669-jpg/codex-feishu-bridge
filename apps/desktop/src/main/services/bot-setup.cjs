@@ -91,7 +91,7 @@ function readManagedBots(dataRoot) {
       .map((entry) => {
         try {
           const configPath = path.join(botsRoot, entry.name, "bot.json");
-          return { ...JSON.parse(fs.readFileSync(configPath, "utf8")), configPath };
+          return { ...JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")), configPath };
         } catch {
           return null;
         }

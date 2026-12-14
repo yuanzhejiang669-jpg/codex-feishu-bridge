@@ -263,19 +263,26 @@ export function renderBotsView(container, actions = {}) {
   const handleAdoptLegacy = async () => {
     try {
       const preview = await api.previewLegacyAdoption({ names: legacyInstances.map((item) => item.name) });
-      const items = preview?.bots || preview?.adoptable || [];
+      const items = Array.isArray(preview) ? preview : (preview?.bots || preview?.adoptable || []);
       if (!items.length) {
         showToast("当前未检测到需要接管的遗留脚本 Bot", "info");
         return;
       }
+      const blocked = items.filter((item) => item.ready === false && !item.queueable);
       openConfirmModal({
         title: `接管 ${items.length} 个现有脚本 Bot`,
         description: "将本机已发现的旧脚本实例纳入桌面端统一管理，并保留其工作空间和飞书凭据。",
-        details: items.slice(0, 8).map((item) => [item.name, item.workspace || item.status || "可接管"]),
+        warning: blocked.length ? `其中 ${blocked.length} 个存在前置阻断项，接管时将自动跳过。` : "",
+        details: items.slice(0, 8).map((item) => [
+          item.name,
+          item.ready === false
+            ? (item.queueable ? `待空闲接管（${(item.blockers || []).join("；")}）` : `阻断：${(item.blockers || []).join("；")}`)
+            : (item.workspace || item.status || "可接管"),
+        ]),
         confirmLabel: "确认接管",
         onConfirm: async () => {
           await api.applyLegacyAdoption({ names: items.map((item) => item.name) });
-          showToast(`已接管 ${items.length} 个 Bot`, "ok");
+          showToast(`已提交接管 ${items.length} 个 Bot`, "ok");
           await actions.onRefresh?.({ force: true });
         },
       });

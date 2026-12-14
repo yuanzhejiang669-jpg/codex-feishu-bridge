@@ -720,7 +720,7 @@ export function renderProvidersView(container, actions = {}) {
   container.querySelector("#btn-codex-sync-preview")?.addEventListener("click", async () => {
     try {
       const plan = await api.previewProviderSync();
-      const targets = plan?.targets || [];
+      const targets = (plan?.targets || []).filter((t) => (t.added || []).length > 0 || (t.updated || []).length > 0);
       if (!targets.length) {
         showToast("当前所有隔离空间的 Provider 定义已与全局同步", "ok");
         return;
@@ -728,7 +728,7 @@ export function renderProvidersView(container, actions = {}) {
       openConfirmModal({
         title: "同步全局 Provider 定义至隔离空间",
         description: `将把全局 Provider 元数据同步至 ${targets.length} 个隔离 Codex Home（不覆盖各空间当前选用的模型）。`,
-        details: targets.map((t) => [t.label || t.codexHome, `${(t.added || []).length} 新增 / ${(t.updated || []).length} 更新`]),
+        details: targets.map((t) => [t.name || t.label || t.codexHome, `${(t.added || []).length} 新增 / ${(t.updated || []).length} 更新`]),
         confirmLabel: "确认同步",
         onConfirm: async () => {
           await api.applyProviderSync();
@@ -795,10 +795,15 @@ export function renderProvidersView(container, actions = {}) {
       const id = btn.dataset.codexRemoveProv;
       try {
         const preview = await api.previewGlobalProviderRemoval({ id });
+        const referenced = Array.isArray(preview?.referencedBots)
+          ? preview.referencedBots.map((bot) => (typeof bot === "string" ? bot : (bot.label || bot.name))).filter(Boolean)
+          : (Array.isArray(preview?.affectedBots) ? preview.affectedBots : []);
+        const blockerText = Array.isArray(preview?.blockers) && preview.blockers.length ? preview.blockers.join("；") : "";
         openConfirmModal({
           title: `删除全局 Provider：${id}`,
           description: "将从 ~/.codex/config.toml 中移除该 Provider 定义。",
-          warning: preview?.affectedBots?.length ? `受影响 Bot：${preview.affectedBots.join("、")}` : "",
+          warning: blockerText || (referenced.length ? `受影响 Bot：${referenced.join("、")}` : ""),
+          disabledReason: blockerText,
           danger: true,
           confirmLabel: "确认删除 Provider",
           onConfirm: async () => {

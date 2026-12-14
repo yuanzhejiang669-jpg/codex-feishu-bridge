@@ -518,7 +518,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
           const lockDir = path.join(path.dirname(config.claudeProviderCatalog), 'claude-providers.lock');
           const releaseLock = await lockDirectoryAsync(lockDir, { purpose: 'claude-providers', bot: config.larkProfile || 'bridge' }, 3000);
           try {
-            const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8'));
+            const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8').replace(/^\uFEFF/, ''));
             const current = catalog.providers.find((p) => p.id === provider.id);
             if (current) {
               current.models = models;

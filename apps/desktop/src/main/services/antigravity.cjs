@@ -36,8 +36,9 @@ function inspectAntigravity(options) {
 async function nativeSession(raw, options, probe = false) {
   const runtime = await (options.inspectRuntime || inspectAntigravityRuntime)(options);
   if (!runtime.available) throw new Error(runtime.error);
-  const provider = raw.baseUrl || (raw.mode && raw.id !== 'official')
-    ? normalizeProvider(raw) : selectProvider(options.dataRoot, raw.id || 'official');
+  const requestedId = String(raw.id || raw.providerId || '').trim();
+  const provider = raw.baseUrl || (raw.mode && requestedId && requestedId !== 'official')
+    ? normalizeProvider({ ...raw, id: requestedId }) : selectProvider(options.dataRoot, requestedId || 'official');
   const apiKey = provider.mode === 'gemini-api'
     ? String(raw.apiKey || await options.readCredential?.(provider.envKey) || (options.environment || process.env)[provider.envKey] || '') : '';
   const { AntigravityAcpClient } = await import(pathToFileURL(path.join(options.engineRoot, 'src', 'antigravity', 'acp-client.mjs')).href);
@@ -285,7 +286,13 @@ function assignAntigravityProvider(raw, options, bots) {
   const selected = names.map((name) => bots.find((item) => item.name === name && item.engine === 'antigravity'));
   if (selected.some((item) => !item)) throw new Error('选择中包含不存在或其他内核的 Bot');
   const provider = antigravityProviderReference(raw, options);
-  for (const bot of selected) { const config = readJson(bot.configPath, {}); config.provider = provider; atomicJson(bot.configPath, config); }
+  const changedAt = new Date().toISOString();
+  for (const bot of selected) {
+    const config = readJson(bot.configPath, {});
+    config.provider = provider;
+    config.configurationChangedAt = changedAt;
+    atomicJson(bot.configPath, config);
+  }
   return { botNames: names, appliesToNextTurn: true, sessionOverridesPreserved: true };
 }
 

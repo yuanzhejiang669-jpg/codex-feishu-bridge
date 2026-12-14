@@ -161,6 +161,7 @@ npm run panel
 ### 用户与部署文档（推荐阅读）
 
 - **[AI Agent 与新机全流程部署指南（三引擎批量部署 SOP）](docs/agent-deployment-guide.md)**
+- **[分层全量检查与版本升级核对规范（L0–L4 体检/发版总纲）](docs/audit-and-upgrade-checklist.md)**
 - [桌面客户端与高级控制](docs/control-panel.md)
 - [工作空间与批量 Bot 工厂](docs/workspace-factory.md)
 - [架构说明](docs/architecture.md)
@@ -170,7 +171,8 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.62 更新说明（飞书无后缀图片魔数识别补扩展名与三引擎视觉原生直传）](apps/desktop/docs/release-0.10.62.md)**
+- **[v0.10.63 更新说明（全仓 167 文件二轮深审 5 P2 + 3 P3 收官清零与 L0–L4 审计规范）](apps/desktop/docs/release-0.10.63.md)**
+- [v0.10.62 更新说明（飞书无后缀图片魔数识别补扩展名与三引擎视觉原生直传）](apps/desktop/docs/release-0.10.62.md)
 - **[v0.10.61 更新说明（Antigravity 30 分钟热保活平滑降级、Codex 手机端 persistent 完整展示与上游中转异常识别）](apps/desktop/docs/release-0.10.61.md)**
 - **[v0.10.60 更新说明（飞书 Card 2.0 排版/直连/按钮自愈、快捷面板修复与 Codex 模型/ultra 闭环）](apps/desktop/docs/release-0.10.60.md)**
 - [v0.10.59 更新说明（桌面底盘加固、多 Bot 批量操作、手机快捷防误触与工具链全面修复）](apps/desktop/docs/release-0.10.59.md)

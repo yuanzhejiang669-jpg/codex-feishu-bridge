@@ -1026,7 +1026,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
 
     let flushTimer; let flushing = Promise.resolve();
-    const flush = () => { clearTimeout(flushTimer); flushTimer = null; flushing = flushing.then(() => onState?.(state)); return flushing; };
+    const flush = () => { clearTimeout(flushTimer); flushTimer = null; flushing = flushing.catch(() => {}).then(() => onState?.(state)); return flushing; };
     const schedule = () => { if (!flushTimer) flushTimer = setTimeout(() => { void flush().catch(() => {}); }, 150); };
     let initialized = reusedClient;
     let attemptToolCalls = 0;

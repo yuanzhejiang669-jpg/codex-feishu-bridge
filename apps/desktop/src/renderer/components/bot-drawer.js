@@ -16,7 +16,98 @@ const logState = {
   data: null,
   error: "",
   autoRefresh: false,
+  filterText: "",
 };
+
+const ANTIGRAVITY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+const ANTIGRAVITY_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
+
+export function extractAntigravityDrawerCatalog(res) {
+  const flatItems = Array.isArray(res?.models) ? res.models : [];
+  const optionsList = Array.isArray(res?.configOptions) ? res.configOptions : [];
+  const modelOpt = optionsList.find((item) => String(item?.id || item?.category || "").toLowerCase() === "model");
+  const effortOpt = optionsList.find((item) => {
+    const id = String(item?.id || item?.name || item?.category || "").toLowerCase();
+    return id === "thought_level" || id === "reasoning_effort" || id === "effort";
+  });
+  const thoughtLevels = Array.isArray(effortOpt?.options)
+    ? [...new Set(effortOpt.options
+        .map((item) => (typeof item === "string" ? item : String(item?.value || item?.id || "")).trim().toLowerCase())
+        .filter((lvl) => ANTIGRAVITY_EFFORT_ORDER.includes(lvl)))]
+    : [];
+  const flatIdOf = (m) => (typeof m === "string" ? m : String(m?.id || m?.modelId || m?.model || "")).trim();
+  const modelEfforts = new Map();
+  const models = [];
+
+  if (Array.isArray(modelOpt?.options) && modelOpt.options.length) {
+    const currentBaseModel = String(modelOpt.currentValue || "").trim();
+    for (const opt of modelOpt.options) {
+      const id = (typeof opt === "string" ? opt : String(opt?.value || opt?.id || "")).trim();
+      if (!id || modelEfforts.has(id)) continue;
+      const matched = new Set();
+      for (const flat of flatItems) {
+        const fid = flatIdOf(flat);
+        if (!fid.startsWith(`${id}-`)) continue;
+        const suffix = fid.slice(id.length + 1).toLowerCase();
+        if (ANTIGRAVITY_EFFORT_ORDER.includes(suffix)) matched.add(suffix);
+      }
+      if (!matched.size && id === currentBaseModel) {
+        for (const lvl of thoughtLevels) matched.add(lvl);
+      }
+      const ordered = ANTIGRAVITY_EFFORT_ORDER.filter((lvl) => matched.has(lvl));
+      modelEfforts.set(id, ordered);
+      models.push(id);
+    }
+  } else {
+    for (const flat of flatItems) {
+      const id = flatIdOf(flat);
+      if (!id || modelEfforts.has(id)) continue;
+      const explicit = Array.isArray(flat?.supportedEfforts) && flat.supportedEfforts.length
+        ? flat.supportedEfforts
+        : Array.isArray(flat?.supportedReasoningEfforts) && flat.supportedReasoningEfforts.length
+          ? flat.supportedReasoningEfforts
+          : Array.isArray(flat?.efforts) && flat.efforts.length
+            ? flat.efforts
+            : [];
+      const normalized = explicit.map((lvl) => String(lvl || "").trim().toLowerCase()).filter(Boolean);
+      modelEfforts.set(id, normalized);
+      models.push(id);
+    }
+  }
+
+  const defaultLevels = thoughtLevels.length ? thoughtLevels : [...ANTIGRAVITY_EFFORT_ORDER];
+  const levelsForModel = (rawModelId) => {
+    const trimmed = String(rawModelId || "").trim();
+    if (!trimmed) return defaultLevels;
+    const direct = modelEfforts.get(trimmed);
+    if (direct && direct.length) return direct;
+    const stripped = trimmed.replace(ANTIGRAVITY_EFFORT_SUFFIX_RE, "");
+    const base = stripped && stripped !== trimmed ? modelEfforts.get(stripped) : null;
+    if (base && base.length) return base;
+    return defaultLevels;
+  };
+  return { models, defaultLevels, levelsForModel };
+}
+
+function renderAntigravityReasoningOptions(selectEl, levels, preserveValue = null) {
+  if (!selectEl) return;
+  const previous = preserveValue !== null ? String(preserveValue) : String(selectEl.value || "");
+  const list = Array.isArray(levels) && levels.length ? [...levels] : [...ANTIGRAVITY_EFFORT_ORDER];
+  if (previous && !list.includes(previous)) list.push(previous);
+  selectEl.innerHTML = `<option value="" ${!previous ? "selected" : ""}>原生默认</option>`
+    + list.map((effort) => `<option value="${escapeHtml(effort)}" ${effort === previous ? "selected" : ""}>${escapeHtml(effort)}</option>`).join("");
+  selectEl.value = previous;
+}
+
+function formatFilteredLogText(data, filterText) {
+  if (!data) return "";
+  if (!data.exists) return "（日志文件尚未生成）";
+  const raw = data.text || "";
+  if (!raw) return "（日志文件当前为空）";
+  const query = String(filterText || "").trim().toLowerCase();
+  if (!query) return raw;
+  return raw.split(/\r?\n/).filter((line) => line.toLowerCase().includes(query)).join("\n");
+}
 
 export function configureBotDrawer({ onRefresh } = {}) {
   refreshCallback = onRefresh || null;
@@ -34,6 +125,7 @@ export function openBotDrawer(botName, tab = "config", focusField = "") {
   logState.data = null;
   logState.error = "";
   logState.stream = "stdout";
+  logState.filterText = "";
   setState({
     activeDrawerBotName: botName,
     drawerTab: ["config", "readiness", "logs"].includes(tab) ? tab : "config",
@@ -466,7 +558,7 @@ function renderLogsTab(bot) {
         ${logState.loading ? "读取中..." : "刷新日志"}
       </button>
       <button class="btn btn-sm" type="button" id="btn-log-copy" ${!data?.text ? "disabled" : ""}>复制日志</button>
-      <input class="input" id="log-filter-input" aria-label="筛选日志" placeholder="筛选关键词或级别" />
+      <input class="input" id="log-filter-input" aria-label="筛选日志" value="${escapeHtml(logState.filterText || "")}" placeholder="筛选关键词或级别" />
       <label class="checkbox-row"><input type="checkbox" id="log-auto-refresh" ${logState.autoRefresh ? "checked" : ""} /><span>自动刷新 (3s)</span></label>
     </div>
     ${logState.error ? `<div class="alert-row danger"><div class="alert-text">${escapeHtml(logState.error)}</div></div>` : ""}
@@ -474,7 +566,7 @@ function renderLogsTab(bot) {
       <div class="field-hint mono">
         ${escapeHtml(data.filePath || "")} ${data.updatedAt ? `· 更新于 ${escapeHtml(data.updatedAt)}` : ""} ${data.truncated ? "· 已截断至末尾 256 KiB" : ""}
       </div>
-        <pre class="log-box" id="log-viewer-box">${escapeHtml(data.exists ? (data.text || "（日志文件当前为空）") : "（日志文件尚未生成）")}</pre>
+        <pre class="log-box" id="log-viewer-box">${escapeHtml(formatFilteredLogText(data, logState.filterText))}</pre>
     ` : `<pre class="log-box" id="log-viewer-box">${logState.loading ? "正在加载并脱敏日志..." : "点击“刷新日志”读取最近运行日志（自动脱敏密钥）。"}</pre>`}
   `;
 }
@@ -503,6 +595,9 @@ export function renderBotDrawer() {
     ? (runs > 0 ? `<span class="pill pill-busy"><span class="dot"></span>运行中 (${runs})</span>` : `<span class="pill pill-ok"><span class="dot"></span>在线 · 空闲</span>`)
     : `<span class="pill pill-neutral">离线</span>`;
   const tab = store.drawerTab || "config";
+  const filterHadFocus = document.activeElement?.id === "log-filter-input";
+  const filterSelStart = filterHadFocus ? document.activeElement.selectionStart : null;
+  const filterSelEnd = filterHadFocus ? document.activeElement.selectionEnd : null;
 
   backdrop.innerHTML = `
     <div class="drawer">
@@ -617,20 +712,17 @@ export function renderBotDrawer() {
     probeAntigravityBtn.disabled = true;
     probeAntigravityBtn.textContent = "探测中...";
     try {
-      const res = await api.antigravityListModels({ providerId: backdrop.querySelector("#cfg-provider")?.value || bot.provider?.id || "official" });
-      liveProbeCache.set(`antigravity:${backdrop.querySelector("#cfg-provider")?.value || bot.provider?.id || "official"}`, res);
-      const modelId = (m) => typeof m === "string" ? m : m.id || m.modelId || m.model || "";
-      const models = (res.models || []).map(modelId).filter(Boolean);
+      const providerId = backdrop.querySelector("#cfg-provider")?.value || bot.provider?.id || "official";
+      const res = await api.antigravityListModels({ id: providerId });
+      liveProbeCache.set(`antigravity:${providerId}`, res);
+      const catalog = extractAntigravityDrawerCatalog(res);
       const datalist = backdrop.querySelector("#cfg-agy-model-list");
-      if (datalist) datalist.innerHTML = models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+      if (datalist) datalist.innerHTML = catalog.models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
       const input = backdrop.querySelector("#cfg-model");
-      const chosen = input?.value?.trim() || models[0] || "";
-      const match = (res.models || []).find((m) => modelId(m) === chosen);
-      const levels = match?.supportedEfforts?.length ? match.supportedEfforts : match?.supportedReasoningEfforts?.length ? match.supportedReasoningEfforts : match?.efforts?.length ? match.efforts : ["low", "medium", "high", "xhigh"];
-      const reasoning = backdrop.querySelector("#cfg-reasoning");
-      if (reasoning) { const previous = reasoning.value; const value = levels.includes(previous) ? previous : levels[0]; reasoning.innerHTML = levels.map((e) => `<option value="${escapeHtml(e)}" ${e === value ? "selected" : ""}>${escapeHtml(e)}</option>`).join(""); }
-      if (input && !input.value && chosen) input.value = chosen;
-      showToast(`已实时刷新 ${models.length} 个 Antigravity 模型`, "ok");
+      const chosen = input?.value?.trim() || "";
+      const levels = catalog.levelsForModel(chosen);
+      renderAntigravityReasoningOptions(backdrop.querySelector("#cfg-reasoning"), levels);
+      showToast(`已实时刷新 ${catalog.models.length} 个 Antigravity 模型`, "ok");
     } catch (error) { showToast(formatIpcError(error), "error"); }
     finally { probeAntigravityBtn.disabled = false; probeAntigravityBtn.textContent = "刷新实时模型与强度"; }
   });
@@ -770,14 +862,10 @@ export function renderBotDrawer() {
     const reasoningSelect = backdrop.querySelector("#cfg-reasoning");
     modelInput?.addEventListener("change", () => {
       const providerId = backdrop.querySelector("#cfg-provider")?.value || bot.provider?.id || "official";
-      const models = liveProbeCache.get(`antigravity:${providerId}`)?.models || [];
-      const selected = models.find((m) => (typeof m === "string" ? m : m.id || m.modelId || m.model) === modelInput.value.trim());
-      const levels = selected?.supportedEfforts?.length ? selected.supportedEfforts : selected?.supportedReasoningEfforts?.length ? selected.supportedReasoningEfforts : selected?.efforts?.length ? selected.efforts : ["low", "medium", "high", "xhigh"];
-      if (reasoningSelect) {
-        const current = reasoningSelect.value;
-        const selectedEffort = levels.includes(current) ? current : levels[0];
-        reasoningSelect.innerHTML = levels.map((effort) => `<option value="${escapeHtml(effort)}" ${effort === selectedEffort ? "selected" : ""}>${escapeHtml(effort)}</option>`).join("");
-      }
+      const cached = liveProbeCache.get(`antigravity:${providerId}`);
+      if (!cached) return;
+      const catalog = extractAntigravityDrawerCatalog(cached);
+      renderAntigravityReasoningOptions(reasoningSelect, catalog.levelsForModel(modelInput.value.trim()));
     });
   }
 
@@ -1090,10 +1178,10 @@ export function renderBotDrawer() {
     void loadLogs(bot.name);
   });
   backdrop.querySelector("#log-filter-input")?.addEventListener("input", (event) => {
+    logState.filterText = event.target.value;
     const box = backdrop.querySelector("#log-viewer-box");
     if (!box || !logState.data) return;
-    const query = event.target.value.trim().toLowerCase();
-    box.textContent = (logState.data.text || "").split(/\r?\n/).filter((line) => !query || line.toLowerCase().includes(query)).join("\n");
+    box.textContent = formatFilteredLogText(logState.data, logState.filterText);
   });
   backdrop.querySelector("#log-auto-refresh")?.addEventListener("change", (event) => {
     logState.autoRefresh = event.target.checked;
@@ -1114,7 +1202,15 @@ export function renderBotDrawer() {
     }
   });
 
-  if (store.drawerFocusField) {
+  if (filterHadFocus && tab === "logs") {
+    const filterEl = backdrop.querySelector("#log-filter-input");
+    if (filterEl) {
+      filterEl.focus();
+      if (typeof filterSelStart === "number" && typeof filterSelEnd === "number") {
+        try { filterEl.setSelectionRange(filterSelStart, filterSelEnd); } catch {}
+      }
+    }
+  } else if (store.drawerFocusField) {
     const target = backdrop.querySelector(`#${store.drawerFocusField}`);
     if (target && typeof target.focus === "function") {
       target.focus();

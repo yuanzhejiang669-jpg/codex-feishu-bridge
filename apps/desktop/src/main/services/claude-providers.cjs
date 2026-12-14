@@ -23,7 +23,7 @@ function catalogPath(dataRoot) { return path.join(dataRoot, 'claude-providers.js
 
 function readCatalog(dataRoot) {
   try {
-    const data = JSON.parse(fs.readFileSync(catalogPath(dataRoot), 'utf8'));
+    const data = JSON.parse(fs.readFileSync(catalogPath(dataRoot), 'utf8').replace(/^\uFEFF/, ''));
     if (data.schemaVersion !== 1 || !Array.isArray(data.providers)) throw new Error('配置格式无效');
     return data;
   } catch (error) {
@@ -120,7 +120,7 @@ async function request(provider, apiKey, endpoint, body, options = {}) {
 async function probeClaudeLiveCapabilities(raw = {}, options = {}) {
   const env = options.env || process.env;
   const dataRoot = options.dataRoot || '';
-  const claudePath = String(options.claudePath || inspectClaudeRuntime({ userHome: options.userHome }).runtimePath || '').trim();
+  const claudePath = String(options.claudePath || (await inspectClaudeRuntime({ userHome: options.userHome })).runtimePath || '').trim();
   const targetId = String(raw.providerId || raw.id || '').trim();
   let runtimeProvider = null;
   let officialAccount = null;

@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Project Rules
 
+## Global Audit And Upgrade Checklist
+
+Whenever the user asks to inspect/audit this client for bugs, check stability, or plan/execute an upgrade, **read and follow [`docs/audit-and-upgrade-checklist.md`](docs/audit-and-upgrade-checklist.md)** layer by layer (`L0` Red Lines -> `L1` Feishu Core Chat -> `L2` Desktop & Cross-Layer Contracts -> `L3` UX/Compatibility/Docs -> `L4` Static Checks, Build, Safe Silent Upgrade & GitHub Sync).
+
 ## Release And Device Synchronization
 
 A user-requested Bridge or desktop-client update is not complete after local code and tests alone. Unless the user explicitly limits the scope, complete and verify every affected target before reporting success:

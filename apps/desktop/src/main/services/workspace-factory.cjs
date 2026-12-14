@@ -282,8 +282,13 @@ function retryFactoryBot(name, dataRoot) {
 }
 
 function discardFactoryQueue(dataRoot) {
+  let discardedCount = 0;
+  try {
+    const current = readQueue(dataRoot);
+    discardedCount = Array.isArray(current?.bots) ? current.bots.length : 0;
+  } catch {}
   fs.rmSync(queuePath(dataRoot), { force: true });
-  return { schemaVersion: 1, status: "empty", bots: [] };
+  return { schemaVersion: 1, status: "empty", bots: [], discardedCount };
 }
 
 module.exports = {

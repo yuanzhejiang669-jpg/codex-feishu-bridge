@@ -834,6 +834,10 @@ async function restartSelectedManagedBots(options) {
     const runtime = await probeRuntime("claude", options);
     if (!runtime.available) throw new Error('Claude Code CLI 不可用，未停止任何 Bot');
   }
+  if (targets.some((bot) => normalizeEngine(bot.engine) === 'antigravity')) {
+    const runtime = await probeRuntime("antigravity", options);
+    if (!runtime.available) throw new Error('Antigravity CLI 不可用，未停止任何 Bot：' + (runtime.error || '未检测到 CLI'));
+  }
   const restarted = [];
   const clearedActiveRuns = [];
   const recovered = [];
