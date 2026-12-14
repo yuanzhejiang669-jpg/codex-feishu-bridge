@@ -12,6 +12,7 @@ config.toml
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+**/bridge-token.js
 **/bridge-token.local.js
 **/*key-pool*.json
 **/*router-state*.json
