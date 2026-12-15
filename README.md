@@ -12,11 +12,11 @@
 
 ## 推荐安装方式
 
-从 [GitHub Releases](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases) 下载匹配平台的安装包（内置 Node.js、`lark-cli` 与版本匹配的 Bridge 引擎，无需手动执行仓库部署脚本）：
+从 [GitHub 最新正式版](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases/latest) 下载匹配平台的安装包（内置 Node.js、`lark-cli` 与版本匹配的 Bridge 引擎，无需手动执行仓库部署脚本）：
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS**：Releases 提供未签名/未公证测试包，需要用户在系统设置中显式允许打开；应用内自动安装更新暂未开放。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.68 未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -161,7 +161,7 @@ npm run panel
 ### 用户与部署文档（推荐阅读）
 
 - **[AI Agent 与新机全流程部署指南（三引擎批量部署 SOP）](docs/agent-deployment-guide.md)**
-- **[分层全量检查与版本升级核对规范（L0–L4 体检/发版总纲）](docs/audit-and-upgrade-checklist.md)**
+- **[分层全量检查与版本升级核对规范（L0–L5）](docs/audit-and-upgrade-checklist.md)**
 - [桌面客户端与高级控制](docs/control-panel.md)
 - [工作空间与批量 Bot 工厂](docs/workspace-factory.md)
 - [架构说明](docs/architecture.md)
@@ -171,7 +171,8 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.67 更新说明（Antigravity 中断会话恢复与 Windows 升级任务保护）](apps/desktop/docs/release-0.10.67.md)**
+- **[v0.10.68 更新说明（升级与退出保护、附件重试、定时任务和分段测速）](apps/desktop/docs/release-0.10.68.md)**
+- [v0.10.67 更新说明（Antigravity 中断会话恢复与 Windows 升级任务保护）](apps/desktop/docs/release-0.10.67.md)
 - [v0.10.66 更新说明（全链路速度优化 Phase 1+2：Codex 切回免冷启、附件去冗余 mget、按钮直派、Antigravity/Claude 增量缓存与无阻塞回退、公式渲染提速 5–10×、20 Bot 启动去 20× WMI 与桌面端全并行探针/升级恢复）](apps/desktop/docs/release-0.10.66.md)
 - [v0.10.65 更新说明（悬浮卡片渠道/模型/思考强度切换全链路提速 10–30×、零 MCP 短命探针、统一 5 分钟目录缓存、切后异步预热热池与 Claude 并行拉取）](apps/desktop/docs/release-0.10.65.md)
 - [v0.10.64 更新说明（修复 Codex 热会话 `/compact` 写锁冲突 `already has an active writer`、卡片「压缩」按钮防误锁与 L1/L4/L5 热池检查红线）](apps/desktop/docs/release-0.10.64.md)
