@@ -5,29 +5,36 @@ function markerPath(dataRoot) {
   return path.join(dataRoot, "pending-update-recovery.json");
 }
 
-function writeRecoveryMarker(dataRoot, names, targetVersion) {
+function writeRecoveryMarker(dataRoot, names, targetVersion, { exclusive = false, recoveryId = "" } = {}) {
   fs.mkdirSync(dataRoot, { recursive: true });
   const destination = markerPath(dataRoot);
-  const temporary = `${destination}.${process.pid}.tmp`;
+  const temporary = `${destination}.${process.pid}.${require("node:crypto").randomUUID()}.tmp`;
   const value = {
     schemaVersion: 1,
+    ...(recoveryId ? { recoveryId } : {}),
     targetVersion: String(targetVersion || ""),
     createdAt: new Date().toISOString(),
     botNames: [...new Set((names || []).map((name) => String(name || "").trim()).filter(Boolean))],
   };
-  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  fs.rmSync(destination, { force: true });
-  fs.renameSync(temporary, destination);
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx" });
+    if (exclusive) fs.linkSync(temporary, destination);
+    else fs.renameSync(temporary, destination);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
   return value;
 }
 
-function readRecoveryMarker(dataRoot) {
+function readRecoveryMarker(dataRoot, strict = false) {
   try {
     const raw = fs.readFileSync(markerPath(dataRoot), "utf8").replace(/^\uFEFF/, "");
     const value = JSON.parse(raw);
-    if (value?.schemaVersion !== 1 || !Array.isArray(value.botNames)) return null;
+    if (value?.schemaVersion !== 1 || !Array.isArray(value.botNames)
+      || value.botNames.some(name => typeof name !== "string" || !name.trim())) throw Error("更新恢复文件格式不正确");
     return value;
-  } catch {
+  } catch (error) {
+    if (strict && error.code !== "ENOENT") throw error;
     return null;
   }
 }
@@ -37,7 +44,7 @@ function clearRecoveryMarker(dataRoot) {
 }
 
 async function restoreUpdateBots(dataRoot, startBot, { concurrency = 6 } = {}) {
-  const marker = readRecoveryMarker(dataRoot);
+  const marker = readRecoveryMarker(dataRoot, true);
   if (!marker) return { restored: [], failed: [] };
   const slots = new Array(marker.botNames.length);
   const limit = Math.max(1, Math.min(16, Number(concurrency) || 6, marker.botNames.length));
@@ -65,7 +72,7 @@ async function restoreUpdateBots(dataRoot, startBot, { concurrency = 6 } = {}) {
   if (!failed.length) {
     clearRecoveryMarker(dataRoot);
   } else {
-    writeRecoveryMarker(dataRoot, failed.map((item) => item.name), marker.targetVersion);
+    writeRecoveryMarker(dataRoot, failed.map((item) => item.name), marker.targetVersion, { recoveryId: marker.recoveryId });
   }
   return { restored, failed };
 }

@@ -981,7 +981,7 @@ async function handleOutOfBandCommand(rawEvent, command) {
   });
   const executeCommand = async () => {
     try {
-      if (command?.name === "/steer") attachmentIntake.cancelPendingAck(chatId);
+      if (command?.name === "/steer") attachmentIntake.cancelPendingAck(chatId, { maxSeq: event.enqueueSeq });
       await prepareCommandAttachments(event, command);
       await handleCommand(event, command);
     } catch (error) {
@@ -1122,13 +1122,18 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     return;
   }
 
-  if (typeof pendingAttachmentStore !== "undefined" && typeof pendingAttachmentStore.waitForDownloads === "function") {
+  const retry = event.synthetic && event.retryRunMessageId ? bridgeRuntime.interactionFeatures.getRetryInput(event.retryRunMessageId, chatId) : null;
+  if (event.synthetic && event.retryRunMessageId && !retry) {
+    await sendText(chatId, "原附件已失效，请将原文和附件一起重发。", "retry-expired", messageId);
+    return;
+  }
+  if (!event.synthetic && typeof pendingAttachmentStore !== "undefined" && typeof pendingAttachmentStore.waitForDownloads === "function") {
     await pendingAttachmentStore.waitForDownloads(chatId, { maxSeq: event.enqueueSeq });
   }
-  const pendingAttachments = await withAttachmentLock(chatId, () => (
+  const pendingAttachments = event.synthetic ? retry?.attachments || [] : await withAttachmentLock(chatId, () => (
     event.enqueueSeq ? takePendingAttachments(chatId, { maxSeq: event.enqueueSeq }) : takePendingAttachments(chatId)
   ));
-  const consumedAck = typeof attachmentIntake !== "undefined" ? attachmentIntake.consumePendingAck(chatId) : { failures: [] };
+  const consumedAck = !event.synthetic && typeof attachmentIntake !== "undefined" ? attachmentIntake.consumePendingAck(chatId, { maxSeq: event.enqueueSeq }) : { failures: [] };
   if (consumedAck.failures.length) {
     attachmentFailures.push(...consumedAck.failures);
     event.attachmentFailures = attachmentFailures;
@@ -1165,7 +1170,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     return;
   }
   const cardState = createRunState(session, event, userContent);
-  bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, userContent);
+  bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, userContent, event.attachments, attachmentFailures.length > 0);
   let card = null;
   let activeRunRecorded = recordActiveRunSafely({
     chatId,
@@ -1306,6 +1311,8 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
         messageId,
         cardId: card.cardId,
         cardMessageId: card.messageId,
+        cardCreateMs: card.cardCreateMs,
+        cardSendMs: card.cardSendMs,
         cardOpenMs: Date.now() - cardOpenStartedAt,
         parallelWithCodex: true,
       });

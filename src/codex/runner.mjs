@@ -1618,6 +1618,7 @@ export function createCodexRunner(deps = {}) {
         await flushState();
       }
 
+      let firstTextSeen = false;
       let completed = false;
       let lastWaitingUpdateAt = Date.now();
       while (!completed && !watchdog.timedOut) {
@@ -1647,6 +1648,16 @@ export function createCodexRunner(deps = {}) {
             actualTurnId: appServerNotificationTurnId(message),
           });
           continue;
+        }
+        if (!firstTextSeen && (
+          (message.method === "item/agentMessage/delta" && message.params?.delta?.trim())
+          || (message.method === "item/completed" && message.params?.item?.type === "agentMessage"
+            && message.params.item.text?.trim())
+        )) {
+          firstTextSeen = true;
+          log("INFO", "codex first assistant text observed", {
+            messageId, firstAgentTextMs: Date.now() - turnStartedAt,
+          });
         }
         if (reduceAppServerEvent(liveState, message)) await flushState();
         if (message.method === "turn/completed" && (!turnId || message.params?.turn?.id === turnId)) {

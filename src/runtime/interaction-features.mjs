@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { handleCronCommand as runCronCommand } from "../commands/cron-command.mjs";
 import { createBotMenuHandler } from "../feishu/bot-menu.mjs";
@@ -51,13 +52,13 @@ export function createInteractionFeatures(runtime) {
   // Bounded in-memory LRU cache of recent runnable prompts so the `[重试]` button works without
   // embedding raw prompts into Feishu card callback payloads.
   const runPrompts = new Map();
-  function rememberRunPrompt(messageId, chatId, text) {
+  function rememberRunPrompt(messageId, chatId, text, attachments = [], failed = false) {
     const id = String(messageId || "").trim();
     const chat = String(chatId || "").trim();
     const body = String(text || "").trim();
     if (!id || !chat || !body) return;
     if (runPrompts.has(id)) runPrompts.delete(id);
-    runPrompts.set(id, { chatId: chat, text: body });
+    runPrompts.set(id, { chatId: chat, text: body, failed, attachments: attachments.map(item => ({ ...item })) });
     while (runPrompts.size > MAX_REMEMBERED_RUN_PROMPTS) {
       const oldest = runPrompts.keys().next().value;
       runPrompts.delete(oldest);
@@ -67,6 +68,22 @@ export function createInteractionFeatures(runtime) {
     const entry = runPrompts.get(String(messageId || "").trim());
     if (!entry || entry.chatId !== String(chatId || "").trim()) return "";
     return entry.text;
+  }
+
+  function getRetryInput(messageId, chatId) {
+    const text = getRunPrompt(messageId, chatId);
+    if (!text || runtime.isMessageRecalled?.(messageId)) return null;
+    const entry = runPrompts.get(String(messageId).trim());
+    if (entry.failed) return null;
+    const cutoff = Date.now() - (CONFIG.attachmentPendingTtlMs || 30 * 60_000);
+    for (const item of entry.attachments) {
+      if (!item.path || item.receivedAt < cutoff || runtime.isMessageRecalled?.(item.messageId)) return null;
+      try {
+        const stat = fs.statSync(item.path);
+        if (!stat.isFile() || (item.sizeBytes && item.sizeBytes !== stat.size)) return null;
+      } catch { return null; }
+    }
+    return { text, attachments: entry.attachments.map(item => ({ ...item })) };
   }
 
   async function sendQuickActionsPanel({ chatId, chatType, runMessageId = "", eventId = "" } = {}) {
@@ -243,6 +260,7 @@ export function createInteractionFeatures(runtime) {
     sendQuickActionsPanel,
     sendResetConfirmCard: sendResetConfirmCardAction,
     getRunPrompt,
+    getRetryInput,
     log,
   });
   const docComments = createDocCommentHandler({
@@ -256,6 +274,10 @@ export function createInteractionFeatures(runtime) {
   const handleBotMenu = createBotMenuHandler({ isOwner, sendAnchor, enqueueSynthetic, log });
 
   // Called by lifecycle for feature event keys only. Always returns true: these events must NEVER reach the message queue.
+  function track(work) {
+    return runtime.eventDispatcher?.trackIndependent ? runtime.eventDispatcher.trackIndependent(work) : work();
+  }
+
   function routeSideEvent(eventKey, event) {
     let task = null;
     if (eventKey === FEATURE_EVENT_KEYS.cardButtons && features.cardButtons) task = handleCardAction(event);
@@ -265,7 +287,7 @@ export function createInteractionFeatures(runtime) {
       log("WARN", "side event dropped: feature disabled or unknown event key", { eventKey });
       return true;
     }
-    Promise.resolve(task).catch((error) => log("ERROR", "side event handling failed", { eventKey, error: String(error?.stack || error) }));
+    Promise.resolve(track(() => task)).catch((error) => log("ERROR", "side event handling failed", { eventKey, error: String(error?.stack || error) }));
     return true;
   }
 
@@ -280,13 +302,13 @@ export function createInteractionFeatures(runtime) {
   // Called (synchronously) by handleEvent after every successful answer.
   function onRunAnswered(info) {
     if (!features.docComments) return;
-    void docComments.onRunAnswered(info).catch((error) => log("WARN", "doc comment answer hook failed", { error: String(error?.message || error) }));
+    void track(() => docComments.onRunAnswered(info)).catch((error) => log("WARN", "doc comment answer hook failed", { error: String(error?.message || error) }));
   }
 
   function start() {
     log("INFO", "interaction features", { ...features, eventKeys: CONFIG.eventKeys });
     if (features.cronJobs && !scheduler) {
-      scheduler = startCronScheduler({ cronJobs, fire: fireCronJob, isShuttingDown: () => Boolean(runtime.isShuttingDown?.()), log });
+      scheduler = startCronScheduler({ cronJobs, fire: job => track(() => fireCronJob(job)), isShuttingDown: () => Boolean(runtime.isShuttingDown?.()), log });
     }
   }
 
@@ -302,6 +324,7 @@ export function createInteractionFeatures(runtime) {
     cronJobs,
     rememberRunPrompt,
     getRunPrompt,
+    getRetryInput,
     sendQuickActionsPanel,
     sendSessionListCard,
     sendDeletePreviewCard,

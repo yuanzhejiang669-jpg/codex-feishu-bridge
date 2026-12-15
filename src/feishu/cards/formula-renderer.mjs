@@ -1261,7 +1261,7 @@ export async function prepareFormulaCapture(page, { timeoutMs = 20_000, maxHeigh
       }
       const capture = document.querySelector(".cf-formula-capture");
       const box = capture.getBoundingClientRect();
-      const elements = [...document.querySelectorAll(".katex-html .base, table")];
+      const elements = [...document.querySelectorAll(".katex-html :is(.base, .katex-base), table")];
       const overflow = elements.some((element) => {
         const owner = element.closest("td,th,.cf-display-formula,.cf-formula-card");
         const parent = owner.getBoundingClientRect();

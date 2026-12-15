@@ -18,7 +18,7 @@ export function createSeenEventsStore({
     writeJsonFileAtomicSync(seenPath, last);
   }
 
-  function remember(id) {
+  function remember(id, { allowMemoryFallback = false } = {}) {
     if (!id) return false;
     if (seen.has(id)) return true;
     seen.add(id);
@@ -27,7 +27,14 @@ export function createSeenEventsStore({
       seen.clear();
       for (const item of trimmed) seen.add(item);
     }
-    saveSeen();
+    try {
+      saveSeen();
+    } catch (error) {
+      if (!allowMemoryFallback) { seen.delete(id); throw error; }
+      // The exclusive event lock also deduplicates a redelivery after restart.
+      // Do not swallow the first delivery just because the summary is unavailable.
+      log("WARN", "event summary write failed; continuing delivery", { code: error.code });
+    }
     return false;
   }
 
@@ -55,8 +62,9 @@ export function createSeenEventsStore({
     if (seen.has(id)) return true;
 
     const file = eventLockPath(id);
+    let fd;
     try {
-      const fd = fs.openSync(file, "wx");
+      fd = fs.openSync(file, "wx");
       fs.writeFileSync(fd, JSON.stringify({
         id,
         messageId,
@@ -64,7 +72,6 @@ export function createSeenEventsStore({
         instance: instanceName,
         createdAt: Date.now(),
       }, null, 2), "utf8");
-      fs.closeSync(fd);
     } catch (error) {
       if (error?.code === "EEXIST") return true;
       log("WARN", "event lock failed; falling back to local dedupe", {
@@ -72,9 +79,13 @@ export function createSeenEventsStore({
         messageId,
         error: String(error.message || error),
       });
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch (error) { log("WARN", "event lock close failed", { code: error.code }); }
+      }
     }
 
-    remember(id);
+    remember(id, { allowMemoryFallback: true });
     return false;
   }
 

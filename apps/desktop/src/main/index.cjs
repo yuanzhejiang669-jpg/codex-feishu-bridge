@@ -85,11 +85,12 @@ const {
 } = require("./services/managed-removal.cjs");
 const { inspectDataSchema, migrateDesktopData } = require("./services/data-migrations.cjs");
 const { assessCompatibility } = require("./services/compatibility.cjs");
+const { inspectDesktopUpgrade, ensureStopped } = require("./services/upgrade-guard.cjs");
 const { createUpdaterService } = require("./services/updater.cjs");
 const { assessUpdateSupport } = require("./services/update-support.cjs");
 const { createLinuxReleaseUpdater } = require("./services/linux-release-updater.cjs");
 const {
-  clearRecoveryMarker,
+  readRecoveryMarker,
   restoreUpdateBots,
   writeRecoveryMarker,
 } = require("./services/update-recovery.cjs");
@@ -437,7 +438,8 @@ function antigravityOptions() {
 
 let updateInstallPending = false;
 const operationCoordinator = createOperationCoordinator({
-  pauseRecovery: () => recoverySupervisor?.stop(),
+  // This operation already owns the serial queue. A queued tick cannot run until we leave it.
+  pauseRecovery: () => recoverySupervisor?.stop({ drain: false }),
   resumeRecovery: () => { if (!isQuitting && !updateInstallPending) recoverySupervisor?.start(); },
 });
 
@@ -738,49 +740,55 @@ function sendUpdateState(value) {
   }
 }
 
-async function prepareUpdateInstall(restartNames, targetVersion) {
+async function prepareUpdateInstall(restartNames, targetVersion, identities) {
   return operationCoordinator.runExclusive("prepare-update-install", async () => {
+    if (isQuitting || updateInstallPending) throw Error("已有退出或安装操作正在执行");
+    const root = managedDataRoot();
+    const latest = await inspectDesktopUpgrade(root);
+    if (latest.length !== restartNames.length || latest.some(bot =>
+      bot.activeRunCount || identities[bot.name] !== bot.processId
+    )) throw Error("Bot 进程或任务状态已变化，请稍后重试");
     try {
-      writeRecoveryMarker(managedDataRoot(), restartNames, targetVersion);
+      if (readRecoveryMarker(root, true)) throw Error("上次更新仍有待恢复的 Bot");
+      writeRecoveryMarker(root, restartNames, targetVersion, { exclusive: true });
     } catch (error) {
       updateInstallPending = false;
       throw error;
     }
     updateInstallPending = true;
-    const stoppedNames = [];
-    const runPool = async (items, concurrency, worker) => {
-      const iter = items.values();
-      await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
-        for (const item of iter) await worker(item);
-      }));
+    let proxyStopped = false;
+    const rollback = async () => {
+      updateInstallPending = false;
+      const errors = [];
+      if (proxyStopped) {
+        try { await protocolProxyService?.start(); } catch (error) { errors.push(error.message); }
+      }
+      // startManagedBot rechecks liveness and leaves already running Bots alone.
+      const { failed } = await restoreUpdateBots(root, name => startManagedBot(name, supervisorOptions()));
+      errors.push(...failed.map(item => item.name + " " + item.error));
+      if (errors.length) throw Error("未恢复：" + errors.join("、"));
     };
     try {
-      await recoverySupervisor?.stop?.();
-      await runPool(restartNames, 6, async (name) => {
-        await stopManagedBot(name, supervisorOptions());
-        stoppedNames.push(name);
-      });
+      let failure;
+      const iter = restartNames.values();
+      await Promise.all(Array.from({ length: Math.min(6, restartNames.length) }, async () => {
+        for (const name of iter) {
+          if (failure) return;
+          try {
+            await stopManagedBot(name, { ...supervisorOptions(), expectedPid: identities[name] });
+          } catch (error) { failure ||= error; }
+        }
+      }));
+      if (failure) throw failure;
+      ensureStopped(root);
+      proxyStopped = true;
       await protocolProxyService?.stop();
+      ensureStopped(root);
     } catch (error) {
-      updateInstallPending = false;
-      await runPool(stoppedNames, 6, async (name) => {
-        try { await startManagedBot(name, supervisorOptions()); } catch {}
-      });
-      clearRecoveryMarker(managedDataRoot());
-      await protocolProxyService?.start().catch(() => {});
+      try { await rollback(); } catch (restoreError) { throw Error(error.message + "。" + restoreError.message); }
       throw error;
     }
-    return {
-      rollback: async () => {
-        updateInstallPending = false;
-        await runPool(stoppedNames, 6, async (name) => {
-          try { await startManagedBot(name, supervisorOptions()); } catch {}
-        });
-        clearRecoveryMarker(managedDataRoot());
-        await protocolProxyService?.start().catch(() => {});
-        if (!isQuitting) recoverySupervisor?.start();
-      },
-    };
+    return { rollback: () => operationCoordinator.runExclusive("rollback-update", rollback) };
   });
 }
 
@@ -815,7 +823,7 @@ function createDesktopUpdater() {
     unsupportedReason: updateSupport.reason,
     updater: platformUpdater,
     currentVersion: app.getVersion(),
-    inspectBots: async () => inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData()),
+    inspectBots: () => inspectDesktopUpgrade(managedDataRoot()),
     prepareInstall: prepareUpdateInstall,
     onState: sendUpdateState,
   });
@@ -1044,7 +1052,16 @@ async function requestDesktopQuit(requestedMode = "full") {
     app.quit();
     return { mode: "update" };
   }
-  if (requestedMode === "ui-only") {
+  function leaveBotsRunning() {
+    if (protocolProxyService?.snapshot()?.providerCount > 0) {
+      if (!tray) {
+        dialog.showErrorBox("无法仅退出界面", "后台 Bot 使用内置协议代理，当前无法通过托盘重新打开界面。");
+        return { cancelled: true };
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+      scheduleTrayWindowRelease();
+      return { mode: "ui-only", background: true };
+    }
     quitMode = "ui-only";
     isQuitting = true;
     quitCleanupDone = true;
@@ -1053,16 +1070,17 @@ async function requestDesktopQuit(requestedMode = "full") {
     return { mode: "ui-only" };
   }
 
+  if (requestedMode === "ui-only") return leaveBotsRunning();
   quitInProgress = true;
   try {
     let forceStop = false;
     if (!smokeTest && !capturePath && !startupError) {
-      let bots = [];
-      try {
-        bots = await inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData());
-      } catch {
-        bots = [];
-      }
+      const inspectBots = async () => {
+        const bots = await inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData());
+        if (!Array.isArray(bots)) throw Error("无法读取 Bot 状态");
+        return bots;
+      };
+      const bots = await inspectBots();
       const plan = planDesktopQuit(bots);
       if (plan.hasActiveRuns) {
         const parentWindow = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()
@@ -1087,30 +1105,35 @@ async function requestDesktopQuit(requestedMode = "full") {
           isQuitting = false;
           return { cancelled: true };
         }
-        if (response.response === 1) {
-          quitMode = "ui-only";
-          isQuitting = true;
-          quitCleanupDone = true;
-          cancelTrayWindowReleaseTimer();
-          app.quit();
-          return { mode: "ui-only" };
-        }
+        if (response.response === 1) return leaveBotsRunning();
         forceStop = true;
       }
 
-      cancelTrayWindowReleaseTimer();
-      stopLegacyAdoptionTimer();
-      stopProviderConfigurationTimer();
-      await recoverySupervisor?.stop?.();
-      updaterService?.stop();
-      if (plan.onlineNames.length > 0) {
-        await stopAllManagedBotsOnQuit({
-          inspectBots: () => inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData()),
-          stopBot: (name, opts) => stopManagedBot(name, { ...supervisorOptions(), force: opts?.force === true }),
+      await operationCoordinator.runExclusive("quit-desktop", async () => {
+        if (updateInstallPending) throw Error("更新正在进行");
+        const confirmed = new Set(plan.activeBots.map(bot => bot.name));
+        const { stopped, failed } = await stopAllManagedBotsOnQuit({
+          inspectBots,
+          stopBot: (name, opts) => stopManagedBot(name, {
+            ...supervisorOptions(), force: opts?.force === true && confirmed.has(name),
+          }),
           force: forceStop,
           concurrency: 6,
         });
-      }
+        if (failed.length) {
+          const errors = failed.map(item => item.name + " " + item.error);
+          for (const name of stopped) {
+            try { await startManagedBot(name, supervisorOptions()); }
+            catch (error) { errors.push(name + " 未恢复 " + error.message); }
+          }
+          throw Error(errors.join("、"));
+        }
+        isQuitting = true;
+      });
+      cancelTrayWindowReleaseTimer();
+      stopLegacyAdoptionTimer();
+      stopProviderConfigurationTimer();
+      updaterService?.stop();
       if (protocolProxyService && !proxyStoppedForQuit) {
         await protocolProxyService.stop().catch(() => {});
         proxyStoppedForQuit = true;
@@ -1121,6 +1144,11 @@ async function requestDesktopQuit(requestedMode = "full") {
     quitCleanupDone = true;
     app.quit();
     return { mode: "full", force: forceStop };
+  } catch (error) {
+    quitMode = null;
+    isQuitting = false;
+    dialog.showErrorBox("已取消退出", String(error?.message || error));
+    return { cancelled: true };
   } finally {
     quitInProgress = false;
   }
@@ -1349,7 +1377,19 @@ function createWindow({ showOnReady = false } = {}) {
 if (!singleInstance) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, args = []) => {
+    const restore = args.find(arg => arg.startsWith("--restore-update-bots="));
+    if (restore) {
+      const recoveryId = restore.split("=")[1];
+      void operationCoordinator.runExclusive("restore-cancelled-update", async () => {
+        if (!recoveryId || isQuitting || updateInstallPending || startupError) return;
+        const root = managedDataRoot();
+        if (readRecoveryMarker(root, true)?.recoveryId !== recoveryId) return;
+        const { failed } = await restoreUpdateBots(root, name => startManagedBot(name, supervisorOptions()));
+        if (failed.length) console.warn("Bot recovery pending", failed.map(item => item.name));
+      }).catch(error => console.warn("Cannot restore cancelled update", error.message));
+      return;
+    }
     showMainWindow();
   });
 

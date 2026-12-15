@@ -32,6 +32,8 @@ const VIEW_META = {
 };
 
 let refreshInFlight = null;
+let refreshForced = false;
+let followUpRefresh = null;
 let pollTimer = null;
 let lastRenderedView = "";
 
@@ -68,16 +70,27 @@ async function refreshAndroidPhone({ silent = false } = {}) {
   }
 }
 
-export async function refreshState({ force = false, silent = false } = {}) {
-  if (refreshInFlight) return refreshInFlight;
+export async function refreshState({ force = false, silent = false, background = false } = {}) {
+  if (refreshInFlight) {
+    if (!force || refreshForced) return refreshInFlight;
+    if (!followUpRefresh) {
+      followUpRefresh = refreshInFlight.then(() => {
+        followUpRefresh = null;
+        return refreshState({ force: true, silent, background });
+      });
+    }
+    return followUpRefresh;
+  }
+  refreshForced = force;
   const refreshBtn = document.getElementById("btn-refresh");
   if (!silent && refreshBtn) {
     refreshBtn.disabled = true;
     refreshBtn.textContent = "刷新中...";
   }
-  refreshInFlight = (async () => {
+  refreshInFlight = Promise.resolve().then(async () => {
     try {
       const nextState = await api.getState({ force });
+      if (background && shouldDeferPoll()) return nextState;
       setState({
         desktopState: nextState,
         appVersion: nextState?.app?.version || store.appVersion,
@@ -86,6 +99,7 @@ export async function refreshState({ force = false, silent = false } = {}) {
       });
       return nextState;
     } catch (error) {
+      if (background && shouldDeferPoll()) return null;
       const msg = formatIpcError(error);
       setState({ loading: false, lastError: msg });
       if (!silent) showToast(msg, "error");
@@ -97,7 +111,7 @@ export async function refreshState({ force = false, silent = false } = {}) {
         refreshBtn.textContent = "刷新状态";
       }
     }
-  })();
+  });
   return refreshInFlight;
 }
 
@@ -214,16 +228,18 @@ function isUserEditingForm() {
   return false;
 }
 
+function shouldDeferPoll() {
+  return document.hidden || isConfirmModalOpen() || isCreateWizardOpen() || isBotDrawerOpen() || isUserEditingForm();
+}
+
 function scheduleBackgroundPoll() {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(() => {
-    if (document.hidden) return;
-    if (isConfirmModalOpen() || isCreateWizardOpen() || isBotDrawerOpen()) return;
-    if (isUserEditingForm()) return;
+    if (shouldDeferPoll()) return;
     const loginStatus = store.desktopState?.modelSources?.accountLoginJob?.status;
     const claudeLoginStatus = store.desktopState?.claudeAccounts?.accountLoginJob?.status;
     const force = ["running", "finishing"].includes(loginStatus) || ["running", "finishing"].includes(claudeLoginStatus);
-    void refreshState({ force, silent: true });
+    void refreshState({ force, silent: true, background: true });
   }, 10_000);
 }
 

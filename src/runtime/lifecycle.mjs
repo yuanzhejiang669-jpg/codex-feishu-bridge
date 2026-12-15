@@ -29,6 +29,7 @@ function waitForChildClose(child, timeoutMs) {
 export function canStopForUpgrade(deps, request) {
   return request === 'upgrade-if-idle:' + process.pid
     && !deps.eventDispatcher.activeJobs && !deps.eventDispatcher.pendingCount
+    && !deps.eventDispatcher.independentJobs && !deps.chatCommandQueue?.pendingChats?.()
     && !deps.activeCodexJobs.size && !deps.activeGoalRuns.size
     && !Object.values(deps.activeRuns.runs).some((run) => run != null)
     && !Object.keys(deps.sessions.chats).some((id) =>
@@ -194,6 +195,7 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
 
     const stdoutRl = readline.createInterface({ input: child.stdout });
     stdoutRl.on("line", (line) => {
+      if (shuttingDown) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       try {
@@ -231,7 +233,7 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
         }
         eventDispatcher.enqueue(event);
       } catch (error) {
-        log("WARN", "failed to parse event line", { line: trimmed.slice(0, 1000), error: String(error) });
+        log("WARN", error instanceof SyntaxError ? "failed to parse event line" : "event intake failed", { eventKey, error: String(error) });
       }
     });
 

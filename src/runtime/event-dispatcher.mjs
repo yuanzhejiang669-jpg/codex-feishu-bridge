@@ -28,6 +28,13 @@ export function createEventDispatcher({
   const concurrency = Math.max(1, Number(maxConcurrent) || 1);
   const inFlight = new Set();
   let activeJobs = 0;
+  let independentJobs = 0;
+  // Keep immediate intake synchronous so a following text message sees the download.
+  async function trackIndependent(work) {
+    independentJobs++;
+    try { return await work(); }
+    finally { independentJobs--; }
+  }
   let nextEnqueueSeq = 0;
 
   function enqueue(event) {
@@ -52,7 +59,7 @@ export function createEventDispatcher({
     if (isOutOfBandCommand(command, stampedEvent)) {
       const hook = onOutOfBandEnqueued || onCommandEnqueued;
       if (typeof hook === "function") hook(stampedEvent, command);
-      void handleOutOfBandCommand(stampedEvent, command)
+      void trackIndependent(() => handleOutOfBandCommand(stampedEvent, command))
         .catch((error) => log("ERROR", "out-of-band command handling failed", {
           error: String(error?.stack || error),
         }));
@@ -60,7 +67,7 @@ export function createEventDispatcher({
     }
 
     if (typeof handleAttachmentOnlyEvent === "function" && isAttachmentOnlyEvent(stampedEvent)) {
-      void Promise.resolve(handleAttachmentOnlyEvent(stampedEvent))
+      void trackIndependent(() => handleAttachmentOnlyEvent(stampedEvent))
         .catch((error) => log("ERROR", "attachment-only event handling failed", {
           messageId,
           chatId: chatIdOf(stampedEvent),
@@ -166,6 +173,8 @@ export function createEventDispatcher({
     summary: (chatId) => queue.summary(chatId),
     isChatBusy,
     isChatActive: isChatBusy,
+    trackIndependent,
+    get independentJobs() { return independentJobs; },
     get activeJobs() {
       return activeJobs;
     },

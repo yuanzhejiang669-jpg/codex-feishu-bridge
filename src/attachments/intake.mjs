@@ -91,32 +91,33 @@ export function createAttachmentIntake(deps = {}) {
   function getAckState(chatId) {
     let state = ackStateByChat.get(chatId);
     if (!state) {
-      state = {
-        timer: null,
-        droppedCount: 0,
-        failures: [],
-        lastMessageId: "",
-        lastMessageType: "",
-        hasAdded: false,
-      };
+      state = { timer: null, entries: [] };
       ackStateByChat.set(chatId, state);
     }
     return state;
   }
 
-  function consumePendingAck(chatId) {
-    const state = ackStateByChat.get(chatId);
-    if (!state) return { failures: [], droppedCount: 0 };
-    if (state.timer) clearTimeout(state.timer);
-    ackStateByChat.delete(chatId);
+  function summarize(entries) {
     return {
-      failures: [...(state.failures || [])],
-      droppedCount: Number(state.droppedCount || 0),
+      failures: entries.flatMap(entry => entry.failures),
+      droppedCount: entries.reduce((sum, entry) => sum + entry.droppedCount, 0),
     };
   }
 
-  function cancelPendingAck(chatId) {
-    consumePendingAck(chatId);
+  function consumePendingAck(chatId, { maxSeq = Infinity } = {}) {
+    const state = ackStateByChat.get(chatId);
+    if (!state) return summarize([]);
+    const consumed = state.entries.filter(item => item.seq <= maxSeq);
+    state.entries = state.entries.filter(item => item.seq > maxSeq);
+    if (!state.entries.length) {
+      if (state.timer) clearTimeout(state.timer);
+      ackStateByChat.delete(chatId);
+    }
+    return summarize(consumed);
+  }
+
+  function cancelPendingAck(chatId, options) {
+    consumePendingAck(chatId, options);
   }
 
   function formatPendingAckMessage(total, droppedCount, failures = [], lastMessageType = "") {
@@ -178,13 +179,15 @@ export function createAttachmentIntake(deps = {}) {
         pendingAttachmentStore.cleanup(chatId)
       ));
       // If all pending items were already consumed by a text turn and there are no failures, stay silent.
-      if (!total.length && !current.failures.length) return;
-      const text = formatPendingAckMessage(total, current.droppedCount, current.failures, current.lastMessageType);
+      const { failures, droppedCount } = summarize(current.entries);
+      if (!total.length && !failures.length) return;
+      const last = current.entries.reduce((a, b) => a.seq > b.seq ? a : b);
+      const text = formatPendingAckMessage(total, droppedCount, failures, last.msgType);
       const tag = total.length ? "attachment-received" : "attachment-download-failed";
-      await sendText(chatId, text, tag, current.lastMessageId).catch((error) => {
+      await sendText(chatId, text, tag, last.messageId).catch((error) => {
         log("WARN", "failed to send coalesced attachment ack", {
           chatId,
-          messageId: current.lastMessageId,
+          messageId: last.messageId,
           error: String(error?.message || error).slice(0, 500),
         });
       });
@@ -280,23 +283,18 @@ export function createAttachmentIntake(deps = {}) {
           enqueueSeq,
         });
 
-        const ackState = getAckState(chatId);
-        ackState.lastMessageId = messageId;
-        ackState.lastMessageType = msgType;
-        if (failures.length) ackState.failures.push(...failures);
-
+        let droppedCount = 0;
         if (downloaded.length) {
           const tagged = downloaded.map((item) => (
             enqueueSeq > 0 && !item.enqueueSeq ? { ...item, enqueueSeq } : item
           ));
-          const { droppedCount } = await pendingAttachmentStore.withAttachmentLock(chatId, () => {
+          droppedCount = await pendingAttachmentStore.withAttachmentLock(chatId, () => {
             const added = pendingAttachmentStore.add(chatId, tagged);
             pendingAttachmentStore.cleanup(chatId);
-            return { droppedCount: added?.droppedCount || 0 };
+            return added?.droppedCount || 0;
           });
-          ackState.droppedCount += droppedCount;
-          ackState.hasAdded = true;
         }
+        getAckState(chatId).entries.push({ seq: enqueueSeq, messageId, msgType, failures, droppedCount });
         shouldScheduleAck = true;
       });
     } catch (error) {

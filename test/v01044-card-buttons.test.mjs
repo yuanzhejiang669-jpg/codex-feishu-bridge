@@ -96,6 +96,7 @@ test("v0.10.44 card actions: buttons behave like the owner typing the command", 
   assert.equal(h.anchors.length, 0, "control button dispatches directly without sending an anchor");
   assert.deepEqual(h.synthetic[0], {
     source: "card",
+    targetRunMessageId: "om_run",
     anchor: { messageId: "synthetic_action_evt_stop_0_0_0", chatId: "oc_chat" },
     eventId: "evt_stop_0_0_0",
     replyToMessageId: "om_card",

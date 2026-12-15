@@ -79,7 +79,7 @@ export function renderSystemView(container, actions = {}) {
       ? "正在停止 Bot 并准备安装..."
       : update.status === "blocked" && update.error
         ? `已暂停安装：${update.error}`
-        : update.status === "error" && update.error
+        : ["error", "downloaded"].includes(update.status) && update.error
           ? `更新失败：${update.error}`
           : (update.message || update.status || "未检查");
   const ownerHintText = !settings.ownerOpenId && settings.autoBoundOwnerOpenId

@@ -35,6 +35,7 @@ export function createManagedCardClass({
     }
 
     static async open(chatId, replyToMessageId, initialCard, idempotencyBase) {
+      const startedAt = Date.now();
       const created = await (larkCliJson || larkJsonWithData)([
         "api",
         "POST",
@@ -43,6 +44,7 @@ export function createManagedCardClass({
         "bot",
       ], { type: "card_json", data: JSON.stringify(initialCard) }, { timeoutMs: 12_000, attempts: 1 });
 
+      const createdAt = Date.now();
       const cardId = findDeepKey(created, "card_id");
       if (!cardId) {
         throw new Error(`CardKit create returned no card_id: ${JSON.stringify(created).slice(0, 500)}`);
@@ -99,6 +101,8 @@ export function createManagedCardClass({
 
       const messageId = findDeepKey(sent, "message_id") || "";
       const card = new ManagedCard(cardId, messageId);
+      card.cardCreateMs = createdAt - startedAt;
+      card.cardSendMs = Date.now() - createdAt;
       card.lastFlushAt = 0;
       return card;
     }

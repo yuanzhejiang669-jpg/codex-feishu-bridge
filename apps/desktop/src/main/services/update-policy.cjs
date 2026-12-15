@@ -7,6 +7,7 @@ function buildInstallPlan(bots = []) {
       name: bot.name,
       activeRunCount: Number(bot.activeRunCount || 0),
     })),
+    identities: Object.fromEntries(onlineBots.map(bot => [bot.name, bot.processId])),
     restartNames: onlineBots.map((bot) => bot.name),
   };
 }

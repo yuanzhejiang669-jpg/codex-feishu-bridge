@@ -222,6 +222,7 @@ export function createCommandRouter(deps = {}) {
       case "/stop":
         await stopCurrentJob(chatId, messageId, {
           clearMode: stopClearMode(command.rest),
+          target: event.synthetic_source === "card" ? event.targetRunMessageId : "",
         });
         return;
       case "/stopall":
@@ -2278,6 +2279,7 @@ export function createCommandRouter(deps = {}) {
   }
 
   async function interruptSingleActiveJob(targetChatId, job) {
+    if (activeCodexJobs.get(targetChatId) !== job) return true;
     stoppedJobs.add(job.messageId);
     if (job.rootMessageId) stoppedJobs.add(job.rootMessageId);
 
@@ -2328,7 +2330,7 @@ export function createCommandRouter(deps = {}) {
         await job.client.request("turn/interrupt", { threadId: job.threadId, turnId: job.turnId }, 15_000);
         setTimeout(() => {
           const current = activeCodexJobs.get(targetChatId);
-          if (current?.pid === job.pid) terminateProcessTree(job.pid, true);
+          if (current === job && job.pid) terminateProcessTree(job.pid, true);
         }, 5000).unref?.();
         if (job.finished) await Promise.race([job.finished, delay(15_000)]);
         return activeCodexJobs.get(targetChatId) !== job;
@@ -2343,6 +2345,7 @@ export function createCommandRouter(deps = {}) {
       }
     }
 
+    if (activeCodexJobs.get(targetChatId) !== job) return true;
     terminateProcessTree(job.pid, false);
     setTimeout(() => {
       if (activeCodexJobs.get(targetChatId) === job && job.pid) terminateProcessTree(job.pid, true);
@@ -2427,7 +2430,12 @@ export function createCommandRouter(deps = {}) {
     }
   }
 
-  async function stopCurrentJob(chatId, messageId, { clearMode = "" } = {}) {
+  async function stopCurrentJob(chatId, messageId, { clearMode = "", target = "" } = {}) {
+    const current = activeCodexJobs.get(chatId);
+    if (target && target !== current?.messageId && target !== current?.rootMessageId) {
+      await sendText(chatId, "原任务已经结束，未停止其他任务。", "stop-stale", messageId);
+      return;
+    }
     const cleared = clearMode ? clearQueuedWorkForChat(chatId, { all: clearMode === "all" }) : null;
     const clearedText = cleared
       ? `等待队列 ${cleared.removedQueued} 条、未提交 ${cleared.cancelledPreflight} 条、未发送补充 ${cleared.cancelledPendingSteers} 条`
@@ -2484,6 +2492,10 @@ export function createCommandRouter(deps = {}) {
       return;
     }
     await sendText(chatId, "Stopping", "stop-start", messageId);
+    if (activeCodexJobs.get(chatId) !== job) {
+      await sendText(chatId, "原任务已经结束，未停止其他任务。", "stop-stale", messageId);
+      return;
+    }
     const ended = await interruptSingleActiveJob(chatId, job);
     await sendText(
       chatId,

@@ -83,11 +83,52 @@ if ($latest.active -or (Get-UpgradeSignature $latest) -ne $idleSignature) {
 
 # Use the same recovery marker as the desktop updater, including manually started Bots.
 $recovery = Join-Path $PSScriptRoot '..\src\main\services\update-recovery.cjs'
-$prepare = "const r=require(process.argv[1]);const [root,version,...names]=process.argv.slice(2);if(r.readRecoveryMarker(root))throw Error('Previous update pending');r.writeRecoveryMarker(root,names,version)"
+$recoveryId = [guid]::NewGuid().ToString('N')
+$prepare = "const r=require(process.argv[1]);const [root,version,recoveryId,...names]=process.argv.slice(2);if(r.readRecoveryMarker(root,true))throw Error('Previous update pending');r.writeRecoveryMarker(root,names,version,{exclusive:true,recoveryId})"
 $names = @($before.Keys)
-& $node -e $prepare $recovery $DataRoot $ExpectedVersion @names
+& $node -e $prepare $recovery $DataRoot $ExpectedVersion $recoveryId @names
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare managed Bot recovery' }
 
+$requestedStops = @{}
+$installVerified = $false
+$guard = Join-Path $PSScriptRoot '..\src\main\services\upgrade-guard.cjs'
+function Assert-BotsStopped {
+    & $node -e "require(process.argv[1]).ensureStopped(process.argv[2])" $guard $DataRoot
+    if ($LASTEXITCODE -ne 0) { throw 'Bot state changed during shutdown. Upgrade cancelled.' }
+}
+function Restore-CancelledUpgrade {
+    # A later Bot may have refused while an earlier stop was still in flight.
+    $settleUntil = (Get-Date).AddSeconds(15)
+    foreach ($file in $requestedStops.Keys) {
+        $botPid = $requestedStops[$file]
+        while ((Get-Date) -lt $settleUntil -and (Get-Process -Id $botPid -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 250
+        }
+        if ((Test-Path -LiteralPath $file) -and [IO.File]::ReadAllText($file).Trim() -ceq "upgrade-if-idle:$botPid") {
+            Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+        }
+    }
+    $clear = "const r=require(process.argv[1]);const [root,id]=process.argv.slice(2);if(r.readRecoveryMarker(root,true)?.recoveryId===id)r.clearRecoveryMarker(root)"
+    $checkUntil = (Get-Date).AddSeconds([Math]::Max(90, $before.Count * 30))
+    $notified = $false
+    do {
+        $check = $null
+        try { $check = Get-UpgradeSnapshot } catch { }
+        if ($check -and -not @($before.Keys | Where-Object { $_ -notin $check.bots.name }).Count) {
+            if (-not $notified) {
+                & $node -e $clear $recovery $DataRoot $recoveryId
+                if ($LASTEXITCODE -ne 0) { throw 'Cannot clear completed recovery marker' }
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $DataRoot 'pending-update-recovery.json'))) { return }
+        }
+        if (-not $notified) {
+            Start-Process -FilePath $installedFullPath -ArgumentList @('--background', "--restore-update-bots=$recoveryId") -WindowStyle Hidden | Out-Null
+            $notified = $true
+        }
+        Start-Sleep -Seconds 2
+    } while ((Get-Date) -lt $checkUntil)
+    throw 'Bot recovery could not be confirmed. Check pending-update-recovery.json and the installed client.'
+}
 try {
     foreach ($bot in $latest.bots) {
         $stateDir = Join-Path (Join-Path $runtimeRoot $bot.name) 'state'
@@ -103,8 +144,15 @@ try {
         }
         $stop = Join-Path $stateDir 'bridge.stop'
         $request = [Text.Encoding]::ASCII.GetBytes("upgrade-if-idle:$($bot.pid)")
-        $stream = [IO.File]::Open($stop, 'CreateNew', 'Write', 'None')
-        try { $stream.Write($request, 0, $request.Length) } finally { $stream.Dispose() }
+        $pendingStop = Join-Path $stateDir ("bridge.stop." + $recoveryId + ".tmp")
+        $stream = [IO.File]::Open($pendingStop, 'CreateNew', 'Write', 'None')
+        try {
+            try { $stream.Write($request, 0, $request.Length) } finally { $stream.Dispose() }
+            [IO.File]::Move($pendingStop, $stop)
+            $requestedStops[$stop] = $bot.pid
+        } finally {
+            if (Test-Path -LiteralPath $pendingStop) { Remove-Item -LiteralPath $pendingStop -ErrorAction SilentlyContinue }
+        }
     }
     $stopDeadline = (Get-Date).AddSeconds(15)
     do {
@@ -117,6 +165,7 @@ try {
         $stateDir = Join-Path (Join-Path $runtimeRoot $bot.name) 'state'
         if (Test-Path -LiteralPath (Join-Path $stateDir 'bridge.pid')) { throw 'A Bridge restarted during shutdown' }
     }
+    Assert-BotsStopped
     $desktopProcesses = Get-CimInstance Win32_Process | Where-Object {
         $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).Equals($installedFullPath, [StringComparison]::OrdinalIgnoreCase)
     }
@@ -134,6 +183,7 @@ try {
     } while ((Get-Date) -lt $deadline)
     if ($remaining) { throw 'Installed desktop client did not exit before upgrade' }
 
+    Assert-BotsStopped
     $installer = Start-Process -FilePath $InstallerPath -ArgumentList @('/S') -WindowStyle Hidden -Wait -PassThru
     if ($installer.ExitCode -ne 0) {
         throw "Installer failed with exit code $($installer.ExitCode)"
@@ -159,12 +209,15 @@ try {
     if ($null -eq $uninstall -or (Normalize-ReleaseVersion $uninstall.DisplayVersion) -ne (Normalize-ReleaseVersion $ExpectedVersion)) {
         throw "Windows uninstall registry version mismatch: $($uninstall.DisplayVersion)"
     }
+    $installVerified = $true
 } finally {
     # If the install failed after closing the desktop, relaunch the current version.
     $stillRunning = Get-Process -Name 'Codex Feishu Bridge' -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq $installedFullPath }
     if (-not $stillRunning -and (Test-Path -LiteralPath $installedFullPath)) {
         Start-Process -FilePath $installedFullPath -ArgumentList @('--background') -WindowStyle Hidden | Out-Null
+    } elseif (-not $installVerified -and $stillRunning) {
+        Restore-CancelledUpgrade
     }
 }
 $deadline = (Get-Date).AddSeconds(20)

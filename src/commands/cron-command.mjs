@@ -13,7 +13,7 @@ export const CRON_HELP = [
   "`/cron run <编号>` — 立即执行一次（不影响原计划）",
   "",
   `时间按运行 Bridge 的电脑本地时区计算；每个 Bot 最多 ${CRON_LIMITS.maxJobs} 个任务；只有机器人主人可以使用。`,
-  "电脑关机或 Bot 停止期间错过的任务：6 小时内补跑一次，超过 6 小时跳过本次。",
+  "关机或 Bot 停止期间错过多次时，只补跑最近 6 小时内的最后一次。已发出的任务不会因暂停或删除而中断。",
 ].join("\n");
 
 function clip(text, max) {

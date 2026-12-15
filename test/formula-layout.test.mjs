@@ -22,11 +22,11 @@ test("formula layout adversarial browser regressions", { skip: !executablePath }
   await t.test("KaTeX overlap classes never acquire card borders or padding", async () => {
     await page.setContent(html(String.raw`向量 $\mathbf v$，$(2,3)\neq(3,2)$，$x\notin A$，$\not\subseteq$，$\frac{a}{b}$。`));
     await prepareFormulaCapture(page);
-    const styles = await page.locator(".katex .inner").evaluateAll((nodes) => nodes.map((e) => {
+    const styles = await page.locator(".katex :is(.inner, .katex-inner)").evaluateAll((nodes) => nodes.map((e) => {
       const s = getComputedStyle(e);
       return { padding: s.padding, border: s.borderLeftWidth, width: e.getBoundingClientRect().width };
     }));
-    assert.ok(styles.length > 0, "fixture must exercise KaTeX internal .inner");
+    assert.ok(styles.length > 0, "fixture must exercise KaTeX overlap nodes");
     for (const style of styles) {
       assert.equal(style.padding, "0px");
       assert.equal(style.border, "0px");
@@ -46,7 +46,9 @@ test("formula layout adversarial browser regressions", { skip: !executablePath }
 | 积分 | $\int_0^\infty e^{-x}\,dx$ | $\sum_{i=1}^n\frac{x_i}{n}$ | 中文说明自动换行，不侵入公式。 |`));
     const table = await prepareFormulaCapture(page);
     assert.equal(table.width, 1100);
-    const crossed = await page.locator("td .base").evaluateAll((nodes) => nodes.some((e) => {
+    const bases = page.locator("td :is(.base, .katex-base)");
+    assert.ok(await bases.count() > 0, "fixture must exercise KaTeX table layout");
+    const crossed = await bases.evaluateAll((nodes) => nodes.some((e) => {
       const a=e.getBoundingClientRect(), b=e.closest("td").getBoundingClientRect();
       return a.left < b.left || a.right > b.right;
     }));

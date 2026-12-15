@@ -7,7 +7,7 @@ function createUpdaterService(options) {
   const checkIntervalMs = Math.max(60_000, Number(options.checkIntervalMs ?? 4 * 60 * 60_000));
   let timer = null;
   let interval = null;
-  let installInFlight = false;
+  let installation = null;
   let state = {
     supported,
     status: supported ? "idle" : "unsupported",
@@ -31,7 +31,7 @@ function createUpdaterService(options) {
 
   async function check() {
     if (!supported) return snapshot();
-    if (["checking", "downloading", "installing"].includes(state.status)) return snapshot();
+    if (installation || ["checking", "downloading", "installing"].includes(state.status)) return snapshot();
     publish({ status: "checking", error: "", activeBots: [] });
     try {
       await updater.checkForUpdates();
@@ -41,37 +41,52 @@ function createUpdaterService(options) {
     return snapshot();
   }
 
+  // electron-updater reports some launch failures via "error" without throwing.
+  // Keep the transaction until exit, even after quitAndInstall has returned.
+  function failInstall(attempt, error) {
+    if (attempt.failure) return attempt.failure;
+    attempt.error = error;
+    attempt.failure = Promise.resolve().then(async () => {
+      let message = String(error?.message || error);
+      try {
+        await attempt.transaction?.rollback?.();
+      } catch (recoveryError) {
+        message += "。恢复异常：" + String(recoveryError?.message || recoveryError);
+      } finally {
+        if (installation === attempt) installation = null;
+        publish({ status: "downloaded", error: message, activeBots: [] });
+      }
+    });
+    return attempt.failure;
+  }
+
   async function install() {
     if (!supported) throw new Error(state.unsupportedReason);
-    if (installInFlight || state.status === "installing") return snapshot();
+    if (installation || state.status === "installing") return snapshot();
     if (!["downloaded", "blocked"].includes(state.status)) throw new Error("更新尚未下载完成");
-    const plan = buildInstallPlan(await options.inspectBots());
-    if (!plan.allowed) {
-      publish({ status: "blocked", activeBots: plan.activeBots, error: "请等待活动任务结束后再安装" });
-      return snapshot();
-    }
-    installInFlight = true;
-    publish({ status: "installing", progress: 100, error: "", activeBots: [] });
-    let transaction = null;
+    const attempt = { version: state.latestVersion };
+    installation = attempt;
     try {
-      transaction = await options.prepareInstall(plan.restartNames, state.latestVersion);
-      await new Promise((resolve, reject) => {
-        setImmediate(() => {
-          try {
-            updater.quitAndInstall(true, true);
-            resolve();
-          } catch (error) {
-            reject(error);
-          }
-        });
-      });
+      const plan = buildInstallPlan(await options.inspectBots());
+      if (attempt.error) throw attempt.error;
+      if (!plan.allowed) {
+        installation = null;
+        return publish({ status: "blocked", activeBots: plan.activeBots, error: "请等待活动任务结束后再安装" });
+      }
+      publish({ status: "installing", progress: 100, error: "", activeBots: [] });
+      attempt.transaction = await options.prepareInstall(plan.restartNames, attempt.version, plan.identities);
+      await new Promise(resolve => setImmediate(resolve));
+      if (attempt.error) throw attempt.error;
+      attempt.launching = true;
+      const started = await updater.quitAndInstall(true, true);
+      if (attempt.error) throw attempt.error;
+      if (started === false) throw new Error("安装器未启动");
+      return snapshot();
     } catch (error) {
-      installInFlight = false;
-      await transaction?.rollback?.();
-      publish({ status: "downloaded", error: String(error?.message || error), activeBots: [] });
+      await failInstall(attempt, error);
+      if (state.error && state.error !== String(error?.message || error)) throw Error(state.error, { cause: error });
       throw error;
     }
-    return snapshot();
   }
 
   function start() {
@@ -102,10 +117,14 @@ function createUpdaterService(options) {
       progress: 0,
       error: "",
     }));
-    updater.on("error", (error) => publish({
-      status: "error",
-      error: String(error?.message || error),
-    }));
+    updater.on("error", (error) => {
+      if (installation) {
+        installation.error ||= error;
+        if (installation.launching) void failInstall(installation, installation.error);
+        return;
+      }
+      publish({ status: "error", error: String(error?.message || error) });
+    });
     timer = setTimeout(() => {
       timer = null;
       void check();

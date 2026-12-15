@@ -198,6 +198,7 @@ export function createCardActionHandler({
   sendQuickActionsPanel = null,
   sendResetConfirmCard = null,
   getRunPrompt = null,
+  getRetryInput = null,
   log = () => {},
   now = () => Date.now(),
   dedupeWindowMs = 10 * 60_000,
@@ -228,6 +229,8 @@ export function createCardActionHandler({
     });
     enqueueSynthetic({
       source: "card",
+      ...(!parsed.chatScoped && ["stop", "stop_queue"].includes(parsed.action) && { targetRunMessageId: parsed.runMessageId }),
+      ...(parsed.action === "retry" && { retryRunMessageId: parsed.runMessageId }),
       anchor,
       ...(useDirect && { eventId: parsed.eventId, replyToMessageId: parsed.cardMessageId }),
       chatType: parsed.chatType,
@@ -339,9 +342,11 @@ export function createCardActionHandler({
     }
 
     if (parsed.action === "retry") {
-      const promptText = String((typeof getRunPrompt === "function" ? getRunPrompt(parsed.runMessageId, parsed.chatId) : "") || "").trim();
+      const promptText = getRetryInput
+        ? getRetryInput(parsed.runMessageId, parsed.chatId)?.text
+        : getRunPrompt?.(parsed.runMessageId, parsed.chatId)?.trim();
       if (!promptText) {
-        await notify(parsed.chatId, "这条消息的原始内容已过期或仅包含附件，请直接重发。", parsed.cardMessageId || parsed.runMessageId);
+        await notify(parsed.chatId, "这条消息的原始内容已过期或附件不可用，请将原文和附件一起重发。", parsed.cardMessageId || parsed.runMessageId);
         return;
       }
       await dispatchSynthetic(parsed, { text: promptText, anchorText: "🔄 重试上一条消息（来自卡片按钮）" });

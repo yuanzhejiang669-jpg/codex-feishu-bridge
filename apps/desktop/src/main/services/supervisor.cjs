@@ -643,15 +643,30 @@ async function startManagedBotDirect(bot, codexHome, options) {
 async function stopManagedBotDirect(current, options) {
   const paths = posixRuntimePaths(options, current.name);
   fs.mkdirSync(paths.stateDir, { recursive: true });
-  fs.writeFileSync(path.join(paths.stateDir, "bridge.stop"), `${new Date().toISOString()}\n`, "utf8");
   const force = options.force === true;
+  const file = path.join(paths.stateDir, "bridge.stop");
+  const request = force ? new Date().toISOString() : "upgrade-if-idle:" + current.processId;
+  if (force) {
+    fs.writeFileSync(file, request + "\n", "utf8");
+  } else {
+    // A file watcher must never observe a partial request as an unconditional stop.
+    const temp = file + "." + crypto.randomUUID() + ".tmp";
+    try {
+      fs.writeFileSync(temp, request + "\n", { encoding: "utf8", flag: "wx" });
+      fs.linkSync(temp, file);
+    } finally { fs.rmSync(temp, { force: true }); }
+  }
   const platform = options.platform || process.platform;
-  const deadline = Date.now() + (force ? 2_000 : platform === "win32" ? 5_000 : 10_000);
+  const deadline = Date.now() + (force ? 2_000 : options.idleStopTimeoutMs ?? 15_000);
   while (Date.now() < deadline) {
     if (!isProcessAlive(current.processId)) break;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   if (isProcessAlive(current.processId)) {
+    if (!force) {
+      try { if (fs.readFileSync(file, "utf8").trim() === request) fs.rmSync(file, { force: true }); } catch {}
+      throw Object.assign(new Error("Bot 拒绝退出或未能在空闲时限内停止：" + current.name), { code: "BOT_ACTIVE" });
+    }
     if (platform === "win32") {
       try {
         await new Promise((resolve, reject) => require("node:child_process").execFile(
@@ -692,8 +707,11 @@ async function stopManagedBotDirect(current, options) {
       }
     }
   }
-  fs.rmSync(path.join(paths.stateDir, "bridge.pid"), { force: true });
-  fs.rmSync(path.join(paths.stateDir, "bridge.stop"), { force: true });
+  const pidFile = path.join(paths.stateDir, "bridge.pid");
+  if (fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8").trim() === String(current.processId)) {
+    fs.rmSync(pidFile, { force: true });
+  }
+  if (fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() === request) fs.rmSync(file, { force: true });
 }
 
 function findManagedBot(name, options) {
@@ -847,7 +865,22 @@ async function launchBot(bot, engine, options) {
 async function stopManagedBot(name, options) {
   const bot = findManagedBot(name, options);
   const current = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData, name)).find((item) => item.name === name);
+  if (options.expectedPid && (!current?.online || current.processId !== options.expectedPid)) {
+    throw Error("Bot 进程已经变化：" + name);
+  }
   if (!current?.online) return current;
+  if (!options.force) {
+    const state = path.join(current.runtimeRoot, "state");
+    const owner = readJson(path.join(state, "bridge.lock.json"));
+    const file = path.join(state, "active-runs.json");
+    const value = readJson(file);
+    if (owner && (owner.pid !== current.processId || owner.instance !== name)) throw Error("Bot 身份不一致：" + name);
+    if (options.expectedPid && !owner) throw Error("无法确认 Bot 身份：" + name);
+    if (owner?.tracksActiveRuns || fs.existsSync(file) || fs.existsSync(path.join(state, "sessions.json"))) {
+      if (!value?.runs || typeof value.runs !== "object" || Array.isArray(value.runs)) throw Error("无法确认 Bot 任务状态：" + name);
+      current.activeRunCount = activeRunCount(value);
+    }
+  }
   if (current.activeRunCount > 0 && !options.force) {
     const error = new Error(`Bot 仍有 ${current.activeRunCount} 个活动任务，已拒绝停止`);
     error.code = "BOT_ACTIVE";
@@ -998,6 +1031,7 @@ async function restartOnlineManagedBots(options) {
 }
 
 module.exports = {
+  resolveBridgeIdentityModule,
   probeRuntime,
   directBridgeEnvironment,
   inspectManagedBots,

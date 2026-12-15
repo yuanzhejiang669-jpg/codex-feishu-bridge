@@ -98,11 +98,11 @@ function createRecoverySupervisor(options) {
     void tick();
   }
 
-  function stop() {
+  function stop({ drain = true } = {}) {
     stopped = true;
     if (timer) clearInterval(timer);
     timer = null;
-    return inFlightPromise ? inFlightPromise.catch(() => {}) : Promise.resolve();
+    return drain && inFlightPromise ? inFlightPromise.catch(() => {}) : Promise.resolve();
   }
 
   return { snapshot, start, stop, tick };

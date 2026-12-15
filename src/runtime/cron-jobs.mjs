@@ -1,4 +1,5 @@
-import { readJsonFile, writeJsonFileAtomicSync } from "../utils/json.mjs";
+import fs from "node:fs";
+import { writeJsonFileAtomicSync } from "../utils/json.mjs";
 
 export const CRON_LIMITS = Object.freeze({
   maxJobs: 20,
@@ -132,14 +133,36 @@ export function nextRunAfter(schedule, afterMs) {
   }
 }
 
+function latestDue(schedule, first, now) {
+  if (schedule.kind === "once") return first;
+  if (schedule.kind === "interval") {
+    const step = schedule.minutes * 60_000;
+    return first + Math.floor((now - first) / step) * step;
+  }
+  // A calendar schedule can have at most one occurrence in the catch-up window.
+  const recent = nextRunAfter(schedule, now - CRON_LIMITS.catchUpMs - 1);
+  return recent && recent >= first && recent <= now ? recent : first;
+}
+
+function isValidSchedule(s) {
+  if (!SCHEDULE_KINDS.includes(s?.kind)) return false;
+  if (s.kind === "once") return Number.isSafeInteger(s.at) && s.at > 0;
+  if (s.kind === "interval") return Number.isInteger(s.minutes)
+    && s.minutes >= CRON_LIMITS.minIntervalMinutes && s.minutes <= CRON_LIMITS.maxIntervalMinutes;
+  return Number.isInteger(s.hour) && Number.isInteger(s.minute) && parseTime(s.hour, s.minute)
+    && (s.kind !== "weekly" || (Number.isInteger(s.weekday) && s.weekday >= 0 && s.weekday <= 6));
+}
+
 function isValidJob(job) {
   return Boolean(
     job
-      && Number.isInteger(job.id) && job.id > 0
+      && Number.isSafeInteger(job.id) && job.id > 0
       && typeof job.chatId === "string" && job.chatId
       && ["p2p", "group"].includes(job.chatType)
       && typeof job.prompt === "string" && job.prompt
-      && job.schedule && SCHEDULE_KINDS.includes(job.schedule.kind),
+      && isValidSchedule(job.schedule) && typeof job.enabled === "boolean"
+      && Number.isSafeInteger(job.nextRunAt) && job.nextRunAt >= (job.enabled ? 1 : 0)
+      && (job.schedule.kind !== "once" || !job.enabled || job.schedule.at === job.nextRunAt),
   );
 }
 
@@ -149,14 +172,33 @@ export function createCronJobs({ file, now = () => Date.now() } = {}) {
   if (!file) throw new Error("cron store file is required");
 
   function read() {
-    const data = readJsonFile(file);
-    const jobs = Array.isArray(data?.jobs) ? data.jobs.filter(isValidJob) : [];
-    const maxId = jobs.reduce((max, job) => Math.max(max, job.id), 0);
-    const nextId = Math.max(Number(data?.nextId) || 1, maxId + 1);
-    return { version: 1, nextId, jobs };
+    let raw;
+    try {
+      raw = fs.readFileSync(file, "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT") return { version: 1, nextId: 1, jobs: [] };
+      throw new Error("定时任务表读取失败，未修改原文件", { cause: error });
+    }
+    let data;
+    try {
+      data = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    } catch (error) {
+      throw new Error("定时任务表解析失败，未修改原文件", { cause: error });
+    }
+    validate(data);
+    return data;
+  }
+
+  function validate(data) {
+    if (data?.version !== 1 || !Number.isSafeInteger(data.nextId) || data.nextId < 1
+      || !Array.isArray(data.jobs) || !data.jobs.every(job => isValidJob(job) && job.id < data.nextId)
+      || new Set(data.jobs.map(job => job.id)).size !== data.jobs.length) {
+      throw new Error("定时任务表格式异常，未修改原文件");
+    }
   }
 
   function write(data) {
+    validate(data);
     writeJsonFileAtomicSync(file, data);
   }
 
@@ -232,17 +274,17 @@ export function createCronJobs({ file, now = () => Date.now() } = {}) {
 
   // Claims due jobs and persists their NEXT run time before returning them,
   // so a crash right after this call can never fire the same occurrence twice.
-  function takeDue() {
+  function takeDue(limit = CRON_LIMITS.maxFiresPerTick) {
     const data = read();
     const t = now();
     const due = [];
     let changed = false;
     for (const job of data.jobs) {
       if (!job.enabled || !Number(job.nextRunAt) || job.nextRunAt > t) continue;
-      if (due.length >= CRON_LIMITS.maxFiresPerTick) break;
-      const scheduledAt = job.nextRunAt;
+      if (due.length >= limit) break;
+      const scheduledAt = latestDue(job.schedule, job.nextRunAt, t);
       const missed = t - scheduledAt > CRON_LIMITS.catchUpMs;
-      const next = nextRunAfter(job.schedule, t);
+      const next = nextRunAfter(job.schedule, job.schedule.kind === "interval" ? scheduledAt : t);
       job.nextRunAt = next || 0;
       if (job.schedule.kind === "once" || !next) job.enabled = false;
       changed = true;
@@ -264,21 +306,34 @@ export function createCronJobs({ file, now = () => Date.now() } = {}) {
 
 export function startCronScheduler({ cronJobs, fire, tickMs = CRON_LIMITS.tickMs, isShuttingDown = () => false, log = () => {} } = {}) {
   let running = false;
+  let stopped = false;
 
   async function tick() {
     if (running || isShuttingDown()) return 0;
     running = true;
     let fired = 0;
     try {
-      for (const job of cronJobs.takeDue()) {
-        try {
-          await fire(job);
-          cronJobs.markResult(job.id, "fired");
-          fired += 1;
-        } catch (error) {
-          const message = String(error?.message || error).slice(0, 200);
-          cronJobs.markResult(job.id, `failed: ${message}`);
-          log("WARN", "cron job fire failed", { jobId: job.id, chatId: job.chatId, error: message });
+      // Claim immediately before dispatch. A later job may be paused while fire awaits I/O.
+      let remaining = CRON_LIMITS.maxFiresPerTick;
+      while (remaining > 0 && !stopped && !isShuttingDown()) {
+        const batch = cronJobs.takeDue(1);
+        if (!batch.length) break;
+        for (const job of batch) {
+          remaining -= 1;
+          let status = "fired";
+          try {
+            await fire(job);
+            fired += 1;
+          } catch (error) {
+            const message = String(error?.message || error).slice(0, 200);
+            status = `failed: ${message}`;
+            log("WARN", "cron job fire failed", { jobId: job.id, chatId: job.chatId, error: message });
+          }
+          try {
+            cronJobs.markResult(job.id, status);
+          } catch (error) {
+            log("ERROR", "cron result write failed", { jobId: job.id, status, error: String(error) });
+          }
         }
       }
     } catch (error) {
@@ -291,5 +346,5 @@ export function startCronScheduler({ cronJobs, fire, tickMs = CRON_LIMITS.tickMs
 
   const timer = setInterval(() => { void tick(); }, Math.max(1000, Number(tickMs) || CRON_LIMITS.tickMs));
   timer.unref?.();
-  return { tick, stop: () => clearInterval(timer) };
+  return { tick, stop: () => { stopped = true; clearInterval(timer); } };
 }

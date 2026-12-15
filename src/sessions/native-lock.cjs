@@ -31,6 +31,12 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// On Windows the preceding owner can be unlinking owner.json just as a
+// contender opens it. Retry acquisition within the original deadline only.
+function retryOwnerRead(error, deadline) {
+  return ['EACCES', 'EPERM', 'EBUSY'].includes(error.code) && Date.now() < deadline;
+}
+
 function lockDirectory(directory, owner, waitMs = 0) {
   const parent = path.dirname(directory);
   fs.mkdirSync(parent, { recursive: true });
@@ -72,7 +78,13 @@ function lockDirectory(directory, owner, waitMs = 0) {
     } catch (error) {
       if (error.code === 'ENOENT') continue;
       if (error.code !== 'EEXIST') throw error;
-      const previous = read(path.join(directory, 'owner.json'), null);
+      let previous;
+      try { previous = read(path.join(directory, 'owner.json'), null); }
+      catch (readError) {
+        if (!retryOwnerRead(readError, deadline)) throw readError;
+        Atomics.wait(sleepBuffer, 0, 0, 20);
+        continue;
+      }
       const abandoned = previous ? !alive(previous.pid) : age() > 5_000;
       if (abandoned) {
         const marker = path.join(parent, `${prefix}${process.pid}-${crypto.randomUUID()}`);
@@ -140,7 +152,13 @@ async function lockDirectoryAsync(directory, owner, waitMs = 2000) {
     } catch (error) {
       if (error.code === 'ENOENT') continue;
       if (error.code !== 'EEXIST') throw error;
-      const previous = await readAsync(ownerFile, null);
+      let previous;
+      try { previous = await readAsync(ownerFile, null); }
+      catch (readError) {
+        if (!retryOwnerRead(readError, deadline)) throw readError;
+        await delay(20);
+        continue;
+      }
       const abandoned = previous ? !alive(previous.pid) : (await age()) > 5_000;
       if (abandoned) {
         const marker = path.join(parent, `${prefix}${process.pid}-${crypto.randomUUID()}`);

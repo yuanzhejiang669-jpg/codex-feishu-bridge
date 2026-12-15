@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 import urllib.request
@@ -311,7 +312,17 @@ class TavilyRouter:
             tmp.flush()
             os.fsync(tmp.fileno())
             temp_name = tmp.name
-        os.replace(temp_name, self.state_path)
+        try:
+            for attempt in range(4):
+                try:
+                    os.replace(temp_name, self.state_path)
+                    return
+                except PermissionError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 3:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        finally:
+            Path(temp_name).unlink(missing_ok=True)
 
     def _current_period(self) -> str:
         now = datetime.now(timezone.utc)

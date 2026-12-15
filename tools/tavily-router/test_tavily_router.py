@@ -107,6 +107,27 @@ class TavilyRouterTest(unittest.TestCase):
         spec.loader.exec_module(server)
         self.assertEqual("Bearer [REDACTED]", server.sanitize("Bearer opaque-value"))
 
+    def test_state_replace_retries_a_temporary_windows_sharing_error(self) -> None:
+        replace = os.replace
+        busy = PermissionError("busy")
+        busy.winerror = 5
+        calls = []
+
+        def transient(src, dest):
+            calls.append(dest)
+            if len(calls) == 1:
+                raise busy
+            replace(src, dest)
+
+        with patch("tavily_router_core.os.replace", side_effect=transient):
+            self.router._write_state({"count": 1})
+        self.assertEqual(len(calls), 2)
+        with patch("tavily_router_core.os.replace", side_effect=busy):
+            with self.assertRaises(PermissionError):
+                self.router._write_state({"count": 2})
+        self.assertEqual(json.loads(self.state_path.read_text(encoding="utf-8")), {"count": 1})
+        self.assertEqual(list(self.state_path.parent.glob("*.tmp")), [])
+
     def test_usage_exhaustion_removes_key_from_available_set(self) -> None:
         response = {"account": {"current_plan": "Researcher", "plan_usage": 1000, "plan_limit": 1000}}
         with patch.object(self.router, "_perform_usage_request", return_value=response):

@@ -145,6 +145,7 @@
 | 阶段 / 指标 | 满血直连正常基线 | 回退 / 异常告警线 | 代码与遥测锚点 |
 | --- | --- | --- | --- |
 | 飞书卡片打开（`cardOpenMs`，与模型并行） | `400–1400 ms`（2 次直连 HTTPS） | `P50 > 2500 ms` 或 `parallelWithCodex: false` | `codex-feishu-bridge.mjs` / `managed-card.mjs` |
+| 建卡、投递及模型首次正文 | 分别报告 P50、P95 和样本数 | 仅比较同渠道、同配置、同类任务 | `cardCreateMs` 和 `cardSendMs` 是建卡及消息投递两阶段。`firstAgentTextMs` 从 Codex 的 turn/start 返回并保存状态后计到 Bridge 首次观察到助手非空文字，包含可能的工具等待，无法直接代表手机显示时间。 |
 | 飞书单次更卡 / 按钮回包 / 小附件下载 | `< 300 ms`（直连 HTTPS） | `> 1500 ms`（疑似退回 `lark-cli.exe`） | `direct-api.mjs` / `lark-cli.mjs` |
 | 本地斜杠命令（`/status` `/model` `/provider` `/list`） | `< 500 ms`（不进 LLM） | `> 2000 ms` | `src/commands/router.mjs` |
 | 悬浮卡片配置切换（`/provider` `/model` `/effort`） | 缓存命中 `< 0.5 s`；首查目录 `< 1.5 s`；原路回切 `< 2 s`；目录外冷测活 `< 5 s`（带即时进度提示） | 常规/原路回切 `> 4 s`（疑似绕过 `modelListCache`、冷拉 `codex.exe` 或未带 `disableMcp: true`） | `src/codex/runner.mjs` / `src/commands/router.mjs` / `L4 第 1.5 步` `recentCommand24h` |
@@ -610,6 +611,7 @@ $residentMb = [math]::Round($deskMb + $botMb + $larkMb + $conMb, 1)
 # 2) 在线与直连配置、24 小时内的日志样本和附件目录体积
 $autoStartBots = 0; $onlineBots = 0; $onlineWithSecret = 0; $missingSecretBots = @()
 $cardOpenSamples = @(); $parallelHits = 0; $cmdLatencySamples = @()
+$stageMs = @{ cardCreateMs = @(); cardSendMs = @(); preTurnMs = @(); firstAgentTextMs = @() }
 $windowEnd = Get-Date
 $cutoff = $windowEnd.AddHours(-24)
 $invalidLogRows = 0
@@ -660,6 +662,9 @@ if (Test-Path -LiteralPath $managedRoot) {
                 if ($line -match '"cardOpenMs":(\d+)') {
                   $cardOpenSamples += [int]$Matches[1]
                   if ($line -match '"parallelWithCodex":true') { $parallelHits++ }
+                }
+                foreach ($stage in @($stageMs.Keys)) {
+                  if ($line -match ('"' + $stage + '":(\d+)')) { $stageMs[$stage] += [int]$Matches[1] }
                 }
                 if ($line -match 'command completed' -and $line -match '"durationMs":(\d+)') {
                   $cmdLatencySamples += [int]$Matches[1]
@@ -725,6 +730,15 @@ $larkPerBot = if ($onlineBots -gt 0) { [math]::Round(($larkProcs.Count / [double
     grandTotalMb     = [math]::Round($residentMb + $engMb, 1)
   }
   attachmentsDiskMb   = [math]::Round($attBytes / 1MB, 1)
+  recentStages24h     = @(foreach ($stage in ($stageMs.Keys | Sort-Object)) {
+    $samples = @($stageMs[$stage] | Sort-Object)
+    $n = $samples.Count
+    [pscustomobject]@{
+      stage = $stage; samples = $n
+      p50Ms = if ($n) { $samples[[math]::Floor(($n - 1) * 0.50)] } else { $null }
+      p95Ms = if ($n) { $samples[[math]::Floor(($n - 1) * 0.95)] } else { $null }
+    }
+  })
   recentCardOpen24h   = [pscustomobject]@{
     samples             = $cnt
     minMs               = if ($cnt -gt 0) { $sortedOpen[0] } else { $null }
@@ -774,7 +788,9 @@ if ($LASTEXITCODE -ne 0) { Write-Warning 'Check the reported instances against t
 npm audit --omit=dev
 $engineAuditExit = $LASTEXITCODE
 npm --prefix apps/desktop audit --omit=dev
-if ($engineAuditExit -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Review dependency audit results.' }
+$desktopAuditExit = $LASTEXITCODE
+npm --prefix apps/desktop/proxy-runtime audit --omit=dev
+if ($engineAuditExit -ne 0 -or $desktopAuditExit -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Review dependency audit results.' }
 ```
 
 逐套核对发现数、通过数、失败数与跳过原因。零用例和全跳过记未验证。诊断工具若只读取样例配置，应对实际受管实例单独核实，不能拿样例结果推断真实在线状态。
@@ -834,6 +850,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 ### L5.3 故障模拟与灾难恢复演练（大版本/架构变更必做）
 - [ ] **网络与上游抖动自愈**：模拟断网重连、切换代理节点、飞书令牌过期或上游 `429`/断流，验证自动重连与回退不卡死 Bot；
 - [ ] **异常断电与配置损坏恢复**：测试坏 JSON / 带 UTF-8 BOM / 缺失可选字段时的降级提示与原子回滚；
+- [ ] **依赖与文件占用回归**。KaTeX 更新后用真实浏览器确认表格能容纳公式、超宽公式退回原文且定位到有效节点。Windows 上分别模拟短暂占用和持续拒绝读取共享锁或替换状态文件，确认限时内能恢复，超时不误判锁已释放，原数据保留。
 - [ ] **升级失败回滚演练**。在隔离副本按 L2.8 和 S29 验证兼容与不兼容两条路径。兼容时逐一核对 20 个测试 Bot 的配置、加密存储与会话。不兼容时检查是否在写入前停止。
 
 ### L5.4 标准化四态验收报告模板
@@ -854,7 +871,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 
 ### L5.5 历史故障回归表
 
-初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。表中级别用于安排复测，按本次影响可以上调。
+初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，合计 69 组。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
 
 | 编号 | 级别 | 复查动作 | 通过标准及证据 |
 | --- | --- | --- | --- |
@@ -912,6 +929,21 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H66-17 | P3 | 展开面板跨过两次 10 秒轮询，连续输入搜索词 | 展开与焦点保持，最终列表符合最后一次输入 |
 | H67-01 | P1 | 按 L2.5 模拟旧进程异常退出，再以会话被写入作对照 | 只恢复归属明确且未变化的原会话，历史不变，不重放旧指令 |
 | H67-02 | P0 | 按 L2.5 让当前 Bot 工作，再等待空闲，另测停机前突然来新任务 | 先测得已知任务，忙时不安装，空闲后复核身份和任务，出现新任务就中止 |
+| H68-01 | P0 | 同时提交重启和保存，后台恢复检查排在队尾 | 两项操作完成，后续恢复检查可运行，队列归零 |
+| H68-02 | P0 | 分别在客户端与脚本预检时破坏任务记录、变更 PID、停机前新增任务 | 两条路径都阻止安装，首次无 Bot 安装可正常通过客户端预检 |
+| H68-03 | P0 | 附件下载、独立命令、定时派发或侧边事件在途时触发条件停机 | 忙时拒绝，完成后可退出，拒绝和超时都不转强停 |
+| H68-04 | P0 | 让安装器同步抛错、立即报错、延迟或重复回报错误 | 每次失败只回滚一次，重新提供服务且可再次预检 |
+| H68-05 | P1 | 一项快速拒绝、另一项慢停，另测 Windows 脚本中途取消 | 等待停机结果后恢复所有原在线实例，含手动启动项，按本次标记处理，失败项单列 |
+| H68-06 | P1 | 去重锁成功，摘要写盘失败，重送同一事件并投递新消息 | 原事件进入队列一次，重送不重复执行，新消息可处理 |
+| H68-07 | P1 | 点任务 A 的停止或停止并清队，在执行前切入 B | B 不被停止，B 的排队消息保留，对照组仍可停止 A |
+| H68-08 | P1 | A 附图后再存图 B，重试 A 或触发定时消息，另测原图撤回和失效 | 重试只带 A 的附件，失效时提示重发，B 和回执留给下一条手工消息 |
+| H68-09 | P1 | 任务表截断、结构损坏、编号冲突或含单条坏任务时新增任务 | 明确失败，原始字节不变，空目录可正常新建 |
+| H68-10 | P1 | 同时到期三项，首项回写失败、期间暂停或删除下一项，另测跨日补跑 | 未派发任务仍可领取，已暂停或删除的任务不再领取，最近 6 小时最多补最后一次且间隔不漂移 |
+| H68-11 | P1 | 通过托盘和忙碌提示框分别仅退出界面 | 使用内置代理时保留代理及托盘并可重开窗口，无代理时可退出界面进程 |
+| H68-12 | P2 | 读取在线名单失败或部分实例拒绝完整退出 | 提示失败项并取消退出，已停实例尝试恢复，代理不关闭 |
+| H68-13 | P2 | 预检较慢时快速点两次安装 | 预检和安装各启动一次，预检失败能重试 |
+| H68-14 | P2 | 先发文字再发图片，打乱下载完成次序 | 文字只消费其序号以前的附件和回执，后续失败提示仍送达 |
+| H68-15 | P2 | 轮询在途时进入输入框或抽屉，另测连续强刷 | 草稿不丢，较弱的在途刷新后只补一次强刷，调用者收到新值 |
 
 #### 复查依据与已有自动化入口
 
@@ -927,6 +959,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [0.10.65](../apps/desktop/docs/release-0.10.65.md) | 5 | `v01065-floating-card-and-provider-speed.test.mjs` | 切换另测 |
 | [0.10.66](../apps/desktop/docs/release-0.10.66.md) | 17 | `v01066-full-stack-speed-optimizations.test.mjs` | `v01066-desktop-speed.test.cjs` |
 | [0.10.67](../apps/desktop/docs/release-0.10.67.md) | 2 | `interrupted-upgrade.test.mjs` | `restart-selection-ui.test.cjs` |
+| [0.10.68](../apps/desktop/docs/release-0.10.68.md) | 15 | `v01068-stability.test.mjs` | `v01068-stability.test.cjs` |
 
 在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 
@@ -937,7 +970,8 @@ $historyTests = @(
   'apps/desktop/test/v01063-final-audit-fixes.test.cjs', 'test/v01064-app-server-pool-writer-lock.test.mjs',
   'test/v01065-floating-card-and-provider-speed.test.mjs', 'test/v01066-full-stack-speed-optimizations.test.mjs',
   'apps/desktop/test/v01066-desktop-speed.test.cjs', 'test/interrupted-upgrade.test.mjs',
-  'apps/desktop/test/restart-selection-ui.test.cjs'
+  'apps/desktop/test/restart-selection-ui.test.cjs',
+  'test/v01068-stability.test.mjs', 'apps/desktop/test/v01068-stability.test.cjs'
 )
 & node --test --test-concurrency=1 @historyTests
 if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
@@ -1060,7 +1094,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
 | 验证通过覆盖率 | 通过数 ÷ 适用数 | H、S 两表分别至少 95%，所有适用 P0/P1 必须通过 |
 | 历史故障检出率 | 能正确报错的已知故障样例数 ÷ 事前登记的适用故障样例数 | 单独在隔离的旧版或可复现样例上验证，正常对照须通过。未复现或未测保留在分母，列明漏检编号 |
 
-按原始整数比较，不能先四舍五入。分母为零时报告“无适用样本”，不能报 100%。例如初始范围全适用时，历史表至少 **52/54**，演练表至少 **45/47**，其中 **59 个 P0/P1** 全部通过。即使 100/101 通过，余下一项若是忙时误停 Bot，仍未达标。达到覆盖目标后仍按原有 P0–P3 规则处理缺陷。
+按原始整数比较，不能先四舍五入。分母为零时报告“无适用样本”，不能报 100%。例如v0.10.68 范围全适用时，历史表至少 **66/69**，演练表至少 **45/47**，其中 **70 个 P0/P1** 全部通过。即使 115/116 通过，余下一项若是忙时误停 Bot，仍未达标。达到覆盖目标后仍按原有 P0–P3 规则处理缺陷。
 
 #### 历史故障回放
 
@@ -1097,7 +1131,7 @@ function Measure-BridgeScenarioCoverage {
     }
   }
   # 防止整段表格被误删后分母缩小。新增编号可直接参与计分。
-  $counts = @(15,3,2,7,3,5,17,2)
+  $counts = @(15,3,2,7,3,5,17,2,15)
   $baseline = @(
     for ($i=0; $i -lt $counts.Count; $i++) {
       for ($j=1; $j -le $counts[$i]; $j++) { 'H{0}-{1:00}' -f (60+$i),$j }
