@@ -17,7 +17,7 @@ export function normalizeProviderSwitch(value) {
 // Persist intent before touching defaults, and the final selection/binding in
 // one session-store write. A crash in the committing phase can roll forward.
 export function createProviderSwitchController({ save, prepare, snapshotDefaults, applyDefaults, restoreDefaults, validate = () => {} }) {
-  async function execute(session, transaction, recovering = false) {
+  async function execute(session, transaction, recovering = false, context = null) {
     const oldSelection = selection(session);
     const oldBinding = {
       ...normalizeThreadContinuity(session),
@@ -31,7 +31,7 @@ export function createProviderSwitchController({ save, prepare, snapshotDefaults
     let defaultsApplied = false;
     let preparedTransition = null;
     try {
-      const binding = await prepare(session, staged);
+      const binding = context ? await prepare(session, staged, context) : await prepare(session, staged);
       validate(session);
       preparedTransition = session.codexThreadTransition;
       transaction.stage = 'prepared';
@@ -72,9 +72,9 @@ export function createProviderSwitchController({ save, prepare, snapshotDefaults
     }
   }
   return {
-    async switch(session, target, defaults = null) {
+    async switch(session, target, defaults = null, context = null) {
       if (session.providerSwitchTransaction?.stage === 'committing') await this.recover(session);
-      return execute(session, { id: crypto.randomUUID(), stage: 'preparing', target: selection(target), defaults, beforeDefaults: null });
+      return execute(session, { id: crypto.randomUUID(), stage: 'preparing', target: selection(target), defaults, beforeDefaults: null }, false, context);
     },
     async recover(session) {
       const transaction = normalizeProviderSwitch(session.providerSwitchTransaction);

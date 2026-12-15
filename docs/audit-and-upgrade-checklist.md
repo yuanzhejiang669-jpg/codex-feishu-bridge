@@ -141,6 +141,7 @@
 | 飞书卡片打开（`cardOpenMs`，与模型并行） | `400–1400 ms`（2 次直连 HTTPS） | `P50 > 2500 ms` 或 `parallelWithCodex: false` | `codex-feishu-bridge.mjs` / `managed-card.mjs` |
 | 飞书单次更卡 / 按钮回包 / 小附件下载 | `< 300 ms`（直连 HTTPS） | `> 1500 ms`（疑似退回 `lark-cli.exe`） | `direct-api.mjs` / `lark-cli.mjs` |
 | 本地斜杠命令（`/status` `/model` `/provider` `/list`） | `< 500 ms`（不进 LLM） | `> 2000 ms` | `src/commands/router.mjs` |
+| 悬浮卡片配置切换（`/provider` `/model` `/effort`） | 缓存命中 `< 0.5 s`；首查目录 `< 1.5 s`；目录外冷测活 `< 5 s`（带即时进度提示） | 常规切换 `> 4 s`（疑似绕过 `modelListCache` 或未带 `disableMcp: true` 触发全量 MCP 测活） | `src/codex/runner.mjs` / `src/commands/router.mjs` / `L4 第 1.5 步` `recentCommand24h` |
 | 热会话命中投递（Bridge 收消息 → 进引擎） | `< 300 ms` | `> 2000 ms` | `app-server-pool.mjs` / `claude` & `antigravity` runner |
 | 冷启动首次唤醒（空闲超 30 分钟后） | `3–8 s`（含鉴权 + MCP 预载） | `> 15 s` | `antigravity-acp.log.*` / `codex-feishu-bridge.log` |
 | 首包刷卡等待（Leading-Edge） | `0 ms`（首包直发，后续节流 `400 ms`） | 首包出现 `400 ms+` 空等 | `managed-card.mjs`（`card.lastFlushAt = 0`） |
@@ -148,12 +149,13 @@
 | 整棵常驻进程树总内存（桌面端 + 全部在线 Bridge + 全部 `lark-cli` + `conhost`） | **`< 1.4 GB`**（20 Bot 实测基线约 `1.0–1.2 GB`） | 空闲常驻持续 `> 2.2 GB`（内存或子进程泄漏） | `L4 第 1.5 步` 整棵进程树统计 |
 | 活跃引擎子进程内存（`codex.exe` / `claude.exe` / `agy.exe`） | 按活跃会话单列统计（空闲 30 分钟后回落至 `0`） | 超过 30 分钟无对话仍长期驻留不回收 | `L4 第 1.5 步` 引擎子进程分项 |
 
-#### 2) 热路径防变慢 5 条红线
+#### 2) 热路径防变慢 6 条红线
 - [ ] `direct-api.mjs`、`managed-card.mjs`、`card-actions.mjs`、`event-dispatcher.mjs` 绝不引入 `execFileSync` / `execSync` / `spawnSync`；
 - [ ] 建卡保持 `parallelWithCodex: true`（绝不串行阻塞模型首字）；
 - [ ] `ManagedCard` 保持 `card.lastFlushAt = 0`（Leading-Edge 零空等）且公式渲染纯异步；
 - [ ] 三引擎热保活保持 `30 * 60_000` 且单 Bot 上限 `1` 热会话不回退；
-- [ ] `union_id` 缓存（`24h / 60s / 10min`，`lark-cli.mjs:343-389`）、`tenant_access_token` 单飞缓存与模型目录缓存均保持有效。
+- [ ] `union_id` 缓存（`24h / 60s / 10min`，`lark-cli.mjs:343-389`）、`tenant_access_token` 单飞缓存与模型目录缓存均保持有效；
+- [ ] **配置切换与悬浮卡片防慢红线（`v0.10.65` 教训）**：Codex 短命探针（`testCurrentProviderModel`、`withConfigClient`）必须传 `disableMcp: true`（`-c mcp_servers={}` 且跳过 `cloakbrowser`）；`/provider`、`/model`、`/effort` 与 `validateReasoningSelectionLive` 必须统一经 `getCachedProviderModels` 走 5 分钟缓存；`prepareProviderBinding` 对 24h 内已验证或当次目录确认的模型严禁再跑冗余 LLM `"Reply only OK."` 测活，且切完渠道后异步预热热池（`prewarmAppServerPool`）；Claude `/provider` 并行拉取模型目录与实时能力（`Promise.allSettled`）。
 
 #### 3) 慢响应四段归因法（不误改客户端）
 1. **客户端 Bridge 慢**：`cardOpenMs P50 > 2500ms`、在线 Bot 缺失 `lark-secret.bin` 退回 `lark-cli`、或热会话投递 `> 2s` → 查客户端；
@@ -409,6 +411,28 @@ for (const hotRel of [
   const hotSrc = contents.get(path.join(repo, hotRel)) || '';
   if (/\b(?:execFileSync|execSync|spawnSync)\s*\(/.test(hotSrc)) speedGuardIssues.push(`SYNC_SUBPROCESS_IN_HOT_PATH:${hotRel}`);
 }
+// v0.10.65: 悬浮卡片与渠道切换防慢红线（零 MCP 探针 + 统一目录缓存 + Claude 并行拉取）
+const codexRunnerForSpeed = contents.get(path.join(repo, 'src', 'codex', 'runner.mjs')) || '';
+for (const [fnName, nextName] of [
+  ['withConfigClient', 'resolveCodexCliVersion'],
+  ['testCurrentProviderModel', 'assertCurrentProviderModelAvailable'],
+]) {
+  const s = codexRunnerForSpeed.indexOf(`async function ${fnName}(`);
+  const e = s >= 0 ? codexRunnerForSpeed.indexOf(`async function ${nextName}(`, s + 1) : -1;
+  if (s < 0 || e <= s || !/startAppServerClient\s*\([^\n]*disableMcp:\s*true/.test(codexRunnerForSpeed.slice(s, e))) {
+    speedGuardIssues.push(`PROBE_MISSING_DISABLE_MCP:${fnName}`);
+  }
+}
+const routerForSpeed = contents.get(path.join(repo, 'src', 'commands', 'router.mjs')) || '';
+const valStart = routerForSpeed.indexOf('async function validateReasoningSelectionLive(');
+const valEnd = valStart >= 0 ? routerForSpeed.indexOf('function modelStatusMarkdown(', valStart) : -1;
+if (valStart < 0 || valEnd <= valStart || !/\bgetCachedProviderModels\s*\(/.test(routerForSpeed.slice(valStart, valEnd))) {
+  speedGuardIssues.push('ROUTER_EFFORT_VALIDATION_BYPASSES_MODEL_CACHE');
+}
+const claudeCmdSrc = contents.get(path.join(repo, 'src', 'claude', 'commands.mjs')) || '';
+if (!/Promise\.allSettled\(\s*\[\s*fetchModels\(/.test(claudeCmdSrc)) {
+  speedGuardIssues.push('CLAUDE_PROVIDER_SWITCH_NOT_PARALLEL');
+}
 
 // L1.4 Codex 热池强制复用 & 卡片按钮短防抖红线（防 v0.10.64 already has an active writer 复发）
 const poolGuardIssues = [];
@@ -521,9 +545,9 @@ $mb = { param($arr) [math]::Round((($arr | Measure-Object WorkingSetSize -Sum).S
 $deskMb = & $mb $deskProcs; $botMb = & $mb $botProcs; $larkMb = & $mb $larkProcs; $conMb = & $mb $conProcs; $engMb = & $mb $engProcs
 $residentMb = [math]::Round($deskMb + $botMb + $larkMb + $conMb, 1)
 
-# 2) 动态自启/在线/直连覆盖率 + 精确 24h 建卡耗时 & 上游断流 + 附件目录累计体积
+# 2) 动态自启/在线/直连覆盖率 + 精确 24h 建卡耗时 & 配置命令耗时 & 上游断流 + 附件目录累计体积
 $autoStartBots = 0; $onlineBots = 0; $onlineWithSecret = 0; $missingSecretBots = @()
-$cardOpenSamples = @(); $parallelHits = 0
+$cardOpenSamples = @(); $parallelHits = 0; $cmdLatencySamples = @()
 $cutoff = (Get-Date).AddHours(-24)
 $eofDrops24h = 0; $rate429Drops24h = 0; $timeoutDrops24h = 0
 $attBytes = [int64]0; $attWorkspaces = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -572,6 +596,9 @@ if (Test-Path -LiteralPath $managedRoot) {
                   $cardOpenSamples += [int]$Matches[1]
                   if ($line -match '"parallelWithCodex":true') { $parallelHits++ }
                 }
+                if ($line -match 'command completed' -and $line -match '"durationMs":(\d+)') {
+                  $cmdLatencySamples += [int]$Matches[1]
+                }
                 if ($line -match 'unexpected EOF|forcibly closed') { $eofDrops24h++ }
                 if ($line -match '\b429\b|rate.?limit') { $rate429Drops24h++ }
                 if ($line -match 'ETIMEDOUT|timed out|deadline exceeded') { $timeoutDrops24h++ }
@@ -606,6 +633,9 @@ $sortedOpen = @($cardOpenSamples | Sort-Object)
 $cnt = $sortedOpen.Count
 $p50 = if ($cnt -gt 0) { $sortedOpen[[math]::Floor(($cnt - 1) * 0.50)] } else { $null }
 $p95 = if ($cnt -gt 0) { $sortedOpen[[math]::Floor(($cnt - 1) * 0.95)] } else { $null }
+$sortedCmd = @($cmdLatencySamples | Sort-Object)
+$cmdCnt = $sortedCmd.Count
+$cmdP50 = if ($cmdCnt -gt 0) { $sortedCmd[[math]::Floor(($cmdCnt - 1) * 0.50)] } else { $null }
 $larkPerBot = if ($onlineBots -gt 0) { [math]::Round(($larkProcs.Count / [double]$onlineBots), 2) } else { 0 }
 
 [pscustomobject]@{
@@ -632,6 +662,12 @@ $larkPerBot = if ($onlineBots -gt 0) { [math]::Round(($larkProcs.Count / [double
     p95Ms               = $p95
     maxMs               = if ($cnt -gt 0) { $sortedOpen[$cnt - 1] } else { $null }
     parallelRatePercent = if ($cnt -gt 0) { [math]::Round(($parallelHits * 100.0) / $cnt, 1) } else { $null }
+  }
+  recentCommand24h    = [pscustomobject]@{
+    samples = $cmdCnt
+    minMs   = if ($cmdCnt -gt 0) { $sortedCmd[0] } else { $null }
+    p50Ms   = $cmdP50
+    maxMs   = if ($cmdCnt -gt 0) { $sortedCmd[$cmdCnt - 1] } else { $null }
   }
   upstreamDrops24h    = [pscustomobject]@{
     eofOrReset   = $eofDrops24h
@@ -699,6 +735,7 @@ npm --prefix apps/desktop run dist:win
 - [ ] **原生视觉防伪实测**：发送一张**不含任何文字、需要辨认颜色与空间位置的测试图**，核实三引擎均原生直收图片并答对颜色/位置（严禁 OCR 冒充）；切换第三方渠道后再发图复验一次；
 - [ ] **核心控制命令实测**：实测 `/steer`、运行中 `/stop`、`/cron` 新增与删除，确认无死锁、无残留进程。
 - [ ] **热会话期内 `/compact` 与卡片按钮重试实测（`v0.10.64` 专项）**：在 Codex Bot 刚聊完一轮（30 分钟热池仍保活）时，立即点击卡片「压缩」按钮，验证直接复用热池完成压缩且不报 `already has an active writer`；同时验证超过 3 秒后可在同张卡片重按「压缩」不锁死。
+- [ ] **悬浮卡片渠道/强度切换提速实测（`v0.10.65` 专项）**：在飞书 Codex 卡片点击「确认切换渠道」与思考强度按钮，确认常规切换 `< 1.5s`（二次切换 `< 0.5s`）、切完后发下一条消息命中预热热池且无重复冷启动；若目标渠道为目录外新模型首切，确认先立即收到 `⏳ 正在验证目标渠道与模型可用性…` 提示并在 `< 5s` 内完成零 MCP 测活。
 
 ### L5.2 压力、突发与长期资源趋势监测
 - [ ] **并发与突发**：多 Bot 同时并发对话或连续发送多张图片/消息排队时，不互相锁死、不串会话；

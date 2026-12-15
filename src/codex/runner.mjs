@@ -134,10 +134,11 @@ export function createCodexRunner(deps = {}) {
   const goalMarkdown = (...args) => deps.goalMarkdown(...args);
   const formatNumber = (...args) => deps.formatNumber(...args);
 
-  function startAppServerClient({ cwd = CONFIG.workspace, label = "codex-app-server", accountAlias = "", provider = "", environment = {} } = {}) {
+  function startAppServerClient({ cwd = CONFIG.workspace, label = "codex-app-server", accountAlias = "", provider = "", environment = {}, disableMcp = false } = {}) {
     let previousToken = "";
     const root = openaiAccounts.accountsRoot();
-    const cloakArgs = codexCloakBrowserArgs(codexProviderConfig.readCodexConfigText(), CONFIG, process.env);
+    const suppressMcp = Boolean(disableMcp || CONFIG.disableMcp);
+    const cloakArgs = suppressMcp ? [] : codexCloakBrowserArgs(codexProviderConfig.readCodexConfigText(), CONFIG, process.env);
     return new AppServerClient({
       tool: {
         ...CONFIG.codexCli,
@@ -145,6 +146,7 @@ export function createCodexRunner(deps = {}) {
           ...CONFIG.codexCli.argsPrefix,
           ...(provider ? ["-c", `model_provider=${JSON.stringify(provider)}`] : []),
           ...(accountAlias ? ["-c", 'cli_auth_credentials_store="ephemeral"'] : []),
+          ...(suppressMcp ? ["-c", "mcp_servers={}"] : []),
           ...cloakArgs,
         ],
       },
@@ -205,7 +207,7 @@ export function createCodexRunner(deps = {}) {
     }
   }
 
-  async function prepareProviderBinding(session, staged) {
+  async function prepareProviderBinding(session, staged, context = {}) {
     const snapshot = runtimeOptionsForSession(staged);
     let model = snapshot.settings.model;
     if (!model) {
@@ -218,10 +220,28 @@ export function createCodexRunner(deps = {}) {
     const targetChanged = current.provider !== snapshot.provider || current.accountAlias !== snapshot.accountAlias
       || Boolean(session.codexThreadId && (session.codexThreadProvider !== snapshot.provider || (session.codexThreadAccount || '') !== (snapshot.accountAlias || '')));
     const previousFailure = ['auth', 'quota', 'model_provider_mismatch', 'configuration'].includes(session.lastFailure?.kind);
+    const previousFailureOnTarget = Boolean(previousFailure && !targetChanged);
+    const verifiedInStore = verifiedModels.has(snapshot.verificationIdentity, model);
     const freshlyVerified = verifiedModels.list(snapshot.verificationIdentity)
       .some((entry) => entry.model === model && (Date.now() - Number(entry.verifiedAt || 0)) < 60_000);
-    if (!freshlyVerified && (targetChanged || previousFailure || !verifiedModels.has(snapshot.verificationIdentity, model))) {
+    const catalogConfirmed = Boolean(context?.catalogConfirmedModel && context.catalogConfirmedModel === model);
+    const needsProbe = previousFailureOnTarget
+      ? !freshlyVerified
+      : (!verifiedInStore && !catalogConfirmed);
+    let probed = false;
+    if (needsProbe) {
+      if (typeof context?.onSlowProbeStart === 'function') {
+        try {
+          await context.onSlowProbeStart({
+            provider: snapshot.provider,
+            accountAlias: snapshot.accountAlias,
+            model,
+            reason: previousFailureOnTarget ? 'previous-failure' : 'unverified-model',
+          });
+        } catch {}
+      }
       await testCurrentProviderModel(staged, model);
+      probed = true;
     }
     if (runtimeOptionsForSession(staged).configIdentity !== snapshot.configIdentity) throw new Error('Provider 配置在准备期间发生变化，原会话保持不变');
     const targetAccount = snapshot.accountAlias || '';
@@ -249,7 +269,8 @@ export function createCodexRunner(deps = {}) {
       deferNewThread: true,
     };
     if (!needsClient) {
-      return await prepareThreadContinuation({ client: null, ...continuationOptions });
+      const binding = await prepareThreadContinuation({ client: null, ...continuationOptions });
+      return { ...binding, probed };
     }
     const lease = await acquireSessionAppServerLease(snapshot);
     const client = lease.client;
@@ -258,7 +279,8 @@ export function createCodexRunner(deps = {}) {
       const initialization = await lease.ensureInitialized(initializeAppServerClient);
       if (initialization.warm) await synchronizeAppServerAccount(client);
       client.drainNotifications?.();
-      return await prepareThreadContinuation({ client, ...continuationOptions });
+      const binding = await prepareThreadContinuation({ client, ...continuationOptions });
+      return { ...binding, probed };
     } catch (error) {
       discardClient = true;
       throw error;
@@ -420,6 +442,74 @@ export function createCodexRunner(deps = {}) {
         await client.stop();
       },
     };
+  }
+
+  let prewarmInFlight = null;
+  async function prewarmAppServerPool(session) {
+    if (CONFIG.runMode !== "app-server" || !appServerPool || typeof appServerPool.acquire !== "function") {
+      return { skipped: true, reason: "unsupported" };
+    }
+    if (!(Number(CONFIG.appServerIdleTtlMs) > 0)) {
+      return { skipped: true, reason: "idle-ttl-disabled" };
+    }
+    if (activeCodexJobs.size > 0) {
+      return { skipped: true, reason: "active-jobs" };
+    }
+    const poolStats = typeof appServerPool.stats === "function" ? appServerPool.stats() : null;
+    if (poolStats && (poolStats.busy > 0 || poolStats.waiting > 0)) {
+      return { skipped: true, reason: "pool-busy" };
+    }
+    let snapshot;
+    try {
+      snapshot = runtimeOptionsForSession(session);
+    } catch (error) {
+      return { skipped: true, reason: "invalid-runtime", error: errorText(error) };
+    }
+    const prewarmKey = JSON.stringify([snapshot.provider, snapshot.accountAlias, snapshot.configIdentity, snapshot.credentialIdentity]);
+    if (prewarmInFlight) {
+      if (prewarmInFlight.key === prewarmKey) return prewarmInFlight.promise;
+      return { skipped: true, reason: "prewarm-busy" };
+    }
+    const startedAt = Date.now();
+    const task = (async () => {
+      let lease = null;
+      let discard = false;
+      try {
+        lease = await appServerPool.acquire(snapshot);
+        const init = await lease.ensureInitialized(initializeAppServerClient);
+        if (init.warm) await synchronizeAppServerAccount(lease.client);
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        log("INFO", "app-server prewarm ready", {
+          provider: snapshot.provider,
+          accountAlias: snapshot.accountAlias || "",
+          warm: Boolean(init.warm),
+          durationMs,
+        });
+        return { skipped: false, warm: Boolean(init.warm), durationMs };
+      } catch (error) {
+        discard = true;
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        log("WARN", "app-server prewarm failed", {
+          provider: snapshot.provider,
+          accountAlias: snapshot.accountAlias || "",
+          error: errorText(error),
+          durationMs,
+        });
+        return { skipped: false, error: errorText(error), durationMs };
+      } finally {
+        if (lease) {
+          try {
+            await lease.release({
+              discard: discard || Boolean(lease.client?.closed),
+              reason: discard ? "prewarm-failed" : "prewarm-completed",
+            });
+          } catch {}
+        }
+        if (prewarmInFlight?.promise === task) prewarmInFlight = null;
+      }
+    })();
+    prewarmInFlight = { key: prewarmKey, promise: task };
+    return task;
   }
 
   async function compactAppServerThread(session) {
@@ -1201,14 +1291,25 @@ export function createCodexRunner(deps = {}) {
   }
 
   async function withConfigClient(fn, session = null) {
-    const settings = effectiveSessionSettings(session);
-    const client = startAppServerClient(runtimeOptionsForSession(session));
+    const client = startAppServerClient({ ...runtimeOptionsForSession(session), disableMcp: true });
     try {
       await initializeAppServerClient(client);
       return await fn(client);
     } finally {
       await client.stop();
     }
+  }
+
+  let cachedCodexCliVersion = { command: "", value: "" };
+  async function resolveCodexCliVersion() {
+    const command = String(CONFIG.codexCli?.command || "");
+    if (command && cachedCodexCliVersion.command === command && cachedCodexCliVersion.value) {
+      return cachedCodexCliVersion.value;
+    }
+    const runtime = await runTool(CONFIG.codexCli, ["--version"], { timeoutMs: 5_000 });
+    const version = runtime.code === 0 ? parseCodexCliVersion(runtime.stdout) : "";
+    if (command && version) cachedCodexCliVersion = { command, value: version };
+    return version;
   }
 
   async function writeCodexConfigValue(keyPath, value) {
@@ -1237,8 +1338,7 @@ export function createCodexRunner(deps = {}) {
     const url = providerModelsUrl(provider);
     if (provider.id === "openai" && !url && settings.accountAlias) {
       const tokens = await openaiAccounts.accountTokens(openaiAccounts.accountsRoot(), settings.accountAlias, { codexPath: CONFIG.codexCli.command });
-      const runtime = await runTool(CONFIG.codexCli, ["--version"], { timeoutMs: 5_000 });
-      const clientVersion = runtime.code === 0 ? parseCodexCliVersion(runtime.stdout) : "";
+      const clientVersion = await resolveCodexCliVersion();
       return { ...await fetchOpenaiModelCatalog({ tokens, clientVersion, timeoutMs: PROVIDER_MODEL_LIST_TIMEOUT_MS }), provider, settings };
     }
     if (!url) {
@@ -1330,7 +1430,7 @@ export function createCodexRunner(deps = {}) {
     const provider = findCodexProvider(snapshot.provider);
     const cwd = path.join(CONFIG.stateDir, 'model-verification');
     fs.mkdirSync(cwd, { recursive: true });
-    const client = startAppServerClient({ ...snapshot, cwd });
+    const client = startAppServerClient({ ...snapshot, cwd, disableMcp: true });
     const startedAt = Date.now();
     try {
       await initializeAppServerClient(client);
@@ -1341,10 +1441,10 @@ export function createCodexRunner(deps = {}) {
     } finally { await client.stop(); }
   }
 
-  async function assertCurrentProviderModelAvailable(session, modelId) {
+  async function assertCurrentProviderModelAvailable(session, modelId, { listed = null } = {}) {
     const model = cleanOverride(modelId);
     if (!model || model.toLowerCase() === 'default') return;
-    const result = await listCurrentProviderModels(session);
+    const result = listed && Array.isArray(listed.models) ? listed : await listCurrentProviderModels(session);
     if (result.source !== 'provider' || result.models.some(item => item.id === model)) return;
     const snapshot = runtimeOptionsForSession(session);
     if (!verifiedModels.has(snapshot.verificationIdentity, model)) await testCurrentProviderModel(session, model);
@@ -2053,6 +2153,8 @@ export function createCodexRunner(deps = {}) {
     isActiveTurnRaceError,
     runGoalLoop,
     withConfigClient,
+    resolveCodexCliVersion,
+    prewarmAppServerPool,
     writeCodexConfigValue,
     listCodexModels,
     listCurrentProviderModels,

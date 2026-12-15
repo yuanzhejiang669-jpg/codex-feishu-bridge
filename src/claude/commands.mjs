@@ -73,7 +73,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
   activeJobs, getChatState, getSession, queueSummary = () => '无', testModel,
   refreshModels = null, probeCapabilities = null, now = Date.now, sharedSessions, resolveSession, accessContextFor,
   onConfigChange = null, onProviderSwitched = null, hasWarm = null, hasBackground = null, backgroundTaskCount = null,
-  getInteractionFeatures = null }) {
+  getInteractionFeatures = null, log = null }) {
   const dataRoot = claudeDataRootFromConfig(config);
   const MODEL_LIST_TTL_MS = 5 * 60_000;
   const modelListCache = new Map();
@@ -425,6 +425,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
         await sendProviderCardOrReply(event, session, providerStatus(session, '已将当前渠道、模型与强度保存为全部 Claude Bot 引擎默认'), reply); return true;
       }
       if (!tailArgs[0] || tailArgs.length > 2) throw new Error('用法：/provider <id> [强度]；或 /provider save [id] [强度]');
+      const cmdStartedAt = now();
       const id = tailArgs[0];
       const requestedEffort = tailArgs[1] ? validEffort(tailArgs[1]) : null;
       const p = providers().find((item) => item.id === id);
@@ -433,11 +434,14 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       const prevSettings = settings(session);
       let targetModels = Array.isArray(p.models) && p.models.length ? [...p.models] : [p.model];
       let targetCaps = p.modelCapabilities || {};
-      try {
-        const live = await fetchModels(p, { forceRefresh: false });
-        if (Array.isArray(live) && live.length) targetModels = live;
-      } catch {}
-      const capRes = await fetchLiveCapabilities(p, { forceRefresh: false });
+      const [modelsOutcome, capsOutcome] = await Promise.allSettled([
+        fetchModels(p, { forceRefresh: false }),
+        fetchLiveCapabilities(p, { forceRefresh: false }),
+      ]);
+      if (modelsOutcome.status === 'fulfilled' && Array.isArray(modelsOutcome.value) && modelsOutcome.value.length) {
+        targetModels = modelsOutcome.value;
+      }
+      const capRes = capsOutcome.status === 'fulfilled' && capsOutcome.value ? capsOutcome.value : { ok: false };
       if (capRes.ok && Object.keys(capRes.modelCapabilities || {}).length) {
         targetCaps = capRes.modelCapabilities;
         if (p.authMode === 'official' && capRes.models?.length) targetModels = capRes.models;
@@ -481,7 +485,16 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
           : (persist
             ? '已切换并保存为全部 Claude Bot 引擎默认渠道'
             : '已切换当前会话渠道');
-      await sendProviderCardOrReply(event, session, `${providerStatus(session, switchTitle)}${compatNote}`, reply); return true;
+      await sendProviderCardOrReply(event, session, `${providerStatus(session, switchTitle)}${compatNote}`, reply);
+      log?.('INFO', 'command completed', {
+        command: '/provider',
+        action: persist ? 'save' : 'switch',
+        provider: p.id,
+        model: nextModel,
+        durationMs: Math.max(0, now() - cmdStartedAt),
+        cacheHit: Boolean(capRes?.fromCache),
+      });
+      return true;
     }
     if (!['/model', '/effort'].includes(command.name)) return false;
     if (command.name === '/effort') {

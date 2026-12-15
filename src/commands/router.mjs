@@ -1142,6 +1142,22 @@ export function createCommandRouter(deps = {}) {
   const modelListCache = new Map();
   let catalogGeneration = 0;
 
+  async function getCachedProviderModels(targetSession, { forceRefresh = false } = {}) {
+    const settings = effectiveSessionSettings(targetSession);
+    const provider = deps.findCodexProvider?.(settings.provider) || settings;
+    const apiKey = provider.envKey ? process.env[provider.envKey] : provider.apiKey;
+    const credHash = apiKey ? createHash("sha256").update(apiKey).digest("hex").slice(0, 12) : "";
+    const key = [provider.id || settings.provider, provider.baseUrl, credHash, catalogGeneration, settings.accountAlias].join("|");
+    const cached = !forceRefresh && modelListCache.get(key);
+    const hit = Boolean(cached && Date.now() - cached.fetchedAt < MODEL_LIST_TTL_MS);
+    const result = hit ? cached.result : await listCurrentProviderModels(targetSession);
+    if (!hit) modelListCache.set(key, { fetchedAt: Date.now(), result: { models: result.models, source: result.source } });
+    const models = Array.isArray(result?.models) ? result.models : [];
+    const providerKey = settings.accountAlias || settings.provider || "openai";
+    if (models.length) cachedModelsByProvider.set(providerKey, models);
+    return { result, hit, models, settings, provider };
+  }
+
   function commandArgs(rest) {
     return String(rest || "").trim().split(/\s+/).filter(Boolean);
   }
@@ -1368,6 +1384,7 @@ export function createCommandRouter(deps = {}) {
     if (activeCodexJobs.has(chatId) || eventDispatcher.isChatActive(chatId, messageId)) {
       await sendText(chatId, '当前会话有任务正在执行，请在任务结束后切换账号或 Provider。', 'provider-busy', messageId); return;
     }
+    const cmdStartedAt = Date.now();
     await openaiAccounts.discoverAccount(openaiAccounts.accountsRoot(), CONFIG.codexHome);
     await syncChatSessionsWithCodex(chatId, { ensureRunnableCurrent: false });
     const session = getSession(chatId);
@@ -1411,17 +1428,33 @@ export function createCommandRouter(deps = {}) {
           ...(bundle ? { model: bundle.model, ...(bundle.reasoning ? { model_reasoning_effort: bundle.reasoning } : {}) } : {}) }, account: savedAccount?.alias || '' };
       }
       let autoModelNote = "";
-      if (!bundle && !isClear && typeof listCurrentProviderModels === "function" && typeof effectiveSessionSettings === "function") {
+      let catalogConfirmedModel = "";
+      let listedForTarget = null;
+      let catalogCacheHit = false;
+      let routerProbed = false;
+      let slowProbeNotified = false;
+      const notifySlowProbeOnce = async () => {
+        if (slowProbeNotified) return;
+        slowProbeNotified = true;
         try {
-          const listed = await listCurrentProviderModels(target);
-          const models = Array.isArray(listed?.models) ? listed.models : [];
+          await sendText(chatId, "⏳ 正在验证目标渠道与模型可用性…", "provider-verifying", messageId);
+        } catch {}
+      };
+      const hasCatalogFetcher = typeof deps !== "undefined"
+        ? typeof deps.listCurrentProviderModels === "function"
+        : typeof listCurrentProviderModels === "function";
+      if (!bundle && !isClear && hasCatalogFetcher && typeof effectiveSessionSettings === "function") {
+        try {
+          const cached = await getCachedProviderModels(target);
+          listedForTarget = cached.result;
+          catalogCacheHit = cached.hit;
+          const models = cached.models;
           if (models.length) {
-            const targetSettings = effectiveSessionSettings(target);
-            cachedModelsByProvider.set(targetSettings.accountAlias || targetSettings.provider || "openai", models);
+            const targetSettings = cached.settings;
             const currentModel = targetSettings.model;
             const matchedCurrent = models.find((item) => (item.id || item.model) === currentModel);
             let verifiedCurrent = false;
-            if (currentModel && !matchedCurrent && listed?.source === "provider") {
+            if (currentModel && !matchedCurrent && listedForTarget?.source === "provider") {
               const targetVerificationId = typeof deps.runtimeOptionsForSession === "function"
                 ? deps.runtimeOptionsForSession(target)?.verificationIdentity
                 : "";
@@ -1429,8 +1462,10 @@ export function createCommandRouter(deps = {}) {
                 verifiedCurrent = true;
               } else if (typeof deps.testCurrentProviderModel === "function") {
                 try {
+                  await notifySlowProbeOnce();
                   await deps.testCurrentProviderModel(target, currentModel);
                   verifiedCurrent = true;
+                  routerProbed = true;
                 } catch {}
               }
             }
@@ -1439,6 +1474,7 @@ export function createCommandRouter(deps = {}) {
               const nextModelId = fallbackModel?.id || fallbackModel?.model || "";
               if (nextModelId) {
                 target.modelOverride = nextModelId;
+                catalogConfirmedModel = nextModelId;
                 const liveEfforts = extractLiveEffortsFromModel(fallbackModel);
                 let nextEffort = "";
                 if (!requestedEffort && liveEfforts.length && targetSettings.requestedReasoning && !liveEfforts.includes(targetSettings.requestedReasoning)) {
@@ -1450,14 +1486,15 @@ export function createCommandRouter(deps = {}) {
                   if (nextEffort) defaults.values.model_reasoning_effort = nextEffort;
                 }
                 if (liveEfforts.length) {
-                  rememberLiveReasoningEfforts(target, targetSettings.accountAlias || targetSettings.provider, nextModelId, liveEfforts, listed.source);
+                  rememberLiveReasoningEfforts(target, targetSettings.accountAlias || targetSettings.provider, nextModelId, liveEfforts, listedForTarget.source);
                 }
                 autoModelNote = `\n（原模型 \`${currentModel}\` 不适用于目标渠道/账号，已自动切换为 \`${nextModelId}\`${nextEffort ? ` / \`${nextEffort}\`` : ""}）`;
               }
             } else if (matchedCurrent) {
+              catalogConfirmedModel = currentModel;
               const liveEfforts = extractLiveEffortsFromModel(matchedCurrent);
               if (liveEfforts.length) {
-                rememberLiveReasoningEfforts(target, targetSettings.accountAlias || targetSettings.provider, currentModel, liveEfforts, listed.source);
+                rememberLiveReasoningEfforts(target, targetSettings.accountAlias || targetSettings.provider, currentModel, liveEfforts, listedForTarget.source);
               }
             }
           }
@@ -1465,13 +1502,16 @@ export function createCommandRouter(deps = {}) {
       }
       if (!isClear && requestedEffort) {
         const nextSettings = effectiveSessionSettings(target);
-        await validateReasoningSelectionLive(target, nextSettings.provider, nextSettings.model, requestedEffort);
+        await validateReasoningSelectionLive(target, nextSettings.provider, nextSettings.model, requestedEffort, { listed: listedForTarget });
         target.reasoningOverride = requestedEffort;
         if (persist && defaults?.values) {
           defaults.values.model_reasoning_effort = requestedEffort;
         }
       }
-      const switchBinding = await providerSwitcher.switch(session, target, defaults);
+      const switchBinding = await providerSwitcher.switch(session, target, defaults, {
+        catalogConfirmedModel,
+        onSlowProbeStart: notifySlowProbeOnce,
+      });
       if (persist) {
         if (defaults?.values?.model) CONFIG.codexModel = defaults.values.model;
         if (defaults?.values?.model_reasoning_effort) CONFIG.codexReasoning = defaults.values.model_reasoning_effort;
@@ -1494,6 +1534,21 @@ export function createCommandRouter(deps = {}) {
             ? '已接续当前会话，并保存默认设置。'
             : '已接续当前会话，历史与工作区保留。');
       await sendProviderCardOrMarkdown(chatId, session, `${providerStatusMarkdown(session, switchTitle)}${autoModelNote}`, 'provider-set', messageId, chatType);
+      if (typeof log === "function" && typeof effectiveSessionSettings === "function") {
+        const finalSettings = effectiveSessionSettings(session);
+        log("INFO", "command completed", {
+          command: "/provider",
+          action: persist ? "save" : (isClear ? "clear" : "switch"),
+          provider: finalSettings.accountAlias || finalSettings.provider || "",
+          model: finalSettings.model || "",
+          durationMs: Math.max(0, Date.now() - cmdStartedAt),
+          cacheHit: catalogCacheHit,
+          probed: Boolean(routerProbed || switchBinding?.probed),
+        });
+      }
+      if (typeof deps !== "undefined" && typeof deps.prewarmAppServerPool === "function") {
+        Promise.resolve(deps.prewarmAppServerPool(session)).catch(() => {});
+      }
     } catch (error) {
       await sendMarkdown(chatId, runtimeCommandErrorMarkdown('Provider 切换未完成，原绑定保留', error), 'provider-error', messageId);
     }
@@ -1624,7 +1679,7 @@ export function createCommandRouter(deps = {}) {
     if (action === "capability" || action === "capabilities") {
       let liveLookup = null;
       try {
-        const listed = await listCurrentProviderModels(session);
+        const listed = (await getCachedProviderModels(session)).result;
         const activeModel = effectiveSessionSettings(session).model;
         const matched = (listed.models || []).find((item) => (item.id || item.model) === activeModel) || null;
         liveLookup = {
@@ -1718,11 +1773,12 @@ export function createCommandRouter(deps = {}) {
       }
 
       if (first === "effort" || first === "reasoning") {
+        const cmdStartedAt = Date.now();
         const effort = normalizeReasoningEffort(args[1]);
         if (!effort) {
           let liveLookup = null;
           try {
-            const listed = await listCurrentProviderModels(session);
+            const listed = (await getCachedProviderModels(session)).result;
             const activeModel = effectiveSessionSettings(session).model;
             const matched = (listed.models || []).find((item) => (item.id || item.model) === activeModel) || null;
             liveLookup = { ok: true, source: listed.source, totalModels: (listed.models || []).length, matched };
@@ -1733,16 +1789,26 @@ export function createCommandRouter(deps = {}) {
           return;
         }
         const curSettings = effectiveSessionSettings(session);
-        await validateReasoningSelectionLive(session, curSettings.provider, curSettings.model, effort);
+        const liveCheck = await validateReasoningSelectionLive(session, curSettings.provider, curSettings.model, effort);
         if (persist) {
           await writeCodexConfigValue("model_reasoning_effort", effort);
           CONFIG.codexReasoning = effort;
         }
         setSessionOverride(session, "reasoningOverride", effort);
         await sendModelCardOrMarkdown(chatId, session, modelStatusMarkdown(session, persist ? "已切换并保存 reasoning。" : "已切换当前会话 reasoning。"), "model-effort", messageId, chatType);
+        if (typeof log === "function") {
+          log("INFO", "command completed", {
+            command: "/effort",
+            action: persist ? "save" : "set",
+            effort,
+            durationMs: Math.max(0, Date.now() - cmdStartedAt),
+            cacheHit: Boolean(liveCheck?.cacheHit),
+          });
+        }
         return;
       }
 
+      const cmdStartedAt = Date.now();
       const model = cleanOverride(args[0]);
       let effort = normalizeReasoningEffort(args[1]);
       if (!model) {
@@ -1754,10 +1820,14 @@ export function createCommandRouter(deps = {}) {
         await sendText(chatId, `推理强度只能是：${supportedList}。`, "model-effort-invalid", messageId);
         return;
       }
-      await assertCurrentProviderModelAvailable(session, model);
+      let cachedCatalog = null;
+      if (model.toLowerCase() !== "default" && typeof deps !== "undefined" && typeof deps.listCurrentProviderModels === "function") {
+        cachedCatalog = await getCachedProviderModels(session);
+      }
+      await assertCurrentProviderModelAvailable(session, model, { listed: cachedCatalog?.result || null });
       let autoEffortNote = "";
       if (effort) {
-        await validateReasoningSelectionLive(session, effectiveSessionSettings(session).provider, model, effort);
+        await validateReasoningSelectionLive(session, effectiveSessionSettings(session).provider, model, effort, { listed: cachedCatalog?.result || null });
       } else if (model.toLowerCase() !== "default") {
         const curSettings = effectiveSessionSettings(session);
         const curEffort = curSettings.requestedReasoning;
@@ -1810,6 +1880,16 @@ export function createCommandRouter(deps = {}) {
         messageId,
         chatType,
       );
+      if (typeof log === "function") {
+        log("INFO", "command completed", {
+          command: "/model",
+          action: persist ? "save" : "set",
+          model,
+          effort: effort || "",
+          durationMs: Math.max(0, Date.now() - cmdStartedAt),
+          cacheHit: Boolean(cachedCatalog?.hit),
+        });
+      }
     } catch (error) {
       await sendMarkdown(chatId, runtimeCommandErrorMarkdown("model 操作失败", error), "model-error", messageId);
     }
@@ -1823,7 +1903,7 @@ export function createCommandRouter(deps = {}) {
       let liveLookup = null;
       let listedModels = null;
       try {
-        const listed = await listCurrentProviderModels(session);
+        const listed = (await getCachedProviderModels(session)).result;
         listedModels = listed.models || null;
         const cur = effectiveSessionSettings(session);
         const matched = (listed.models || []).find((item) => (item.id || item.model) === cur.model) || null;
@@ -1884,24 +1964,30 @@ export function createCommandRouter(deps = {}) {
     return mapping;
   }
 
-  async function validateReasoningSelectionLive(session, provider, model, effort) {
+  async function validateReasoningSelectionLive(session, provider, model, effort, { listed = null } = {}) {
     const normalized = String(effort || "").trim().toLowerCase();
+    let cacheHit = Boolean(listed);
     try {
-      const listed = await listCurrentProviderModels(session);
-      const matched = (listed?.models || []).find((item) => (item.id || item.model) === model) || null;
+      let catalog = listed;
+      if (!catalog && typeof deps.listCurrentProviderModels === "function") {
+        const cached = await getCachedProviderModels(session);
+        catalog = cached.result;
+        cacheHit = cached.hit;
+      }
+      const matched = (catalog?.models || []).find((item) => (item.id || item.model) === model) || null;
       const liveEfforts = extractLiveEffortsFromModel(matched);
       if (liveEfforts.length) {
         const cur = effectiveSessionSettings(session);
-        rememberLiveReasoningEfforts(session, cur.accountAlias || provider, model, liveEfforts, listed.source || "live");
+        rememberLiveReasoningEfforts(session, cur.accountAlias || provider, model, liveEfforts, catalog.source || "live");
         if (!liveEfforts.includes(normalized)) {
           throw new Error(`模型 ${model} 实时上游不支持推理强度 ${normalized}；实时支持档位：${liveEfforts.join("、")}`);
         }
-        return { supported: true, requestedEffort: normalized, effectiveEffort: normalized, upstreamValue: normalized, liveVerified: true, liveEfforts };
+        return { supported: true, requestedEffort: normalized, effectiveEffort: normalized, upstreamValue: normalized, liveVerified: true, liveEfforts, cacheHit };
       }
     } catch (error) {
       if (String(error?.message || "").includes("实时上游不支持推理强度")) throw error;
     }
-    return validateReasoningSelection(provider, model, normalized);
+    return { ...validateReasoningSelection(provider, model, normalized), cacheHit };
   }
 
   function modelStatusMarkdown(session, notice = "") {
@@ -2016,18 +2102,7 @@ export function createCommandRouter(deps = {}) {
   }
 
   async function modelListData(session, { forceRefresh = false } = {}) {
-    const settings = effectiveSessionSettings(session);
-    const provider = deps.findCodexProvider?.(settings.provider) || settings;
-    const apiKey = provider.envKey ? process.env[provider.envKey] : provider.apiKey;
-    const credHash = apiKey ? createHash("sha256").update(apiKey).digest("hex").slice(0, 12) : "";
-    const key = [provider.id || settings.provider, provider.baseUrl, credHash, catalogGeneration, settings.accountAlias].join("|");
-    const cached = !forceRefresh && modelListCache.get(key);
-    const hit = cached && Date.now() - cached.fetchedAt < MODEL_LIST_TTL_MS;
-    const result = hit ? cached.result : await listCurrentProviderModels(session);
-    if (!hit) modelListCache.set(key, { fetchedAt: Date.now(), result: { models: result.models, source: result.source } });
-    const models = Array.isArray(result.models) ? result.models : [];
-    const providerKey = settings.accountAlias || settings.provider || "openai";
-    if (models.length) cachedModelsByProvider.set(providerKey, models);
+    const { result, hit, models, settings } = await getCachedProviderModels(session, { forceRefresh });
 
     const listedIds = new Set(models.map((m) => m.id || m.model).filter(Boolean));
     const extraVerified = result.source === "provider"
