@@ -8,6 +8,12 @@
 
 ---
 
+## 常见故障的验收目标
+
+**两张表各有至少 95% 的适用场景经实测通过，且所有适用的 P0、P1 均通过，才算达标。** 先用 [L5.5 历史回归表](#history-cases) 对照已发生的问题，再按 [L5.6 故障演练表](#scenario-cases) 检查并发、断网、数据恢复和升级等组合情况。按 [L5.7](#coverage-score) 计算并复核。
+
+这个比例只描述本次版本在约定场景中的表现。要判断能否发现至少 95% 的常见故障，还要用 [L5.7 的历史故障回放](#coverage-score) 独立验证。新增条目、同一测试反复通过、构建成功或 Bot 显示在线，都不能代替回放。
+
 ## 统一四态验收口径（强制执行）
 
 任何审计或发版验收，**每一条检查项**都必须记录「检查方法 / 通过标准 / 实际结果 / 验证证据 / 未验证原因」，且结论仅允许以下四种状态：
@@ -29,17 +35,17 @@
 
 ```text
 请严格按照仓库中的 docs/audit-and-upgrade-checklist.md 从 L0 到 L5 逐层检查当前客户端：
-1. 先跑完 L4 第 1 步全仓静态体检（219+ JS/MJS/CJS + PS1 AST + 增强版漏 await + 三端 IPC 与 Push 通道 + 密钥防提交 + 速度红线）和第 1.5 步本机整棵进程树内存/直连/附件/24h 测速体检；
-2. 逐层核查 L0 安全权限与磁盘、L1 飞书链路/31 命令/原生视觉/速度、L2 跨层契约/外部 CLI 兼容/更新回滚、L3 交互与跨平台、L5 真机端到端验收；
-3. 按「通过 / 失败 / 未验证 / 不适用」四态标准及 P0–P3 分级输出带精确 file:line 实证的报告，严禁把未验证计为通过；
-4. 若需要升级发版，须先出最小修复方案，获批后再执行编码、单测、Smoke 套件、GitHub Release 发布与校验和核验、安全静默升级与真机终验。
+1. 记录目标提交、客户端和 CLI 版本、平台、引擎、渠道及本次范围，按 L5.5–L5.7 列出场景编号和不适用依据。
+2. 按 L0–L3 检查安全、对话、桌面与兼容性，再运行 L4 静态检查、运行态统计和适用测试，按 L5 做真机验收及隔离演练。只读检查不触发实际操作，无法执行的项目记未验证。
+3. 按编号给出四态结论、证据和未验证原因。分列历史回归、故障演练和 P0/P1 的通过数、分母与缺口，说明是否达到 95% 目标。
+4. 检查本身不执行发布、安装或回滚。已授权发版时按 L4 第 4 步执行，完成后补录升级结果和真机终验。
 ```
 
 ### 模板 B：专项测速、整棵进程树内存与慢响应只读归因
 
 ```text
 请严格按照 docs/audit-and-upgrade-checklist.md 的 L1.5 与 L4 第 1.5 步做一次只读测速、内存与慢响应归因：
-1. 运行 L4 第 1.5 步脚本，采集当前版本、整棵进程树内存（桌面端 + Bridge + 全部 lark-cli/conhost + 活跃引擎）、每 Bot lark-cli 数量、直连密钥覆盖率、工作区附件占用、近 24h cardOpenMs 分布与上游断流重试；
+1. 运行 L4 第 1.5 步脚本，采集当前版本、待重载数、进程树内存与句柄、在线 Bot 的 lark-cli 均值、直连配置文件覆盖率、工作区附件占用、近 24h cardOpenMs 分布与上游错误日志行数；
 2. 对照最近一次慢回复的 codex-feishu-bridge.log 与对应引擎日志（如 antigravity-acp.log.* / rollout-*.jsonl），按「Bridge 自身 / 正常冷启动 / 上游代理断流 / 高思考与长会话或上游目录降级」精确拆解耗时；
 3. 用通俗大白话说明根因与最快提速建议，不误改客户端代码。
 ```
@@ -176,7 +182,7 @@
 - [ ] **入参键名与返回形状核对**：改动任何 IPC 时，必须成对核查调用点与主进程处理器的字段名和返回值结构（防 `v0.10.63 P2-2/P2-5/P3-2/P3-3` 错配重演）。
 
 ### L2.2 全仓异步漏 `await` 排查
-- [ ] 运行 `L4 第 1 步` 增强扫描，覆盖 `async function`、`async` 箭头函数、`async` 方法三类声明，以及「直接 `.prop`」「`if (fn())`」「**先赋变量 `const r = fn(); r.prop`**」三种误用模式。
+- [ ] 运行 `L4 第 1 步` 扫描具名 `async function` 与赋给变量的 `async` 箭头函数，检查直接读属性、条件判断和先赋值后读属性。对象方法、短函数名、同名函数、跨文件别名以及赋值后超过 5 行才读取的情况须另查变更和测试，扫描为零不能证明没有漏写 `await`。
 
 ### L2.3 多配置源优先级与时间戳同步
 - [ ] 凡修改 Bot 渠道/模型/思考强度的写盘路径（`bot-config-editor.cjs`、`claude-bots.cjs`、`antigravity.cjs`、`openai-accounts.cjs`），必须同步刷新 `configurationChangedAt = new Date().toISOString()`，确保新于引擎级 `*-defaults.json`（`v0.10.63 P2-1` 教训）；核对飞书 `/model save`、`/provider save` 与桌面端设置边界一致。
@@ -190,6 +196,21 @@
 - [ ] **批量重启前运行时预检**：`supervisor.cjs` 的 `restartSelectedManagedBots` 停止在线 Bot 前对称预检 `codex` / `claude` / `antigravity` 三套 CLI。
 - [ ] **在途任务保护**：重启、退出、安装更新、删 Bot/空间均以 `active-runs.json` 为准，不误杀活跃对话。
 - [ ] **待重载队列闭环**：配置/密钥变更后忙碌 Bot 入队，人工操作后销账，启停失败持久化 `stoppedByUpdate` 后台自愈；总览页准确区分三态提醒。
+
+#### 2026-12-15 故障记录 · Antigravity 进程退出后仍提示「客户端对话运行中」
+
+升级到 `v0.10.66` 时，一次性升级脚本在错误路径 `managed-bots\<Bot>\runtime` 查找任务记录，把未找到记录当成了空闲，中断了正在执行升级的 Antigravity Bot。原进程退出后，`conversation_summaries.db` 中的会话仍标记为 `RUNNING`，Bridge 因此拒绝在飞书中继续原对话。
+
+[v0.10.67](../apps/desktop/docs/release-0.10.67.md) 修正了运行目录和停机检查，并支持在原对话重试时安全恢复。按 [L4 第 4 步](#windows-idle-upgrade) 执行升级，回归时核对以下两项。
+
+- [ ] **忙时禁止升级**。让一个受管 Bot 执行任务，在仓库根目录运行 `.\apps\desktop\scripts\verify-installed-upgrade.ps1 -CheckOnly`。确认该 Bot 的 `active` 与实际运行目录中 `active-runs.json` 的 `runs` 非空条目数一致且大于零。等待期间不得停止 Bot。连续两次确认同一批进程空闲后，停机前还要复核，若有新任务或无法核实进程身份则取消安装。
+- [ ] **只恢复被中断的原会话**。在隔离测试中模拟旧进程退出。确认会话归属匹配、没有原生进程写入、会话未变且重新取得独占租约后，只更新该会话的 `status` 和 `not_fully_idle`，保留历史、绑定和其他会话，不自动重放指令。任一条件无法确认时，保留占用保护。
+
+在仓库根目录运行相关回归测试。真机收发按 L5.1 单独验收。
+
+```powershell
+node --test test/interrupted-upgrade.test.mjs apps/desktop/test/restart-selection-ui.test.cjs
+```
 
 ### L2.6 MCP 工具链、用户 OAuth 与历史辅助组件定位
 - [ ] **跨引擎 MCP 矩阵**：`codex_browser_control`（Edge 扩展桥 `:18795`）、`cloakbrowser`（按 Bot 隔离目录）、`codex_desktop_control`、`codex_android_control`（支付/密码硬拦截）、`feishu_bridge` MCP 探针零外网副作用；`windows-store-codex.cjs` 自愈失效 `node_repl` 路径。
@@ -212,8 +233,8 @@
 - [ ] **无损配置迁移（`data-migrations.cjs` / `capability-migration.cjs`）**：跨版本升级自动兼容老 `bot.json`、加密密钥、会话记录与代理配置。
 - [ ] **未签名安装包安全说明与完整性校验**：当前 Windows 安装包为**未签名（`NotSigned`）**，因此**信任链完全依赖 GitHub Release 官方来源 + `checksums-windows.txt` / `checksums.txt` 的 SHA-256 校验**；更新器（`updater.cjs` / `update-recovery.cjs` / `linux-release-updater.cjs`）必须核验 `latest.yml` 与哈希一致且避让活跃对话。
 - [ ] **升级失败 4 步回滚 SOP（强制保留）**：
-  1. 确认所有 Bot `state/active-runs.json` 无活跃任务，或人工结束异常卡死的新版本桌面进程（`Codex Feishu Bridge.exe`）；
-  2. 从 GitHub Release 下载**上一个已验证稳定版**安装包（并核对 `checksums-windows.txt` SHA-256，或直接使用本机保留的上一版安装器）；
+  1. 按 [L4 第 4 步](#windows-idle-upgrade) 核对运行目录、进程身份及所有 Bot 的在途任务。当前会话仍在运行、状态不明或已有恢复任务时，暂停停机并保留诊断信息。
+  2. 从 GitHub Release 或本机缓存取得**上一个已验证稳定版**安装包，核对官方 SHA-256。在隔离副本验证旧版可读当前数据格式。若旧版拒绝较新 schema，停止降级，保留原数据并验证兼容恢复方案。
   3. 静默覆盖安装上一版（`/S`，绝不删除 `%LOCALAPPDATA%\CodexFeishuBridgeDesktop` 数据目录，保留全部配置、密钥与会话）；
   4. 启动上一版桌面端并运行 `L4 第 1.5 步`，确认版本号回退、全部自启 Bot 在线、`lark-secret.bin` 100% 完好、整棵进程树内存正常。
 
@@ -233,14 +254,14 @@
 
 ## L4 — 自动化验收与发布流水线（零硬编码路径、全仓覆盖）
 
-### 第 1 步：一键全仓静态体检（JS 219+ 全文件 + PS1 + 增强漏 `await` + 三端 IPC/Push + 密钥防提交 + 速度红线，约 45–60 秒）
+### 第 1 步：一键全仓静态体检（生产 JS + PS1 + 增强漏 `await` + 三端 IPC/Push + 密钥防提交 + 速度红线，约 45–60 秒）
 
-在仓库根目录（PowerShell 5.1）运行（自动读取当前目录，零写死路径）：
+在仓库根目录用 PowerShell 5.1 运行。扫描范围以脚本的目录列表为准。对照本次变更文件清单，单列未纳入扫描的路径、外部临时脚本及补测方式。修改检查逻辑后按 S39、S40 验证异常样例。
 
 ```powershell
 $repo = (Get-Location).Path
-if (-not (Test-Path (Join-Path $repo 'codex-feishu-bridge.mjs'))) {
-  $repo = 'C:\Users\a\Documents\Codex\tools\codex-feishu-bridge'
+if (-not (Test-Path -LiteralPath (Join-Path $repo 'codex-feishu-bridge.mjs') -PathType Leaf)) {
+  throw 'Run the audit from the intended Bridge repository root.'
 }
 
 # 1) 全仓 .ps1 PowerShell 5.1 AST 语法检查
@@ -501,9 +522,10 @@ console.log(JSON.stringify({
 }, null, 2));
 if (syntaxErrors || missingAwait || ipcIssues.length || secretLeaks.length || untracked.length || speedGuardIssues.length || poolGuardIssues.length) process.exit(1);
 '@ | & node - $repo
+if ($LASTEXITCODE -ne 0) { throw 'Static audit failed. Check the reported findings.' }
 ```
 
-### 第 1.5 步：一键本机整棵进程树内存、直连覆盖率、附件体积与精确 24h 测速体检（只读，约 5 秒）
+### 第 1.5 步：本机进程树、待重载、直连配置、附件体积与近 24 小时测速（只读）
 
 在 Windows PowerShell 5.1 中运行（零硬编码用户名、零写死 Bot 数量、纯只读零副作用）：
 
@@ -517,10 +539,23 @@ $dataRoot     = Join-Path $localApp 'CodexFeishuBridgeDesktop'
 $managedRoot  = Join-Path $dataRoot 'managed-bots'
 $runtimeRoot  = Join-Path $dataRoot 'runtime-localappdata\CodexFeishuBridge\instances'
 
+if (-not (Test-Path -LiteralPath $managedRoot -PathType Container -ErrorAction Stop) -or
+    -not (Test-Path -LiteralPath $runtimeRoot -PathType Container -ErrorAction Stop)) {
+  throw 'Cannot locate managed Bots and runtime state. Verify the desktop data root.'
+}
+$pendingReloads = 0
+foreach ($file in 'codex-pending-reloads.json','claude-pending-restarts.json','antigravity-pending-restarts.json') {
+  $queuePath = Join-Path $dataRoot $file
+  if (-not (Test-Path -LiteralPath $queuePath -ErrorAction Stop)) { continue }
+  $pending = Get-Content -LiteralPath $queuePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+  if ($pending.bots -isnot [pscustomobject]) { throw "Unreadable pending queue: $file" }
+  $pendingReloads += @($pending.bots.PSObject.Properties).Count
+}
+
 $installedVer = if (Test-Path -LiteralPath $installedExe) { (Get-Item -LiteralPath $installedExe).VersionInfo.ProductVersion } else { 'NOT_INSTALLED' }
 
 # 1) 整棵进程树内存统计（桌面端 + Bridge Node + 全部 lark-cli + 配套 conhost + 递归引擎/MCP 子进程）
-$allProcs = @(Get-CimInstance Win32_Process)
+$allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
 $childrenByParent = @{}
 foreach ($p in $allProcs) {
   $ppid = [int]$p.ParentProcessId
@@ -531,7 +566,7 @@ $deskProcs = @($allProcs | Where-Object { $_.Name -eq 'Codex Feishu Bridge.exe' 
 $botProcs  = @($allProcs | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*codex-feishu-bridge.mjs*' })
 $botPids   = [System.Collections.Generic.HashSet[int]]::new()
 foreach ($bp in $botProcs) { [void]$botPids.Add([int]$bp.ProcessId) }
-$larkProcs = @($allProcs | Where-Object { $_.Name -eq 'lark-cli.exe' })
+$larkProcs = @($allProcs | Where-Object { $_.Name -eq 'lark-cli.exe' -and $botPids.Contains([int]$_.ParentProcessId) })
 $larkPids  = [System.Collections.Generic.HashSet[int]]::new()
 foreach ($lp in $larkProcs) { [void]$larkPids.Add([int]$lp.ProcessId) }
 $conProcs  = @($allProcs | Where-Object { $_.Name -eq 'conhost.exe' -and ($botPids.Contains([int]$_.ParentProcessId) -or $larkPids.Contains([int]$_.ParentProcessId)) })
@@ -564,7 +599,7 @@ function Read-SharedLines([string]$Path) {
         while ($null -ne ($ln = $sr.ReadLine())) { $out.Add($ln) }
       } finally { $sr.Dispose() }
     } finally { $fs.Dispose() }
-  } catch {}
+  } catch { throw "Cannot read $Path. Log metrics are incomplete." }
   return $out
 }
 
@@ -572,30 +607,33 @@ $mb = { param($arr) [math]::Round((($arr | Measure-Object WorkingSetSize -Sum).S
 $deskMb = & $mb $deskProcs; $botMb = & $mb $botProcs; $larkMb = & $mb $larkProcs; $conMb = & $mb $conProcs; $engMb = & $mb $engProcs
 $residentMb = [math]::Round($deskMb + $botMb + $larkMb + $conMb, 1)
 
-# 2) 动态自启/在线/直连覆盖率 + 精确 24h 建卡耗时 & 配置命令耗时 & 上游断流 + 附件目录累计体积
+# 2) 在线与直连配置、24 小时内的日志样本和附件目录体积
 $autoStartBots = 0; $onlineBots = 0; $onlineWithSecret = 0; $missingSecretBots = @()
 $cardOpenSamples = @(); $parallelHits = 0; $cmdLatencySamples = @()
-$cutoff = (Get-Date).AddHours(-24)
+$windowEnd = Get-Date
+$cutoff = $windowEnd.AddHours(-24)
+$invalidLogRows = 0
+$bridgeFiles = 0; $acpFiles = 0
 $eofDrops24h = 0; $rate429Drops24h = 0; $timeoutDrops24h = 0
 $attBytes = [int64]0; $attWorkspaces = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
 if (Test-Path -LiteralPath $managedRoot) {
-  foreach ($dir in Get-ChildItem -LiteralPath $managedRoot -Directory | Sort-Object Name) {
+  foreach ($dir in Get-ChildItem -LiteralPath $managedRoot -Directory -ErrorAction Stop | Sort-Object Name) {
     $name = $dir.Name
     $botJson = Join-Path $dir.FullName 'bot.json'
-    if (Test-Path -LiteralPath $botJson) {
+    if (Test-Path -LiteralPath $botJson -PathType Leaf -ErrorAction Stop) {
       try {
         $cfg = ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($botJson))).TrimStart([char]0xFEFF) | ConvertFrom-Json
         if ($cfg.autoStart -eq $true) { $autoStartBots++ }
         $ws = if ($cfg.workspace) { $cfg.workspace } elseif ($cfg.workspaceDir) { $cfg.workspaceDir } else { '' }
         if ($ws -and $attWorkspaces.Add($ws)) {
           $attDir = Join-Path $ws '.codex-feishu-attachments'
-          if (Test-Path -LiteralPath $attDir) {
-            $attBytes += (Get-ChildItem -LiteralPath $attDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+          if (Test-Path -LiteralPath $attDir -ErrorAction Stop) {
+            $attBytes += (Get-ChildItem -LiteralPath $attDir -Recurse -File -ErrorAction Stop | Measure-Object Length -Sum).Sum
           }
         }
-      } catch {}
-    }
+      } catch { throw "Cannot read Bot configuration or attachments for $name" }
+    } else { throw "Missing bot.json for $name" }
 
     $pidPath = Join-Path (Join-Path (Join-Path $runtimeRoot $name) 'state') 'bridge.pid'
     $isOnline = $false
@@ -610,15 +648,15 @@ if (Test-Path -LiteralPath $managedRoot) {
     }
 
     $logDir = Join-Path (Join-Path $runtimeRoot $name) 'logs'
-    $bridgeLog = Join-Path $logDir 'codex-feishu-bridge.log'
-    if (Test-Path -LiteralPath $bridgeLog) {
-      $fi = Get-Item -LiteralPath $bridgeLog
-      if ($fi.LastWriteTime -ge $cutoff) {
-        foreach ($line in (Read-SharedLines $bridgeLog)) {
+    if (Test-Path -LiteralPath $logDir -PathType Container -ErrorAction Stop) {
+      $recentLogs = @(Get-ChildItem -LiteralPath $logDir -File -ErrorAction Stop | Where-Object { $_.LastWriteTime -ge $cutoff })
+      foreach ($fi in ($recentLogs | Where-Object { $_.Name -match '^codex-feishu-bridge\.log(?:\.\d+)?$' })) {
+        $bridgeFiles++
+        foreach ($line in (Read-SharedLines $fi.FullName)) {
           if ($line -match '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)') {
             try {
               $ts = [DateTimeOffset]::Parse($Matches[1]).LocalDateTime
-              if ($ts -ge $cutoff) {
+              if ($ts -ge $cutoff -and $ts -le $windowEnd) {
                 if ($line -match '"cardOpenMs":(\d+)') {
                   $cardOpenSamples += [int]$Matches[1]
                   if ($line -match '"parallelWithCodex":true') { $parallelHits++ }
@@ -630,25 +668,24 @@ if (Test-Path -LiteralPath $managedRoot) {
                 if ($line -match '\b429\b|rate.?limit') { $rate429Drops24h++ }
                 if ($line -match 'ETIMEDOUT|timed out|deadline exceeded') { $timeoutDrops24h++ }
               }
-            } catch {}
+            } catch { $invalidLogRows++ }
           }
         }
       }
-    }
-    if (Test-Path -LiteralPath $logDir) {
-      $yr = (Get-Date).Year
-      foreach ($acp in (Get-ChildItem -LiteralPath $logDir -Filter 'antigravity-acp.log.*' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $cutoff })) {
+      $yr = $windowEnd.Year
+      foreach ($acp in ($recentLogs | Where-Object { $_.Name -match '^antigravity-acp\.log(?:\.\d+)?$' })) {
+        $acpFiles++
         foreach ($line in (Read-SharedLines $acp.FullName)) {
           if ($line -match '^[IWEF](\d{2})(\d{2}) (\d{2}:\d{2}:\d{2})') {
             try {
               $ts = [DateTime]::ParseExact("$yr-$($Matches[1])-$($Matches[2]) $($Matches[3])", 'yyyy-MM-dd HH:mm:ss', $null)
-              if ($ts -gt (Get-Date).AddDays(1)) { $ts = $ts.AddYears(-1) }
-              if ($ts -ge $cutoff) {
+              if ($ts -gt $windowEnd.AddDays(1)) { $ts = $ts.AddYears(-1) }
+              if ($ts -ge $cutoff -and $ts -le $windowEnd) {
                 if ($line -match 'unexpected EOF|forcibly closed') { $eofDrops24h++ }
                 if ($line -match 'status[= ]429|\bRESOURCE_EXHAUSTED\b') { $rate429Drops24h++ }
                 if ($line -match 'deadline exceeded|context deadline|ETIMEDOUT') { $timeoutDrops24h++ }
               }
-            } catch {}
+            } catch { $invalidLogRows++ }
           }
         }
       }
@@ -663,15 +700,21 @@ $p95 = if ($cnt -gt 0) { $sortedOpen[[math]::Floor(($cnt - 1) * 0.95)] } else { 
 $sortedCmd = @($cmdLatencySamples | Sort-Object)
 $cmdCnt = $sortedCmd.Count
 $cmdP50 = if ($cmdCnt -gt 0) { $sortedCmd[[math]::Floor(($cmdCnt - 1) * 0.50)] } else { $null }
-$larkPerBot = if ($onlineBots -gt 0) { [math]::Round(($larkProcs.Count / [double]$onlineBots), 2) } else { 0 }
+$larkPerBot = if ($onlineBots -gt 0) { [math]::Round(($larkProcs.Count / [double]$onlineBots), 2) } else { $null }
 
 [pscustomobject]@{
   installedVersion    = $installedVer
+  pendingReloads      = $pendingReloads
+  logWindow           = [pscustomobject]@{
+    from = $cutoff.ToString('o'); to = $windowEnd.ToString('o')
+    bridgeFiles = $bridgeFiles; acpFiles = $acpFiles; parseErrors = $invalidLogRows
+  }
   autoStartBots       = $autoStartBots
   onlineBots          = $onlineBots
   directApiSecrets    = "$onlineWithSecret/$onlineBots"
   missingSecretBots   = $missingSecretBots
   larkCliPerOnlineBot = $larkPerBot
+  handleCount         = ($deskProcs + $botProcs + $larkProcs + $conProcs + @($engProcs.ToArray()) | Measure-Object HandleCount -Sum).Sum
   processTreeMemoryMb = [pscustomobject]@{
     desktop          = "$deskMb ($($deskProcs.Count) procs)"
     bridgeNode       = "$botMb ($($botProcs.Count) procs)"
@@ -704,30 +747,43 @@ $larkPerBot = if ($onlineBots -gt 0) { [math]::Round(($larkProcs.Count / [double
 } | ConvertTo-Json -Depth 4
 ```
 
-> **Linux 等效运行态核查参考**：`ps -eo pid,ppid,rss,comm,args | grep -E 'codex-feishu-bridge|lark-cli|codex|claude|agy'` 核对整棵进程树内存，并用 `du -sh ~/Documents/Codex/workspaces/*/.codex-feishu-attachments` 统计附件占用。
+> **读数限制**。`pendingReloads` 是三引擎待处理条目之和。按各引擎的读队列约定，队列文件尚未创建时计空，文件损坏时停止统计。`directApiSecrets` 只统计配置文件存在性。进程快照和 CLI 均值用于趋势对比，混有独立 Bot 时按进程树另核对。升级决策用第 4 步的身份与任务预检。日志按行时间截取，错误数按匹配行计，同一请求可能多处留痕。样本为零、日志已过期或解析有错时，相关指标标为未验证，补齐证据后再比较。
+>
+> **Linux 运行态核查**。用 `ps -eo pid,ppid,rss,comm` 按父子进程核对内存，用 `du -sh ~/Documents/Codex/workspaces/*/.codex-feishu-attachments` 统计附件占用。
 
 ### 第 2 步：全量自动化测试、Smoke 套件与依赖审计
 
 ```powershell
-# 1) 全量单测与静态校验（必须 100% 绿灯）
+# 1) 全量单测与静态校验（失败与跳过分别报告）
 npm run check
+if ($LASTEXITCODE -ne 0) { throw 'Engine checks failed.' }
 npm --prefix apps/desktop run check
+if ($LASTEXITCODE -ne 0) { throw 'Desktop checks failed.' }
 
 # 2) 仓库内置 Smoke 套件与环境诊断（涉及引擎/公式/外部 CLI 升级时必跑）
 npm run smoke:app-server
+if ($LASTEXITCODE -ne 0) { throw 'App server smoke test failed.' }
 npm run smoke:app-server-pool
+if ($LASTEXITCODE -ne 0) { throw 'Pool smoke test failed.' }
 npm run smoke:formulas
+if ($LASTEXITCODE -ne 0) { throw 'Formula smoke test failed.' }
 npm run doctor:json
+if ($LASTEXITCODE -ne 0) { Write-Warning 'Check the reported instances against the target installation.' }
 
 # 3) 生产依赖高危漏洞审计（发版前评估）
 npm audit --omit=dev
+$engineAuditExit = $LASTEXITCODE
 npm --prefix apps/desktop audit --omit=dev
+if ($engineAuditExit -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Review dependency audit results.' }
 ```
+
+逐套核对发现数、通过数、失败数与跳过原因。零用例和全跳过记未验证。诊断工具若只读取样例配置，应对实际受管实例单独核实，不能拿样例结果推断真实在线状态。
 
 ### 第 3 步：Windows 打包构建、SHA-256 校验与打包态冒烟
 
 ```powershell
 npm --prefix apps/desktop run dist:win
+if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 ```
 确认以下五项全部通过：
 1. `apps/desktop/out/Codex-Feishu-Bridge-Setup-<version>.exe` 产出正常；
@@ -735,6 +791,8 @@ npm --prefix apps/desktop run dist:win
 3. 解包态运行 `Codex Feishu Bridge.exe --smoke-test` 退出码 `0`；
 4. `git status` 与 `L4 第 1 步` 确认 `suspiciousUntracked: []`，无密钥或构建脏文件混入暂存区；
 5. 记录本地安装包的 SHA-256 以便发版后与 GitHub Release 核对。
+
+<a name="windows-idle-upgrade"></a>
 
 ### 第 4 步：发版闭环顺序（先发布验绿 GitHub Release → 再用已验证产物静默升级）
 
@@ -744,19 +802,20 @@ npm --prefix apps/desktop run dist:win
    - 核验 GitHub Actions `Release Desktop Clients` 绿灯且正式 Release 资产齐全（Windows `.exe` / `.blockmap` / `latest.yml` + Linux `.deb` + 全套 `checksums*.txt`），**核对安装包 SHA-256 一致**。
    - *说明*：若在正式推送前需要本机提前试装，须明确标注为「本地预验收安装」，并在正式 Release 发布后核对 SHA-256 与云端资产完全一致。
 2. **安全静默升级本机（在途任务零打断）**：
+   - 开始前按 S31–S34 检查任务识别和等待条件。若当前会话由受管 Bot 执行，该 Bot 就是已知活跃样本。预检必须包含它且该行 `active > 0`，否则停止升级，先查目录、状态与进程身份。不得用同一个错误路径连续两次返回的零值证明空闲。
    - Windows 升级统一调用 `apps/desktop/scripts/verify-installed-upgrade.ps1`。用 `-CheckOnly` 只读查看受管实例、进程身份和在途任务。脚本自动识别 Bridge 子进程的 `LOCALAPPDATA`，从 `runtime-localappdata\CodexFeishuBridge\instances\<Bot>\state` 读取 `bridge.pid`、`bridge.lock.json` 和 `active-runs.json`。`managed-bots\<Bot>` 只保存配置，禁止用它拼接运行目录。
    - 已核实官方 Release 后，给脚本传 `-InstallerPath`、`-ExpectedVersion` 和官方校验清单中的 `-ExpectedSha256`。当前 Bot 仍有任务时，用单次隐藏计划任务 `CFB-OneShot-Upgrade-<version>` 调用同一脚本并传 `-WaitForIdleSeconds 3600`，结束后清理计划任务。保留脚本退出码和结果，禁止临时另写停机逻辑。
    - 连续两次确认同一批进程空闲，停机前复核。超时、状态损坏、身份无法验证或 Bot 拒绝退出都取消安装。升级后核实原在线 Bot 已换新进程并连续稳定 60 秒。旧版首次使用前允许尚无任务文件，须有匹配的进程及启动记录且没有会话文件。
    - Antigravity 原对话异常中断后，仅当原 Bot 进程已退出、共享租约中的原生会话 ID 匹配（旧租约须与启动时的中断记录相符）、没有原生写入进程且会话未变时，才在重新取得共享租约后恢复这一条会话。禁止按时间批量清理 `RUNNING`。
 3. **升级后验活与回滚门禁**：
    - 运行 `L4 第 1.5 步` 核对：已安装版本一致、全部自启 Bot 在线、`directApiSecrets` `100%`、`larkCliPerOnlineBot ≤ 3`、整棵常驻进程树内存与 `cardOpenMs` P50 未退化、`pendingReloads = 0`；
-   - 若验活失败，立即按 **`L2.8` 4 步回滚 SOP** 恢复上一稳定版；若存在其他已接入设备，同步或明确记录例外状态，不虚报同步完成。
+   - 按 S36–S38、S47 补齐安装回执、版本、在线名单、抽样收发和后续观察。若验活失败，按 **`L2.8` 4 步回滚 SOP** 先核对安全条件和数据兼容性。对其他已接入设备分别记录同步结果或例外。
 
 ---
 
 ## L5 — 真机端到端验收、长稳监控、故障容灾与四态报告模板
 
-> **适用范围**：大版本发版、核心链路改动或外部 CLI 升级时必须逐项执行；日常小修至少执行 `L5.1` 核心冒烟，未执行项如实标 **`未验证`**。
+> **适用范围**。大版本发版、核心链路改动或外部 CLI 升级时逐项核对。日常小修至少执行 `L5.1` 核心冒烟，并复测受影响的编号。长稳、跨平台和升级后观察单列进展，未完成的项填 **未验证**。专项检查不外推为全量达标。
 
 ### L5.1 三引擎真机端到端功能验收（Bot 在线 ≠ 能收发）
 在飞书真实聊天窗口中对 **Codex / Claude / Antigravity** 逐引擎验证：
@@ -775,18 +834,334 @@ npm --prefix apps/desktop run dist:win
 ### L5.3 故障模拟与灾难恢复演练（大版本/架构变更必做）
 - [ ] **网络与上游抖动自愈**：模拟断网重连、切换代理节点、飞书令牌过期或上游 `429`/断流，验证自动重连与回退不卡死 Bot；
 - [ ] **异常断电与配置损坏恢复**：测试坏 JSON / 带 UTF-8 BOM / 缺失可选字段时的降级提示与原子回滚；
-- [ ] **升级失败回滚演练**：确认按 `L2.8` 回滚 SOP 覆盖安装上一版后，20 Bot 配置、加密密钥与会话 100% 无损恢复。
+- [ ] **升级失败回滚演练**。在隔离副本按 L2.8 和 S29 验证兼容与不兼容两条路径。兼容时逐一核对 20 个测试 Bot 的配置、加密存储与会话。不兼容时检查是否在写入前停止。
 
 ### L5.4 标准化四态验收报告模板
 
-每次向用户交付全量检查或发版验收结论时，按如下表格如实汇总：
+记录构建标识、平台、引擎、渠道、测试数据范围和起止时间。下表是待填模板，状态默认未验证。复核时按编号附上子项证据，在 [L5.7](#coverage-score) 分别汇总通过、失败、未验证和排除项。
 
 ```markdown
-| 层级 / 检查项 | 检查方法 | 通过标准 | 实际结果 | 验证证据 | 状态（通过/失败/未验证/不适用） |
+| 层级与编号 | 检查方法 | 通过标准 | 实际结果或原因 | 验证证据 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| L0 密钥与未忽略文件 | L4 第 1 步 | secretLeaks=0, suspiciousUntracked=0 | ... | 命令输出 | 通过 |
-| L1.3 原生视觉防伪 | L5.1 无字彩图 | 正确识别颜色/位置且未走 OCR | ... | 飞书对话记录 | 通过 / 未验证（原因） |
-| L1.5 整棵进程树内存 | L4 第 1.5 步 | 常驻 < 1.4GB, lark-cli ≤ 3/Bot | ... | JSON 遥测 | 通过 |
-| L2.1 三端 IPC + Push | L4 第 1 步 | 85/85/85 + 4/4/4 零差异 | ... | 命令输出 | 通过 |
-| L3 Linux .deb 真机 | 仅 CI 构建 | 本地无 Linux 机 | 仅 CI 绿灯 | Actions URL | 未验证（本地无 Linux 环境） |
+| L0 密钥与未忽略文件 | L4 第 1 步 | secretLeaks=0, suspiciousUntracked=0 | 待测 | 待附 | 未验证 |
+| L1.3 H62-02 | 三引擎无字彩图 | 首轮原生直收，颜色和位置答对 | 待测 | 待附 | 未验证 |
+| L1.5 S41 | L4 第 1.5 步定期采样 | 相同负载下核对内存、句柄和延迟 | 待测 | 待附 | 未验证 |
+| L2.1 S39 | 正常样例及反例 | 合规时通过，缺端和漏 await 时失败 | 待测 | 待附 | 未验证 |
+| L3 S46 | 分平台安装或脚本复查 | 各目标平台均有对应证据 | 待测 | 待附 | 未验证 |
 ```
+
+<a name="history-cases"></a>
+
+### L5.5 历史故障回归表
+
+初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。表中级别用于安排复测，按本次影响可以上调。
+
+| 编号 | 级别 | 复查动作 | 通过标准及证据 |
+| --- | --- | --- | --- |
+| H60-01 | P1 | 飞书收一条列表中嵌套引用的回复 | 手机与桌面都显示完整引用，保留两端渲染结果 |
+| H60-02 | P1 | 让 Emoji 恰跨卡片的字节截断处 | 各片可独立解码，无半个字符或乱码 |
+| H60-03 | P2 | 组合缩进代码、窄表格、波浪线围栏、带括号的文件路径和超长会话列表 | 核对各片缩进及围栏、表格和路径，序列化后每卡不超 28 KB，页脚引擎与切换控件正确 |
+| H60-04 | P1 | 分别下载真实 JSON 附件与 HTTP 200 的业务错误响应 | 附件字节一致，错误响应被报告且未作为附件保存 |
+| H60-05 | P2 | 让幂等下载和无幂等键的发送各遇一次瞬时中断 | 请求记录显示下载有限重试，发送结果不明时不重复发出 |
+| H60-06 | P1 | 隔离环境中让卡片事件监听进程退出 | 退避后恢复，主消息流不中断，同一点击只触发一次 |
+| H60-07 | P2 | 并发刷新并关闭卡片，另模拟回复提交后回包超时 | 刷卡顺序正确，终态唯一，不换发送方式重复回复 |
+| H60-08 | P2 | 三个附件中仅第二个下载失败 | 两个有效附件均可用，失败项可定位 |
+| H60-09 | P1 | 分别点击快捷面板和已结束任务的停止按钮 | 前者只停本聊天当前任务，旧卡不会停止新任务 |
+| H60-10 | P2 | 在测试会话中重复发起重置，分别用有权和无权的测试身份操作 | 有效事件各自去重，确认只生效一次，身份判断与群聊规则一致 |
+| H60-11 | P1 | 桌面批量设置默认模型，再由飞书保存新值并重启 | 目标 Bot 下一轮实际模型与最后保存值相同，其他 Bot 不变 |
+| H60-12 | P1 | 在支持的模型选择 `ultra`、`persistent`，再切回旧模型 | 桌面、卡片及实际请求档位一致，旧模型只显示支持的选项 |
+| H60-13 | P2 | 查看 `/goal` 按钮与 `/model` 状态，在延迟停止前让旧任务完成 | 按钮可用，沙箱显示与运行值一致，延迟操作不影响新任务 |
+| H60-14 | P2 | 运行中新增同一共享范围的 Bot，再从旧 Bot 切入它的可共享会话 | 允许的会话可续接，范围外绑定不变 |
+| H60-15 | P2 | 在隔离数据中按已知的 8 位纯数字会话 ID 请求删除预览 | 按精确 ID 命中，预览不改数据，取消后记录仍在 |
+| H61-01 | P1 | Antigravity 后台任务正常结束后在保活期内续聊，再以保活关闭作对照 | 前者复用健康进程并释放旧租约，后者正常退出 |
+| H61-02 | P2 | 在手机端打开支持 `persistent` 的模型卡片 | 文字完整可点，实际档位匹配 |
+| H61-03 | P2 | 在模拟上游返回 `upstream_error` | 提示上游异常与重试方式，日志可归因 |
+| H62-01 | P1 | 发送无后缀图片、语音、视频、PDF 和普通文件 | 按文件内容识别类型和扩展名，普通文件保留原名 |
+| H62-02 | P1 | 三引擎各发无后缀和后缀错误的无字彩图 | 首轮原生载荷类型正确，颜色及位置答对，未用 OCR，保留 L5.1 记录 |
+| H63-01 | P2 | 批量分配 Antigravity 渠道后再开一轮 | 配置时间更新，旧默认值不覆盖新渠道 |
+| H63-02 | P2 | 从抽屉刷新第三方渠道的模型及推理档位 | 请求命中所选渠道，原生默认与最高可用档位都保留 |
+| H63-03 | P2 | 不传自定义路径，等待 Claude CLI 异步探测结束 | 能识别已安装版本，找不到时有明确原因 |
+| H63-04 | P2 | 用 `manual` 创建 Claude 测试 Bot 并查看批量预览 | 预览、保存和实际启动三个环节均保留选择 |
+| H63-05 | P2 | 预览接管分别处于可用、待处理和阻断状态的脚本 Bot | 数组中各条目及阻断原因均能显示，数量相符 |
+| H63-06 | P3 | 刷新日志筛选框，预览渠道变更，再清空隔离工厂队列 | 保持光标和筛选，引用及变更范围正确，清空数量与原队列相符 |
+| H63-07 | P1 | 分别测试缺少一个引擎的批量重启、单次刷卡失败、含 BOM 的配置 | 停机前发现缺失依赖，后续刷卡可继续，配置仍可读 |
+| H64-01 | P1 | 在热会话压缩、读写 Goal、切换模型后续接 | 同一线程只用一个写入进程，无写锁冲突 |
+| H64-02 | P1 | 切到需更换热进程的配置并连续发出请求 | 时间线显示旧进程先退出，新进程才接管 |
+| H64-03 | P1 | 令首次压缩失败，3 秒后在同一张卡片重试 | 第二次进入处理，快速连点不重复执行 |
+| H65-01 | P2 | 连续做两次短探测，再模拟一次版本查询失败 | 探测不启动 MCP，成功版本可复用，失败后可重查 |
+| H65-02 | P2 | 分别切至已验证、目录外、刚失败的目标 | 前者无冗余测活，后两者重验并显示进度，核对请求次数 |
+| H65-03 | P2 | 连用 `/model`、`/provider` 和 `/effort`，再等目录缓存失效 | 同范围复用目录，过期后重查，记录命中标记与耗时 |
+| H65-04 | P2 | 切换后分别在空闲和有任务时预热 | 空闲时下一轮命中热池，忙时不重复拉起进程 |
+| H65-05 | P2 | Claude 同时拉取模型列表和能力，延迟其中一路 | 时间线显示并行，单路失败不丢另一路结果 |
+| H66-01 | P2 | 在 Codex 未发言时 A → B → A | 恢复原线程且无多余冷启动，按 L5.1 核对切回用时 |
+| H66-02 | P2 | 在隔离环境触发一次账号状态刷新 | 短进程不带 MCP，正常对话的工具配置保持原样 |
+| H66-03 | P2 | 发送已有排队序号但实际未排队的附件 | 不因序号额外执行 `mget`，确需补取时仍能拿到附件 |
+| H66-04 | P2 | 分别触发新建、重置、确认删除、压缩、继续与重试 | 前四者不多发锚点消息，后两者仍保留原关联 |
+| H66-05 | P2 | 直连发送带嵌套字段、引号、中文的卡片 | 到达直连层时仍为对象，接收端结构与原文一致 |
+| H66-06 | P2 | 向长记录尾部追加压缩事件，再更新侧栏文件 | 增量结果与完整读取相同，文件变化后不会沿用旧缓存 |
+| H66-07 | P2 | Antigravity 用同一配置续接，再换模型 | 相同配置不重复下发，换模型后实际强度仍正确 |
+| H66-08 | P2 | Claude 和 Antigravity 开新一轮时延迟旧会话写盘与退出 | 新轮可开始，旧会话最终落盘，旧结果不串入新轮 |
+| H66-09 | P2 | Claude 连续读取会话摘要及模型能力，再切换账号 | 不反复全量读盘，能力结果随账号隔离，慢探测不阻塞已完成响应 |
+| H66-10 | P2 | 一条消息发送 5–10 个公式，打乱上传完成顺序 | 页面复用、公式位置正确，记录用时及临时文件清理结果 |
+| H66-11 | P2 | 同时冷启 20 个测试 Bot | 进程跟踪无逐 Bot 同步 WMI 启动，按 L1.5 对比耗时 |
+| H66-12 | P1 | 空闲停机时分别允许和模拟丢失文件通知 | 两种情况下都能收到停止请求，退出回调完成，无残留子进程 |
+| H66-13 | P2 | 并发刷新 Bot 列表，更新事件文件，再定向重启一个 Bot | 重复查询能合并，新状态可见，非目标进程不变 |
+| H66-14 | P2 | 有缓存时延迟一个模型源的目录响应 | 桌面可用，其他渠道正常就绪，迟到的结果只更新对应渠道 |
+| H66-15 | P1 | 多个 Bot 恢复与配置重载并行，混入一个忙碌 Bot | 忙碌实例不被打断，恢复结果与实例逐名对应，队列最终清空 |
+| H66-16 | P2 | 并行检查多个 MCP 和模型源，保存 Antigravity 渠道 | 记录并发上限和耗时，慢项不吞其他结果，保存只建一次 ACP 会话 |
+| H66-17 | P3 | 展开面板跨过两次 10 秒轮询，连续输入搜索词 | 展开与焦点保持，最终列表符合最后一次输入 |
+| H67-01 | P1 | 按 L2.5 模拟旧进程异常退出，再以会话被写入作对照 | 只恢复归属明确且未变化的原会话，历史不变，不重放旧指令 |
+| H67-02 | P0 | 按 L2.5 让当前 Bot 工作，再等待空闲，另测停机前突然来新任务 | 先测得已知任务，忙时不安装，空闲后复核身份和任务，出现新任务就中止 |
+
+#### 复查依据与已有自动化入口
+
+每份说明可追溯到对应修复。下表测试文件名相对于仓库的 `test/` 或 `apps/desktop/test/`，测试只证明其实际断言。性能阈值、手机显示和真实收发另附现场证据。
+
+| 版本及来源 | 组数 | 引擎测试 | 桌面测试 |
+| --- | ---: | --- | --- |
+| [0.10.60](../apps/desktop/docs/release-0.10.60.md) | 15 | `v01060-audit-fixes.test.mjs` | `v01060-audit-fixes.test.cjs` |
+| [0.10.61](../apps/desktop/docs/release-0.10.61.md) | 3 | `v01061-warm-handoff-and-polish.test.mjs` | 手机另测 |
+| [0.10.62](../apps/desktop/docs/release-0.10.62.md) | 2 | `v01062-extensionless-vision-images.test.mjs` | 真机另测 |
+| [0.10.63](../apps/desktop/docs/release-0.10.63.md) | 7 | 见 L1 | `v01063-final-audit-fixes.test.cjs` |
+| [0.10.64](../apps/desktop/docs/release-0.10.64.md) | 3 | `v01064-app-server-pool-writer-lock.test.mjs` | 卡片另测 |
+| [0.10.65](../apps/desktop/docs/release-0.10.65.md) | 5 | `v01065-floating-card-and-provider-speed.test.mjs` | 切换另测 |
+| [0.10.66](../apps/desktop/docs/release-0.10.66.md) | 17 | `v01066-full-stack-speed-optimizations.test.mjs` | `v01066-desktop-speed.test.cjs` |
+| [0.10.67](../apps/desktop/docs/release-0.10.67.md) | 2 | `interrupted-upgrade.test.mjs` | `restart-selection-ui.test.cjs` |
+
+在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
+
+```powershell
+$historyTests = @(
+  'test/v01060-audit-fixes.test.mjs', 'apps/desktop/test/v01060-audit-fixes.test.cjs',
+  'test/v01061-warm-handoff-and-polish.test.mjs', 'test/v01062-extensionless-vision-images.test.mjs',
+  'apps/desktop/test/v01063-final-audit-fixes.test.cjs', 'test/v01064-app-server-pool-writer-lock.test.mjs',
+  'test/v01065-floating-card-and-provider-speed.test.mjs', 'test/v01066-full-stack-speed-optimizations.test.mjs',
+  'apps/desktop/test/v01066-desktop-speed.test.cjs', 'test/interrupted-upgrade.test.mjs',
+  'apps/desktop/test/restart-selection-ui.test.cjs'
+)
+& node --test --test-concurrency=1 @historyTests
+if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
+```
+
+<a name="scenario-cases"></a>
+
+### L5.6 故障演练表
+
+**运行边界**。用独立测试实例、临时目录、模拟上游和可丢弃的安装环境。断电用隔离进程中断模拟，磁盘满用写入失败或限额卷模拟。只在已获授权的测试聊天中验证收发。不得改动在用的 Bot、用户会话库或主机网络来制造故障。保留脱敏前后记录，核对临时数据和进程已清理。缺少环境或授权时填“未验证”。
+
+**每组都跑对照**。先让正常请求成功，再施加表中条件，解除后发一个不同编号的新请求或重读状态。保存触发时间、请求编号、尝试次数、终态、恢复耗时及前后差异。先确定本次超时和重试上限，超过上限仍无明确终态即失败。静态断言、模拟运行与真机收发分别标明。
+
+#### 消息、附件与控制命令
+
+| 编号 | 级别 | 复查动作 | 通过标准及证据 |
+| --- | --- | --- | --- |
+| S01 | P1 | 同一事件分别在排队前、运行中、完成后及正常重启后再次送达 | 按事件 ID 查到一次执行、一个终态，另一个新事件能正常处理 |
+| S02 | P1 | 排队期间撤回消息，延迟其附件到达 | 撤回任务不启动，下一轮不携带旧附件 |
+| S03 | P1 | 同一会话先发图片再发文字，交错发 `/steer`、`/clearqueue` 和新消息 | 已清除内容不再投递，保留的附件只归属预期轮次 |
+| S04 | P1 | 对三个引擎分别验证 L1.4 命令、别名和不适用分支 | 对照 `src/commands/parser.mjs` 记录每个组合的本地处理、原生透传或限制提示。当前基线为 31 个名称 × 3 个引擎，87 个由 Bridge 识别，另 6 个核对透传路径。识别命令不等于引擎支持功能 |
+| S05 | P1 | 文字、图片、文件和长答复分别经直连及 CLI 回退投递，含超限与不支持视觉的情况 | 原文、附件及卡片终态可核对，必要时明确提示降级，无静默丢图或重复回复 |
+| S06 | P2 | 卡片已显示后让公式渲染或其中一个上传失败，接着发送普通消息 | 原文可读，未失败的内容顺序正确，新消息不阻塞，临时资源可回收 |
+
+#### 多 Bot、并发和定时任务
+
+| 编号 | 级别 | 复查动作 | 通过标准及证据 |
+| --- | --- | --- | --- |
+| S07 | P0 | 用不同测试身份在私聊、群聊与两个 Bot 同时发送独有标记 | 发起人、目标会话、回复和可见附件严格对应，未获授权的操作没有执行 |
+| S08 | P1 | 两个 Bot 同时续接同一可共享会话，先后让持有者正常完成和异常退出 | 同一时间仅一方写入，另一方收到占用提示，释放后可续接且无重复操作 |
+| S09 | P1 | 从 1 个 Bot 扩到 20 个，各投递 10 条带序号的短消息，再让一个 Bot 持续排队 | 用 200 个编号逐项对账，正常负载下无丢失、重复或串聊，其他 Bot 在预设时限内仍可完成 |
+| S10 | P1 | A 聊天积压、B 聊天正常，依次测试停止单项、按聊天清队和全局清队 | 核对每个任务的终态和受影响范围，清除后新增的任务可执行 |
+| S11 | P1 | 模拟定时任务到期后离线 6 小时和 6 小时加 1 秒，在领取后重启 | 窗口内未领取的任务补一次，超窗跳过，已领取的同一时刻不重发，每轮不超 `CRON_LIMITS.maxFiresPerTick` |
+| S12 | P2 | 模拟睡眠唤醒、时区或夏令时切换，并发暂停及恢复任务 | 对照 L1.4 及本地日历核对下次触发时间，已暂停的任务不触发，同一计划时刻不重复 |
+
+#### 网络、服务端和依赖变动
+
+| 编号 | 级别 | 复查动作 | 通过标准及证据 |
+| --- | --- | --- | --- |
+| S13 | P1 | 分别在建卡前、流式输出中、终态回执前断开模拟连接再恢复 | 逐段记录断点、恢复或明确失败，未确认的写操作没有重复提交 |
+| S14 | P1 | 模拟 DNS 失败、代理切换、飞书长连接重连并重送末条事件 | 恢复后监听进程数量回到基线，首条新消息可达，旧消息不重跑 |
+| S15 | P1 | 模拟 429 带等待时间、短时 5xx 和持续超时 | 遵守等待时间与重试上限，停止有效，恢复后队列继续，不出现密集重试 |
+| S16 | P1 | 模拟授权过期、权限不足、模型下线和空目录 | 区分重新授权、权限及模型问题，不无限重试，不擅自切换账号或降低推理档位 |
+| S17 | P1 | 分别更换 L2.7 中一个 CLI 的相邻版本，模拟命令缺失、字段缺失与新增字段 | 已支持版本可启动并收发，不兼容项能定位到组件与版本，其他引擎可继续 |
+| S18 | P2 | 令一个可选 MCP 超时、一个正常，再恢复故障项 | 健康结果按组件显示，正常工具仍可调用，恢复后能重新探测，无重复启动 |
+
+#### 会话、渠道与配置
+
+| 编号 | 级别 | 复查动作 | 通过标准及证据 |
+| --- | --- | --- | --- |
+| S19 | P1 | 三引擎分别在 B 未发言和已发言两种情况下做 A → B → A，携带可核对的目标与上下文 | 分别按原会话恢复和内容承接规则核对目标、消息顺序及绑定，未将其他渠道的内部标识带入请求 |
+| S20 | P1 | 模拟新渠道探测失败、目录迟到及引擎不支持当前档位 | 失败后原配置仍可用，迟到数据不覆盖后选值，显示值与下一次实际请求一致 |
+| S21 | P0 | 在两个账号间切换相同模型名，同时刷新模型目录与会话列表 | 各账号只看到其应有的能力和会话，工作目录、历史、缓存和权限选择保持独立 |
+| S22 | P0 | 在隔离数据中预览删除，改变会话绑定或启动任务后再确认 | 过期预览不生效，运行中的会话及其余记录保持完整 |
+| S23 | P1 | 同时从桌面和飞书修改设置，保持目标 Bot 忙碌；随后让它空闲并重启 | 明确记录最终有效配置，待重载条目只处理一次，重启后无旧值回写 |
+| S24 | P2 | 切换渠道同时关闭配置窗口，在重开时模拟旧版 IPC 返回形状 | UI 显示实际落盘值，错误字段有诊断，空结果与读取失败能区分 |
+
+#### 数据完整性与灾难恢复
+
+| 编号 | 级别 | 复查动作 | 通过标准及证据 |
+| --- | --- | --- | --- |
+| S25 | P0 | 在临时文件写入中、替换前、替换后分别中断隔离进程 | 重启只读到完整旧值或新值，无截断和重复提交。以文件摘要、会话数和绑定对账 |
+| S26 | P0 | 模拟磁盘写满、权限拒绝和短时文件占用 | 持久化失败有提示，旧文件不被覆盖，内存状态与可读文件一致，解除后可再次保存 |
+| S27 | P0 | 分别提供截断 JSON、错误结构、仅含 BOM 的文件和可正确解析的带 BOM 文件 | 损坏数据留存且可诊断，留存失败不覆盖原件，合法配置可读，升级预检不得将损坏状态当空闲 |
+| S28 | P0 | 模拟会话数据库写锁、迁移提交失败，重复启动两次 | 不强改占用会话，失败迁移能恢复旧数据，成功后再次迁移不改变记录 |
+| S29 | P0 | 在隔离副本上分别演练兼容旧版回滚和旧版不支持新 schema | 兼容时配置、会话、加密存储可用且不重复执行旧任务。不兼容时停止降级，保留可恢复的数据与诊断 |
+| S30 | P1 | 测试账号的系统安全存储暂时不可用，再恢复服务 | 明确提示暂不可用，不以空值覆盖原配置，不把敏感值写入验收日志，恢复后可继续 |
+
+#### 升级、发布及检查脚本自身
+
+| 编号 | 级别 | 复查动作 | 通过标准及证据 |
+| --- | --- | --- | --- |
+| S31 | P0 | 在隔离实例放入已知运行任务，另用错误根目录、空目录和缺失必要状态文件复查 | 正确目录能定位指定 Bot 且 `active > 0`。错误路径必须报错或被独立核对拦下。仅 L4 首次启动例外允许缺文件 |
+| S32 | P0 | 模拟 PID 被复用、锁与入口不一致、进程查询失败，再换回真实匹配身份 | 不能核实的进程均未被停止，恢复后预检能识别正确实例 |
+| S33 | P0 | 在两次空闲检查之间、最后检查后及收到退出请求时分别加入任务，含排队和后台任务 | 比对停止标记与安装调用次数，忙碌 Bot 不退出，未全部退出时安装器调用为零。旧运行版本缺进程内检查时单列风险 |
+| S34 | P0 | 让一个任务持续超过等待期限，再重复提交相同升级请求 | 超时后明确取消，等待任务有唯一回执，未强停进程或创建第二次安装 |
+| S35 | P0 | 用测试包模拟下载截断、校验和不一致、等待途中包被替换 | 各次均在停止 Bot 和安装前阻断，重取正确包后可通过校验 |
+| S36 | P1 | 模拟安装器非零退出，再模拟安装成功而一个 Bot 无法重启 | 前者能恢复可用客户端，后者明确列出未恢复实例，重试不重启已恢复实例，未全部稳定前不得报成功 |
+| S37 | P1 | 安装前后逐名比较自启、手动启动及原已停用的 Bot，加入一个短暂上线后退出的实例 | 目标名单与新进程逐一对应，连续稳定至少 60 秒，原停用实例保持停用，各引擎再按 L5.1 验收 |
+| S38 | P1 | 对比源码提交、远端、标签、正式包、内置引擎及已安装版本，另模拟旧设备离线 | 分设备记录提交和版本，离线设备标未验证，恢复连接后复核，不以本机结果替代 |
+| S39 | P1 | 用隔离样例分别移除 IPC 对应端、必要的 `await`，再提供合规对照 | L4 第 1 步对异常样例指出对应问题并返回失败，对照通过。漏报须记录具体样例，不用扫描文件数证明检出率 |
+| S40 | P1 | 让脚本遇到空测试集、错误工作目录、全跳过、缺报告、过期回执或 `partial` | 逐一拒绝成功结论。核对版本、起止时间和预期实例，任务已注册或安装器退出码为零均不能单独通过 |
+
+#### 长期运行、组合故障与平台差异
+
+| 编号 | 级别 | 复查动作 | 通过标准及证据 |
+| --- | --- | --- | --- |
+| S41 | P1 | 在相同 Bot 数和负载下，每 5 分钟采样一次，持续 24 小时，生命周期变更另测 7 天 | 保存时间序列、缺测区间、内存、句柄、进程数、磁盘增长及延迟分位数。对比相同空闲阶段，超过 L1.5 告警线或连续三轮空闲后仍累积须查明原因 |
+| S42 | P2 | 对照监测 30 天低频使用与周期性附件高峰，包含缓存到期和日志轮转 | 核对保留策略及临时目录，日志与进程数回落，用户保留的附件单独计量。超过 L0.4 提醒线给出占用及处置建议 |
+| S43 | P2 | 在当前与轮转日志分放窗内、窗外、跨年、未来时间的样本，另测无样本及坏队列 | 样本数和分位数与已知输入一致，坏队列不报零，缺数据不判性能合格 |
+| S44 | P1 | 组合模拟重连、20 个 Bot 排队和渠道切换，恢复时重送最后一个事件 | 逐条核对身份、目标渠道和最终状态，重试有上限，无跨会话回复，恢复后新消息能完成 |
+| S45 | P0 | 升级等待中遇到写盘失败，同时收到重载请求 | 状态不明时安装次数为零，原任务不被终止，解除故障后重新预检再决定 |
+| S46 | P1 | 在 Windows、Linux 已支持的安装环境验证全新安装、覆盖升级和含空格的中文路径，macOS 按 L3 验证维护脚本 | 各平台分别记录包来源、版本、数据路径、启动与收发结果。无真机不把构建通过折算成安装通过 |
+| S47 | P1 | 升级后分别在启动 1 分钟、15 分钟、24 小时核对在线名单、待重载、收发、错误率与资源曲线 | 与升级前同等负载的基线对比，异常可定位到版本及实例，按 L2.8 处置。观察期未满时列出待核时点 |
+
+#### 如何复测检查脚本
+
+- 先给检查器一个可数的正常样本，再给一个已知异常样本。例如三个 `runs` 值为 `{}`、`null`、`{}` 时活跃数应为 2。指定 Bot 正在执行这次检查时，它的活跃数不能是零。不能用同一个目录推导函数同时生成输入和预期值。
+- 对照 L2.5 的错误路径案例，保存实际读到的实例数、有效任务文件数、活跃数及匹配的进程身份。读取失败、身份不符或样本异常时先停止后续操作。只读预检发现忙碌可以正常返回，调用方还需检查返回的 `active`。
+- 演练用测试数据、替身进程和模拟安装器，记录预期与实际调用次数。不得在生产目录改写任务记录、会话库或正式安装包。静态扫描的反例只放在独立测试副本中。
+- 复用现有测试。消息与队列看 `test/feishu-hardening.test.mjs`、`test/scheduler-and-commands.test.mjs`、`test/v01044-cron-jobs.test.mjs`，跨渠道看 `test/cross-provider-handoff.test.mjs`，持久化看 `test/runtime-hardening.test.mjs`、`test/corrupt-json-and-async-lock.test.mjs`，桌面恢复看 `apps/desktop/test/data-migrations.test.cjs`、`apps/desktop/test/update-policy.test.cjs` 和 `apps/desktop/test/updater.test.cjs`。
+
+<a name="coverage-score"></a>
+
+### L5.7 证据、覆盖率和复查
+
+#### 先确定范围，再执行检查
+
+1. 记录要验证的构建、提交、平台、CLI 版本、引擎、渠道、负载及观察期。按 L5.5 和 L5.6 逐个编号列明适用范围，在开始前写明排除依据。日常小修可只测受影响场景，但只能报告专项结果。完整覆盖率要保留未测项。
+2. 每个编号只计一次。把各引擎、账号、渠道、设备和子项作为该编号的证据明细。任一适用子项失败则整组失败，未失败但缺证据则整组未验证，全部适用子项有证据才通过。所有子项均无适用对象时才能排除该组。缺设备、没有测试账号、等待观察期及时间不足都属于未验证。
+3. L5.4 报告每行加编号。保留可追溯的测试名、脱敏日志位置、关键读数或截图，以及未测原因或失败复现步骤。以同一构建最近一次完整复测为准。更换构建后重新评估受影响项，不能直接继承旧版通过记录。
+4. 每次出现现场故障，查找对应编号。能匹配却未检出的，记录是未执行、样本遗漏还是断言不足。无法匹配的追加编号和对照样例。每次发版补充新的修复项，旧编号不改名、不复用，不因失败而移出基线。
+
+#### 如何判定达到目标
+
+| 指标 | 计算 | 用途 |
+| --- | --- | --- |
+| 适用数 | 全部编号数 − 有依据的不适用数 | 等于通过、失败、未验证三者之和 |
+| 执行覆盖率 | （通过数 ＋ 失败数）÷ 适用数 | 反映实际跑过多少，失败也算执行过 |
+| 验证通过覆盖率 | 通过数 ÷ 适用数 | H、S 两表分别至少 95%，所有适用 P0/P1 必须通过 |
+| 历史故障检出率 | 能正确报错的已知故障样例数 ÷ 事前登记的适用故障样例数 | 单独在隔离的旧版或可复现样例上验证，正常对照须通过。未复现或未测保留在分母，列明漏检编号 |
+
+按原始整数比较，不能先四舍五入。分母为零时报告“无适用样本”，不能报 100%。例如初始范围全适用时，历史表至少 **52/54**，演练表至少 **45/47**，其中 **59 个 P0/P1** 全部通过。即使 100/101 通过，余下一项若是忙时误停 Bot，仍未达标。达到覆盖目标后仍按原有 P0–P3 规则处理缺陷。
+
+#### 历史故障回放
+
+1. 取最近 90 天的脱敏故障记录，按根因去重，先固定清单和时间窗口，再对照文档。记录现场次数和影响，防止罕见故障挤掉高频问题。无对应检查编号的故障也保留在分母中。
+2. 对每个根因准备故障样例和正常对照。用当前检查流程回放。故障时正确报出对应问题、正常时不误报，才算检出。比如用错误目录模拟 H67-02 时，应因已知活跃 Bot 缺失而停止升级。换回正确目录，必须能区分忙碌和真实空闲。
+3. **历史样本的目标检出率也为至少 95%，且 P0/P1 无漏检**。单列样本数、检出、漏检、未复现、正常对照误报和证据。另记事发前已有检查步骤的根因占比，事后新增的检查不能倒填为事前已覆盖。
+4. 对后续新版本出现的独立故障，用事发前已冻结的规范再次计算，防止只对已知样例有效。没有完整记录、没有样本或未做回放时，检出率填“未验证”。不能用两张表的通过比例代替实际检出率。
+
+#### 从四态明细计算两张表的结果
+
+在仓库根目录用 PowerShell 5.1 运行下方函数。每个编号汇总成一行，`build` 填本次唯一构建标识，`detail` 写实际结果或原因，`evidence` 写可定位的脱敏证据或排除依据。可选 `level` 用于上调级别。函数只读文档和传入明细，证据真实性和历史故障检出率另行核实。以下 CSV 示例仅演示字段，正式记录使用真实的构建标识。
+
+```csv
+build,id,level,status,detail,evidence
+example,H62-02,P1,未验证,缺少三引擎真机收发记录,
+example,S47,P1,未验证,升级后观察期未满,
+```
+
+```powershell
+function Measure-BridgeScenarioCoverage {
+  param(
+    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Build,
+    [object[]]$Rows = @()
+  )
+  $cases = [ordered]@{}
+  $lines = Get-Content -LiteralPath 'docs/audit-and-upgrade-checklist.md' -Encoding UTF8 -ErrorAction Stop
+  foreach ($line in $lines) {
+    if ($line -cmatch '^\| (H\d+-\d+|S\d+) \| (P[0-3]) \|') {
+      $key = $Matches[1]
+      if ($cases.Contains($key)) { throw "Duplicate scenario: $key" }
+      $cases[$key] = $Matches[2]
+    } elseif ($line -match '^\s*\|\s*(H\d+-\d+|S\d+)\s*\|') {
+      throw "Invalid scenario row: $($Matches[1])"
+    }
+  }
+  # 防止整段表格被误删后分母缩小。新增编号可直接参与计分。
+  $counts = @(15,3,2,7,3,5,17,2)
+  $baseline = @(
+    for ($i=0; $i -lt $counts.Count; $i++) {
+      for ($j=1; $j -le $counts[$i]; $j++) { 'H{0}-{1:00}' -f (60+$i),$j }
+    }
+    foreach ($j in 1..47) { 'S{0:00}' -f $j }
+  )
+  foreach ($key in $baseline) {
+    if (-not $cases.Contains($key)) { throw "Missing baseline scenario: $key" }
+  }
+  $results = @{}
+  foreach ($row in $Rows) {
+    $key = ([string]$row.id).Trim().ToUpperInvariant()
+    if (-not $cases.Contains($key) -or $results.ContainsKey($key)) { throw "Unknown or duplicate ID: $key" }
+    if ($row.build -cne $Build) { throw "Wrong build: $key" }
+    if ($row.PSObject.Properties['level'] -and $row.level) {
+      if ($row.level -cnotmatch '^P[0-3]$' -or $row.level -gt $cases[$key]) { throw "Invalid priority: $key" }
+      $cases[$key] = $row.level
+    }
+    if ($row.status -notin '通过','失败','未验证','不适用') { throw "Invalid status: $key" }
+    if ([string]::IsNullOrWhiteSpace($row.detail) -or
+        ($row.status -ne '未验证' -and [string]::IsNullOrWhiteSpace($row.evidence))) {
+      throw "Missing result or evidence: $key"
+    }
+    $results[$key] = $row.status
+  }
+  $items = foreach ($key in $cases.Keys) {
+    $status = if ($results.ContainsKey($key)) { $results[$key] } else { '未验证' }
+    [pscustomobject]@{ id=$key; level=$cases[$key]; status=$status }
+  }
+  $summary = foreach ($group in 'H','S','P0/P1','全部') {
+    $all = @($items | Where-Object {
+      $group -eq '全部' -or $_.id.StartsWith($group) -or
+        ($group -eq 'P0/P1' -and $_.level -in 'P0','P1')
+    })
+    $use = @($all | Where-Object status -ne '不适用')
+    $n = $use.Count
+    $pass = @($use | Where-Object status -eq '通过').Count
+    $fail = @($use | Where-Object status -eq '失败').Count
+    $target = if ($group -eq 'P0/P1') { 100 } else { 95 }
+    [pscustomobject]@{
+      group=$group; applicable=$n; passed=$pass; failed=$fail
+      unverified=$n-$pass-$fail; excluded=$all.Count-$n
+      executedPct = $(if ($n) { [math]::Round(100.0*($pass+$fail)/$n,2) } else { $null })
+      passedPct = $(if ($n) { [math]::Round(100.0*$pass/$n,2) } else { $null })
+      meetsTarget=($n -gt 0 -and 100*$pass -ge $target*$n)
+    }
+  }
+  [pscustomobject]@{
+    build=$Build
+    summary=$summary
+    targetMet=(@($summary | Where-Object { -not $_.meetsTarget }).Count -eq 0)
+    gaps=@($items | Where-Object { $_.status -in '失败','未验证' })
+    excluded=@($items | Where-Object status -eq '不适用')
+  }
+}
+
+# 空报告演示。正式复查时将下面两条注释行替换演示调用，并填入报告对应的构建标识。
+$report = Measure-BridgeScenarioCoverage -Build 'example' -Rows @()
+# $rows = Import-Csv -LiteralPath '.\audit-results.csv' -Encoding UTF8
+# $report = Measure-BridgeScenarioCoverage -Build 'example' -Rows $rows
+$report.summary | Format-Table -AutoSize
+$report.targetMet
+$report.gaps
+$report.excluded
+```
+
+**校验计分工具**。空报告应将全部编号列为未验证。漏行不能减少分母，错版本、重复编号、无依据排除或降低优先级应报错。仅在范围完整、证据已复核且 `targetMet` 为真时才能报告两表达到目标。
