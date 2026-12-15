@@ -24,6 +24,17 @@ function waitForChildClose(child, timeoutMs) {
   });
 }
 
+// The supervisor's disk snapshot can be out of date by the time we see the
+// request. Recheck inside the event loop immediately before entering shutdown.
+export function canStopForUpgrade(deps, request) {
+  return request === 'upgrade-if-idle:' + process.pid
+    && !deps.eventDispatcher.activeJobs && !deps.eventDispatcher.pendingCount
+    && !deps.activeCodexJobs.size && !deps.activeGoalRuns.size
+    && !Object.values(deps.activeRuns.runs).some((run) => run != null)
+    && !Object.keys(deps.sessions.chats).some((id) =>
+      deps.antigravityBridge?.hasBackground(id) || deps.claudeBridge?.hasBackground(id));
+}
+
 export function createBridgeLifecycle(deps = {}, options = {}) {
   const {
     CONFIG,
@@ -85,10 +96,16 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
     const checkStopFile = () => {
       if (shuttingDown) return;
       if (fs.existsSync(stopPath)) {
-        log("INFO", "stop file detected");
+        let request;
         try {
+          request = fs.readFileSync(stopPath, "utf8").trim();
           fs.rmSync(stopPath, { force: true });
-        } catch {}
+        } catch { return; }
+        if (request.startsWith("upgrade-if-idle:") && !canStopForUpgrade(deps, request)) {
+          log("WARN", "declined upgrade stop: busy or different Bridge process");
+          return;
+        }
+        log("INFO", "stop file detected");
         shutdown(0);
       }
     };

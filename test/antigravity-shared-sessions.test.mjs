@@ -49,6 +49,20 @@ test('five-Bot session design shares bindings, preserves original workspace and 
   assert.ok(!JSON.stringify(a.sessions).includes('claudeSession'));
 });
 
+test('desktop run leases retain the native binding across card repair, unlike deletion leases', async (t) => {
+  const f = fixture(t);
+  const store = f.make(0);
+  const session = store.getSession('chat');
+  session.antigravitySessionId = crypto.randomUUID();
+  session.antigravityAppDataDir = 'antigravity';
+  store.saveSessions();
+  const owner = () => JSON.parse(fs.readFileSync(path.join(f.root, 'shared', 'leases', session.id, 'owner.json'), 'utf8'));
+  const release = await store.shared.acquireAsync(session);
+  try { assert.equal(owner().antigravitySessionId, session.antigravitySessionId); } finally { release(); }
+  const releaseDelete = store.shared.acquire(session, 'delete');
+  try { assert.equal(owner().antigravitySessionId, undefined); } finally { releaseDelete(); }
+});
+
 test('constructor and startup failures release account and shared-session leases', async (t) => {
   const f = fixture(t); const a = f.make(0); const session = a.getSession('chat');
   const runner = f.bridge(0, a, () => { throw new Error('fixture-startup-error'); });

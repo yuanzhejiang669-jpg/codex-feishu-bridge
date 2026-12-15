@@ -36,6 +36,7 @@ import {
   isAntigravityConversationBusy,
   isInAntigravityDesktopSidebar,
   listAntigravityNativeConversations,
+  recoverInterruptedDesktopRun,
 } from './native-sessions.mjs';
 import {
   antigravityTranscriptPath,
@@ -218,6 +219,7 @@ export function nativeMcpServers(config, event, environment = process.env) {
 export function createAntigravityBridge({ config, getSession, getChatState, getChats, resetSession, saveSessions,
   userText, sendMarkdown, activeChildren, activeJobs, appendText, reduceEvent, markPhase,
   ensureDone, markInterrupted, markError, queueSummary, sharedSessions, log = null,
+  interruptedRuns = [],
   pendingAttachments = null, cleanupClearedDownloads = null,
   interactionFeatures = null,
   createClient = (options) => new AntigravityAcpClient(options) }) {
@@ -238,6 +240,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   };
   const cleanupPendingForChat = (chatId) => (pendingAttachments?.cleanup ? pendingAttachments.cleanup(chatId) : []);
   const clients = new Set(); const permissions = new Map(); const listViews = new Map(); const deleteViews = new Map();
+  // Capture only the previous process's runs, before startup repairs the cards.
+  const startedAtMs = Date.now();
+  const interrupted = new Map(interruptedRuns.filter((run) => run?.sessionId).map((run) => [run.sessionId, run]));
   const backgroundSessions = new Map();
   const warmSessions = new Map();
   const WARM_SESSION_LIMIT = 1;
@@ -981,14 +986,18 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       if (session.antigravitySessionId && target.appDataDir === 'antigravity'
         && isAntigravityConversationBusy({ geminiDir: target.geminiDir, appDataDir: target.appDataDir, conversationId: session.antigravitySessionId })) {
         await retireWarmSession(event.chat_id, 'desktop-busy');
-        throw Object.assign(
+        releaseSession = await recoverInterruptedDesktopRun({
+          config, session, target, sharedSessions, run: interrupted.get(session.id), startedAtMs, log,
+        });
+        if (!releaseSession) throw Object.assign(
           new Error('该对话正在 Antigravity 客户端中运行，请等待客户端本轮结束后再在飞书续接。'),
           { engine: 'antigravity', code: 'ANTIGRAVITY_DESKTOP_BUSY' },
         );
       }
-      releaseSession = sharedSessions
-        ? (sharedSessions.acquireAsync ? await sharedSessions.acquireAsync(session) : sharedSessions.acquire(session))
-        : null;
+      interrupted.delete(session.id);
+      if (!releaseSession && sharedSessions) {
+        releaseSession = sharedSessions.acquireAsync ? await sharedSessions.acquireAsync(session) : sharedSessions.acquire(session);
+      }
       try { releaseAccount = accountLock.acquireOfficialLease(catalogRoot, provider); }
       catch (error) { releaseSession?.(); throw error; }
 

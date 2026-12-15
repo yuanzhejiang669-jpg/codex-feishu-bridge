@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 function parseTimestamp(raw) {
   const text = String(raw || '').trim();
@@ -267,6 +269,80 @@ export function getAntigravityConversationStamp({ geminiDir, appDataDir = 'antig
 
 export function isAntigravityConversationBusy({ geminiDir, appDataDir = 'antigravity', conversationId } = {}) {
   return getAntigravityConversationState({ geminiDir, appDataDir, conversationId }).running;
+}
+
+// Only used on a failed desktop resume after a Bridge crash. A quiet or slow
+// worker is still a writer. Unknown process state must keep the busy guard.
+async function noNativeWriters(command) {
+  const win = process.platform === 'win32';
+  const { stdout } = await promisify(execFile)(
+    win ? 'powershell.exe' : 'ps',
+    win ? ['-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference='Stop'; (Get-Process).ProcessName"]
+      : ['-A', '-o', 'comm='],
+    { timeout: 5000, windowsHide: true },
+  );
+  const names = stdout.trim().split(/\r?\n/).map((name) => path.basename(name.trim()).toLowerCase());
+  const cli = path.basename(command || 'agy').toLowerCase().replace(/\.exe$/, '');
+  return names.length > 1 && !names.some((name) =>
+    /^(?:antigravity|language_server|agy(?:$|[.-]))/.test(name) || name.replace(/\.exe$/, '') === cli);
+}
+
+// Return the acquired release function to the caller. Never repair on list,
+// switch or delete, or on the basis of a timestamp alone.
+export async function recoverInterruptedDesktopRun({
+  config, session, target, sharedSessions, run, startedAtMs, log, writersAbsent = noNativeWriters,
+}) {
+  const id = session.antigravitySessionId;
+  if (!sharedSessions?.acquireAsync
+    || !config.antigravitySharedSessionsRoot || !config.larkProfile
+    || !/^[a-zA-Z0-9_-]{1,100}$/.test(session.id) || !UUID_RE.test(id)
+    || target.appDataDir !== 'antigravity' || !config.antigravityDesktopGeminiDir
+    || path.resolve(target.geminiDir) !== path.resolve(config.antigravityDesktopGeminiDir)) return null;
+  let release;
+  let db;
+  try {
+    const ownerFile = path.join(config.antigravitySharedSessionsRoot, 'leases', session.id, 'owner.json');
+    const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8').replace(/^\uFEFF/, ''));
+    if (owner.purpose !== 'run' || owner.bot !== config.larkProfile
+      || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !Number.isSafeInteger(owner.at) || owner.at <= 0) return null;
+    if (owner.antigravitySessionId !== undefined) {
+      if (owner.antigravitySessionId !== id) return null;
+    } else if (!run || run.sessionId !== session.id || owner.pid !== run.bridgePid
+      || !(run.startedAt > 0 && owner.at >= run.startedAt)) return null;
+    try { process.kill(owner.pid, 0); return null; } catch (error) { if (error.code !== 'ESRCH') return null; }
+    const base = path.join(target.geminiDir, target.appDataDir);
+    const transcript = path.join(base, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    const state = getAntigravityConversationState({ ...target, conversationId: id });
+    if (state.status !== 'CASCADE_RUN_STATUS_RUNNING' || !state.notFullyIdle
+      || !(owner.at <= state.updatedAt && state.updatedAt < startedAtMs)
+      || !hasConversationStoreFile(base, id) || fs.statSync(transcript).mtimeMs >= startedAtMs
+      || !(await writersAbsent(config.antigravityCli?.command))) return null;
+
+    // Acquire rechecks the shared catalog binding and other Bots' active runs.
+    release = await sharedSessions.acquireAsync(session);
+    const dbPath = path.join(base, 'conversation_summaries.db');
+    if (!fs.existsSync(dbPath) || fs.statSync(transcript).mtimeMs >= startedAtMs) return null;
+    db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA busy_timeout = 500; BEGIN IMMEDIATE');
+    const row = db.prepare('SELECT last_modified_time FROM conversation_summaries WHERE conversation_id = ?').get(id);
+    if (parseTimestamp(row?.last_modified_time) !== state.updatedAt) return null;
+    const result = db.prepare(
+      "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 " +
+      "WHERE conversation_id=? AND app_data_dir='antigravity' AND killed=0 AND parent_conversation_id='' " +
+      "AND status='CASCADE_RUN_STATUS_RUNNING' AND not_fully_idle=1 AND step_count=? AND last_modified_time=?",
+    ).run(id, state.stepCount, row.last_modified_time);
+    if (result.changes !== 1) return null;
+    db.exec('COMMIT');
+    log?.('INFO', 'recovered interrupted Antigravity conversation', { sessionId: session.id });
+    const held = release;
+    release = null;
+    return held;
+  } catch (error) {
+    log?.('WARN', 'Antigravity recovery skipped', { sessionId: session.id, code: error.code });
+    return null;
+  } finally {
+    try { db?.close(); } finally { release?.(); }
+  }
 }
 
 const sidebarProtoCache = new Map();

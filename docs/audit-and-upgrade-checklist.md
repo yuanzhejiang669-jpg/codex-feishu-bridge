@@ -744,7 +744,10 @@ npm --prefix apps/desktop run dist:win
    - 核验 GitHub Actions `Release Desktop Clients` 绿灯且正式 Release 资产齐全（Windows `.exe` / `.blockmap` / `latest.yml` + Linux `.deb` + 全套 `checksums*.txt`），**核对安装包 SHA-256 一致**。
    - *说明*：若在正式推送前需要本机提前试装，须明确标注为「本地预验收安装」，并在正式 Release 发布后核对 SHA-256 与云端资产完全一致。
 2. **安全静默升级本机（在途任务零打断）**：
-   - 读取全部受管实例 `state/active-runs.json`；若当前对话所在 Bot 活跃，必须注册单次隐藏计划任务（`CFB-OneShot-Upgrade-<version>`）在活动任务归零后执行 `/S` 静默安装并自动拉起，完成后自动清理计划任务。
+   - Windows 升级统一调用 `apps/desktop/scripts/verify-installed-upgrade.ps1`。用 `-CheckOnly` 只读查看受管实例、进程身份和在途任务。脚本自动识别 Bridge 子进程的 `LOCALAPPDATA`，从 `runtime-localappdata\CodexFeishuBridge\instances\<Bot>\state` 读取 `bridge.pid`、`bridge.lock.json` 和 `active-runs.json`。`managed-bots\<Bot>` 只保存配置，禁止用它拼接运行目录。
+   - 已核实官方 Release 后，给脚本传 `-InstallerPath`、`-ExpectedVersion` 和官方校验清单中的 `-ExpectedSha256`。当前 Bot 仍有任务时，用单次隐藏计划任务 `CFB-OneShot-Upgrade-<version>` 调用同一脚本并传 `-WaitForIdleSeconds 3600`，结束后清理计划任务。保留脚本退出码和结果，禁止临时另写停机逻辑。
+   - 连续两次确认同一批进程空闲，停机前复核。超时、状态损坏、身份无法验证或 Bot 拒绝退出都取消安装。升级后核实原在线 Bot 已换新进程并连续稳定 60 秒。旧版首次使用前允许尚无任务文件，须有匹配的进程及启动记录且没有会话文件。
+   - Antigravity 原对话异常中断后，仅当原 Bot 进程已退出、共享租约中的原生会话 ID 匹配（旧租约须与启动时的中断记录相符）、没有原生写入进程且会话未变时，才在重新取得共享租约后恢复这一条会话。禁止按时间批量清理 `RUNNING`。
 3. **升级后验活与回滚门禁**：
    - 运行 `L4 第 1.5 步` 核对：已安装版本一致、全部自启 Bot 在线、`directApiSecrets` `100%`、`larkCliPerOnlineBot ≤ 3`、整棵常驻进程树内存与 `cardOpenMs` P50 未退化、`pendingReloads = 0`；
    - 若验活失败，立即按 **`L2.8` 4 步回滚 SOP** 恢复上一稳定版；若存在其他已接入设备，同步或明确记录例外状态，不虚报同步完成。

@@ -1,116 +1,172 @@
+[CmdletBinding(DefaultParameterSetName='Install')]
 param(
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName='Install')]
     [string]$InstallerPath,
-
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName='Install')]
     [string]$ExpectedVersion,
-
-    [string]$InstalledExecutable = "$env:LOCALAPPDATA\Programs\Codex Feishu Bridge\Codex Feishu Bridge.exe",
-
-    [string]$DataRoot = "$env:LOCALAPPDATA\CodexFeishuBridgeDesktop"
+    [Parameter(Mandatory = $true, ParameterSetName='Install')]
+    [ValidatePattern('^[a-fA-F0-9]{64}$')]
+    [string]$ExpectedSha256,
+    [Parameter(Mandatory = $true, ParameterSetName='Inspect')]
+    [switch]$CheckOnly,
+    [ValidateRange(0, 86400)]
+    [int]$WaitForIdleSeconds = 0,
+    [string]$InstalledExecutable,
+    [string]$DataRoot
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-foreach ($required in @($InstallerPath, $InstalledExecutable, $DataRoot)) {
-    if (-not (Test-Path -LiteralPath $required)) {
-        throw "Required upgrade path does not exist: $required"
-    }
+# A managed Bot inherits a private LOCALAPPDATA inside the real data root.
+$localRoot = $env:LOCALAPPDATA
+if ((Split-Path $localRoot -Leaf) -eq 'runtime-localappdata' -and
+    (Split-Path (Split-Path $localRoot -Parent) -Leaf) -eq 'CodexFeishuBridgeDesktop') {
+    $localRoot = Split-Path (Split-Path $localRoot -Parent) -Parent
 }
-
-$managedRoot = Join-Path $DataRoot 'managed-bots'
+if (-not $DataRoot) { $DataRoot = Join-Path $localRoot 'CodexFeishuBridgeDesktop' }
+if (-not $InstalledExecutable) {
+    $InstalledExecutable = Join-Path $localRoot 'Programs\Codex Feishu Bridge\Codex Feishu Bridge.exe'
+}
+$installedFullPath = (Resolve-Path -LiteralPath $InstalledExecutable).Path
+$node = Join-Path (Split-Path $installedFullPath -Parent) 'resources\tools\node.exe'
+$inspector = Join-Path $PSScriptRoot 'upgrade-state.cjs'
 $runtimeRoot = Join-Path $DataRoot 'runtime-localappdata\CodexFeishuBridge\instances'
+
+function Get-UpgradeSnapshot {
+    $json = & $node $inspector $DataRoot
+    if ($LASTEXITCODE -ne 0 -or -not $json) { throw 'Cannot verify runtime state. Upgrade blocked.' }
+    $snapshot = $json | ConvertFrom-Json
+    if (-not $snapshot.bots -or $null -eq $snapshot.active) { throw 'Incomplete runtime snapshot' }
+    return $snapshot
+}
+
+function Get-UpgradeSignature($Snapshot) {
+    return (@($Snapshot.bots | Sort-Object name | ForEach-Object { "$($_.name):$($_.pid)" })) -join '|'
+}
+
+if (-not $CheckOnly) {
+    $InstallerPath = (Resolve-Path -LiteralPath $InstallerPath).Path
+    if ((Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash -ne $ExpectedSha256) {
+        throw 'Installer checksum mismatch'
+    }
+}
+$deadline = (Get-Date).AddSeconds($WaitForIdleSeconds)
+$idleSignature = $null
+while ($true) {
+    $snapshot = Get-UpgradeSnapshot
+    if ($CheckOnly -and $WaitForIdleSeconds -eq 0) {
+        $snapshot | ConvertTo-Json -Depth 4
+        return
+    }
+    if ($WaitForIdleSeconds -gt 0 -and (Get-Date) -ge $deadline) { throw 'Idle wait timed out. Upgrade cancelled.' }
+    if ($snapshot.active -eq 0) {
+        $signature = Get-UpgradeSignature $snapshot
+        if ($signature -eq $idleSignature) { break }
+        $idleSignature = $signature
+    } else {
+        $idleSignature = $null
+        if ($WaitForIdleSeconds -eq 0) { throw "Upgrade blocked by $($snapshot.active) active run(s)" }
+    }
+    Start-Sleep -Seconds 2
+}
+if ($CheckOnly) { $snapshot | ConvertTo-Json -Depth 4; return }
 $before = @{}
+foreach ($bot in $snapshot.bots) { $before[$bot.name] = $bot.pid }
+if ((Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash -ne $ExpectedSha256) {
+    throw 'Installer changed while waiting'
+}
+$latest = Get-UpgradeSnapshot
+if ($latest.active -or (Get-UpgradeSignature $latest) -ne $idleSignature) {
+    throw 'Bot activity or identity changed before shutdown. Upgrade cancelled.'
+}
 
-foreach ($directory in Get-ChildItem -LiteralPath $managedRoot -Directory) {
-    $name = $directory.Name
-    $stateRoot = Join-Path (Join-Path $runtimeRoot $name) 'state'
-    $pidPath = Join-Path $stateRoot 'bridge.pid'
-    $activePath = Join-Path $stateRoot 'active-runs.json'
-    if (-not (Test-Path -LiteralPath $pidPath)) {
-        throw "Managed Bot has no PID file: $name"
-    }
-    $bridgePidText = ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($pidPath))).Trim()
-    if ($bridgePidText -notmatch '^\d+$') {
-        throw "Managed Bot has an invalid PID: $name"
-    }
-    $bridgeProcess = Get-Process -Id ([int]$bridgePidText) -ErrorAction SilentlyContinue
-    if ($null -eq $bridgeProcess) {
-        throw "Managed Bot is offline before upgrade: $name"
-    }
-    $activeCount = 0
-    if (Test-Path -LiteralPath $activePath) {
-        $activeText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($activePath))
-        $active = $activeText | ConvertFrom-Json
-        if ($null -ne $active.runs) {
-            $activeCount = @($active.runs.PSObject.Properties | Where-Object { $null -ne $_.Value }).Count
+# Use the same recovery marker as the desktop updater, including manually started Bots.
+$recovery = Join-Path $PSScriptRoot '..\src\main\services\update-recovery.cjs'
+$prepare = "const r=require(process.argv[1]);const [root,version,...names]=process.argv.slice(2);if(r.readRecoveryMarker(root))throw Error('Previous update pending');r.writeRecoveryMarker(root,names,version)"
+$names = @($before.Keys)
+& $node -e $prepare $recovery $DataRoot $ExpectedVersion @names
+if ($LASTEXITCODE -ne 0) { throw 'Could not prepare managed Bot recovery' }
+
+try {
+    foreach ($bot in $latest.bots) {
+        $stateDir = Join-Path (Join-Path $runtimeRoot $bot.name) 'state'
+        $pidText = [IO.File]::ReadAllText((Join-Path $stateDir 'bridge.pid')).Trim()
+        if ($pidText -ne [string]$bot.pid) { throw "Bot changed before stop: $($bot.name)" }
+        $activeFile = Join-Path $stateDir 'active-runs.json'
+        if (-not $bot.firstRun -or (Test-Path -LiteralPath $activeFile)) {
+            $active = [IO.File]::ReadAllText($activeFile) | ConvertFrom-Json
+            if ($active.runs -isnot [pscustomobject] -or
+                @($active.runs.PSObject.Properties | Where-Object { $null -ne $_.Value }).Count) {
+                throw "Bot became busy before stop: $($bot.name)"
+            }
         }
+        $stop = Join-Path $stateDir 'bridge.stop'
+        $request = [Text.Encoding]::ASCII.GetBytes("upgrade-if-idle:$($bot.pid)")
+        $stream = [IO.File]::Open($stop, 'CreateNew', 'Write', 'None')
+        try { $stream.Write($request, 0, $request.Length) } finally { $stream.Dispose() }
     }
-    if ($activeCount -gt 0) {
-        throw "Managed Bot has $activeCount active run(s): $name"
+    $stopDeadline = (Get-Date).AddSeconds(15)
+    do {
+        $remainingBots = @(Get-Process -Id ([int[]]$before.Values) -ErrorAction SilentlyContinue)
+        if (-not $remainingBots.Count) { break }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $stopDeadline)
+    if ($remainingBots.Count) { throw 'At least one Bridge declined to stop. Upgrade cancelled.' }
+    foreach ($bot in $latest.bots) {
+        $stateDir = Join-Path (Join-Path $runtimeRoot $bot.name) 'state'
+        if (Test-Path -LiteralPath (Join-Path $stateDir 'bridge.pid')) { throw 'A Bridge restarted during shutdown' }
     }
-    $before[$name] = [int]$bridgePidText
-}
-
-$installedFullPath = [IO.Path]::GetFullPath($InstalledExecutable)
-$desktopProcesses = Get-CimInstance Win32_Process | Where-Object {
-    $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).Equals($installedFullPath, [StringComparison]::OrdinalIgnoreCase)
-}
-foreach ($desktopProcess in $desktopProcesses) {
-    Stop-Process -Id $desktopProcess.ProcessId -Force -ErrorAction SilentlyContinue
-}
-
-$deadline = (Get-Date).AddSeconds(15)
-do {
-    $remaining = Get-CimInstance Win32_Process | Where-Object {
+    $desktopProcesses = Get-CimInstance Win32_Process | Where-Object {
         $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).Equals($installedFullPath, [StringComparison]::OrdinalIgnoreCase)
     }
-    if (-not $remaining) { break }
-    Start-Sleep -Milliseconds 250
-} while ((Get-Date) -lt $deadline)
-if ($remaining) { throw 'Installed desktop client did not exit before upgrade' }
-
-$installer = Start-Process -FilePath $InstallerPath -ArgumentList @('/S') -WindowStyle Hidden -Wait -PassThru
-if ($installer.ExitCode -ne 0) {
-    throw "Installer failed with exit code $($installer.ExitCode)"
-}
-
-function Normalize-ReleaseVersion([string]$Value) {
-    if ($Value -match '^(\d+)\.(\d+)(?:\.(\d+))?(?:\.0)?$') {
-        $patch = if ($null -ne $Matches[3] -and $Matches[3] -ne '') { [int]$Matches[3] } else { 0 }
-        return "$([int]$Matches[1]).$([int]$Matches[2]).$patch"
+    foreach ($desktopProcess in $desktopProcesses) {
+        Stop-Process -Id $desktopProcess.ProcessId -Force -ErrorAction SilentlyContinue
     }
-    return $Value.Trim()
-}
 
-$installedVersion = (Get-Item -LiteralPath $InstalledExecutable).VersionInfo.ProductVersion
-if ((Normalize-ReleaseVersion $installedVersion) -ne (Normalize-ReleaseVersion $ExpectedVersion)) {
-    throw "Installed executable version mismatch: expected $ExpectedVersion, actual $installedVersion"
-}
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        $remaining = Get-CimInstance Win32_Process | Where-Object {
+            $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).Equals($installedFullPath, [StringComparison]::OrdinalIgnoreCase)
+        }
+        if (-not $remaining) { break }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    if ($remaining) { throw 'Installed desktop client did not exit before upgrade' }
 
-$uninstall = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-    Where-Object { $_.DisplayName -like 'Codex Feishu Bridge*' } |
-    Sort-Object DisplayVersion -Descending |
-    Select-Object -First 1
-if ($null -eq $uninstall -or $uninstall.DisplayVersion -ne $ExpectedVersion) {
-    throw "Windows uninstall registry version mismatch: $($uninstall.DisplayVersion)"
-}
+    $installer = Start-Process -FilePath $InstallerPath -ArgumentList @('/S') -WindowStyle Hidden -Wait -PassThru
+    if ($installer.ExitCode -ne 0) {
+        throw "Installer failed with exit code $($installer.ExitCode)"
+    }
 
-$stopDeadline = (Get-Date).AddSeconds(20)
-foreach ($processId in $before.Values) {
-    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
-}
-do {
-    $remainingManaged = @($before.Values | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
-    if ($remainingManaged.Count -eq 0) { break }
-    Start-Sleep -Milliseconds 250
-} while ((Get-Date) -lt $stopDeadline)
-if ($remainingManaged.Count -gt 0) {
-    throw "Managed Bot processes did not stop before loading the upgraded engine: $($remainingManaged -join ', ')"
-}
+    function Normalize-ReleaseVersion([string]$Value) {
+        if ($Value -match '^(\d+)\.(\d+)(?:\.(\d+))?(?:\.0)?$') {
+            $patch = if ($null -ne $Matches[3] -and $Matches[3] -ne '') { [int]$Matches[3] } else { 0 }
+            return "$([int]$Matches[1]).$([int]$Matches[2]).$patch"
+        }
+        return $Value.Trim()
+    }
 
-Start-Process -FilePath $InstalledExecutable -ArgumentList @('--background') -WindowStyle Hidden | Out-Null
+    $installedVersion = (Get-Item -LiteralPath $InstalledExecutable).VersionInfo.ProductVersion
+    if ((Normalize-ReleaseVersion $installedVersion) -ne (Normalize-ReleaseVersion $ExpectedVersion)) {
+        throw "Installed executable version mismatch: expected $ExpectedVersion, actual $installedVersion"
+    }
+
+    $uninstall = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like 'Codex Feishu Bridge*' } |
+        Sort-Object DisplayVersion -Descending |
+        Select-Object -First 1
+    if ($null -eq $uninstall -or (Normalize-ReleaseVersion $uninstall.DisplayVersion) -ne (Normalize-ReleaseVersion $ExpectedVersion)) {
+        throw "Windows uninstall registry version mismatch: $($uninstall.DisplayVersion)"
+    }
+} finally {
+    # If the install failed after closing the desktop, relaunch the current version.
+    $stillRunning = Get-Process -Name 'Codex Feishu Bridge' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $installedFullPath }
+    if (-not $stillRunning -and (Test-Path -LiteralPath $installedFullPath)) {
+        Start-Process -FilePath $installedFullPath -ArgumentList @('--background') -WindowStyle Hidden | Out-Null
+    }
+}
 $deadline = (Get-Date).AddSeconds(20)
 do {
     $desktopMain = Get-CimInstance Win32_Process | Where-Object {
@@ -122,61 +178,25 @@ do {
 } while ((Get-Date) -lt $deadline)
 if (-not $desktopMain) { throw 'Upgraded desktop client did not start' }
 
-$startScript = Join-Path (Join-Path (Split-Path -Parent $InstalledExecutable) 'resources\engine') 'start-codex-feishu-bridge.ps1'
-$toolsRoot = Join-Path (Split-Path -Parent $InstalledExecutable) 'resources\tools'
-if (-not (Test-Path -LiteralPath $startScript)) {
-    throw "Installed managed Bot start script is missing: $startScript"
-}
-$originalLocalAppData = $env:LOCALAPPDATA
-$originalPath = $env:Path
-$originalLarkProfileHome = $env:CODEX_FEISHU_LARK_PROFILE_HOME
-try {
-    $env:LOCALAPPDATA = Join-Path $DataRoot 'runtime-localappdata'
-    $env:Path = "$toolsRoot;$env:APPDATA\npm;$originalPath"
-    $env:CODEX_FEISHU_LARK_PROFILE_HOME = Join-Path $DataRoot 'profile-home'
-    foreach ($name in $before.Keys | Sort-Object) {
-        $configPath = Join-Path (Join-Path $managedRoot $name) 'bot.json'
-        $bot = ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($configPath))) | ConvertFrom-Json
-        if ($bot.engine -and $bot.engine -ne 'codex') {
-            # Claude and Antigravity bots are recovered directly by the upgraded desktop client supervisor
-            continue
-        }
-        $arguments = @{
-            Name = [string]$bot.name
-            LarkProfile = [string]$bot.profile
-            Workspace = [string]$bot.workspace
-            CodexHome = [string]$bot.codexHome
-        }
-        if ($bot.provider.reasoning) { $arguments.Reasoning = [string]$bot.provider.reasoning }
-        & $startScript @arguments | Out-Null
-    }
-} finally {
-    $env:LOCALAPPDATA = $originalLocalAppData
-    $env:Path = $originalPath
-    $env:CODEX_FEISHU_LARK_PROFILE_HOME = $originalLarkProfileHome
-}
-
 $recoveryTimeoutSeconds = [Math]::Max(300, ($before.Count * 120) + 90)
 $recoveryDeadline = (Get-Date).AddSeconds($recoveryTimeoutSeconds)
 $stableSince = $null
 $stableSignature = $null
 do {
+    try { $restarted = Get-UpgradeSnapshot } catch {
+        $stableSince = $null
+        $stableSignature = $null
+        Start-Sleep -Seconds 2
+        continue
+    }
     $botRows = foreach ($name in $before.Keys | Sort-Object) {
-        $pidPath = Join-Path (Join-Path (Join-Path $runtimeRoot $name) 'state') 'bridge.pid'
-        $bridgePidText = ''
-        $bridgeProcess = $null
-        if (Test-Path -LiteralPath $pidPath) {
-            $bridgePidText = ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($pidPath))).Trim()
-            if ($bridgePidText -match '^\d+$') {
-                $bridgeProcess = Get-Process -Id ([int]$bridgePidText) -ErrorAction SilentlyContinue
-            }
-        }
+        $current = $restarted.bots | Where-Object { $_.name -eq $name } | Select-Object -First 1
         [pscustomobject]@{
             name = $name
             previousProcessId = $before[$name]
-            processId = if ($bridgePidText -match '^\d+$') { [int]$bridgePidText } else { 0 }
-            online = $null -ne $bridgeProcess
-            restarted = $null -ne $bridgeProcess -and [int]$bridgePidText -ne $before[$name]
+            processId = [int]$current.pid
+            online = $null -ne $current
+            restarted = $null -ne $current -and $current.pid -ne $before[$name]
         }
     }
     $offlineCount = @($botRows | Where-Object { -not $_.online }).Count

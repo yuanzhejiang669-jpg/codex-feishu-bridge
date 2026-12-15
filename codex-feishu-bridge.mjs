@@ -348,6 +348,7 @@ const singleInstanceLock = createSingleInstanceLock({
     workspace: CONFIG.workspace,
     codexHome: CONFIG.codexHome,
     larkProfile: CONFIG.larkProfile || "default",
+    tracksActiveRuns: true,
     startedAt: Date.now(),
     entryPath: path.resolve(process.argv[1]),
   },
@@ -359,6 +360,7 @@ const {
   release: releaseSingleInstanceLock,
 } = singleInstanceLock;
 acquireSingleInstanceLock();
+if (!fs.existsSync(activeRunsPath)) saveActiveRuns();
 try {
   fs.rmSync(stopPath, { force: true });
 } catch {}
@@ -824,6 +826,7 @@ const claudeBridge = CONFIG.engine === 'claude' ? createClaudeBridge({
 shutdownCallbacks.add(() => claudeBridge?.close());
 const antigravityBridge = CONFIG.engine === 'antigravity' ? createAntigravityBridge({
   config: CONFIG, getSession, getChatState, getChats: () => sessions.chats, resetSession, saveSessions, userText: userTextFromContent,
+  interruptedRuns: Object.values(activeRuns.runs),
   sendMarkdown, activeChildren, activeJobs: activeCodexJobs, appendText: appendRunText,
   reduceEvent: reduceCodexJsonEvent, markPhase: markRunPhase, ensureDone: ensureRunDone,
   markInterrupted: markRunInterrupted, markError: markRunError, queueSummary, sharedSessions: sessionStore.shared, log,

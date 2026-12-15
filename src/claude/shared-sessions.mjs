@@ -351,10 +351,19 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
     const owner = busy(session, options);
     if (owner) throw new Error(`该共享会话正在 ${owner.bot || '其他 Bot'} 中运行，请等待任务结束或在该 Bot 中 /stop。`);
   }
+  function leaseOwner(session, purpose) {
+    const owner = { bot: config.larkProfile, purpose };
+    // Card repair consumes active-runs.json on the first restart. Preserve the
+    // exact desktop binding in the run lease until a new owner acquires it.
+    if (isAntigravity && purpose === 'run' && session.antigravityAppDataDir === 'antigravity' && session[nativeField]) {
+      owner.antigravitySessionId = session[nativeField];
+    }
+    return owner;
+  }
   function acquire(session, purpose = 'run') {
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(session.id)) throw new Error('共享会话 ID 无效');
     assertIdle(session);
-    const release = lockDirectory(path.join(root, 'leases', session.id), { bot: config.larkProfile, purpose });
+    const release = lockDirectory(path.join(root, 'leases', session.id), leaseOwner(session, purpose));
     try {
       const current = readCatalog().sessions[session.id];
       if (!current || current[nativeField] !== session[nativeField]) throw new Error('共享会话已变化，请重新 /list 并选择会话');
@@ -375,7 +384,7 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
   async function acquireAsync(session, purpose = 'run') {
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(session.id)) throw new Error('共享会话 ID 无效');
     assertIdle(session);
-    const release = await lockDirectoryAsync(path.join(root, 'leases', session.id), { bot: config.larkProfile, purpose }, 0);
+    const release = await lockDirectoryAsync(path.join(root, 'leases', session.id), leaseOwner(session, purpose), 0);
     try {
       const current = readCatalog().sessions[session.id];
       if (!current || current[nativeField] !== session[nativeField]) throw new Error('共享会话已变化，请重新 /list 并选择会话');
