@@ -286,6 +286,15 @@ export function formatDemotedVisionNotice(demotedImages = [], limits = {}) {
   ].join("\n");
 }
 
+export function attachmentFailureReason(item = {}) {
+  const detail = String(item.detail || "");
+  if (item.reason === "missing_file") return "下载后未落盘";
+  if (/\b234003\b|file not in (?:msg|message)/i.test(detail)) return "附件与原消息不匹配";
+  if (/\b(?:401|403|unauthorized|forbidden)\b|permission denied|无权限/i.test(detail)) return "无权读取附件";
+  if (/\b(?:EOF|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|timeout)\b|timed out|network error|连接超时/i.test(detail)) return "因网络波动下载失败";
+  return "下载失败";
+}
+
 export function formatAttachmentFailurePromptNote(failures = [], maxFileBytes = 50 * 1024 * 1024) {
   if (!Array.isArray(failures) || !failures.length) return "";
   const fallbackMaxBytes = Number(maxFileBytes || 50 * 1024 * 1024);
@@ -303,9 +312,7 @@ export function formatAttachmentFailurePromptNote(failures = [], maxFileBytes = 
     const maxMb = (Number(item.maxBytes || fallbackMaxBytes) / (1024 * 1024)).toFixed(0);
     const reason = item.reason === "too_large"
       ? `超过 ${maxMb}MB 大小限制`
-      : item.reason === "missing_file"
-        ? "下载后未落盘"
-        : "网络波动下载失败";
+      : attachmentFailureReason(item);
     return `${idx + 1}. ${name}（${reason}）`;
   });
   return [

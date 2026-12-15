@@ -151,11 +151,15 @@ async function accountTokens(root, alias, { codexPath, force = false, previousTo
   return withAccountLock(root, initial.key, async () => {
     let current = readAccountAuth(root, alias);
     const expires = Number(jwtClaims(current.auth.tokens.access_token).exp || 0) * 1000;
-    const needsRefresh = expires < Date.now() + 120_000 || (force && current.auth.tokens.access_token === previousToken);
+    const needsRefresh = !Number.isFinite(expires) || expires < Date.now() + 120_000 || (force && current.auth.tokens.access_token === previousToken);
     if (needsRefresh) {
-      try { await refresh(codexPath, current.record.authHome); }
-      catch { throw new Error(`账号 ${alias} 刷新失败，请在客户端重新登录；未切换其他账号`); }
-      current = readAccountAuth(root, alias);
+      const failed = () => Object.assign(new Error("OpenAI 账号刷新失败，请在客户端重新登录原账号后重试。"), { code: "OPENAI_ACCOUNT_AUTH" });
+      try {
+        await refresh(codexPath, current.record.authHome);
+        current = readAccountAuth(root, alias);
+      } catch { throw failed(); }
+      const token = current.auth.tokens.access_token;
+      if (!(Number(jwtClaims(token).exp) * 1000 > Date.now()) || (force && token === previousToken)) throw failed();
     }
     return { accessToken: current.auth.tokens.access_token, chatgptAccountId: current.identity.accountId, chatgptPlanType: current.identity.planType };
   }, { lockTimeoutMs: force ? 1_000 : 8_000 });

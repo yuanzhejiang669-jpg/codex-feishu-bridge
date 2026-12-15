@@ -10,7 +10,7 @@ function fixture(t, extras = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cfb-claude-parity-'));
   const envKey = `CFB_PARITY_${process.pid}_${Math.random().toString(16).slice(2)}`;
   process.env[envKey] = 'fixture-key';
-  t.after(() => { delete process.env[envKey]; fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { delete process.env[envKey]; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
   const config = { stateDir: root, claudeHome: root, workspace: root, larkProfile: 'claude-fixture',
     claudeCli: { command: 'claude' }, claudeBotConfig: path.join(root, 'bot.json'),
     claudeProviderCatalog: path.join(root, 'providers.json'), claudeProviderId: 'one' };
@@ -27,6 +27,8 @@ function fixture(t, extras = {}) {
     getChatState: () => chat, getChats: () => ({ chat }), resetSession: () => sessions[0],
     saveSessions: () => { saves++; }, activeJobs, activeChildren: new Map(), userText: (c) => c,
     queueSummary: () => '2 条等待', sendMarkdown: async (_id, text) => replies.push(text),
+    // Keep the model-list fixture independent of the installed CLI and its background file writes.
+    probeCapabilitiesImpl: async () => ({ models: provider.models, modelCapabilities: {} }),
     refreshModels: async () => provider.models, ...extras });
   t.after(() => bridge.close());
   const event = { chat_id: 'chat', sender_id: 'user', content: 'original', message_id: 'message' };
@@ -85,6 +87,7 @@ test('rename accepts a list index and context reports the configured window with
   assert.equal(f.sessions[1].title, 'New second title');
   assert.equal(f.sessions[0].title, 'First');
   await f.send('/context');
+  assert.match(f.replies.at(-1), /当前会话：.*会话创建：.*线程文件大小：.*当前窗口：.*上次压缩：.*MCP：/s);
   assert.match(f.replies.at(-1), /400,000 tokens/);
   assert.match(f.replies.at(-1), /2 条等待/);
   assert.match(f.replies.at(-1), /固定触发点/);

@@ -30,16 +30,21 @@ export async function fetchOpenaiModelCatalog({
       redirect: "error",
       signal: controller.signal,
     });
+    if (response.status === 401) {
+      throw Object.assign(new Error("OpenAI 当前账号模型目录查询失败：HTTP 401，请重新登录原账号。"), { code: "OPENAI_ACCOUNT_AUTH" });
+    }
     if (!response.ok) {
       throw new Error(`OpenAI 当前账号模型目录查询失败：HTTP ${response.status}；未使用缓存或其他账号。`);
     }
     const body = await response.json();
     if (!Array.isArray(body?.models)) throw new Error("OpenAI 模型目录格式无效，未使用缓存。");
+    const models = normalizeOpenaiModelCatalog(body.models);
+    if (!models.length) throw new Error("目标 OpenAI 账号未返回可用模型，请检查账号权限后重试。");
     return {
       source: "openai-account",
       url: url.toString(),
       checkedAt: new Date().toISOString(),
-      models: normalizeOpenaiModelCatalog(body.models),
+      models,
     };
   } catch (error) {
     if (controller.signal.aborted) {

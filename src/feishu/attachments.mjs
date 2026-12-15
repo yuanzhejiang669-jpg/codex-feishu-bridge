@@ -11,6 +11,7 @@ import {
   detectAttachmentFormatFromFile,
   detectImageFormatFromFile,
   formatAttachmentFailurePromptNote,
+  attachmentFailureReason,
   isPromotableImageFile,
   mediaKindFromFile,
   mediaMimeType,
@@ -363,6 +364,20 @@ export function createAttachmentManager(deps = {}) {
     const type = String(messageType || "").trim().toLowerCase();
     const parsed = parseMessageContentJson(content);
     if (typeof parsed?.text === "string") return normalizeUserContent(parsed.text);
+    // A Feishu post may contain the same paragraphs in content and content_v2.
+    const rows = parsed?.content_v2?.length ? parsed.content_v2 : parsed?.content;
+    if (Array.isArray(rows) && rows.length && rows.every(Array.isArray)) {
+      const lines = rows.map(row => row.map(node => {
+        if (typeof node === "string") return node;
+        if (node?.tag === "a") return [node.text, node.href !== node.text && node.href].filter(Boolean).join(" ");
+        if (node?.tag === "at") return "@" + (node.user_name || node.user_id || "");
+        if (node?.tag === "emotion") return node.emoji_type || "";
+        if (node?.tag === "hr") return "---";
+        return node?.text || "";
+      }).join(""));
+      const body = [parsed.title, ...lines].filter(line => typeof line === "string").join("\n").trim();
+      if (body || rows.flat().every(n => ["img", "media", "file", "audio", "text"].includes(n?.tag))) return normalizeUserContent(body);
+    }
     if (parsed?.image_key && Object.keys(parsed).every((key) => key === "image_key")) return "";
     if (parsed && !parsed.text && !parsed.content) {
       if (isMediaPayloadObject(parsed, type)) return "";
@@ -742,6 +757,9 @@ export function createAttachmentManager(deps = {}) {
   async function downloadAllAttachments(event) {
     if (!event || typeof event !== "object") return [];
     event.attachmentFailures = [];
+    // A retry's synthetic card anchor owns no Feishu resources. The dispatcher
+    // revalidates and supplies the original local files immediately before use.
+    if (event.synthetic && event.retryRunMessageId) return [];
     const sharedLimiter = createConcurrencyLimiter(downloadConcurrency());
     eventLimiters.set(event, sharedLimiter);
     try {
@@ -806,7 +824,13 @@ export function createAttachmentManager(deps = {}) {
     if (!items.length) return "";
     const defaultMaxLabel = formatBytes(CONFIG.maxFileAttachmentBytes) || "50.0 MB";
     const tooLarge = items.filter((item) => item.reason === "too_large");
-    const networkFailed = items.filter((item) => item.reason !== "too_large");
+    const byReason = new Map();
+    for (const item of items) {
+      if (item.reason === "too_large") continue;
+      const reason = attachmentFailureReason(item);
+      if (!byReason.has(reason)) byReason.set(reason, []);
+      byReason.get(reason).push(item);
+    }
 
     const kindLabel = (kind) => (
       kind === "image" ? "图片" : kind === "video" ? "视频" : kind === "audio" ? "语音" : "文件"
@@ -829,8 +853,8 @@ export function createAttachmentManager(deps = {}) {
         reasons.push(`${group.length} 个超过 ${maxLabel} 限制（${previewNames(group)}，超大文件请改发本机路径）`);
       }
     }
-    if (networkFailed.length) {
-      reasons.push(`${networkFailed.length} 个因网络波动下载失败（${previewNames(networkFailed)}，请稍后重发）`);
+    for (const [reason, group] of byReason) {
+      reasons.push(group.length + " 个" + reason + "（" + previewNames(group) + "，请检查原消息后重发）");
     }
 
     const prefix = partial

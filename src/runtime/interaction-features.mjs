@@ -52,13 +52,13 @@ export function createInteractionFeatures(runtime) {
   // Bounded in-memory LRU cache of recent runnable prompts so the `[重试]` button works without
   // embedding raw prompts into Feishu card callback payloads.
   const runPrompts = new Map();
-  function rememberRunPrompt(messageId, chatId, text, attachments = [], failed = false) {
+  function rememberRunPrompt(messageId, chatId, text, attachments = [], failed = false, originalMessageId = messageId) {
     const id = String(messageId || "").trim();
     const chat = String(chatId || "").trim();
     const body = String(text || "").trim();
     if (!id || !chat || !body) return;
     if (runPrompts.has(id)) runPrompts.delete(id);
-    runPrompts.set(id, { chatId: chat, text: body, failed, attachments: attachments.map(item => ({ ...item })) });
+    runPrompts.set(id, { chatId: chat, text: body, failed, originalMessageId, attachments: attachments.map(item => ({ ...item })) });
     while (runPrompts.size > MAX_REMEMBERED_RUN_PROMPTS) {
       const oldest = runPrompts.keys().next().value;
       runPrompts.delete(oldest);
@@ -74,16 +74,16 @@ export function createInteractionFeatures(runtime) {
     const text = getRunPrompt(messageId, chatId);
     if (!text || runtime.isMessageRecalled?.(messageId)) return null;
     const entry = runPrompts.get(String(messageId).trim());
-    if (entry.failed) return null;
+    if (entry.failed || runtime.isMessageRecalled?.(entry.originalMessageId)) return null;
     const cutoff = Date.now() - (CONFIG.attachmentPendingTtlMs || 30 * 60_000);
     for (const item of entry.attachments) {
-      if (!item.path || item.receivedAt < cutoff || runtime.isMessageRecalled?.(item.messageId)) return null;
+      if (!item.path || !Number.isFinite(item.receivedAt) || item.receivedAt < cutoff || runtime.isMessageRecalled?.(item.messageId)) return null;
       try {
-        const stat = fs.statSync(item.path);
+        const stat = fs.lstatSync(item.path);
         if (!stat.isFile() || (item.sizeBytes && item.sizeBytes !== stat.size)) return null;
       } catch { return null; }
     }
-    return { text, attachments: entry.attachments.map(item => ({ ...item })) };
+    return { text, originalMessageId: entry.originalMessageId, attachments: entry.attachments.map(item => ({ ...item })) };
   }
 
   async function sendQuickActionsPanel({ chatId, chatType, runMessageId = "", eventId = "" } = {}) {

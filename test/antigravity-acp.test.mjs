@@ -796,7 +796,7 @@ test('Antigravity bridge detects automatic compaction via transcript CHECKPOINT 
   assert.equal(sessionA.lastContextUsage.usedTokens, 67551);
 
   await bridge.handleCommand(dmEvt, { name: '/status', rest: '' });
-  assert.match(replies.at(-1), /上次压缩：/);
+  assert.match(replies.at(-1), /当前会话：.*会话创建：.*线程文件大小：.*当前窗口：.*上次压缩：.*会话库：/s);
   assert.doesNotMatch(replies.at(-1), /上次压缩：未压缩/);
 
   // Case 2: Without transcript.jsonl, sharp usage_update drop (508,851 -> 67,551) still marks compaction

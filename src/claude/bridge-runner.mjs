@@ -1,3 +1,4 @@
+import { sessionListDate, resetThreadUsage } from '../sessions/session-status.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -613,6 +614,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       sourceNativeId: oldSessionId,
       sourceHome: oldHome,
     });
+    resetThreadUsage(session);
     session.claudeSessionId = '';
     session.claudeSessionProvider = '';
     return 'clean-handoff';
@@ -1159,6 +1161,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           sourceNativeId: '',
           sourceHome: nativeHome,
         });
+        resetThreadUsage(session);
         session.claudeSessionId = '';
         session.claudeSessionProvider = '';
         saveSessions();
@@ -1253,7 +1256,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           session: item,
           updatedAt: Number(item.updatedAt || item.createdAt || 0),
           current: item.id === chat.currentSessionId,
-          label: `${item.id === chat.currentSessionId ? '当前 · ' : ''}${item.title} (${item.id})${sharedSessions ? ` · 来自 ${item.claudeOriginBot || 'Claude'}` : ''}`,
+          label: `${item.id === chat.currentSessionId ? '当前 · ' : ''}${item.title} (${item.id})${sharedSessions ? ` · 来自 ${item.claudeOriginBot || 'Claude'}` : ''}${sessionListDate(item)}`,
         })),
         ...visibleNative.map((item) => {
           const dirTag = item.cwd ? ` · ${path.basename(item.cwd)}` : '';

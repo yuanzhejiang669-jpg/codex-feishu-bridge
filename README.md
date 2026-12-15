@@ -16,7 +16,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.68 未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.69 未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -171,7 +171,8 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.68 更新说明（升级与退出保护、附件重试、定时任务和分段测速）](apps/desktop/docs/release-0.10.68.md)**
+- **[v0.10.69 更新说明（账号切换、图文重试、三引擎会话状态与 Windows 独立启动）](apps/desktop/docs/release-0.10.69.md)**
+- [v0.10.68 更新说明（升级与退出保护、附件重试、定时任务和分段测速）](apps/desktop/docs/release-0.10.68.md)
 - [v0.10.67 更新说明（Antigravity 中断会话恢复与 Windows 升级任务保护）](apps/desktop/docs/release-0.10.67.md)
 - [v0.10.66 更新说明（全链路速度优化 Phase 1+2：Codex 切回免冷启、附件去冗余 mget、按钮直派、Antigravity/Claude 增量缓存与无阻塞回退、公式渲染提速 5–10×、20 Bot 启动去 20× WMI 与桌面端全并行探针/升级恢复）](apps/desktop/docs/release-0.10.66.md)
 - [v0.10.65 更新说明（悬浮卡片渠道/模型/思考强度切换全链路提速 10–30×、零 MCP 短命探针、统一 5 分钟目录缓存、切后异步预热热池与 Claude 并行拉取）](apps/desktop/docs/release-0.10.65.md)

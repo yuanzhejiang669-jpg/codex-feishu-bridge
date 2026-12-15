@@ -135,6 +135,10 @@
   - 核查**重启后防重复触发**与**离线错过补跑窗口**（`catchUpMs = 6 小时`：`cron-jobs.mjs:8`），确保短时重启能准确补跑一次、超过 6 小时或已触发过的任务绝不连环补发。
 - [ ] **长任务空闲超时（无总时长硬顶）**：三引擎响应 `CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS`（默认 60 分钟，0 关闭），仅连续无进展才中止；Claude 超过 3 分钟无新流式事件仅温和提示不强杀。
 - [ ] **跨渠道平滑切换与上游残缺目录防静默降级**：
+  - 切换到已保存的 OpenAI 官方账号时，先使用目标身份刷新必要凭据并查询实时目录。用刚命中过的模型缓存、失效凭据和 HTTP 401 复测。失败须保留原线程和默认值，卡片明确指出登录或查询问题，禁止打印凭据。
+  - 复测真实图文结构及连续重试。`content` 和 `content_v2` 同时存在只读一份。新卡片的编号只标识本次操作，重试按原输入编号去重并核对本地附件。原图撤回、丢失、过期或换聊天均阻止复用。飞书 `234003` 要报告资源与原消息不匹配。
+  - Codex、Claude、Antigravity 各测“查看状态”、`/context`、“会话列表”和“新会话”。核对创建时间来源、天数、主文件大小、当前窗口与上次压缩，保留引擎专属字段。新线程不得沿用旧窗口峰值。切渠道可承接原会话，新建空白会话不得主动导入摘要。
+  - 长会话用同一时间段的消息编号、原生模型步骤、工具次数与各项用量复核。分别统计普通输入、缓存读取和输出，标记压缩前后、进程启动和零缓存读取的步骤。禁止将文件大小换算成每轮输入或用窗口百分比推断账户扣费。记录状态查询新增开销，禁止为显示大小全量读取会话库。
   - 跨渠道正确执行上下文承接或无损回切；切模型未指定强度时通过 `pickCompatibleEffort` 适配最高兼容档；
   - **历史教训（`codexes.uk` 2026-12-14 事故）**：第三方代理的远程 `/v1/models` 可能对新模型（如 `gpt-6.3-astra`）误返回 `supported_reasoning_levels: ["none"]`，导致 Codex CLI 静默将用户选中的 `max`/`ultra` 截断为无思考 `none`。排查与发版时必须核查 `config.toml` 的 `model_catalog_url` / `api_key_model_discovery` 及实际 rollout `turn_context.effort`，严防静默降智。
 
@@ -820,6 +824,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 2. **安全静默升级本机（在途任务零打断）**：
    - 开始前按 S31–S34 检查任务识别和等待条件。若当前会话由受管 Bot 执行，该 Bot 就是已知活跃样本。预检必须包含它且该行 `active > 0`，否则停止升级，先查目录、状态与进程身份。不得用同一个错误路径连续两次返回的零值证明空闲。
    - Windows 升级统一调用 `apps/desktop/scripts/verify-installed-upgrade.ps1`。用 `-CheckOnly` 只读查看受管实例、进程身份和在途任务。脚本自动识别 Bridge 子进程的 `LOCALAPPDATA`，从 `runtime-localappdata\CodexFeishuBridge\instances\<Bot>\state` 读取 `bridge.pid`、`bridge.lock.json` 和 `active-runs.json`。`managed-bots\<Bot>` 只保存配置，禁止用它拼接运行目录。
+   - Windows 曾出现安装后关闭命令行导致桌面客户端一起退出。执行升级前调用 `apps/desktop/scripts/launch-installed-client.ps1 -InstalledExecutable "<安装目录>\Codex Feishu Bridge.exe" -CheckOnly`，确认当前交互桌面可用。由该桌面的 Explorer 按正常方式启动安装版，不得依赖常驻控制台、开发服务器或升级进程。没有可用桌面时在停机前中止。
+   - 在有交互桌面的隔离 Windows 环境将 `CFB_TEST_EXPLORER` 设为 `1` 后跑 `apps/desktop/test/restart-selection-ui.test.cjs`，确认无控制台的测试程序在启动脚本结束后仍运行。真实升级结束后另起一次独立检查，给同一启动脚本传 `-VerifyOnly`，核对安装路径、同一桌面的 Explorer 父进程、主进程唯一且 PID 未变、无升级命令行残留，再复核 Bot。
    - 已核实官方 Release 后，给脚本传 `-InstallerPath`、`-ExpectedVersion` 和官方校验清单中的 `-ExpectedSha256`。当前 Bot 仍有任务时，用单次隐藏计划任务 `CFB-OneShot-Upgrade-<version>` 调用同一脚本并传 `-WaitForIdleSeconds 3600`，结束后清理计划任务。保留脚本退出码和结果，禁止临时另写停机逻辑。
    - 连续两次确认同一批进程空闲，停机前复核。超时、状态损坏、身份无法验证或 Bot 拒绝退出都取消安装。升级后核实原在线 Bot 已换新进程并连续稳定 60 秒。旧版首次使用前允许尚无任务文件，须有匹配的进程及启动记录且没有会话文件。
    - Antigravity 原对话异常中断后，仅当原 Bot 进程已退出、共享租约中的原生会话 ID 匹配（旧租约须与启动时的中断记录相符）、没有原生写入进程且会话未变时，才在重新取得共享租约后恢复这一条会话。禁止按时间批量清理 `RUNNING`。
@@ -871,7 +877,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 
 ### L5.5 历史故障回归表
 
-初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，合计 69 组。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
+初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，合计 77 组。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
 
 | 编号 | 级别 | 复查动作 | 通过标准及证据 |
 | --- | --- | --- | --- |
@@ -944,6 +950,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H68-13 | P2 | 预检较慢时快速点两次安装 | 预检和安装各启动一次，预检失败能重试 |
 | H68-14 | P2 | 先发文字再发图片，打乱下载完成次序 | 文字只消费其序号以前的附件和回执，后续失败提示仍送达 |
 | H68-15 | P2 | 轮询在途时进入输入框或抽屉，另测连续强刷 | 草稿不丢，较弱的在途刷新后只补一次强刷，调用者收到新值 |
+| H69-01 | P1 | 模型已缓存，目标官方账号失效，分别切换当前会话和保存默认值 | 重新验证目标账号，失败保留原绑定、模型和默认值 |
+| H69-02 | P1 | 模拟凭据刷新拒绝、返回过期凭据、目录 HTTP 401、空目录及只有隐藏模型 | 登录失败提示重新登录，错误中无凭据。没有可用模型时不切换 |
+| H69-03 | P1 | 原图文同时包含两套正文，连续点两次重试 | 仅一份正文和原附件，新卡片编号不用于下载，撤回后拒绝复用 |
+| H69-04 | P2 | 分别返回 234003、403、EOF 及其他失败 | 用户提示和模型收到的说明一致，只有明确网络错误提示网络波动 |
+| H69-05 | P1 | 分别在初始化和 `turn/start` 收到登录拒绝，点重试，再发一条无关消息。另测请求超时 | 不捎带已失败的图文，其他真实待发输入保留。结果不明时不自动重放 |
+| H69-06 | P1 | 跨渠道切换带旧峰值的线程，另模拟保存失败 | 成功时清空旧用量，保留跨渠道承接信息。失败恢复原绑定及原用量 |
+| H69-07 | P2 | 三引擎分别查看长会话与空会话，覆盖旧 pb 和缺失记录 | 统一显示时间来源、大小和窗口，仅按当前窗口建议，列表日期不冒充原生时间 |
+| H69-08 | P0 | Windows 升级前关闭交互桌面访问，再测试正常桌面及启动脚本退出 | 无可用桌面时停机前中止。可用时通过 Explorer 启动，退出脚本后客户端与 Bot 独立运行 |
 
 #### 复查依据与已有自动化入口
 
@@ -960,6 +974,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [0.10.66](../apps/desktop/docs/release-0.10.66.md) | 17 | `v01066-full-stack-speed-optimizations.test.mjs` | `v01066-desktop-speed.test.cjs` |
 | [0.10.67](../apps/desktop/docs/release-0.10.67.md) | 2 | `interrupted-upgrade.test.mjs` | `restart-selection-ui.test.cjs` |
 | [0.10.68](../apps/desktop/docs/release-0.10.68.md) | 15 | `v01068-stability.test.mjs` | `v01068-stability.test.cjs` |
+| [0.10.69](../apps/desktop/docs/release-0.10.69.md) | 8 | `v01069-session-and-retry.test.mjs` | `restart-selection-ui.test.cjs` |
 
 在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 
@@ -971,7 +986,8 @@ $historyTests = @(
   'test/v01065-floating-card-and-provider-speed.test.mjs', 'test/v01066-full-stack-speed-optimizations.test.mjs',
   'apps/desktop/test/v01066-desktop-speed.test.cjs', 'test/interrupted-upgrade.test.mjs',
   'apps/desktop/test/restart-selection-ui.test.cjs',
-  'test/v01068-stability.test.mjs', 'apps/desktop/test/v01068-stability.test.cjs'
+  'test/v01068-stability.test.mjs', 'apps/desktop/test/v01068-stability.test.cjs',
+  'test/v01069-session-and-retry.test.mjs'
 )
 & node --test --test-concurrency=1 @historyTests
 if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
@@ -1094,7 +1110,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
 | 验证通过覆盖率 | 通过数 ÷ 适用数 | H、S 两表分别至少 95%，所有适用 P0/P1 必须通过 |
 | 历史故障检出率 | 能正确报错的已知故障样例数 ÷ 事前登记的适用故障样例数 | 单独在隔离的旧版或可复现样例上验证，正常对照须通过。未复现或未测保留在分母，列明漏检编号 |
 
-按原始整数比较，不能先四舍五入。分母为零时报告“无适用样本”，不能报 100%。例如v0.10.68 范围全适用时，历史表至少 **66/69**，演练表至少 **45/47**，其中 **70 个 P0/P1** 全部通过。即使 115/116 通过，余下一项若是忙时误停 Bot，仍未达标。达到覆盖目标后仍按原有 P0–P3 规则处理缺陷。
+按原始整数比较，不能先四舍五入。分母为零时报告“无适用样本”，不能报 100%。例如 v0.10.69 范围全适用时，历史表至少 **74/77**，演练表至少 **45/47**，其中 **76 个 P0/P1** 全部通过。即使 123/124 通过，余下一项若是忙时误停 Bot，仍未达标。达到覆盖目标后仍按原有 P0–P3 规则处理缺陷。
 
 #### 历史故障回放
 
@@ -1131,7 +1147,7 @@ function Measure-BridgeScenarioCoverage {
     }
   }
   # 防止整段表格被误删后分母缩小。新增编号可直接参与计分。
-  $counts = @(15,3,2,7,3,5,17,2,15)
+  $counts = @(15,3,2,7,3,5,17,2,15,8)
   $baseline = @(
     for ($i=0; $i -lt $counts.Count; $i++) {
       for ($j=1; $j -le $counts[$i]; $j++) { 'H{0}-{1:00}' -f (60+$i),$j }

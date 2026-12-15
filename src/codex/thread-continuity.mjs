@@ -2,6 +2,7 @@ import {
   buildCrossProviderHandoff,
   normalizePendingProviderHandoff,
 } from '../providers/context-handoff.mjs';
+import { resetThreadUsage, threadUsageSnapshot } from '../sessions/session-status.mjs';
 
 const clean = (value) => (typeof value === 'string' ? value.trim() : '');
 
@@ -299,10 +300,12 @@ export async function prepareThreadContinuation({
 export function commitThreadBinding(session, binding, save) {
   const previous = {
     ...normalizeThreadContinuity(session),
+    ...threadUsageSnapshot(session),
     codexThreadId: session.codexThreadId,
     pendingProviderHandoff: session.pendingProviderHandoff || null,
     updatedAt: session.updatedAt,
   };
+  if (binding.threadId !== session.codexThreadId) resetThreadUsage(session);
   Object.assign(session, {
     codexThreadId: binding.threadId,
     codexThreadProvider: binding.provider,

@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { execFileSync } = require("node:child_process");
 const { inspectUpgradeState } = require("../scripts/upgrade-state.cjs");
 
 const desktopRoot = path.join(__dirname, "..");
@@ -55,6 +56,62 @@ test("installed-upgrade verification waits for idle, never force kills Bot PIDs 
   assert.match(script, /foreach \(\$name in \$before\.Keys \| Sort-Object\)/);
   const refused = script.indexOf("if ($remainingBots.Count) { throw");
   assert.ok(refused > 0 && refused < script.indexOf("Start-Process -FilePath $InstallerPath"));
+});
+
+test("Windows upgrade checks Explorer before shutdown and verifies the same independent desktop after recovery", () => {
+  const ps = read("scripts/verify-installed-upgrade.ps1");
+  const preflight = ps.indexOf("& $launcher -InstalledExecutable $installedFullPath -CheckOnly");
+  assert.ok(preflight > 0 && preflight < ps.indexOf("writeRecoveryMarker"));
+  assert.doesNotMatch(ps, /Start-Process[^\n]*\$installedFullPath/);
+  assert.match(ps, /\$desktopMain = \(& \$launcher -InstalledExecutable \$installedFullPath\)/);
+  assert.ok(ps.lastIndexOf("-VerifyOnly") > ps.indexOf("TotalSeconds -ge 60"));
+  assert.match(ps, /\$desktopProcessHandle\.HasExited/);
+  assert.match(ps, /\$confirmed\.pid -ne \$desktopMain\.pid/);
+  assert.match(ps, /\$confirmed\.parentPid -ne \$desktopMain\.parentPid/);
+});
+
+test("interactive Windows launch survives exit of PowerShell without a console or background flags", {
+  skip: process.platform !== "win32" || process.env.CFB_TEST_EXPLORER !== "1",
+}, async t => {
+  // Use a short-lived windowless test binary. Never launch or close a real client.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb desktop launch-"));
+  const target = path.join(root, "Codex Feishu Bridge.exe");
+  const launcher = path.join(desktopRoot, "scripts", "launch-installed-client.ps1");
+  const source = path.join(root, "probe.cs");
+  const options = { cwd: root, windowsHide: true, encoding: "utf8", timeout: 30000 };
+  const launch = (...args) => execFileSync("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-File", launcher, "-InstalledExecutable", target, ...args,
+  ], options);
+  t.after(async () => {
+    fs.writeFileSync(path.join(root, "done"), "");
+    for (let i = 0; i < 100 && fs.existsSync(target); i++) {
+      try { fs.unlinkSync(target); } catch { await new Promise(resolve => setTimeout(resolve, 100)); }
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  fs.writeFileSync(source, `
+    using System;
+    using System.IO;
+    using System.Threading;
+    class Probe {
+      [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+      static extern IntPtr GetConsoleWindow();
+      static void Main(string[] args) {
+        if (args.Length != 0 || GetConsoleWindow() != IntPtr.Zero) return;
+        File.WriteAllText("ready", System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
+        for (int i = 0; i < 300 && !File.Exists("done"); ++i) Thread.Sleep(100);
+      }
+    }`);
+  const compiler = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+  execFileSync(compiler, ["/nologo", "/target:winexe", "/out:" + target, source], options);
+  assert.equal(launch("-CheckOnly").trim(), "");
+  assert.ok(!fs.existsSync(path.join(root, "ready")));
+  const started = JSON.parse(launch());
+  // The first PowerShell process has exited. Check from another process.
+  const after = JSON.parse(launch("-VerifyOnly"));
+  assert.equal(after.pid, Number(fs.readFileSync(path.join(root, "ready"), "utf8")));
+  assert.ok(after.parentPid > 0);
+  assert.deepEqual(after, started);
 });
 
 test("upgrade inspects real instance paths, non-null runs and verified Bridge owners", (t) => {

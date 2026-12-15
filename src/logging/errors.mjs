@@ -110,6 +110,13 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     at: Date.now(),
   };
 
+  if (errorCode === "OPENAI_ACCOUNT_AUTH" || /账号[^\n]*刷新失败|没有可保存的 ChatGPT 登录|无法确认 ChatGPT 账号身份|账号不存在或已移除|账号登录已变化|OpenAI 当前账号模型目录查询失败：HTTP 401/.test(detail)) {
+    return { ...base, kind: "auth", label: "OpenAI 账号验证失败",
+      message: "当前账号登录信息不可用或刷新失败。",
+      suggestion: "请在 Bridge 客户端重新登录原账号，再重试这条消息。",
+      detail: "未通过 OpenAI 账号验证。" };
+  }
+
   if (errorCode === 'CLAUDE_UPSTREAM_TIMEOUT') {
     return { ...base, kind: 'upstream_timeout', label: '上游响应超时',
       message: 'Claude Code 等待上游响应超过连续无进展时限，本轮已结束。',

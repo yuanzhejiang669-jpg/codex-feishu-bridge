@@ -1,3 +1,4 @@
+import { sessionStatusLines, sessionListDate } from '../sessions/session-status.mjs';
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1446,7 +1447,8 @@ export function createCommandRouter(deps = {}) {
         : typeof listCurrentProviderModels === "function";
       if (!bundle && !isClear && hasCatalogFetcher && typeof effectiveSessionSettings === "function") {
         try {
-          const cached = await getCachedProviderModels(target);
+          // A saved login and a warm model list do not prove this account still works.
+          const cached = await getCachedProviderModels(target, { forceRefresh: Boolean(effectiveSessionSettings(target).accountAlias) });
           listedForTarget = cached.result;
           catalogCacheHit = cached.hit;
           const models = cached.models;
@@ -1499,7 +1501,9 @@ export function createCommandRouter(deps = {}) {
               }
             }
           }
-        } catch {}
+        } catch (error) {
+          if (effectiveSessionSettings(target).accountAlias || error?.code === "OPENAI_ACCOUNT_AUTH") throw error;
+        }
       }
       if (!isClear && requestedEffort) {
         const nextSettings = effectiveSessionSettings(target);
@@ -1511,6 +1515,7 @@ export function createCommandRouter(deps = {}) {
       }
       const switchBinding = await providerSwitcher.switch(session, target, defaults, {
         catalogConfirmedModel,
+        validatedAccount: listedForTarget?.source === "openai-account" && !catalogCacheHit ? listedForTarget.settings?.accountAlias : "",
         onSlowProbeStart: notifySlowProbeOnce,
       });
       if (persist) {
@@ -1601,7 +1606,7 @@ export function createCommandRouter(deps = {}) {
       items.push({
         id: account.alias,
         name: "OpenAI 官方账号",
-        tag: account.state === "saved" ? "已登录" : "",
+        tag: account.state === "saved" ? "已保存" : "",
         warning: account.state === "saved" ? "" : "需重登",
         current: account.alias === settings.accountAlias,
       });
@@ -2857,7 +2862,7 @@ export function createCommandRouter(deps = {}) {
       session.codexThreadId ? loadCodexThreadResumeInfo(session.codexThreadId) : null,
     ]);
     const job = activeCodexJobs.get(chatId);
-    const context = sessionContextSummary(session);
+    const selected = effectiveSessionSettings(session);
     const threadMetrics = readThreadMetrics(threadInfo?.rolloutPath || "");
     const firstTokenSummary = threadMetrics.firstTokenSamplesMs.length
       ? threadMetrics.firstTokenSamplesMs.map((value) => formatDuration(value)).join("、")
@@ -2865,24 +2870,25 @@ export function createCommandRouter(deps = {}) {
     return [
       "**Codex Feishu Bot 状态**",
       "",
+      ...sessionStatusLines(session, { threadInfo }),
+      `渠道：\`${selected.accountAlias || selected.provider || '默认'}\``,
+      `模型：\`${selected.model || '默认'}\``,
+      `思考强度：\`${selected.requestedReasoning || selected.reasoning || "默认"}\`${selected.reasoningMapping?.mapped ? ` → ${selected.reasoning}` : ""}`,
+      `任务：${job ? `运行中（${formatDuration(Date.now() - job.startedAt)}）` : "空闲"}`,
+      `队列：${queueSummary(chatId)}`,
+      "",
       `桥接进程：PID ${process.pid}，已运行 ${formatDuration(Date.now() - stats.startedAt)}`,
       `飞书事件：${eventStatus}`,
       `登录授权：${authStatus}`,
-      `当前聊天绑定：${session.title || "未命名会话"} (${session.id})`,
-      `原生 thread：${session.codexThreadId ? `\`${session.codexThreadId}\`` : "未创建"}`,
-      `线程文件大小：${formatThreadHealthMegabytes(threadMetrics.rolloutBytes)}`,
       `近 ${threadMetrics.firstTokenSamplesMs.length || 3} 次首 Token 延迟：${firstTokenSummary}`,
       `Goal：${goalSummary(session.lastGoal)}`,
-      `上下文：${context}`,
-      `运行中：${job ? `是，已运行 ${formatDuration(Date.now() - job.startedAt)}` : "否"}`,
-      `队列：${queueSummary(chatId)}`,
       `最近失败：${session.lastFailure ? `${session.lastFailure.label} (${formatTime(session.lastFailure.at)})` : "无"}`,
       `失败统计：${failureStatsSummary()}`,
       "",
       `工作区：\`${CONFIG.workspace}\``,
       `Codex Home：\`${CONFIG.codexHome}\``,
       ...codexRuntimeVersionLines(codexRuntimeStatus),
-      `设置：${settingsSummary(session)}`,
+      `速度：${displayServiceTier(selected.serviceTier) || "默认"}`,
       `运行模式：\`${CONFIG.runMode}\` · 沙箱：\`${CONFIG.codexSandbox}\` · MCP：${CONFIG.disableMcp ? "禁用" : "启用"}`,
       `超时：总时长 ${durationConfigLabel(CONFIG.codexTimeoutMs)} · 无进展 ${durationConfigLabel(CONFIG.codexIdleTimeoutMs)}`,
     ].join("\n");
@@ -2935,14 +2941,14 @@ export function createCommandRouter(deps = {}) {
     return `累计 ${formatNumber(total.totalTokens)}；本轮 ${formatNumber(last.totalTokens)}${window}`;
   }
 
-  function contextStatusBlock(session) {
+  function contextStatusBlock(session, statusLines = null) {
     return [
-      `原生 thread：${session.codexThreadId ? `已绑定 (${compactThreadId(session.codexThreadId)})` : "未创建"}`,
+      ...(statusLines || [`原生 thread：${session.codexThreadId ? `已绑定 (${compactThreadId(session.codexThreadId)})` : "未创建"}`]),
       `设置：${settingsSummary(session)}`,
       `模式：${CONFIG.runMode} · MCP：${CONFIG.disableMcp ? "禁用" : "启用"}`,
       `状态：${session.lastThreadStatus || "未知"}`,
       `Goal：${goalSummary(session.lastGoal)}`,
-      `上下文：${sessionContextSummary(session)}`,
+      ...(statusLines ? [] : [`上下文：${sessionContextSummary(session)}`]),
       `token：${tokenUsageSummary(session.lastTokenUsage)}`,
       `最近失败：${session.lastFailure ? `${session.lastFailure.label} (${formatTime(session.lastFailure.at)})` : "无"}`,
     ];
@@ -2951,12 +2957,11 @@ export function createCommandRouter(deps = {}) {
   async function contextMarkdown(chatId) {
     await syncChatSessionsWithCodex(chatId);
     const session = getSession(chatId);
+    const threadInfo = session.codexThreadId ? await loadCodexThreadResumeInfo(session.codexThreadId) : null;
     const lines = [
       "**Codex 会话上下文**",
       "",
-      `本地会话：${session.title || "未命名会话"} (${session.id})`,
-      ...contextStatusBlock(session),
-      `上次压缩：${session.lastCompactedAt ? formatTime(session.lastCompactedAt) : "无记录"}`,
+      ...contextStatusBlock(session, sessionStatusLines(session, { threadInfo })),
     ];
     return lines.join("\n");
   }
@@ -3000,20 +3005,19 @@ export function createCommandRouter(deps = {}) {
   async function nowMarkdown(chatId) {
     await syncChatSessionsWithCodex(chatId);
     const session = getSession(chatId);
+    const threadInfo = session.codexThreadId ? await loadCodexThreadResumeInfo(session.codexThreadId) : null;
     const job = activeCodexJobs.get(chatId);
     return [
       "**Codex Bot 状态**",
       "",
+      ...sessionStatusLines(session, { threadInfo }),
+      `设置：${settingsSummary(session)}`,
+      `任务：${job ? `运行中（${formatDuration(Date.now() - job.startedAt)}）` : "空闲"}`,
+      `队列：${queueSummary(chatId)}`,
       `工作区：\`${CONFIG.workspace}\``,
       `Codex Home：\`${CONFIG.codexHome}\``,
-      `会话：\`${session.title}\` (${session.id})`,
-      `原生 thread：${session.codexThreadId ? `\`${session.codexThreadId}\`` : "未创建"}`,
       `Goal：${goalSummary(session.lastGoal)}`,
-      `上下文：${sessionContextSummary(session)}`,
       `历史：${session.messages.length} 条`,
-      `运行中：${job ? `是，已运行 ${formatDuration(Date.now() - job.startedAt)}` : "否"}`,
-      `队列：${queueSummary(chatId)}`,
-      `设置：${settingsSummary(session)}`,
       `运行模式：\`${CONFIG.runMode}\` · 沙箱：\`${CONFIG.codexSandbox}\` · MCP：${CONFIG.disableMcp ? "禁用" : "启用"}`,
       `超时：总时长 ${durationConfigLabel(CONFIG.codexTimeoutMs)} · 无进展 ${durationConfigLabel(CONFIG.codexIdleTimeoutMs)}`,
       "",
@@ -3096,7 +3100,7 @@ export function createCommandRouter(deps = {}) {
         previousGroup = group;
       }
       lines.push(
-        `${index}. ${session.title || "未命名会话"} (${session.id}) · ${thread} · ${threadListStatusText(session)} · 来源：${threadSourcesText(session)} · ${threadDeleteStateText(session)}${threadLocationText(session)} · ${threadListTimeLabelName(session)}：${threadListTimeLabel(session)} · ${session.messages.length} 条${marker}`,
+        `${index}. ${session.title || "未命名会话"} (${session.id}) · ${thread} · ${threadListStatusText(session)} · 来源：${threadSourcesText(session)} · ${threadDeleteStateText(session)}${threadLocationText(session)} · ${threadListTimeLabelName(session)}：${threadListTimeLabel(session)} · ${session.messages.length} 条${sessionListDate(session)}${marker}`,
       );
     });
     lines.push("");

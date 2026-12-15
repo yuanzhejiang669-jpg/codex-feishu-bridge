@@ -1,3 +1,4 @@
+import { sessionStatusLines, sessionListDate, resetThreadUsage } from '../sessions/session-status.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -937,6 +938,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       sourceHome: oldHome,
       sourceAppDataDir: oldAppDataDir,
     });
+    resetThreadUsage(session);
     session.antigravitySessionId = '';
     session.antigravitySourceId = targetId;
     session.antigravityHome = config.antigravityHome;
@@ -1612,7 +1614,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             id: item.id,
             updatedAt: Number(item.updatedAt || item.createdAt || 0),
             current: item.id === chat.currentSessionId,
-            label: `${item.id === chat.currentSessionId ? '● ' : ''}${item.title} · ${item.id}${item.antigravityOriginBot ? ` · ${item.antigravityOriginBot}` : ''}${showSidebarTag ? ' · 客户端侧边栏' : ''}`,
+            label: `${item.id === chat.currentSessionId ? '● ' : ''}${item.title} · ${item.id}${item.antigravityOriginBot ? ` · ${item.antigravityOriginBot}` : ''}${showSidebarTag ? ' · 客户端侧边栏' : ''}${sessionListDate(item)}`,
           };
         }),
         ...visibleNative.map((item) => {
@@ -2181,7 +2183,6 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
 
     if (['/status', '/now', '/how', '/context'].includes(command.name)) {
       const info = displayModelInfo(session);
-      const usage = session.lastContextUsage;
       const target = resolveSessionTarget(session, info.provider);
       if (syncAntigravityCompaction(session, target, null)) saveSessions();
       const inDesktopSidebar = isDesktopSidebarOwned({
@@ -2189,29 +2190,21 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         appDataDir: target.appDataDir,
         conversationId: session.antigravitySessionId,
       });
-      const usageText = usage
-        ? `${Number(usage.usedTokens || 0).toLocaleString('en-US')} / ${usage.contextWindow ? Number(usage.contextWindow).toLocaleString('en-US') : '未知'} tokens${usage.percent != null ? ` (${usage.percent}%)` : ''}`
-        : '等待原生使用量事件';
-      const compactText = session.lastCompactedAt
-        ? new Date(session.lastCompactedAt).toLocaleString('zh-CN', { hour12: false })
-        : '未压缩';
       await reply([
         `**Antigravity Bot ${command.name === '/context' ? '上下文' : '状态'}**`,
         '',
-        '内核：`Antigravity CLI / ACP`',
-        `当前会话：\`${session.title || '未命名会话'}\` (${session.id})`,
-        `原生会话：${session.antigravitySessionId ? `\`${session.antigravitySessionId}\`` : '尚未创建'}`,
-        `会话库：${inDesktopSidebar ? 'Antigravity 客户端侧边栏（互通）' : 'Bridge 原生库（飞书独立管理）'}`,
+        ...sessionStatusLines(session, { antigravity: target }),
         `渠道：\`${info.selected.provider}\``,
         `模型：${info.effectiveModel ? `\`${info.effectiveModel}\`（${info.modelSource}）` : info.modelText}`,
         `思考强度：${info.effectiveEffort ? `\`${info.effectiveEffort}\`（${info.effortSource}）` : info.effortText}`,
+        `任务：${activeJobs.has(event.chat_id) ? '运行中' : backgroundSessions.has(event.chat_id) ? '后台运行中' : '空闲'}`,
+        `队列：${queueSummary?.(event.chat_id) || '未知'}`,
+        '内核：`Antigravity CLI / ACP`',
+        `会话库：${inDesktopSidebar ? 'Antigravity 客户端侧边栏（互通）' : 'Bridge 原生库（飞书独立管理）'}`,
         `权限模式：\`${info.selected.permissionMode}\``,
         `工作区：\`${session.antigravityWorkspace || config.workspace}\``,
-        `上下文：${usageText}`,
-        `上次压缩：${compactText}`,
         backgroundSessions.has(event.chat_id) ? '后台保活：活跃（等待后台任务/定时器唤醒，结果会自动发到本聊天；可发消息续问或 `/stop` 停止）' : '',
         !backgroundSessions.has(event.chat_id) && warmSessions.has(event.chat_id) ? '温热保活：就绪（下轮免冷启动）' : '',
-        queueSummary?.(event.chat_id) || '',
       ].filter(Boolean).join('\n')); return true;
     }
     if (command.name === '/provider') {

@@ -31,6 +31,7 @@ if (-not $InstalledExecutable) {
 $installedFullPath = (Resolve-Path -LiteralPath $InstalledExecutable).Path
 $node = Join-Path (Split-Path $installedFullPath -Parent) 'resources\tools\node.exe'
 $inspector = Join-Path $PSScriptRoot 'upgrade-state.cjs'
+$launcher = Join-Path $PSScriptRoot 'launch-installed-client.ps1'
 $runtimeRoot = Join-Path $DataRoot 'runtime-localappdata\CodexFeishuBridge\instances'
 
 function Get-UpgradeSnapshot {
@@ -76,6 +77,12 @@ foreach ($bot in $snapshot.bots) { $before[$bot.name] = $bot.pid }
 if ((Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash -ne $ExpectedSha256) {
     throw 'Installer changed while waiting'
 }
+# Confirm the interactive desktop is reachable before creating a recovery marker or stopping any Bot.
+& $launcher -InstalledExecutable $installedFullPath -CheckOnly
+$desktopSession = (Get-Process -Id $PID).SessionId
+if (Get-Process -Name 'Codex Feishu Bridge' -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -eq $installedFullPath -and $_.SessionId -ne $desktopSession
+}) { throw 'The desktop client is running in another session. Upgrade cancelled.' }
 $latest = Get-UpgradeSnapshot
 if ($latest.active -or (Get-UpgradeSignature $latest) -ne $idleSignature) {
     throw 'Bot activity or identity changed before shutdown. Upgrade cancelled.'
@@ -122,7 +129,7 @@ function Restore-CancelledUpgrade {
             if (-not (Test-Path -LiteralPath (Join-Path $DataRoot 'pending-update-recovery.json'))) { return }
         }
         if (-not $notified) {
-            Start-Process -FilePath $installedFullPath -ArgumentList @('--background', "--restore-update-bots=$recoveryId") -WindowStyle Hidden | Out-Null
+            & $launcher -InstalledExecutable $installedFullPath -RecoveryId $recoveryId
             $notified = $true
         }
         Start-Sleep -Seconds 2
@@ -167,7 +174,7 @@ try {
     }
     Assert-BotsStopped
     $desktopProcesses = Get-CimInstance Win32_Process | Where-Object {
-        $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).Equals($installedFullPath, [StringComparison]::OrdinalIgnoreCase)
+        $_.SessionId -eq $desktopSession -and $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).Equals($installedFullPath, [StringComparison]::OrdinalIgnoreCase)
     }
     foreach ($desktopProcess in $desktopProcesses) {
         Stop-Process -Id $desktopProcess.ProcessId -Force -ErrorAction SilentlyContinue
@@ -212,30 +219,26 @@ try {
     $installVerified = $true
 } finally {
     # If the install failed after closing the desktop, relaunch the current version.
-    $stillRunning = Get-Process -Name 'Codex Feishu Bridge' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $installedFullPath }
+    $stillRunning = Get-CimInstance Win32_Process -Filter "Name='Codex Feishu Bridge.exe'" | Where-Object {
+        $_.SessionId -eq $desktopSession -and $_.ExecutablePath -eq $installedFullPath -and $_.CommandLine -notmatch '--type='
+    }
     if (-not $stillRunning -and (Test-Path -LiteralPath $installedFullPath)) {
-        Start-Process -FilePath $installedFullPath -ArgumentList @('--background') -WindowStyle Hidden | Out-Null
+        $desktopMain = (& $launcher -InstalledExecutable $installedFullPath) | ConvertFrom-Json
     } elseif (-not $installVerified -and $stillRunning) {
         Restore-CancelledUpgrade
+    } elseif ($installVerified) {
+        $desktopMain = (& $launcher -InstalledExecutable $installedFullPath -VerifyOnly) | ConvertFrom-Json
     }
 }
-$deadline = (Get-Date).AddSeconds(20)
-do {
-    $desktopMain = Get-CimInstance Win32_Process | Where-Object {
-        $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).Equals($installedFullPath, [StringComparison]::OrdinalIgnoreCase) -and
-        $_.CommandLine -notmatch '--type='
-    } | Select-Object -First 1
-    if ($desktopMain) { break }
-    Start-Sleep -Milliseconds 250
-} while ((Get-Date) -lt $deadline)
-if (-not $desktopMain) { throw 'Upgraded desktop client did not start' }
+if (-not $desktopMain.pid) { throw 'Upgraded desktop client did not start' }
+$desktopProcessHandle = Get-Process -Id $desktopMain.pid -ErrorAction Stop
 
 $recoveryTimeoutSeconds = [Math]::Max(300, ($before.Count * 120) + 90)
 $recoveryDeadline = (Get-Date).AddSeconds($recoveryTimeoutSeconds)
 $stableSince = $null
 $stableSignature = $null
 do {
+    if ($desktopProcessHandle.HasExited) { throw 'Desktop client exited during Bot recovery' }
     try { $restarted = Get-UpgradeSnapshot } catch {
         $stableSince = $null
         $stableSignature = $null
@@ -273,11 +276,18 @@ if (@($botRows | Where-Object { -not $_.online }).Count -gt 0 -or @($botRows | W
     throw "Managed Bots did not restart and remain stable for 60 seconds within ${recoveryTimeoutSeconds}s; offline=[$offlineNames]; notRestarted=[$notRestartedNames]"
 }
 
+$confirmed = (& $launcher -InstalledExecutable $installedFullPath -VerifyOnly) | ConvertFrom-Json
+if ($desktopProcessHandle.HasExited -or $confirmed.pid -ne $desktopMain.pid -or $confirmed.parentPid -ne $desktopMain.parentPid) {
+    throw 'Desktop process changed during Bot recovery'
+}
 [pscustomobject]@{
     ok = $true
     installedVersion = $installedVersion
     uninstallVersion = $uninstall.DisplayVersion
-    desktopProcessId = $desktopMain.ProcessId
+    desktopProcessId = $desktopMain.pid
+    desktopParentProcessId = $desktopMain.parentPid
+    desktopSessionId = $desktopMain.sessionId
+    desktopLaunch = 'explorer'
     recoveryMode = 'restart-after-client-upgrade'
     stableSeconds = [int]((Get-Date) - $stableSince).TotalSeconds
     managedBots = $botRows

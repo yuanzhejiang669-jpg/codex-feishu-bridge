@@ -4,11 +4,11 @@ The integrated three-engine desktop console manages **Codex CLI**, **Claude Code
 
 See the [dual-engine guide](docs/dual-engine.md) and the [tiered audit & upgrade checklist](../../docs/audit-and-upgrade-checklist.md).
 
-The **[v0.10.68 release notes](docs/release-0.10.68.md)** cover safe updates and shutdown, attachment retries, scheduled tasks, and response timing.
+The **[v0.10.69 release notes](docs/release-0.10.69.md)** cover account validation, attachment retries, session status across all three engines and independent Windows startup after scripted upgrades.
 
-See also the release notes for [v0.10.67](docs/release-0.10.67.md), [v0.10.66](docs/release-0.10.66.md), [v0.10.65](docs/release-0.10.65.md), [v0.10.64](docs/release-0.10.64.md), [v0.10.63](docs/release-0.10.63.md), [v0.10.62](docs/release-0.10.62.md), [v0.10.61](docs/release-0.10.61.md), [v0.10.60](docs/release-0.10.60.md), [v0.10.59](docs/release-0.10.59.md), and [v0.10.50–v0.10.58](docs/release-0.10.58.md).
+See also the release notes for [v0.10.68](docs/release-0.10.68.md), [v0.10.67](docs/release-0.10.67.md), [v0.10.66](docs/release-0.10.66.md), [v0.10.65](docs/release-0.10.65.md), [v0.10.64](docs/release-0.10.64.md), [v0.10.63](docs/release-0.10.63.md), [v0.10.62](docs/release-0.10.62.md), [v0.10.61](docs/release-0.10.61.md), [v0.10.60](docs/release-0.10.60.md), [v0.10.59](docs/release-0.10.59.md), and [v0.10.50–v0.10.58](docs/release-0.10.58.md).
 
-The v0.10.68 release includes Windows and Ubuntu x64 installers. There is no macOS installer for this release. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
+The v0.10.69 release includes Windows and Ubuntu x64 installers. There is no macOS installer for this release. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
 
 ## User workflow
 

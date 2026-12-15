@@ -346,7 +346,7 @@ export function createCardActionHandler({
         ? getRetryInput(parsed.runMessageId, parsed.chatId)?.text
         : getRunPrompt?.(parsed.runMessageId, parsed.chatId)?.trim();
       if (!promptText) {
-        await notify(parsed.chatId, "这条消息的原始内容已过期或附件不可用，请将原文和附件一起重发。", parsed.cardMessageId || parsed.runMessageId);
+        await notify(parsed.chatId, "无法完整读取原消息，请将原文和附件一起重发。", parsed.cardMessageId || parsed.runMessageId);
         return;
       }
       await dispatchSynthetic(parsed, { text: promptText, anchorText: "🔄 重试上一条消息（来自卡片按钮）" });

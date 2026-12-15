@@ -277,14 +277,15 @@ test("Windows cancellation asks the running client to restore only after outstan
     "function Get-Process($Id,$ErrorAction) { $script:steps+='settled' }",
     "function Test-Path($LiteralPath) { return $false }",
     "function Start-Sleep($Seconds,$Milliseconds) {}",
-    "function Start-Process($FilePath,$ArgumentList,$WindowStyle) { $script:steps+=($ArgumentList -join ',') }",
+    "$launcher='Invoke-TestDesktopLauncher'",
+    "function Invoke-TestDesktopLauncher($InstalledExecutable,$RecoveryId) { $script:steps+=\"restore:$InstalledExecutable/$RecoveryId\" }",
     "function Get-UpgradeSnapshot { $script:check++; if($script:check -gt 2){throw 'extra attempts'}; if ($script:check -eq 1){ return $null }; return [pscustomobject]@{bots=@([pscustomobject]@{name='Manual'},[pscustomobject]@{name='Other'})} }",
     block, "Restore-CancelledUpgrade", "$script:steps -join ';'",
   ].join("\n");
   const value = require("node:child_process").execFileSync("powershell.exe",
     ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(cmd,"utf16le").toString("base64")],
     {encoding:"utf8", windowsHide:true, timeout:12000});
-  assert.equal(value.trim(),"settled;--background,--restore-update-bots=id1");
+  assert.equal(value.trim(),"settled;restore:mock/id1");
 });
 
 test("an installer failure surfaces any bots still awaiting recovery", async () => {

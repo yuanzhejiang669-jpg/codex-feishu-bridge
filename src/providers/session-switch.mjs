@@ -1,3 +1,4 @@
+import { resetThreadUsage, threadUsageSnapshot } from '../sessions/session-status.mjs';
 import crypto from 'node:crypto';
 import { normalizeThreadContinuity } from '../codex/thread-continuity.mjs';
 
@@ -22,6 +23,7 @@ export function createProviderSwitchController({ save, prepare, snapshotDefaults
     const oldBinding = {
       ...normalizeThreadContinuity(session),
       codexThreadId: session.codexThreadId,
+      ...threadUsageSnapshot(session),
       pendingProviderHandoff: session.pendingProviderHandoff || null,
     };
     validate(session);
@@ -45,6 +47,7 @@ export function createProviderSwitchController({ save, prepare, snapshotDefaults
         defaultsApplied = true;
         applyDefaults(transaction.defaults, recovering ? transaction.beforeDefaults : null);
       }
+      if (binding.threadId !== session.codexThreadId || binding.handoffMode === 'clean-handoff') resetThreadUsage(session);
       Object.assign(session, transaction.target, {
         codexThreadId: binding.threadId,
         codexThreadProvider: binding.provider,

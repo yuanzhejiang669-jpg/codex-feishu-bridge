@@ -1124,9 +1124,10 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
 
   const retry = event.synthetic && event.retryRunMessageId ? bridgeRuntime.interactionFeatures.getRetryInput(event.retryRunMessageId, chatId) : null;
   if (event.synthetic && event.retryRunMessageId && !retry) {
-    await sendText(chatId, "原附件已失效，请将原文和附件一起重发。", "retry-expired", messageId);
+    await sendText(chatId, "无法完整读取原消息，请将原文和附件一起重发。", "retry-expired", messageId);
     return;
   }
+  if (retry) event.retryOriginalMessageId = retry.originalMessageId || event.retryRunMessageId;
   if (!event.synthetic && typeof pendingAttachmentStore !== "undefined" && typeof pendingAttachmentStore.waitForDownloads === "function") {
     await pendingAttachmentStore.waitForDownloads(chatId, { maxSeq: event.enqueueSeq });
   }
@@ -1170,7 +1171,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     return;
   }
   const cardState = createRunState(session, event, userContent);
-  bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, userContent, event.attachments, attachmentFailures.length > 0);
+  bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, userContent, event.attachments, attachmentFailures.length > 0, event.retryOriginalMessageId || messageId);
   let card = null;
   let activeRunRecorded = recordActiveRunSafely({
     chatId,

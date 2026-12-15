@@ -40,6 +40,7 @@ import {
 } from "../runtime/run-activity.mjs";
 import { flushGoalSteersWithGeneration } from "../runtime/steer-generation.mjs";
 import { normalizeGoal } from "../sessions/normalize.mjs";
+import { resetThreadUsage } from "../sessions/session-status.mjs";
 import {
   loadRegisteredBridgeBindings,
   stateDirsForCodexHome,
@@ -209,6 +210,11 @@ export function createCodexRunner(deps = {}) {
 
   async function prepareProviderBinding(session, staged, context = {}) {
     const snapshot = runtimeOptionsForSession(staged);
+    // Default restoration and interrupted transactions may bypass the command router.
+    if (snapshot.accountAlias && context?.validatedAccount !== snapshot.accountAlias) {
+      const catalog = await listCurrentProviderModels(staged);
+      if (catalog?.source !== "openai-account") throw new Error("无法验证目标 OpenAI 账号，已保留原会话。");
+    }
     let model = snapshot.settings.model;
     if (!model) {
       const models = await listCodexModels(staged);
@@ -1494,6 +1500,7 @@ export function createCodexRunner(deps = {}) {
     const chatId = event.chat_id;
     const messageId = event.message_id || event.id || crypto.randomUUID();
     const startedAt = Date.now();
+    const inputId = event.retryOriginalMessageId || messageId;
     const recoveryAttempt = Number(options.recoveryAttempt || 0);
     const userContent = userTextFromContent(event.content);
     const liveState = state || createRunState(session, event, userContent);
@@ -1582,12 +1589,12 @@ export function createCodexRunner(deps = {}) {
       if (stoppedJobs.has(messageId) || stoppedJobs.has(activeJob.rootMessageId)) {
         throw new Error("codex job stopped by user");
       }
-      const carried = nativeInputContext(session, messageId);
+      const carried = nativeInputContext(session, inputId);
       const pendingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
       const inputEvent = { ...event, attachments: [...carried.attachments, ...(event.attachments || [])] };
       const turnText = prependProviderHandoff(carried.text + userContent, pendingHandoff);
       const turnParams = appServerTurnParams(threadId, inputEvent, turnText, session, options);
-      markNativeInputSubmitting(session, messageId);
+      markNativeInputSubmitting(session, inputId);
       saveSessions();
       activeJob.turnRequestSubmitted = true;
       const turn = await client.request("turn/start", turnParams, 60_000);
@@ -1595,7 +1602,7 @@ export function createCodexRunner(deps = {}) {
         consumedProviderHandoff = pendingHandoff;
         session.pendingProviderHandoff = null;
       }
-      acknowledgeNativeInput(session, messageId, carried.messageIds);
+      acknowledgeNativeInput(session, inputId, carried.messageIds);
       saveSessions();
       const turnStartedAt = Date.now();
       watchdog.touch();
@@ -1726,7 +1733,7 @@ export function createCodexRunner(deps = {}) {
       discardClient = true;
       error.nativeTurnSubmitted = Boolean(activeJob.turnRequestSubmitted);
       if (!activeJob.turnId && typeof error.code === 'number' && error.method === 'turn/start') {
-        const pending = session.pendingNativeInputs?.find(input => input.messageId === messageId);
+        const pending = session.pendingNativeInputs?.find(input => input.messageId === inputId);
         if (pending) pending.state = 'received';
         saveSessions();
       }
@@ -1775,6 +1782,7 @@ export function createCodexRunner(deps = {}) {
             });
           }
           session.codexThreadLineage = lineage.slice(-32);
+          resetThreadUsage(session);
           session.codexThreadId = '';
           session.codexThreadProvider = '';
           session.codexThreadAccount = '';
@@ -1890,7 +1898,8 @@ export function createCodexRunner(deps = {}) {
     if (CONFIG.engine === 'antigravity') return antigravityBridge.run(event, session, state, onState, undefined, options);
     if (CONFIG.engine === 'claude') return claudeBridge.run(event, session, state, onState, undefined, options);
     await providerSwitcher.recover(session);
-    receiveNativeInput(session, event.message_id || event.id, userTextFromContent(event.content), event.attachments || []);
+    const inputId = event.retryOriginalMessageId || event.message_id || event.id;
+    receiveNativeInput(session, inputId, userTextFromContent(event.content), event.attachments || []);
     saveSessions();
     const selectedAccount = effectiveSessionSettings(session).accountAlias;
     if (selectedAccount || CONFIG.runMode === "app-server" || CONFIG.runMode === "auto") {
@@ -1898,6 +1907,15 @@ export function createCodexRunner(deps = {}) {
         return await runCodexAppServer(event, session, state, onState);
       } catch (error) {
         const failure = classifyCodexFailure(error);
+        // A rejected login is terminal for this attempt. Retry uses the original card,
+        // never silently attach its prompt to the next unrelated message.
+        // An explicit turn/start RPC rejection also returns the input to 'received'.
+        // A transport timeout stays 'submitting' because acceptance is unknown.
+        if (failure.kind === "auth" && session.pendingNativeInputs?.some(input =>
+          input.messageId === inputId && input.state === 'received')) {
+          acknowledgeNativeInput(session, inputId);
+          saveSessions();
+        }
         const canFallback = !selectedAccount && CONFIG.runMode === "auto" && !session.codexThreadId && !error.nativeTurnSubmitted && failure.kind === "app_server";
         if (!canFallback) throw error;
         if (["auth", "quota", "rate_limit", "user_stop"].includes(failure.kind)) throw error;
