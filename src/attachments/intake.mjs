@@ -230,7 +230,7 @@ export function createAttachmentIntake(deps = {}) {
           log("INFO", "recalled attachment skipped before enrich", { messageId, chatId: resolvedChatId });
           return;
         }
-        const event = canSkipMessageEnrich(rawEvent, { wasQueued: enqueueSeq > 0 }) ? rawEvent : await enrichEvent(rawEvent);
+        const event = canSkipMessageEnrich(rawEvent, { wasQueued: false }) ? rawEvent : await enrichEvent(rawEvent);
         if (enqueueSeq > 0 && !event.enqueueSeq) event.enqueueSeq = enqueueSeq;
         if (event?.recalled || isMessageRecalled(messageId) || pendingAttachmentStore.isDownloadCancelled(messageId)) {
           const cid = chatIdOf(event) || resolvedChatId;

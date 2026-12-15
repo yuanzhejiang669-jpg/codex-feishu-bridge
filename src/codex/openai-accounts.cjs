@@ -137,7 +137,7 @@ function loginStagingHome(root) {
 async function refreshWithCodex(codexPath, home) {
   const deadline = Date.now() + 7_000;
   const { AppServerClient } = await import("./app-server-client.mjs");
-  const client = new AppServerClient({ tool: { command: codexPath, argsPrefix: ["-c", 'cli_auth_credentials_store="file"', "-c", 'model_provider="openai"'] }, codexHome: home, workspace: home,
+  const client = new AppServerClient({ tool: { command: codexPath, argsPrefix: ["-c", 'cli_auth_credentials_store="file"', "-c", 'model_provider="openai"', "-c", "mcp_servers={}"] }, codexHome: home, workspace: home,
     environment: { OPENAI_API_KEY: undefined, CODEX_API_KEY: undefined, CODEX_ACCESS_TOKEN: undefined } }).start();
   try {
     await client.request("initialize", { clientInfo: { name: "bridge-account-refresh", version: "1" }, capabilities: { experimentalApi: true } }, 3_000);

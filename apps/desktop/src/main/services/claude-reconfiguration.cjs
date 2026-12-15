@@ -37,43 +37,57 @@ async function processClaudeReconfiguration(options) {
   const engine = options.engine || 'claude';
   const state = readPending(options.dataRoot, engine);
   const result = { restarted: [], pending: [], deferred: [], failed: [] };
-  for (const [name, entry] of Object.entries(state.bots)) {
-    const bot = options.inspectBots().find((item) => item.name === name);
+  const entries = Object.entries(state.bots);
+  if (!entries.length) return result;
+  const initialBots = await Promise.resolve(options.inspectBots());
+  const initialByName = new Map(initialBots.map((item) => [item.name, item]));
+  for (const [name] of entries) {
+    const bot = initialByName.get(name);
     if (bot && bot.engine !== engine) throw new Error('Claude 更新队列包含其他内核 Bot');
-    const shouldRestart = Boolean(bot?.online || entry.stoppedByUpdate);
-    let done = !bot || !shouldRestart;
-    if (!done && bot.activeRunCount > 0) { result.pending.push(name); continue; }
-    if (!done && entry.lastAttemptAt && Date.now()-entry.lastAttemptAt < 60_000) { result.deferred.push(name); continue; }
-    try {
-      if (bot?.online) {
+  }
+  const concurrency = Math.max(1, Math.min(8, Number(options.concurrency) || 4, entries.length));
+  const iter = entries.values();
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    for (const [name, entry] of iter) {
+      const bot = initialByName.get(name);
+      const shouldRestart = Boolean(bot?.online || entry.stoppedByUpdate);
+      let done = !bot || !shouldRestart;
+      if (!done && bot.activeRunCount > 0) { result.pending.push(name); continue; }
+      if (!done && entry.lastAttemptAt && Date.now() - entry.lastAttemptAt < 60_000) { result.deferred.push(name); continue; }
+      try {
+        if (bot?.online) {
+          const current = readPending(options.dataRoot, engine);
+          if (current.bots[name]?.revision !== entry.revision) continue;
+          current.bots[name].stoppedByUpdate = true;
+          writePending(options.dataRoot, current, engine);
+          const stopped = await options.stopBot(name);
+          const stillOnline = stopped && typeof stopped.online === 'boolean'
+            ? stopped.online
+            : Boolean((await Promise.resolve(options.inspectBots())).find((item) => item.name === name)?.online);
+          if (stillOnline) {
+            result.pending.push(name); continue;
+          }
+        }
+        if (bot && shouldRestart) {
+          const started = await options.startBot(name);
+          if (started && started.online === false) throw new Error('Claude Bot 未能恢复运行');
+          result.restarted.push(name); done = true;
+        }
+      } catch (error) {
+        if (error.code === 'BOT_ACTIVE') { result.pending.push(name); continue; }
+        result.failed.push({ name, error: String(error.message || error) });
         const current = readPending(options.dataRoot, engine);
-        if (current.bots[name]?.revision !== entry.revision) continue;
-        current.bots[name].stoppedByUpdate = true;
-        writePending(options.dataRoot, current, engine);
-        const stopped = await options.stopBot(name);
-        if (stopped?.online || options.inspectBots().find((item) => item.name === name)?.online) {
-          result.pending.push(name); continue;
+        if (current.bots[name]?.revision === entry.revision) {
+          current.bots[name].error = String(error.message || error);
+          current.bots[name].lastAttemptAt = Date.now(); writePending(options.dataRoot, current, engine);
         }
       }
-      if (bot && shouldRestart) {
-        const started = await options.startBot(name);
-        if (started && started.online === false) throw new Error('Claude Bot 未能恢复运行');
-        result.restarted.push(name); done = true;
-      }
-    } catch (error) {
-      if (error.code === 'BOT_ACTIVE') { result.pending.push(name); continue; }
-      result.failed.push({ name, error: String(error.message || error) });
-      const current = readPending(options.dataRoot, engine);
-      if (current.bots[name]?.revision === entry.revision) {
-        current.bots[name].error = String(error.message || error);
-        current.bots[name].lastAttemptAt = Date.now(); writePending(options.dataRoot, current, engine);
+      if (done) {
+        const current = readPending(options.dataRoot, engine);
+        if (current.bots[name]?.revision === entry.revision) { delete current.bots[name]; writePending(options.dataRoot, current, engine); }
       }
     }
-    if (done) {
-      const current = readPending(options.dataRoot, engine);
-      if (current.bots[name]?.revision === entry.revision) { delete current.bots[name]; writePending(options.dataRoot, current, engine); }
-    }
-  }
+  }));
   return result;
 }
 module.exports = { clearClaudePending, processClaudeReconfiguration, queueClaudeReconfiguration, readPending, statePath };

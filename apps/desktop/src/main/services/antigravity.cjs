@@ -33,7 +33,7 @@ function inspectAntigravity(options) {
     home: path.join(options.dataRoot, 'antigravity-home'), toolsRoot: path.join(options.dataRoot, 'antigravity-tools') };
 }
 
-async function nativeSession(raw, options, probe = false) {
+async function nativeSession(raw, options, probe = false, { validateModel = false } = {}) {
   const runtime = await (options.inspectRuntime || inspectAntigravityRuntime)(options);
   if (!runtime.available) throw new Error(runtime.error);
   const requestedId = String(raw.id || raw.providerId || '').trim();
@@ -59,6 +59,9 @@ async function nativeSession(raw, options, probe = false) {
     const metadata = { models: result.models?.availableModels || [], defaultModel: result.models?.currentModelId || '',
       configOptions: result.configOptions || [], modes: result.modes, tier: result._meta?.antigravity?.tier,
       version: runtime.version, observedAt: new Date().toISOString() };
+    if (validateModel && provider.model && !metadata.models.some((item) => item.modelId === provider.model)) {
+      throw new Error('当前原生 ACP 不支持这个模型 ID，请选择实时列表中的 Gemini 模型');
+    }
     if (!probe) return metadata;
     const answer = await client.prompt([{ type: 'text', text: 'This is a connection test. Do not use any tools or read files. Reply with exactly ANTIGRAVITY_PROVIDER_OK.' }]);
     if (answer.text?.trim() !== 'ANTIGRAVITY_PROVIDER_OK') throw new Error('渠道未通过原生 CLI 文本生成测试；请检查模型兼容性与接口响应');
@@ -73,11 +76,9 @@ async function saveAntigravityProvider(raw, options) {
   if (provider.mode === 'gemini-api') {
     const apiKey = String(raw.apiKey || await options.readCredential(provider.envKey) || '');
     if (!apiKey) throw new Error('请填写渠道 API Key');
-    const discovered = await listAntigravityModels({ ...provider, apiKey }, options);
-    if (provider.model && !discovered.models.some((item) => item.modelId === provider.model)) throw new Error('当前原生 ACP 不支持这个模型 ID，请选择实时列表中的 Gemini 模型');
-    await probeAntigravityProvider({ ...provider, apiKey }, options);
+    const verified = await nativeSession({ ...provider, apiKey }, options, true, { validateModel: true });
     await options.setCredential(provider.envKey, apiKey);
-    provider.models = discovered.models; provider.observedAt = discovered.observedAt;
+    provider.models = verified.models; provider.observedAt = verified.observedAt;
   }
   const catalog = readCatalog(options.dataRoot);
   catalog.providers = catalog.providers.filter((item) => item.id !== provider.id && item.id !== 'official').concat(provider);

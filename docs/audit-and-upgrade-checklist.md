@@ -141,7 +141,9 @@
 | 飞书卡片打开（`cardOpenMs`，与模型并行） | `400–1400 ms`（2 次直连 HTTPS） | `P50 > 2500 ms` 或 `parallelWithCodex: false` | `codex-feishu-bridge.mjs` / `managed-card.mjs` |
 | 飞书单次更卡 / 按钮回包 / 小附件下载 | `< 300 ms`（直连 HTTPS） | `> 1500 ms`（疑似退回 `lark-cli.exe`） | `direct-api.mjs` / `lark-cli.mjs` |
 | 本地斜杠命令（`/status` `/model` `/provider` `/list`） | `< 500 ms`（不进 LLM） | `> 2000 ms` | `src/commands/router.mjs` |
-| 悬浮卡片配置切换（`/provider` `/model` `/effort`） | 缓存命中 `< 0.5 s`；首查目录 `< 1.5 s`；目录外冷测活 `< 5 s`（带即时进度提示） | 常规切换 `> 4 s`（疑似绕过 `modelListCache` 或未带 `disableMcp: true` 触发全量 MCP 测活） | `src/codex/runner.mjs` / `src/commands/router.mjs` / `L4 第 1.5 步` `recentCommand24h` |
+| 悬浮卡片配置切换（`/provider` `/model` `/effort`） | 缓存命中 `< 0.5 s`；首查目录 `< 1.5 s`；原路回切 `< 2 s`；目录外冷测活 `< 5 s`（带即时进度提示） | 常规/原路回切 `> 4 s`（疑似绕过 `modelListCache`、冷拉 `codex.exe` 或未带 `disableMcp: true`） | `src/codex/runner.mjs` / `src/commands/router.mjs` / `L4 第 1.5 步` `recentCommand24h` |
+| 飞书附件预检与公式卡片异步升级 | 纯附件零多余 `mget`（`< 50 ms`）；10 条公式升级 `~1.5–2.5 s` | 附件误触发 `mget` 或公式重解析 `.ttf/.woff` 致超时退回原文 | `src/attachments/intake.mjs` / `src/feishu/cards/formula-renderer.mjs` |
+| 桌面端 20 Bot 批量冷启与滚动重启 | 20 Bot 冷启 `~3–6 s`；滚动重启/恢复 `~6–12 s`；MCP 健康体检 `< 1.5 s` | 20 Bot 冷启 `> 15 s`（疑似每 Bot 同步 PowerShell WMI 或 `reg.exe` 回归） | `codex-feishu-bridge.mjs` / `supervisor.cjs` / `protocol-proxy.cjs` / `mcp-health.cjs` |
 | 热会话命中投递（Bridge 收消息 → 进引擎） | `< 300 ms` | `> 2000 ms` | `app-server-pool.mjs` / `claude` & `antigravity` runner |
 | 冷启动首次唤醒（空闲超 30 分钟后） | `3–8 s`（含鉴权 + MCP 预载） | `> 15 s` | `antigravity-acp.log.*` / `codex-feishu-bridge.log` |
 | 首包刷卡等待（Leading-Edge） | `0 ms`（首包直发，后续节流 `400 ms`） | 首包出现 `400 ms+` 空等 | `managed-card.mjs`（`card.lastFlushAt = 0`） |
@@ -149,13 +151,14 @@
 | 整棵常驻进程树总内存（桌面端 + 全部在线 Bridge + 全部 `lark-cli` + `conhost`） | **`< 1.4 GB`**（20 Bot 实测基线约 `1.0–1.2 GB`） | 空闲常驻持续 `> 2.2 GB`（内存或子进程泄漏） | `L4 第 1.5 步` 整棵进程树统计 |
 | 活跃引擎子进程内存（`codex.exe` / `claude.exe` / `agy.exe`） | 按活跃会话单列统计（空闲 30 分钟后回落至 `0`） | 超过 30 分钟无对话仍长期驻留不回收 | `L4 第 1.5 步` 引擎子进程分项 |
 
-#### 2) 热路径防变慢 6 条红线
+#### 2) 热路径防变慢 7 条红线
 - [ ] `direct-api.mjs`、`managed-card.mjs`、`card-actions.mjs`、`event-dispatcher.mjs` 绝不引入 `execFileSync` / `execSync` / `spawnSync`；
 - [ ] 建卡保持 `parallelWithCodex: true`（绝不串行阻塞模型首字）；
 - [ ] `ManagedCard` 保持 `card.lastFlushAt = 0`（Leading-Edge 零空等）且公式渲染纯异步；
 - [ ] 三引擎热保活保持 `30 * 60_000` 且单 Bot 上限 `1` 热会话不回退；
 - [ ] `union_id` 缓存（`24h / 60s / 10min`，`lark-cli.mjs:343-389`）、`tenant_access_token` 单飞缓存与模型目录缓存均保持有效；
-- [ ] **配置切换与悬浮卡片防慢红线（`v0.10.65` 教训）**：Codex 短命探针（`testCurrentProviderModel`、`withConfigClient`）必须传 `disableMcp: true`（`-c mcp_servers={}` 且跳过 `cloakbrowser`）；`/provider`、`/model`、`/effort` 与 `validateReasoningSelectionLive` 必须统一经 `getCachedProviderModels` 走 5 分钟缓存；`prepareProviderBinding` 对 24h 内已验证或当次目录确认的模型严禁再跑冗余 LLM `"Reply only OK."` 测活，且切完渠道后异步预热热池（`prewarmAppServerPool`）；Claude `/provider` 并行拉取模型目录与实时能力（`Promise.allSettled`）。
+- [ ] **配置切换与悬浮卡片防慢红线（`v0.10.65` 教训）**：Codex 短命探针（`testCurrentProviderModel`、`withConfigClient`）与 OAuth 令牌刷新（`openai-accounts.cjs`）必须禁 MCP（`disableMcp: true` / `mcp_servers={}`）；`/provider`、`/model`、`/effort` 与 `validateReasoningSelectionLive` 统一经 `getCachedProviderModels` 走 5 分钟缓存；`prepareProviderBinding` 对 24h 已验证、当次目录确认或原路回切（本地 rollout 有效）严禁冷启 `codex.exe`，切后异步 `prewarmAppServerPool`；Claude `/provider` 与 `/model capability` 并行拉取（`Promise.allSettled`）；
+- [ ] **全栈热路径与桌面端防慢红线（`v0.10.66` 教训）**：`intake.mjs` 严禁将 `enqueueSeq > 0` 当作 `wasQueued: true` 迫使 100% 附件多跑 `mget`；`formula-renderer.mjs` 仅内联 `.woff2` 字体且单页复用 + 并发上传；`codex-feishu-bridge.mjs` 启动禁止每 Bot 同步调用 `ownProcessStartTime()`（PowerShell WMI 风暴）；`lifecycle.mjs` 并行执行 `shutdownCallbacks` 且 `fs.watch` 感知 `bridge.stop`；`mcp-health.cjs` 并发探针；`renderer/main.js` 保持 `.view.active details[open]` 选择器防 10 秒自动折叠。
 
 #### 3) 慢响应四段归因法（不误改客户端）
 1. **客户端 Bridge 慢**：`cardOpenMs P50 > 2500ms`、在线 Bot 缺失 `lark-secret.bin` 退回 `lark-cli`、或热会话投递 `> 2s` → 查客户端；
@@ -432,6 +435,30 @@ if (valStart < 0 || valEnd <= valStart || !/\bgetCachedProviderModels\s*\(/.test
 const claudeCmdSrc = contents.get(path.join(repo, 'src', 'claude', 'commands.mjs')) || '';
 if (!/Promise\.allSettled\(\s*\[\s*fetchModels\(/.test(claudeCmdSrc)) {
   speedGuardIssues.push('CLAUDE_PROVIDER_SWITCH_NOT_PARALLEL');
+}
+// v0.10.66: 全栈提速红线（附件免 mget + OAuth 禁 MCP + 公式 woff2 + Bot 启动零同步 WMI + 并行 MCP 探针 + UI 折叠修复）
+const intakeSrc = contents.get(path.join(repo, 'src', 'attachments', 'intake.mjs')) || '';
+if (/wasQueued:\s*enqueueSeq\s*>\s*0/.test(intakeSrc)) {
+  speedGuardIssues.push('INTAKE_FORCES_MGET_ON_ALL_ATTACHMENTS');
+}
+const openaiAcctSrc = contents.get(path.join(repo, 'src', 'codex', 'openai-accounts.cjs')) || '';
+if (!/mcp_servers=\{\}/.test(openaiAcctSrc)) {
+  speedGuardIssues.push('OAUTH_REFRESH_MISSING_DISABLE_MCP');
+}
+const formulaSrc = contents.get(path.join(repo, 'src', 'feishu', 'cards', 'formula-renderer.mjs')) || '';
+if (!/formulaShellHtml\(\)/.test(formulaSrc) || !/woff\|ttf/.test(formulaSrc)) {
+  speedGuardIssues.push('FORMULA_RENDERER_CSS_OR_SHELL_REGRESSED');
+}
+if (/ownProcessStartTime\s*\(/.test(bridgeEntrySrc)) {
+  speedGuardIssues.push('BRIDGE_ENTRY_SYNC_WMI_STORM');
+}
+const mcpHealthSrc = contents.get(path.join(repo, 'apps', 'desktop', 'src', 'main', 'services', 'mcp-health.cjs')) || '';
+if (!/const servers = await Promise\.all\(/.test(mcpHealthSrc)) {
+  speedGuardIssues.push('MCP_HEALTH_PROBE_SEQUENTIAL');
+}
+const rendererMainSrc = contents.get(path.join(repo, 'apps', 'desktop', 'src', 'renderer', 'main.js')) || '';
+if (/\.view-section\.active/.test(rendererMainSrc)) {
+  speedGuardIssues.push('RENDERER_DETAILS_OPEN_SELECTOR_BROKEN');
 }
 
 // L1.4 Codex 热池强制复用 & 卡片按钮短防抖红线（防 v0.10.64 already has an active writer 复发）
@@ -736,6 +763,7 @@ npm --prefix apps/desktop run dist:win
 - [ ] **核心控制命令实测**：实测 `/steer`、运行中 `/stop`、`/cron` 新增与删除，确认无死锁、无残留进程。
 - [ ] **热会话期内 `/compact` 与卡片按钮重试实测（`v0.10.64` 专项）**：在 Codex Bot 刚聊完一轮（30 分钟热池仍保活）时，立即点击卡片「压缩」按钮，验证直接复用热池完成压缩且不报 `already has an active writer`；同时验证超过 3 秒后可在同张卡片重按「压缩」不锁死。
 - [ ] **悬浮卡片渠道/强度切换提速实测（`v0.10.65` 专项）**：在飞书 Codex 卡片点击「确认切换渠道」与思考强度按钮，确认常规切换 `< 1.5s`（二次切换 `< 0.5s`）、切完后发下一条消息命中预热热池且无重复冷启动；若目标渠道为目录外新模型首切，确认先立即收到 `⏳ 正在验证目标渠道与模型可用性…` 提示并在 `< 5s` 内完成零 MCP 测活。
+- [ ] **全栈提速验收（`v0.10.66` 专项）**：验证 Codex 未发言原路回切（`A → B → A`）`< 2s`（不再卡 8.8s）、发送图片/文件零多余 `mget`、含 5–10 条数学公式的长回复异步升级无超时、桌面端 20 Bot 批量冷启明显提速且 10 秒轮询不折叠展开的 `<details>`。
 
 ### L5.2 压力、突发与长期资源趋势监测
 - [ ] **并发与突发**：多 Bot 同时并发对话或连续发送多张图片/消息排队时，不互相锁死、不串会话；

@@ -14,11 +14,15 @@ const { desktopFetch } = require("./proxy-fetch.cjs");
 const managers = new Map();
 
 function sharedModule(options) {
+  if (options?.sharedModule) return options.sharedModule;
   const modulePath = path.join(options.engineRoot, "src", "codex", "model-source.cjs");
   return require(modulePath);
 }
 
 function loginManager(options) {
+  if (options?.sharedModule && typeof options.sharedModule.createLoginManager !== "function") {
+    return { get: () => null, start: () => null };
+  }
   const key = path.resolve(options.engineRoot).toLowerCase();
   if (!managers.has(key)) managers.set(key, sharedModule(options).createLoginManager());
   return managers.get(key);
@@ -33,6 +37,7 @@ function bindings(options) {
 }
 
 function discoveredHomes(options) {
+  if (typeof options?.discoveredHomes === "function") return options.discoveredHomes(options);
   return sharedModule(options).discoverCodexHomes({
     globalHome: options.defaultCodexHome,
     roots: [options.codexHomeRoot],
@@ -48,11 +53,15 @@ function requireHome(codexHome, options) {
   return home;
 }
 
-function botStates(home, options) {
+function botStates(home, options, cachedBots = null) {
   const shared = sharedModule(options);
   const target = shared.canonicalPath(home.codexHome).toLowerCase();
-  const inspect = options.inspectBots || inspectManagedBots;
-  return inspect(options.dataRoot, options.localAppData)
+  const allBots = Array.isArray(cachedBots)
+    ? cachedBots
+    : Array.isArray(options.managedBots)
+      ? options.managedBots
+      : (options.inspectBots || inspectManagedBots)(options.dataRoot, options.localAppData);
+  return allBots
     .filter((bot) => !['claude', 'antigravity'].includes(bot.engine) && shared.canonicalPath(bot.codexHome || options.defaultCodexHome).toLowerCase() === target)
     .map((bot) => ({
       name: bot.name,
@@ -81,9 +90,13 @@ function homeEnvValue(bots, options) {
 
 async function listDesktopModelSources(options) {
   const shared = sharedModule(options);
-  const homes = [];
-  for (const home of discoveredHomes(options)) {
-    const bots = botStates(home, options);
+  const discovered = discoveredHomes(options);
+  const allBots = Array.isArray(options.managedBots)
+    ? options.managedBots
+    : (options.inspectBots || inspectManagedBots)(options.dataRoot, options.localAppData);
+  const logins = await Promise.all(discovered.map((home) => shared.inspectLogin(options.codexPath, home.codexHome)));
+  const homes = discovered.map((home, idx) => {
+    const bots = botStates(home, options, allBots);
     const trusted = isTrustedCodexHome(home.codexHome, options.dataRoot);
     const source = shared.inspectCodexHome(home.codexHome, { envValue: homeEnvValue(bots, options) });
     let capacity = { status: "unchecked" };
@@ -92,7 +105,7 @@ async function listDesktopModelSources(options) {
       capacity = inspectProviderCapacity(home.codexHome, source.currentProvider, config);
       if (source.currentProvider === "openai" && !["manual", "local"].includes(capacity.status)) capacity = { status: "official" };
     } catch { /* A missing Home remains visible and manageable through the existing flow. */ }
-    homes.push({
+    return {
       ...source,
       capacity,
       label: path.resolve(home.codexHome).toLowerCase() === path.resolve(options.defaultCodexHome).toLowerCase()
@@ -102,11 +115,11 @@ async function listDesktopModelSources(options) {
       bots,
       trusted,
       manageable: trusted || bots.length > 0,
-      login: await shared.inspectLogin(options.codexPath, home.codexHome),
+      login: logins[idx],
       loginJob: loginManager(options).get(home.codexHome),
       sessionOverrideCount: shared.inspectSessionOverrides(bots.map((item) => item.sessionsPath)).overrideCount,
-    });
-  }
+    };
+  });
   const accountDetails = await accountState(options, homes);
   const accounts = require(path.join(options.engineRoot, "src", "codex", "openai-accounts.cjs"));
   for (const home of homes) {

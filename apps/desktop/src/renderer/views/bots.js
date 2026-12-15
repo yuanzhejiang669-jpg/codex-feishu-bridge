@@ -247,8 +247,14 @@ export function renderBotsView(container, actions = {}) {
     setState((s) => { s.botFilters.status = event.target.value; });
   });
 
+  let searchDebounceTimer = null;
   container.querySelector("#bot-search")?.addEventListener("input", (event) => {
-    setState((s) => { s.botFilters.search = event.target.value; });
+    const nextValue = event.target.value;
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      setState((s) => { s.botFilters.search = nextValue; });
+    }, 150);
   });
 
   container.querySelector("#btn-clear-bot-filters")?.addEventListener("click", () => {

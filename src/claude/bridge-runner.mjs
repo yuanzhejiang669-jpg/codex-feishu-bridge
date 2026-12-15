@@ -15,7 +15,7 @@ import { claudeSessionArtifacts, createClaudeSessionDeletion } from './session-d
 import { createClaudeCommands } from './commands.mjs';
 import { applyCloakBrowserIsolationToMcpConfig, resolveCloakBrowserDirs } from '../config/cloakbrowser.mjs';
 import { buildAccessContext, isOwnerDmContext } from '../sessions/access-control.mjs';
-import { listClaudeNativeSessions } from './native-sessions.mjs';
+import { countClaudeNativeSessions, listClaudeNativeSessions } from './native-sessions.mjs';
 import {
   appendNativeLineage,
   buildCrossProviderHandoff,
@@ -161,18 +161,39 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     ]);
   }
 
+  const transcriptPathCache = new Map();
   function nativeClaudeTranscriptStamp(nativeHome, claudeSessionId) {
     if (!nativeHome || !claudeSessionId) return 0;
+    const cacheKey = `${nativeHome}\0${claudeSessionId}`;
+    const cachedFile = transcriptPathCache.get(cacheKey);
+    if (cachedFile) {
+      try {
+        return fs.statSync(cachedFile).mtimeMs || 0;
+      } catch {
+        transcriptPathCache.delete(cacheKey);
+      }
+    }
     let maxMtime = 0;
+    let newestFile = '';
     try {
       for (const file of claudeSessionArtifacts(nativeHome, claudeSessionId)) {
         if (!file.endsWith('.jsonl')) continue;
         try {
           const stat = fs.statSync(file);
-          if (stat.mtimeMs > maxMtime) maxMtime = stat.mtimeMs;
+          if (stat.mtimeMs > maxMtime) {
+            maxMtime = stat.mtimeMs;
+            newestFile = file;
+          }
         } catch {}
       }
     } catch {}
+    if (newestFile) {
+      if (transcriptPathCache.size >= 200) {
+        const oldestKey = transcriptPathCache.keys().next().value;
+        if (oldestKey) transcriptPathCache.delete(oldestKey);
+      }
+      transcriptPathCache.set(cacheKey, newestFile);
+    }
     return maxMtime;
   }
 
@@ -528,6 +549,17 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       .filter((item) => item.sessionId && !seen.has(item.sessionId));
   }
 
+  function countHiddenNativeClaudeSessions(chat, accessCtx) {
+    if (!isOwnerDmContext(accessCtx) || !config.claudeDesktopHome) return 0;
+    const seen = new Set();
+    for (const item of chat.sessions || []) {
+      const currentId = String(item.claudeSessionId || '').trim();
+      if (currentId) seen.add(currentId);
+      for (const archivedId of lineageSessionIds(item.claudeSessionLineage)) seen.add(archivedId);
+    }
+    return countClaudeNativeSessions({ claudeHome: config.claudeDesktopHome, excludeIds: seen, limit: 100 });
+  }
+
   function prepareClaudeCrossProviderHandoff(session, targetProviderId, fromProviderHint = '') {
     const targetProvider = String(targetProviderId || '').trim();
     if (!session || !targetProvider) return 'unchanged';
@@ -643,7 +675,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     onBeforeDelete: retireWarmMatching,
   });
   const capabilityCache = new Map();
-  const CAPABILITY_CACHE_TTL_MS = 5 * 60_000;
+  const CAPABILITY_CACHE_TTL_MS = 60 * 60_000;
 
   function claudeAccountsDir() {
     if (config.claudeAccountsRoot) return path.resolve(config.claudeAccountsRoot);
@@ -673,7 +705,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   async function probeCapabilities(definition, { forceRefresh = false } = {}) {
     if (!definition) throw new Error('Claude 渠道未找到');
-    const cacheKey = `${definition.id}\0${definition.authMode || 'api-key'}\0${definition.baseUrl || ''}`;
+    const credSecret = definition.envKey ? String(process.env[definition.envKey] || '') : String(definition.oauthToken || definition.authHome || '');
+    const credHash = credSecret ? crypto.createHash('sha256').update(credSecret).digest('hex').slice(0, 12) : '';
+    const cacheKey = `${definition.id}\0${definition.authMode || 'api-key'}\0${definition.baseUrl || ''}\0${credHash}`;
     const cached = capabilityCache.get(cacheKey);
     if (!forceRefresh && cached && Date.now() - cached.fetchedAt < CAPABILITY_CACHE_TTL_MS) {
       return { ...cached, fromCache: true };
@@ -1028,7 +1062,13 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
               sessionId: session.id,
               mismatches,
             });
-            await retireWarmSession(event.chat_id, 'stale-or-replaced');
+            const sameNative = warm.sessionId === session.id
+              || Boolean(warm.nativeSessionId && warm.nativeSessionId === session.claudeSessionId);
+            if (sameNative) {
+              await retireWarmSession(event.chat_id, 'stale-or-replaced');
+            } else {
+              void retireWarmSession(event.chat_id, 'stale-or-replaced');
+            }
           }
         }
       }
@@ -1074,7 +1114,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         state.meta.engine = 'claude';
         if (reusedWarm && session.claudeSessionId) state.threadId = session.claudeSessionId;
         markPhase(state, 'model_thinking', { connection: reusedWarm ? 'connected' : 'starting' });
-        await flush();
+        schedule();
       }
       const failurePromptNote = formatAttachmentFailurePromptNote(event.attachmentFailures, config.maxFileAttachmentBytes);
       const baseText = [text, failurePromptNote].filter(Boolean).join('\n\n');
@@ -1204,9 +1244,8 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
     if (['/sessions', '/list'].includes(command.name)) {
       const showAll = /\ball\b/i.test(command.rest || '');
-      const nativeAll = collectNativeClaudeSessions(chat, accessCtx);
-      const visibleNative = showAll ? nativeAll : [];
-      const hiddenNativeCount = showAll ? 0 : nativeAll.length;
+      const visibleNative = showAll ? collectNativeClaudeSessions(chat, accessCtx) : [];
+      const hiddenNativeCount = showAll ? 0 : countHiddenNativeClaudeSessions(chat, accessCtx);
       const merged = [
         ...chat.sessions.map((item) => ({
           kind: 'bridge',

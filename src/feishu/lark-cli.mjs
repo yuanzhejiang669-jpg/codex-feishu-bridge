@@ -12,7 +12,7 @@ import {
   markdownElements,
 } from "./cards/primitives.mjs";
 
-async function directRequest(api, args, options, workspace) {
+async function directRequest(api, args, options, workspace, bodyOverride = undefined) {
   const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
   if (flag("--as") !== "bot") return null;
   const [group, command, route] = args;
@@ -20,10 +20,10 @@ async function directRequest(api, args, options, workspace) {
     const endpoint = `${command} ${route}`;
     if (!/^(?:POST \/open-apis\/(?:im\/v1\/messages(?:\/[\w-]+\/reply)?|cardkit\/v1\/cards)|PUT \/open-apis\/cardkit\/v1\/cards\/[\w-]+|DELETE \/open-apis\/im\/v1\/messages\/[\w-]+|GET \/open-apis\/(?:contact\/v3\/users\/ou_\w+|im\/v1\/messages\/mget))$/.test(endpoint)) return null;
     const data = flag("--data");
-    if (data?.startsWith("@")) return null;
+    if (bodyOverride === undefined && data?.startsWith("@")) return null;
     const params = flag("--params");
     const query = params ? "?" + new URLSearchParams(JSON.parse(params)) : "";
-    const body = data ? JSON.parse(data === "-" ? options.stdin : data) : undefined;
+    const body = bodyOverride !== undefined ? bodyOverride : (data ? JSON.parse(data === "-" ? options.stdin : data) : undefined);
     return api.request(route + query, { ...options, method: command, body });
   }
   if (group !== "im") return null;
@@ -300,14 +300,13 @@ export function createLarkClient({
   }
 
   async function larkJsonWithData(args, data, options = {}) {
+    if (directApi) {
+      const result = await directRequest(directApi, args, options, workspace, data);
+      if (result) return parseResult(result);
+    }
     const payload = JSON.stringify(data);
     if (!shouldUseLarkDataFile(payload)) {
       return larkJson([...args, "--data", payload], options);
-    }
-
-    if (directApi) {
-      const result = await directRequest(directApi, [...args, "--data", payload], options, workspace);
-      if (result) return parseResult(result);
     }
     const dataFile = await writeLarkDataFile(payload);
     try {

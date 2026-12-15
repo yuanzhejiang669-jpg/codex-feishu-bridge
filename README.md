@@ -171,7 +171,8 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.65 更新说明（悬浮卡片渠道/模型/思考强度切换全链路提速 10–30×、零 MCP 短命探针、统一 5 分钟目录缓存、切后异步预热热池与 Claude 并行拉取）](apps/desktop/docs/release-0.10.65.md)**
+- **[v0.10.66 更新说明（全链路速度优化 Phase 1+2：Codex 切回免冷启、附件去冗余 mget、按钮直派、Antigravity/Claude 增量缓存与无阻塞回退、公式渲染提速 5–10×、20 Bot 启动去 20× WMI 与桌面端全并行探针/升级恢复）](apps/desktop/docs/release-0.10.66.md)**
+- [v0.10.65 更新说明（悬浮卡片渠道/模型/思考强度切换全链路提速 10–30×、零 MCP 短命探针、统一 5 分钟目录缓存、切后异步预热热池与 Claude 并行拉取）](apps/desktop/docs/release-0.10.65.md)
 - [v0.10.64 更新说明（修复 Codex 热会话 `/compact` 写锁冲突 `already has an active writer`、卡片「压缩」按钮防误锁与 L1/L4/L5 热池检查红线）](apps/desktop/docs/release-0.10.64.md)
 - [v0.10.63 更新说明（全仓 167 文件二轮深审 5 P2 + 3 P3 收官清零与 L0–L4 审计规范）](apps/desktop/docs/release-0.10.63.md)
 - [v0.10.62 更新说明（飞书无后缀图片魔数识别补扩展名与三引擎视觉原生直传）](apps/desktop/docs/release-0.10.62.md)

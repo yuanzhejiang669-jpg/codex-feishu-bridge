@@ -82,7 +82,8 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
     startSidebarReconciler();
     for (const eventKey of CONFIG.eventKeys) startEventConsumer(eventKey);
 
-    const stopTimer = setInterval(() => {
+    const checkStopFile = () => {
+      if (shuttingDown) return;
       if (fs.existsSync(stopPath)) {
         log("INFO", "stop file detected");
         try {
@@ -90,9 +91,21 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
         } catch {}
         shutdown(0);
       }
-    }, 1000);
+    };
+    const stopTimer = setInterval(checkStopFile, 1000);
     stopTimer.unref?.();
     shutdownCallbacks.add(() => clearInterval(stopTimer));
+    try {
+      const stopDir = path.dirname(stopPath);
+      if (fs.existsSync(stopDir)) {
+        const stopWatcher = fs.watch(stopDir, { persistent: false }, (_eventType, filename) => {
+          if (!filename || String(filename) === path.basename(stopPath)) checkStopFile();
+        });
+        shutdownCallbacks.add(() => {
+          try { stopWatcher.close(); } catch {}
+        });
+      }
+    } catch {}
   }
 
   function startSidebarReconciler() {
@@ -274,9 +287,7 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
     if (shuttingDown) return;
     shuttingDown = true;
     log("INFO", "shutting down bridge", { code });
-    for (const callback of shutdownCallbacks) {
-      try { await callback(); } catch {}
-    }
+    await Promise.allSettled([...shutdownCallbacks].map((callback) => Promise.resolve().then(() => callback())));
     await waitForActiveChildrenShutdown({
       activeChildren,
       terminate: terminateProcessTree,

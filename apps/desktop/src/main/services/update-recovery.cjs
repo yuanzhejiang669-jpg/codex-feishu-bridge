@@ -36,18 +36,31 @@ function clearRecoveryMarker(dataRoot) {
   fs.rmSync(markerPath(dataRoot), { force: true });
 }
 
-async function restoreUpdateBots(dataRoot, startBot) {
+async function restoreUpdateBots(dataRoot, startBot, { concurrency = 6 } = {}) {
   const marker = readRecoveryMarker(dataRoot);
   if (!marker) return { restored: [], failed: [] };
+  const slots = new Array(marker.botNames.length);
+  const limit = Math.max(1, Math.min(16, Number(concurrency) || 6, marker.botNames.length));
+  let cursor = 0;
+  await Promise.all(Array.from({ length: limit }, async () => {
+    while (cursor < marker.botNames.length) {
+      const idx = cursor;
+      cursor += 1;
+      const name = marker.botNames[idx];
+      try {
+        await startBot(name);
+        slots[idx] = { ok: true, name };
+      } catch (error) {
+        slots[idx] = { ok: false, name, error: String(error?.message || error) };
+      }
+    }
+  }));
   const restored = [];
   const failed = [];
-  for (const name of marker.botNames) {
-    try {
-      await startBot(name);
-      restored.push(name);
-    } catch (error) {
-      failed.push({ name, error: String(error?.message || error) });
-    }
+  for (const item of slots) {
+    if (!item) continue;
+    if (item.ok) restored.push(item.name);
+    else failed.push({ name: item.name, error: item.error });
   }
   if (!failed.length) {
     clearRecoveryMarker(dataRoot);

@@ -161,6 +161,13 @@ export async function probeClaudeCapabilities({
         finalize(error, result);
         return;
       }
+      try { child.kill?.('SIGKILL'); } catch {}
+      try { if (child.pid) terminateProcessTree(child.pid, true); } catch {}
+      // Once control_response succeeded, resolve immediately without blocking 400ms on OS exit reaping.
+      if (!error && result) {
+        finalize(null, result);
+        return;
+      }
       let done = false;
       const doneOnce = () => {
         if (done) return;
@@ -171,8 +178,6 @@ export async function probeClaudeCapabilities({
       const exitWait = setTimeout(doneOnce, 400);
       exitWait.unref?.();
       child.once('close', doneOnce);
-      try { child.kill?.('SIGKILL'); } catch {}
-      try { if (child.pid) terminateProcessTree(child.pid, true); } catch {}
     };
     const finish = (error, result) => {
       if (settled) return;

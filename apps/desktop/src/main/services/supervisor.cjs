@@ -32,6 +32,34 @@ function resolveBridgeIdentityModule() {
   return require(path.join(engineRoot, "src", "runtime", "bridge-process-identity.cjs"));
 }
 
+const seenEventsSnapshotCache = new Map();
+function readSeenEventsSummary(seenEventsPath) {
+  let stat;
+  try {
+    stat = fs.statSync(seenEventsPath);
+  } catch {
+    seenEventsSnapshotCache.delete(seenEventsPath);
+    return { verified: false, verifiedAt: "", count: 0 };
+  }
+  const cached = seenEventsSnapshotCache.get(seenEventsPath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.summary;
+  }
+  const seenEvents = readJson(seenEventsPath);
+  const count = Array.isArray(seenEvents) ? seenEvents.length : 0;
+  const summary = {
+    verified: count > 0,
+    verifiedAt: count > 0 ? stat.mtime.toISOString() : "",
+    count,
+  };
+  if (seenEventsSnapshotCache.size >= 128) {
+    const oldestKey = seenEventsSnapshotCache.keys().next().value;
+    if (oldestKey) seenEventsSnapshotCache.delete(oldestKey);
+  }
+  seenEventsSnapshotCache.set(seenEventsPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+  return summary;
+}
+
 function buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identities) {
   return bots.map((bot) => {
     const runtimeRoot = managedRuntimeRoot(localAppData, bot.name);
@@ -47,13 +75,9 @@ function buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identiti
     const backends = runtimeState?.bridgePid === processId && online
       ? (Array.isArray(runtimeState.backends) ? runtimeState.backends : []).filter((item) => item && isProcessAlive(item.pid)) : [];
     const active = readJson(path.join(stateDir, "active-runs.json"));
-    const seenEventsPath = path.join(stateDir, "seen-events.json");
-    const seenEvents = readJson(seenEventsPath);
-    const messageEventVerified = Array.isArray(seenEvents) && seenEvents.length > 0;
-    let messageEventVerifiedAt = "";
-    if (messageEventVerified) {
-      try { messageEventVerifiedAt = fs.statSync(seenEventsPath).mtime.toISOString(); } catch {}
-    }
+    const seenSummary = readSeenEventsSummary(path.join(stateDir, "seen-events.json"));
+    const messageEventVerified = seenSummary.verified;
+    const messageEventVerifiedAt = seenSummary.verifiedAt;
     const featureState = resolveBotFeatures(localAppData, bot.name);
     return {
       ...bot,
@@ -67,7 +91,7 @@ function buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identiti
       activeRunCount: activeRunCount(active),
       messageEventVerified,
       messageEventVerifiedAt,
-      messageEventCount: Array.isArray(seenEvents) ? seenEvents.length : 0,
+      messageEventCount: seenSummary.count,
       features: featureState.features,
       featureEnvOverrides: featureState.envOverrides,
       featureFilePath: featureState.instanceFile,
@@ -120,35 +144,67 @@ function inspectManagedBots(dataRoot, localAppData) {
   return buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identities);
 }
 
+let pendingOwnerBatch = null;
+function inspectBridgeOwnersCoalescedAsync(owners) {
+  if (!owners.length) return Promise.resolve([]);
+  const idMod = resolveBridgeIdentityModule();
+  if (typeof idMod.inspectBridgeOwnersAsync !== "function") {
+    return Promise.resolve(idMod.inspectBridgeOwners(owners));
+  }
+  return new Promise((resolve, reject) => {
+    if (!pendingOwnerBatch) {
+      const batch = { items: [], timer: null };
+      pendingOwnerBatch = batch;
+      batch.timer = setTimeout(async () => {
+        if (pendingOwnerBatch === batch) pendingOwnerBatch = null;
+        const allOwners = [];
+        const slices = [];
+        for (const req of batch.items) {
+          const start = allOwners.length;
+          allOwners.push(...req.owners);
+          slices.push({ req, start, len: req.owners.length });
+        }
+        try {
+          const results = await idMod.inspectBridgeOwnersAsync(allOwners);
+          for (const { req, start, len } of slices) {
+            req.resolve(results.slice(start, start + len));
+          }
+        } catch (error) {
+          for (const { req } of slices) req.reject(error);
+        }
+      }, 40);
+      batch.timer.unref?.();
+    }
+    pendingOwnerBatch.items.push({ owners, resolve, reject });
+  });
+}
+
 async function inspectManagedBotsAsync(dataRoot, localAppData, name) {
   const bots = readManagedBots(dataRoot).filter((bot) => !name || bot.name === name);
   const owners = collectBridgeOwners(bots, localAppData);
   const identities = new Map();
   const uncachedNames = [];
   const uncachedOwners = [];
-  for (const [name, owner] of owners.entries()) {
+  for (const [botName, owner] of owners.entries()) {
     const pid = Number(owner.pid);
     if (!isProcessAlive(pid)) {
-      identities.set(name, { pid, status: "stale", createdAt: 0 });
+      identities.set(botName, { pid, status: "stale", createdAt: 0 });
       continue;
     }
     const key = bridgeOwnerCacheKey(owner);
     const cached = verifiedBridgeOwners.get(key);
     if (cached && cached.status === "alive") {
-      identities.set(name, cached);
+      identities.set(botName, cached);
       continue;
     }
-    uncachedNames.push(name);
+    uncachedNames.push(botName);
     uncachedOwners.push(owner);
   }
   if (uncachedOwners.length) {
-    const idMod = resolveBridgeIdentityModule();
-    const results = typeof idMod.inspectBridgeOwnersAsync === "function"
-      ? await idMod.inspectBridgeOwnersAsync(uncachedOwners)
-      : idMod.inspectBridgeOwners(uncachedOwners);
-    uncachedNames.forEach((name, idx) => {
+    const results = await inspectBridgeOwnersCoalescedAsync(uncachedOwners);
+    uncachedNames.forEach((botName, idx) => {
       const res = results[idx];
-      identities.set(name, res);
+      identities.set(botName, res);
       if (res?.status === "alive") verifiedBridgeOwners.set(bridgeOwnerCacheKey(uncachedOwners[idx]), res);
     });
   }
@@ -443,8 +499,15 @@ function parseWindowsRegQueryOutput(output) {
   return result;
 }
 
+let cachedWindowsUserEnv = { at: 0, values: null };
+const WINDOWS_USER_ENV_CACHE_TTL_MS = 20_000;
+
 function readWindowsUserEnvironment(options = {}) {
   if ((options.platform || process.platform) !== "win32") return {};
+  const useCache = !options.execFileSync && !options.bypassCache;
+  if (useCache && cachedWindowsUserEnv.values && (Date.now() - cachedWindowsUserEnv.at) < WINDOWS_USER_ENV_CACHE_TTL_MS) {
+    return cachedWindowsUserEnv.values;
+  }
   const runSync = options.execFileSync || execFileSync;
   try {
     const output = runSync("reg.exe", ["query", "HKCU\\Environment"], {
@@ -453,7 +516,9 @@ function readWindowsUserEnvironment(options = {}) {
       timeout: 5_000,
       maxBuffer: 512 * 1024,
     });
-    return parseWindowsRegQueryOutput(output);
+    const parsed = parseWindowsRegQueryOutput(output);
+    if (useCache) cachedWindowsUserEnv = { at: Date.now(), values: parsed };
+    return parsed;
   } catch {
     return {};
   }
@@ -774,7 +839,7 @@ async function launchBot(bot, engine, options) {
   while (Date.now() < deadline) {
     const state = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData, name)).find((item) => item.name === name);
     if (state?.online) return state;
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => setTimeout(resolve, 150));
   }
   throw new Error("Bridge 启动命令已返回，但 30 秒内没有检测到存活进程");
 }
@@ -853,9 +918,12 @@ async function restartSelectedManagedBots(options) {
   });
   let completed = 0;
   const queue = targets.values();
+  const inspectOneBot = options.inspectBots
+    ? (targetName) => Promise.resolve(options.inspectBots()).then((list) => list.find((item) => item.name === targetName))
+    : (targetName) => inspectManagedBotsAsync(options.dataRoot, options.localAppData, targetName).then((list) => list.find((item) => item.name === targetName));
   async function restartOne(bot) {
     try {
-      const latest = (await Promise.resolve(inspectBots())).find((item) => item.name === bot.name);
+      const latest = await inspectOneBot(bot.name);
       if (!latest?.online) {
         if (!skippedOffline.some((item) => item.name === bot.name)) skippedOffline.push({ name: bot.name });
         onProgress({ stage: "skipped-offline", name: bot.name, completed: ++completed, total: targets.length });
@@ -884,7 +952,7 @@ async function restartSelectedManagedBots(options) {
       }
       let recoveryError = "";
       try {
-        const current = (await Promise.resolve(inspectBots())).find((item) => item.name === bot.name);
+        const current = await inspectOneBot(bot.name);
         if (current && !current.online) {
           await startBot(bot.name);
           recovered.push(bot.name);

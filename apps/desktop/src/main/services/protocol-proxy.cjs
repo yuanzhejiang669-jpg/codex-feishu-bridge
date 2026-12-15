@@ -464,13 +464,22 @@ function createProtocolProxyService(options) {
   async function startProvider(provider, generation) {
     if (!await canListen(host, provider.port)) throw new Error(`Local Provider port ${provider.port} is already in use`);
     let models = normalizeModels(provider.models, provider.defaultModel);
-    try {
-      const discovery = await fetchUpstreamModels(provider);
-      if (discovery.ok && discovery.models.length) {
-        models = discovery.models;
-        provider = updateRegistryProvider(provider.id, { models }) || provider;
-      }
-    } catch {}
+    if (!models.length) {
+      try {
+        const discovery = await fetchUpstreamModels(provider);
+        if (discovery.ok && discovery.models.length) {
+          models = discovery.models;
+          provider = updateRegistryProvider(provider.id, { models }) || provider;
+        }
+      } catch {}
+    } else {
+      // Non-blocking background refresh so a slow/unreachable upstream never stalls 20-bot bootstrap for 30s.
+      void fetchUpstreamModels(provider).then((discovery) => {
+        if (shouldRun && generation === lifecycleGeneration && discovery?.ok && discovery.models?.length) {
+          updateRegistryProvider(provider.id, { models: discovery.models });
+        }
+      }).catch(() => {});
+    }
     const inner = await spawnInner(provider, models, generation);
     if (!inner) return null;
     const runtime = { provider, inner, gateway: null, status: "starting", error: "", restartTimer: null };
@@ -538,10 +547,10 @@ function createProtocolProxyService(options) {
     lastError = "";
     try {
       atomicWriteJson(registryPath(options.dataRoot), registry);
-      for (const provider of registry.providers) {
-        if (!shouldRun || generation !== lifecycleGeneration) break;
-        await startProvider(provider, generation);
-      }
+      await Promise.all(registry.providers.map((provider) => {
+        if (!shouldRun || generation !== lifecycleGeneration) return Promise.resolve();
+        return startProvider(provider, generation);
+      }));
       if (shouldRun && generation === lifecycleGeneration) {
         status = "online";
         restartAttempts = 0;

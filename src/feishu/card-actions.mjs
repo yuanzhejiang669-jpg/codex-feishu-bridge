@@ -218,7 +218,7 @@ export function createCardActionHandler({
   }
 
   async function dispatchSynthetic(parsed, { text, anchorText }) {
-    const direct = new Set(["model_list", "model_refresh", "provider_list", "set_effort", "apply_model_form", "apply_provider_form", "save_model_current", "clear_model", "save_provider_current", "clear_provider", "list", "switch_session", "status", "help", "cron_list", "queue", "clear_queue", "stop", "stop_queue"]);
+    const direct = new Set(["model_list", "model_refresh", "provider_list", "set_effort", "apply_model_form", "apply_provider_form", "save_model_current", "clear_model", "save_provider_current", "clear_provider", "list", "switch_session", "status", "help", "cron_list", "queue", "clear_queue", "stop", "stop_queue", "confirm_delete", "reset_confirm", "new", "compact"]);
     const useDirect = direct.has(parsed.action);
     const anchor = useDirect ? { messageId: `synthetic_action_${parsed.eventId || randomUUID()}`, chatId: parsed.chatId } : await sendAnchor({
       receiveIdType: "chat_id",

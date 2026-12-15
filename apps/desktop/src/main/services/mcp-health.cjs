@@ -196,14 +196,13 @@ async function probeMcpHealth(options = {}) {
     }
   }
 
-  const servers = [];
-  for (const { name, entries } of byName.values()) {
+  const servers = await Promise.all([...byName.values()].map(async ({ name, entries }) => {
     const engines = entries.map((item) => item.engine);
     const activeEntries = entries.filter((item) => !item.disabled);
     const allDisabled = activeEntries.length === 0;
 
     if (allDisabled) {
-      servers.push({
+      return {
         name,
         engines,
         active: false,
@@ -211,8 +210,7 @@ async function probeMcpHealth(options = {}) {
         status: "disabled",
         detail: "已禁用（disabled: true，不计入活跃 MCP）",
         commandAvailable: null,
-      });
-      continue;
+      };
     }
 
     const primary = activeEntries[0].config;
@@ -228,7 +226,7 @@ async function probeMcpHealth(options = {}) {
       const scriptMissing = Boolean(scriptArg && !fs.existsSync(scriptArg));
       const bridgeProbe = await probeLocalLoopbackBridge(fetchImpl);
       const isOnline = bridgeProbe.status === "ok";
-      servers.push({
+      return {
         name,
         engines,
         active: true,
@@ -242,8 +240,7 @@ async function probeMcpHealth(options = {}) {
               ? bridgeProbe.detail
               : "命令与脚本就绪（Edge 扩展桥 127.0.0.1:18795 按需启动，当前空闲）",
         commandAvailable,
-      });
-      continue;
+      };
     }
 
     if (lowerName === "codex_android_control") {
@@ -264,7 +261,7 @@ async function probeMcpHealth(options = {}) {
           onlineDevices = parseAdbDevicesOutput(res.stdout).filter((d) => d.online).length;
         } catch {}
       }
-      servers.push({
+      return {
         name,
         engines,
         active: true,
@@ -280,8 +277,7 @@ async function probeMcpHealth(options = {}) {
                 ? `ADB 就绪，当前已连接 ${onlineDevices} 台在线 Android 设备（硬安全护栏已启用）`
                 : "ADB 与脚本就绪（当前 0 台在线设备，可在「Android 手机控制」页无线配对）",
         commandAvailable,
-      });
-      continue;
+      };
     }
 
     if (lowerName.includes("tavily") || lowerName.includes("firecrawl")) {
@@ -292,7 +288,7 @@ async function probeMcpHealth(options = {}) {
       const pyCheck = options.skipPythonCompile
         ? { ok: Boolean(scriptArg && fs.existsSync(scriptArg)), detail: scriptArg && fs.existsSync(scriptArg) ? `脚本存在（${path.basename(scriptArg)}）` : `脚本不存在：${scriptArg || "未配置"}` }
         : await checkPythonSyntax(scriptArg, command);
-      servers.push({
+      return {
         name,
         engines,
         active: true,
@@ -300,8 +296,7 @@ async function probeMcpHealth(options = {}) {
         status: commandAvailable === false || !pyCheck.ok ? "error" : "ok",
         detail: commandAvailable === false ? `命令不可用：${command}` : `${pyCheck.detail}（只读检查，零外网调用）`,
         commandAvailable,
-      });
-      continue;
+      };
     }
 
     if (lowerName === "cloakbrowser") {
@@ -309,7 +304,7 @@ async function probeMcpHealth(options = {}) {
         const dir = item.config?.env?.PLAYWRIGHT_MCP_USER_DATA_DIR;
         return Boolean(dir) && !isCloakBrowserDefaultOrTemplate(dir);
       });
-      servers.push({
+      return {
         name,
         engines,
         active: true,
@@ -321,15 +316,14 @@ async function probeMcpHealth(options = {}) {
             ? "检测到显式自定义的 PLAYWRIGHT_MCP_USER_DATA_DIR，请确认不会在多 Bot 间冲突"
             : "已接入 Bridge 三引擎实例隔离（各 Bot 使用独立 PLAYWRIGHT_MCP_USER_DATA_DIR）",
         commandAvailable,
-      });
-      continue;
+      };
     }
 
     if (command) {
       const staleStoreHint = !commandAvailable && lowerName === "node_repl" && isWindowsStoreCodexCommand(command)
         ? `命令未找到：${command}（Microsoft Store 版 Codex 版本目录已更新或被移除；重新点击探针自愈或打开一次 Codex 桌面端即可刷新）`
         : `命令未找到：${command}`;
-      servers.push({
+      return {
         name,
         engines,
         active: true,
@@ -337,14 +331,15 @@ async function probeMcpHealth(options = {}) {
         status: commandAvailable ? "ok" : "error",
         detail: commandAvailable ? `命令可执行（${command}）` : staleStoreHint,
         commandAvailable,
-      });
-    } else if (url) {
+      };
+    }
+    if (url) {
       let validUrl = false;
       try {
         const parsed = new URL(url);
         validUrl = ["http:", "https:"].includes(parsed.protocol);
       } catch {}
-      servers.push({
+      return {
         name,
         engines,
         active: true,
@@ -352,19 +347,18 @@ async function probeMcpHealth(options = {}) {
         status: validUrl ? "ok" : "error",
         detail: validUrl ? `远端 MCP 端点已配置（${url}；只读检查不发外部请求）` : `无效 URL：${url}`,
         commandAvailable: null,
-      });
-    } else {
-      servers.push({
-        name,
-        engines,
-        active: true,
-        disabled: false,
-        status: "warn",
-        detail: "缺少 command 或 url 配置",
-        commandAvailable: null,
-      });
+      };
     }
-  }
+    return {
+      name,
+      engines,
+      active: true,
+      disabled: false,
+      status: "warn",
+      detail: "缺少 command 或 url 配置",
+      commandAvailable: null,
+    };
+  }));
 
   // Sort active servers first, disabled servers at the bottom
   servers.sort((a, b) => {

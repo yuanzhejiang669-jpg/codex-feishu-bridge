@@ -143,6 +143,12 @@ export function getAntigravityLastCompactedAt({ geminiDir, appDataDir = 'antigra
     return cached.compactedAt;
   }
 
+  // Incremental tail scan when file grew monotonically: only read newly appended bytes
+  // (plus a 4 KB overlap safety margin) instead of rescanning a 10-50 MB uncompacted
+  // transcript all the way back to byte 0 on every usage_update event.
+  const canIncrementalScan = Boolean(cached && cached.size > 0 && stat.size > cached.size);
+  const stopPos = canIncrementalScan ? Math.max(0, cached.size - 4096) : 0;
+
   let compactedAt = null;
   let fd;
   try {
@@ -150,8 +156,8 @@ export function getAntigravityLastCompactedAt({ geminiDir, appDataDir = 'antigra
     let pos = stat.size;
     let carry = Buffer.alloc(0);
     const fallbackMs = Math.round(stat.mtimeMs || 0);
-    while (pos > 0 && compactedAt === null) {
-      const readLen = Math.min(CHECKPOINT_SCAN_CHUNK_BYTES, pos);
+    while (pos > stopPos && compactedAt === null) {
+      const readLen = Math.min(CHECKPOINT_SCAN_CHUNK_BYTES, pos - stopPos);
       pos -= readLen;
       const chunk = Buffer.allocUnsafe(readLen);
       const bytesRead = fs.readSync(fd, chunk, 0, readLen, pos);
@@ -172,9 +178,12 @@ export function getAntigravityLastCompactedAt({ geminiDir, appDataDir = 'antigra
       if (pos === 0) {
         const ts = extractCheckpointTimestampFromLine(combined.subarray(0, lineEnd), fallbackMs);
         if (ts) compactedAt = ts;
-      } else {
+      } else if (pos > stopPos) {
         carry = Buffer.from(combined.subarray(0, lineEnd));
       }
+    }
+    if (compactedAt === null && canIncrementalScan) {
+      compactedAt = cached.compactedAt;
     }
   } catch {
     return null;
@@ -260,13 +269,34 @@ export function isAntigravityConversationBusy({ geminiDir, appDataDir = 'antigra
   return getAntigravityConversationState({ geminiDir, appDataDir, conversationId }).running;
 }
 
+const sidebarProtoCache = new Map();
+
 export function isInAntigravityDesktopSidebar({ geminiDir, appDataDir = 'antigravity', conversationId } = {}) {
   const id = String(conversationId || '').trim();
   if (!geminiDir || !id || appDataDir !== 'antigravity') return false;
   const protoPath = path.join(path.resolve(geminiDir), appDataDir, 'agyhub_summaries_proto.pb');
-  if (!fs.existsSync(protoPath)) return true;
+  let stat;
   try {
-    return fs.readFileSync(protoPath).includes(id);
+    stat = fs.statSync(protoPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      sidebarProtoCache.delete(protoPath);
+      return true;
+    }
+    return true;
+  }
+  try {
+    const cached = sidebarProtoCache.get(protoPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.buf.includes(id);
+    }
+    const buf = fs.readFileSync(protoPath);
+    if (sidebarProtoCache.size >= 8) {
+      const oldestKey = sidebarProtoCache.keys().next().value;
+      if (oldestKey) sidebarProtoCache.delete(oldestKey);
+    }
+    sidebarProtoCache.set(protoPath, { mtimeMs: stat.mtimeMs, size: stat.size, buf });
+    return buf.includes(id);
   } catch {
     return true;
   }

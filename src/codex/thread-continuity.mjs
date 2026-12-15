@@ -67,6 +67,7 @@ export async function prepareThreadContinuation({
   isBusy = () => false,
   loadFallbackTurns = null,
   deferNewThread = false,
+  canRestoreOriginal = false,
 }) {
   const provider = clean(params.modelProvider) || 'openai';
   const account = clean(targetAccount);
@@ -82,6 +83,23 @@ export async function prepareThreadContinuation({
     && existingHandoff.fromAccount === account
     && (existingHandoff.toProvider !== provider || existingHandoff.toAccount !== account)
   ) {
+    if (!client && deferNewThread && canRestoreOriginal) {
+      const lineage = source && source !== existingHandoff.sourceNativeId
+        ? appendCodexLineage(session.codexThreadLineage, [
+            { threadId: source, provider: clean(session.codexThreadProvider), account: clean(session.codexThreadAccount), fromThreadId: existingHandoff.sourceNativeId, at: Date.now() },
+            { threadId: existingHandoff.sourceNativeId, provider, account, fromThreadId: '', at: Date.now() },
+          ])
+        : (session.codexThreadLineage || []);
+      return {
+        threadId: existingHandoff.sourceNativeId,
+        provider,
+        account,
+        lineage,
+        transition: null,
+        pendingProviderHandoff: null,
+        handoffMode: 'restored-original',
+      };
+    }
     try {
       const restored = await client.request('thread/resume', { ...params, threadId: existingHandoff.sourceNativeId, excludeTurns: true }, timeoutMs);
       const restoredProvider = clean(restored.modelProvider || restored.thread?.modelProvider) || provider;

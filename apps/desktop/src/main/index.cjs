@@ -748,18 +748,24 @@ async function prepareUpdateInstall(restartNames, targetVersion) {
     }
     updateInstallPending = true;
     const stoppedNames = [];
+    const runPool = async (items, concurrency, worker) => {
+      const iter = items.values();
+      await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
+        for (const item of iter) await worker(item);
+      }));
+    };
     try {
       await recoverySupervisor?.stop?.();
-      for (const name of restartNames) {
+      await runPool(restartNames, 6, async (name) => {
         await stopManagedBot(name, supervisorOptions());
         stoppedNames.push(name);
-      }
+      });
       await protocolProxyService?.stop();
     } catch (error) {
       updateInstallPending = false;
-      for (const name of stoppedNames) {
+      await runPool(stoppedNames, 6, async (name) => {
         try { await startManagedBot(name, supervisorOptions()); } catch {}
-      }
+      });
       clearRecoveryMarker(managedDataRoot());
       await protocolProxyService?.start().catch(() => {});
       throw error;
@@ -767,9 +773,9 @@ async function prepareUpdateInstall(restartNames, targetVersion) {
     return {
       rollback: async () => {
         updateInstallPending = false;
-        for (const name of stoppedNames) {
+        await runPool(stoppedNames, 6, async (name) => {
           try { await startManagedBot(name, supervisorOptions()); } catch {}
-        }
+        });
         clearRecoveryMarker(managedDataRoot());
         await protocolProxyService?.start().catch(() => {});
         if (!isQuitting) recoverySupervisor?.start();
@@ -880,7 +886,7 @@ function detectorScriptPath() {
     : path.join(__dirname, "..", "..", "resources", "scripts", "detect-codex.ps1");
 }
 
-const COLD_CACHE_TTL_MS = 60_000;
+const COLD_CACHE_TTL_MS = 10 * 60_000;
 let coldStateCache = null;
 
 async function loadState({ force = false } = {}) {
@@ -983,7 +989,7 @@ async function loadState({ force = false } = {}) {
     },
   };
   if (!useColdCache || !cold.modelSources) {
-    cold.modelSources = await listDesktopModelSources(modelSourceOptions());
+    cold.modelSources = await listDesktopModelSources({ ...modelSourceOptions(), managedBots });
   }
   currentState.modelSources = cold.modelSources;
   currentState.compatibility = assessCompatibility(currentState);

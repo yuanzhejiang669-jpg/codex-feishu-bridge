@@ -1020,7 +1020,13 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             sessionId: session.id,
             mismatches,
           });
-          await retireWarmSession(event.chat_id, 'stale-or-replaced');
+          const sameConversation = warm.sessionId === session.id
+            || Boolean(warm.nativeSessionId && warm.nativeSessionId === session.antigravitySessionId);
+          if (sameConversation) {
+            await retireWarmSession(event.chat_id, 'stale-or-replaced');
+          } else {
+            void retireWarmSession(event.chat_id, 'stale-or-replaced');
+          }
         }
       }
     }
@@ -1145,7 +1151,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     let runSucceeded = false;
     let shouldPark = false;
     try {
-      if (state) { state.meta.engine = 'antigravity'; markPhase(state, reusedClient ? 'model_thinking' : 'initializing', { connection: reusedClient ? 'connected' : 'starting' }); await flush(); }
+      if (state) { state.meta.engine = 'antigravity'; markPhase(state, reusedClient ? 'model_thinking' : 'initializing', { connection: reusedClient ? 'connected' : 'starting' }); schedule(); }
       let result = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (!reusedClient) {
@@ -1180,7 +1186,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             const resolvedEffort = observedCatalog.currentEffort || selected.reasoning;
             if (resolvedModel) state.meta.model = resolvedEffort ? `${resolvedModel} (${resolvedEffort})` : resolvedModel;
             markPhase(state, 'model_thinking', { connection: 'connected' });
-            await flush();
+            schedule();
           }
         } else {
           if (syncAntigravityCompaction(session, target, state)) saveSessions();
@@ -1188,7 +1194,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             state.threadId = session.antigravitySessionId || client.sessionId;
             const info = displayModelInfo(session);
             if (info.effectiveModel) state.meta.model = info.effectiveEffort ? `${info.effectiveModel} (${info.effectiveEffort})` : info.effectiveModel;
-            await flush();
+            schedule();
           }
         }
         const baseUserText = contentOverride ?? userText(event.content);

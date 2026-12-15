@@ -27,32 +27,46 @@ function queueCodexCredentialReload(dataRoot, bots, envKey) {
 }
 async function processCodexCredentialReload(options) {
   const result = { pending: [], restarted: [], failed: [] };
-  for (const [name, entry] of Object.entries(read(options.dataRoot).bots)) {
-    const bot = options.inspectBots().find(b => b.name === name);
+  const entries = Object.entries(read(options.dataRoot).bots);
+  if (!entries.length) return result;
+  const initialBots = await Promise.resolve(options.inspectBots());
+  const initialByName = new Map(initialBots.map((b) => [b.name, b]));
+  for (const [name] of entries) {
+    const bot = initialByName.get(name);
     if (['claude', 'antigravity'].includes(bot?.engine)) throw new Error('Codex 重载队列不能操作 Claude Bot');
-    if (bot?.online && bot.activeRunCount > 0 || entry.lastAttemptAt && Date.now() - entry.lastAttemptAt < 60000) { result.pending.push(name); continue; }
-    const update = fn => { const state = read(options.dataRoot); if (state.bots[name]?.revision === entry.revision) { fn(state); write(options.dataRoot, state); } };
-    try {
-      const shouldRestart = Boolean(bot?.online || entry.stoppedByUpdate);
-      if (bot?.online) {
-        // Persist restart intent before stop so a desktop crash between stop
-        // and start cannot forget a previously online Bot.
-        update(state => { state.bots[name].stoppedByUpdate = true; });
-        const stopped = await options.stopBot(name);
-        if (stopped?.online || options.inspectBots().find(b => b.name === name)?.online) { result.pending.push(name); continue; }
-      }
-      if (bot && shouldRestart) {
-        const started = await options.startBot(name);
-        if (started?.online === false) throw new Error('Bot 重载后尚未恢复在线');
-        result.restarted.push(name);
-      }
-      update(state => { delete state.bots[name]; });
-    } catch (e) {
-      if (e.code === 'BOT_ACTIVE') { result.pending.push(name); continue; }
-      update(state => { state.bots[name].lastAttemptAt = Date.now(); state.bots[name].error = 'Bot 重载失败，请查看运行日志'; });
-      result.failed.push(name);
-    }
   }
+  const concurrency = Math.max(1, Math.min(8, Number(options.concurrency) || 4, entries.length));
+  const iter = entries.values();
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    for (const [name, entry] of iter) {
+      const bot = initialByName.get(name);
+      if (bot?.online && bot.activeRunCount > 0 || entry.lastAttemptAt && Date.now() - entry.lastAttemptAt < 60000) { result.pending.push(name); continue; }
+      const update = fn => { const state = read(options.dataRoot); if (state.bots[name]?.revision === entry.revision) { fn(state); write(options.dataRoot, state); } };
+      try {
+        const shouldRestart = Boolean(bot?.online || entry.stoppedByUpdate);
+        if (bot?.online) {
+          // Persist restart intent before stop so a desktop crash between stop
+          // and start cannot forget a previously online Bot.
+          update(state => { state.bots[name].stoppedByUpdate = true; });
+          const stopped = await options.stopBot(name);
+          const stillOnline = stopped && typeof stopped.online === 'boolean'
+            ? stopped.online
+            : Boolean((await Promise.resolve(options.inspectBots())).find(b => b.name === name)?.online);
+          if (stillOnline) { result.pending.push(name); continue; }
+        }
+        if (bot && shouldRestart) {
+          const started = await options.startBot(name);
+          if (started?.online === false) throw new Error('Bot 重载后尚未恢复在线');
+          result.restarted.push(name);
+        }
+        update(state => { delete state.bots[name]; });
+      } catch (e) {
+        if (e.code === 'BOT_ACTIVE') { result.pending.push(name); continue; }
+        update(state => { state.bots[name].lastAttemptAt = Date.now(); state.bots[name].error = 'Bot 重载失败，请查看运行日志'; });
+        result.failed.push(name);
+      }
+    }
+  }));
   return result;
 }
 function clearCodexPendingReload(dataRoot, names) {

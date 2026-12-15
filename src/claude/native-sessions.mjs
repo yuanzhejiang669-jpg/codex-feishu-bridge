@@ -77,6 +77,43 @@ function summarizeClaudeTranscript(filePath, sessionId) {
   return result;
 }
 
+const transcriptSummaryCache = new Map();
+const TRANSCRIPT_SUMMARY_CACHE_LIMIT = 300;
+
+export function countClaudeNativeSessions({ claudeHome, excludeIds = null, limit = 100 } = {}) {
+  if (!claudeHome) return 0;
+  const resolvedHome = path.resolve(claudeHome);
+  const projectsDir = path.join(resolvedHome, 'projects');
+  if (!fs.existsSync(projectsDir)) return 0;
+  let projectEntries = [];
+  try {
+    projectEntries = fs.readdirSync(projectsDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const maxCount = Math.max(1, Math.min(300, Number(limit) || 100));
+  let count = 0;
+  for (const project of projectEntries) {
+    if (!project.isDirectory() || project.isSymbolicLink()) continue;
+    const projectPath = path.join(projectsDir, project.name);
+    let files = [];
+    try {
+      files = fs.readdirSync(projectPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.isFile()) continue;
+      const match = file.name.match(UUID_JSONL_RE);
+      if (!match) continue;
+      if (excludeIds && excludeIds.has(match[1])) continue;
+      count += 1;
+      if (count >= maxCount) return maxCount;
+    }
+  }
+  return count;
+}
+
 export function listClaudeNativeSessions({ claudeHome, limit = 100 } = {}) {
   if (!claudeHome) return [];
   const resolvedHome = path.resolve(claudeHome);
@@ -103,16 +140,30 @@ export function listClaudeNativeSessions({ claudeHome, limit = 100 } = {}) {
       const match = file.name.match(UUID_JSONL_RE);
       if (!match) continue;
       const fullPath = path.join(projectPath, file.name);
-      let mtimeMs = 0;
-      try { mtimeMs = fs.statSync(fullPath).mtimeMs || 0; } catch { continue; }
-      candidates.push({ sessionId: match[1], fullPath, mtimeMs });
+      let stat;
+      try { stat = fs.statSync(fullPath); } catch { continue; }
+      candidates.push({ sessionId: match[1], fullPath, mtimeMs: stat.mtimeMs || 0, size: stat.size || 0 });
     }
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const capped = candidates.slice(0, Math.max(1, Math.min(300, Number(limit) || 100)));
-  return capped.map((item) => ({
-    ...summarizeClaudeTranscript(item.fullPath, item.sessionId),
-    claudeHome: resolvedHome,
-    transcriptPath: item.fullPath,
-  }));
+  return capped.map((item) => {
+    const cached = transcriptSummaryCache.get(item.fullPath);
+    let summary;
+    if (cached && cached.mtimeMs === item.mtimeMs && cached.size === item.size) {
+      summary = cached.summary;
+    } else {
+      summary = summarizeClaudeTranscript(item.fullPath, item.sessionId);
+      if (transcriptSummaryCache.size >= TRANSCRIPT_SUMMARY_CACHE_LIMIT) {
+        const oldestKey = transcriptSummaryCache.keys().next().value;
+        if (oldestKey) transcriptSummaryCache.delete(oldestKey);
+      }
+      transcriptSummaryCache.set(item.fullPath, { mtimeMs: item.mtimeMs, size: item.size, summary });
+    }
+    return {
+      ...summary,
+      claudeHome: resolvedHome,
+      transcriptPath: item.fullPath,
+    };
+  });
 }

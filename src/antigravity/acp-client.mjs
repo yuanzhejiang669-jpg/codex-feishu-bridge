@@ -324,23 +324,34 @@ export class AntigravityAcpClient {
     this.sessionId = result.sessionId || sessionId;
     if (this.stopped) throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' });
     this.runtime = { ...this.runtime, ...result };
+    let modelChanged = false;
     if (model) {
       const modelConfigOpt = (this.runtime.configOptions || []).find((item) => item?.id === 'model');
       const baseOptions = Array.isArray(modelConfigOpt?.options)
         ? modelConfigOpt.options.map((opt) => (typeof opt === 'string' ? opt : String(opt?.value || '').trim())).filter(Boolean)
         : [];
       if (baseOptions.includes(model)) {
-        const updated = await this.request('session/set_config_option', { sessionId: this.sessionId, configId: 'model', value: model });
-        if (updated?.configOptions) this.runtime.configOptions = updated.configOptions;
-      } else {
+        if (String(modelConfigOpt?.currentValue || '').trim() !== model) {
+          const updated = await this.request('session/set_config_option', { sessionId: this.sessionId, configId: 'model', value: model });
+          if (updated?.configOptions) this.runtime.configOptions = updated.configOptions;
+          modelChanged = true;
+        }
+      } else if (String(this.runtime.models?.currentModelId || '').trim() !== model) {
         await this.request('session/set_model', { sessionId: this.sessionId, modelId: model });
+        modelChanged = true;
       }
     }
     if (effort) {
-      const updated = await this.request('session/set_config_option', { sessionId: this.sessionId, configId: 'thought_level', value: effort });
-      if (updated?.configOptions) this.runtime.configOptions = updated.configOptions;
+      const thoughtOpt = (this.runtime.configOptions || []).find((item) => item?.id === 'thought_level');
+      const currentThought = String(thoughtOpt?.currentValue || '').trim();
+      if (modelChanged || !currentThought || currentThought !== effort) {
+        const updated = await this.request('session/set_config_option', { sessionId: this.sessionId, configId: 'thought_level', value: effort });
+        if (updated?.configOptions) this.runtime.configOptions = updated.configOptions;
+      }
     }
-    if (mode && mode !== 'always-proceed') await this.request('session/set_mode', { sessionId: this.sessionId, modeId: mode });
+    if (mode && mode !== 'always-proceed' && String(this.runtime.modes?.currentModeId || '').trim() !== mode) {
+      await this.request('session/set_mode', { sessionId: this.sessionId, modeId: mode });
+    }
     return {
       ...result,
       sessionId: this.sessionId,

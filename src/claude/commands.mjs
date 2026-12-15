@@ -573,16 +573,20 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     }
     if (['capability', 'capabilities'].includes(op)) {
       const activeModel = settings(session).model;
+      const [modelsOutcome, capsOutcome] = await Promise.allSettled([
+        fetchModels(provider, { forceRefresh: true }),
+        fetchLiveCapabilities(provider, { forceRefresh: true }),
+      ]);
       let liveLine = '';
-      try {
-        const liveModels = await fetchModels(provider, { forceRefresh: true });
+      if (modelsOutcome.status === 'fulfilled') {
+        const liveModels = modelsOutcome.value;
         liveLine = liveModels.includes(activeModel)
           ? `渠道实时核验：\`${activeModel}\` 在 \`${provider.id}\` 实时目录中可见（共 ${liveModels.length} 个模型）`
           : `渠道实时核验：⚠️ \`${activeModel}\` 当前不在 \`${provider.id}\` 实时目录中（共 ${liveModels.length} 个模型）`;
-      } catch (error) {
-        liveLine = `渠道实时核验：暂不可用（${error.message}）`;
+      } else {
+        liveLine = `渠道实时核验：暂不可用（${modelsOutcome.reason?.message || modelsOutcome.reason}）`;
       }
-      const capRes = await fetchLiveCapabilities(provider, { forceRefresh: true });
+      const capRes = capsOutcome.status === 'fulfilled' && capsOutcome.value ? capsOutcome.value : { ok: false, modelCapabilities: {} };
       const { efforts, capability, fromLive } = liveEffortsFor(activeModel, capRes.modelCapabilities);
       const effortSource = capRes.ok && fromLive
         ? `原生 CLI 实时探测（v${capRes.claudeCodeVersion || 'live'}）`

@@ -350,7 +350,6 @@ const singleInstanceLock = createSingleInstanceLock({
     larkProfile: CONFIG.larkProfile || "default",
     startedAt: Date.now(),
     entryPath: path.resolve(process.argv[1]),
-    processStartTime: bridgeProcessIdentity.ownProcessStartTime(),
   },
   processAlive: bridgeProcessIdentity.isBridgeOwnerAlive,
   log,

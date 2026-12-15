@@ -205,7 +205,7 @@ function renderShell(current) {
 }
 
 function isUserEditingForm() {
-  if (document.querySelector(".view-section.active details[open]")) return true;
+  if (document.querySelector(".view.active details[open]")) return true;
   const el = document.activeElement;
   if (!el) return false;
   const tag = String(el.tagName || "").toUpperCase();

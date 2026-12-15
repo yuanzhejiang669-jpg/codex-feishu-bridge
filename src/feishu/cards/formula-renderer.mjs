@@ -689,23 +689,49 @@ export function createFormulaImageService({
       const queue = blockPlans.flat();
       let plannedTotal = plannedCount;
 
+      // Load KaTeX CSS & fonts ONCE on the page shell, then swap only innerHTML per formula.
+      await page.setContent(formulaShellHtml(), {
+        waitUntil: "load",
+        timeout: Math.max(1_000, deadline - Date.now()),
+      });
+
+      const rawSlots = [];
+      const uploadConcurrency = 4;
+      let activeUploads = 0;
+      const uploadWaiters = [];
+      const runBoundedUpload = (fn) => new Promise((resolve) => {
+        const start = () => {
+          activeUploads += 1;
+          Promise.resolve().then(fn).finally(() => {
+            activeUploads -= 1;
+            const next = uploadWaiters.shift();
+            if (next) next();
+            resolve();
+          });
+        };
+        if (activeUploads < uploadConcurrency) start();
+        else uploadWaiters.push(start);
+      });
+      const uploadJobs = [];
+      let scheduledImages = 0;
+
       while (queue.length > 0) {
         const plan = queue.shift();
         if (plan.kind !== "image") {
-          pushOutputBlock(output, plan);
+          rawSlots.push({ kind: "direct", plan });
           continue;
         }
-        if (rendered >= imageLimit) {
+        if (scheduledImages >= imageLimit) {
           failed += 1;
           sources.push(...formulaSources(plan));
-          pushOutputBlock(output, { kind: "text", content: formulaFallbackText(plan) });
+          rawSlots.push({ kind: "direct", plan: { kind: "text", content: formulaFallbackText(plan) } });
           continue;
         }
         const remainingMs = deadline - Date.now();
         if (remainingMs < 1_000) {
           failed += 1;
           sources.push(...formulaSources(plan));
-          pushOutputBlock(output, { kind: "text", content: formulaFallbackText(plan) });
+          rawSlots.push({ kind: "direct", plan: { kind: "text", content: formulaFallbackText(plan) } });
           log("WARN", "formula rendering deadline reached; using readable fallback", {
             planned: plannedTotal,
             rendered,
@@ -715,9 +741,18 @@ export function createFormulaImageService({
         }
         const fileName = `formula-${process.pid}-${Date.now()}-${crypto.randomUUID()}.png`;
         const imagePath = path.join(tempDir, fileName);
+        let handedOffToUpload = false;
         try {
-          const html = formulaCaptureHtml(plan, katex, markdown);
-          await page.setContent(html, { waitUntil: "load", timeout: Math.max(1_000, deadline - Date.now()) });
+          const { bodyHtml, compact, width } = formulaRenderFragment(plan, katex, markdown);
+          await page.evaluate(({ bodyHtml: nextHtml, compact: isCompact, width: nextWidth }) => {
+            const capture = document.querySelector(".cf-formula-capture");
+            const card = capture.querySelector(".cf-formula-card");
+            capture.style.width = `${nextWidth}px`;
+            card.className = `cf-formula-card ${isCompact ? "cf-formula-block" : "cf-formula-paragraph"}`;
+            card.style.padding = isCompact ? "16px 24px" : "24px";
+            card.style.fontSize = isCompact ? "28px" : "24px";
+            card.innerHTML = nextHtml;
+          }, { bodyHtml, compact, width });
           const metrics = await prepareFormulaCapture(page, {
             timeoutMs: Math.max(1_000, deadline - Date.now()),
             maxHeight: Infinity,
@@ -728,7 +763,7 @@ export function createFormulaImageService({
             && metrics.height > heightLimit
             && (plan.splitDepth || 0) < 4
             && (deadline - Date.now()) > 3_000
-            && (rendered + remainingImages + 2 <= imageLimit || metrics.height > 6000);
+            && (scheduledImages + remainingImages + 2 <= imageLimit || metrics.height > 6000);
           if (canSplitForSharpness) {
             const parts = splitFormulaPlan(plan);
             if (parts) {
@@ -746,31 +781,56 @@ export function createFormulaImageService({
             type: "png",
             timeout: Math.max(1_000, deadline - Date.now()),
           });
-          const imageKey = await uploadImage(imagePath, {
-            timeoutMs: Math.max(1_000, deadline - Date.now()),
-            attempts: 1,
-          });
-          if (!imageKey) throw new Error("Feishu image upload returned no image_key");
-          output.push({
-            kind: "formula_image",
-            imgKey: imageKey,
-            alt: plan.mode === "block" ? "复杂数学公式" : "包含复杂行内公式的正文段落",
-            title: plan.mode === "block" ? "公式" : "公式密集段落",
-            source: plan.formulas.map((item) => item.latex.trim()).filter(Boolean).join("\n\n"),
-          });
-          sources.push(...plan.formulas.map((item) => item.latex.trim()).filter(Boolean));
-          rendered += 1;
+          scheduledImages += 1;
+          const slot = { kind: "upload", plan, block: null };
+          rawSlots.push(slot);
+          handedOffToUpload = true;
+          uploadJobs.push(runBoundedUpload(async () => {
+            try {
+              const imageKey = await uploadImage(imagePath, {
+                timeoutMs: Math.max(2_000, deadline - Date.now()),
+                attempts: 1,
+              });
+              if (!imageKey) throw new Error("Feishu image upload returned no image_key");
+              slot.block = {
+                kind: "formula_image",
+                imgKey: imageKey,
+                alt: plan.mode === "block" ? "复杂数学公式" : "包含复杂行内公式的正文段落",
+                title: plan.mode === "block" ? "公式" : "公式密集段落",
+                source: plan.formulas.map((item) => item.latex.trim()).filter(Boolean).join("\n\n"),
+              };
+              sources.push(...plan.formulas.map((item) => item.latex.trim()).filter(Boolean));
+              rendered += 1;
+            } catch (error) {
+              failed += 1;
+              sources.push(...formulaSources(plan));
+              slot.block = { kind: "text", content: formulaFallbackText(plan) };
+              log("WARN", "formula rendering failed; using readable fallback", {
+                mode: plan.mode,
+                error: String(error?.message || error).slice(0, 1000),
+              });
+            } finally {
+              await fs.promises.rm(imagePath, { force: true }).catch(() => {});
+            }
+          }));
         } catch (error) {
           failed += 1;
           sources.push(...formulaSources(plan));
-          pushOutputBlock(output, { kind: "text", content: formulaFallbackText(plan) });
+          rawSlots.push({ kind: "direct", plan: { kind: "text", content: formulaFallbackText(plan) } });
           log("WARN", "formula rendering failed; using readable fallback", {
             mode: plan.mode,
             error: String(error?.message || error).slice(0, 1000),
           });
         } finally {
-          await fs.promises.rm(imagePath, { force: true }).catch(() => {});
+          if (!handedOffToUpload) {
+            await fs.promises.rm(imagePath, { force: true }).catch(() => {});
+          }
         }
+      }
+      if (uploadJobs.length) await Promise.all(uploadJobs);
+      for (const slot of rawSlots) {
+        if (slot.kind === "direct") pushOutputBlock(output, slot.plan);
+        else if (slot.block) pushOutputBlock(output, slot.block);
       }
       plannedCount = plannedTotal;
     } catch (error) {
@@ -1087,13 +1147,53 @@ function pushOutputBlock(output, plan) {
   }
 }
 
-export function formulaCaptureHtml(plan, katex, markdown) {
-  const body = plan.mode === "block"
+function formulaRenderFragment(plan, katex, markdown) {
+  const bodyHtml = plan.mode === "block"
     ? katex.renderToString(plan.formulas[0].latex, { displayMode: true, throwOnError: true, strict: "ignore" })
     : renderMixedHtml(plan.content, katex, markdown);
-  const css = embeddedKatexCss();
   const compact = plan.mode === "block";
   const width = compact ? 640 : containsMarkdownTable(plan.content) ? 1100 : 800;
+  return { bodyHtml, compact, width };
+}
+
+function formulaShellHtml() {
+  const css = embeddedKatexCss();
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+${css}
+html,body{margin:0;padding:0;background:transparent}
+body{font-family:"Microsoft YaHei","PingFang SC","Segoe UI",sans-serif;color:#1f2329}
+.cf-formula-capture{box-sizing:border-box;width:800px;padding:16px;background:#f5f8ff}
+.cf-formula-card{box-sizing:border-box;width:100%;padding:24px;background:#fff;border:1px solid #d9e2ff;border-left:5px solid #4e83fd;border-radius:14px;font-size:24px;line-height:1.75}
+.cf-formula-block{display:flex;align-items:center;justify-content:center}
+.cf-formula-paragraph{white-space:normal;overflow-wrap:anywhere}
+.cf-formula-paragraph p{margin:.25em 0}.cf-formula-paragraph p:first-child{margin-top:0}.cf-formula-paragraph p:last-child{margin-bottom:0}
+.cf-formula-paragraph ul,.cf-formula-paragraph ol{margin:.3em 0;padding-left:1.35em}
+.cf-formula-paragraph code{padding:1px 5px;border-radius:4px;background:#eef3ff;font-family:Consolas,monospace;font-size:.9em}
+.cf-formula-paragraph pre{margin:.4em 0;padding:8px 10px;border-radius:6px;background:#f4f6fb;overflow-x:auto}
+.cf-formula-paragraph blockquote{margin:.4em 0;padding:.2em .7em;border-left:3px solid #b8c7e8;color:#4e5969}
+.cf-formula-paragraph strong{font-weight:700}
+.cf-formula-paragraph h1,.cf-formula-paragraph h2,.cf-formula-paragraph h3{margin:.35em 0 .25em;font-weight:700;line-height:1.35}
+.cf-formula-paragraph h1{font-size:1.28em}.cf-formula-paragraph h2{font-size:1.18em}.cf-formula-paragraph h3{font-size:1.1em}
+.cf-formula-paragraph table{width:100%;margin:8px 0;border-collapse:collapse;table-layout:auto;font-size:.9em;line-height:1.55}
+.cf-formula-paragraph th,.cf-formula-paragraph td{padding:12px 14px;border:1px solid #c8d3e8;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.cf-formula-paragraph th{background:#eef3ff;font-weight:700}
+.cf-formula-paragraph tr:nth-child(even) td{background:#fafcff}
+  .cf-display-formula{display:flex;align-items:center;justify-content:center;margin:12px 0;padding:16px 8px 24px;background:#f8faff;border-radius:12px;overflow:visible}
+  .katex{font-size:1.02em}
+  .katex-display{margin:0;padding:.15em .2em .45em}
+</style>
+</head>
+<body><div class="cf-formula-capture"><div class="cf-formula-card cf-formula-paragraph"></div></div></body>
+</html>`;
+}
+
+export function formulaCaptureHtml(plan, katex, markdown) {
+  const { bodyHtml: body, compact, width } = formulaRenderFragment(plan, katex, markdown);
+  const css = embeddedKatexCss();
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1342,6 +1442,8 @@ function embeddedKatexCss() {
   const cssPath = require.resolve("katex/dist/katex.min.css");
   const fontDir = path.join(path.dirname(cssPath), "fonts");
   let css = fs.readFileSync(cssPath, "utf8");
+  // Chromium natively supports woff2; dropping legacy .woff/.ttf @font-face fallbacks cuts embedded CSS by ~70%.
+  css = css.replace(/,url\((?:['"]?)fonts\/[^)'"]+\.(?:woff|ttf)(?:['"]?)\)\s*format\([^)]+\)/gi, "");
   css = css.replace(/url\((?:['"]?)(fonts\/[^)'"]+)(?:['"]?)\)/g, (_match, relative) => {
     const fontPath = path.join(path.dirname(cssPath), relative);
     try {

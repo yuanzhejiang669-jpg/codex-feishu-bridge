@@ -256,7 +256,14 @@ export function createCodexRunner(deps = {}) {
     const sourceThreadId = String(session.codexThreadId || '').trim();
     const sourceProvider = String(session.codexThreadProvider || '').trim();
     const sourceAccount = String(session.codexThreadAccount || '').trim();
-    const needsClient = wantsRestoreOriginal
+    let canRestoreOriginalDeferred = false;
+    if (wantsRestoreOriginal && typeof deps.loadCodexThreadResumeInfo === 'function') {
+      try {
+        const info = await loadCodexThreadResumeInfo(existingHandoff.sourceNativeId);
+        canRestoreOriginalDeferred = Boolean(info?.resumeable);
+      } catch {}
+    }
+    const needsClient = (wantsRestoreOriginal && !canRestoreOriginalDeferred)
       || Boolean(sourceThreadId && (!sourceProvider || (sourceProvider === snapshot.provider && sourceAccount === targetAccount)));
     const continuationOptions = {
       session,
@@ -267,6 +274,7 @@ export function createCodexRunner(deps = {}) {
       loadFallbackTurns: loadCodexFallbackTurns,
       targetKey: snapshot.verificationIdentity + ':' + model,
       deferNewThread: true,
+      canRestoreOriginal: canRestoreOriginalDeferred,
     };
     if (!needsClient) {
       const binding = await prepareThreadContinuation({ client: null, ...continuationOptions });
