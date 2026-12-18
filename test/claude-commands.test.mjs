@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createClaudeBridge } from '../src/claude/bridge-runner.mjs';
 import { claudeHelpMarkdown } from '../src/claude/commands.mjs';
+import { parseCommand } from '../src/commands/parser.mjs';
 
 function fixture(t, extras = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cfb-claude-parity-'));
@@ -163,10 +164,11 @@ test('help lists shared operations and Codex-only commands never fall through to
   for (const name of ['/provider save', '/model save', '/rename <序号>', '/compact', '/steer', '/clearqueueall']) {
     assert.ok(claudeHelpMarkdown().includes(name), name);
   }
-  for (const name of ['/goal', '/fast']) {
-    assert.equal(await f.send(name), true);
-    assert.match(f.replies.at(-1), /Codex 专属/);
-  }
+  assert.equal(parseCommand('/goal until done', { engine: 'claude' }), null);
+  assert.equal(parseCommand('/goal clear', { engine: 'claude' }), null);
+  assert.match(claudeHelpMarkdown(), /\/goal clear/);
+  assert.equal(await f.send('/fast'), true);
+  assert.match(f.replies.at(-1), /Codex 专属/);
   for (const name of ['/stop', '/stopall', '/queue', '/clearqueue', '/clearqueueall']) {
     assert.equal(await f.send(name), false, `${name} must use the shared queue controller`);
   }

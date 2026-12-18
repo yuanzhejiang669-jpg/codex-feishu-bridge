@@ -25,6 +25,36 @@ class FirecrawlRouterTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_state_replace_handles_transient_and_permanent_windows_locks(self):
+        path = router.STATE_PATH
+        path.write_text('{"old":1}', encoding="utf-8")
+        replace = os.replace
+        busy = PermissionError("state in use")
+        busy.winerror = 5
+        calls = []
+
+        def once(src, dest):
+            calls.append(dest)
+            if len(calls) == 1:
+                raise busy
+            replace(src, dest)
+
+        with patch.object(router.os, "replace", side_effect=once):
+            router.write_json(path, {"old": 2})
+        self.assertEqual(len(calls), 2)
+        with patch.object(router.os, "replace", side_effect=busy) as retry:
+            with self.assertRaises(PermissionError):
+                router.write_json(path, {"old": 3})
+            self.assertEqual(retry.call_count, 4)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"old": 2})
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
+    def test_state_serialization_failure_leaves_no_partial_file(self):
+        with self.assertRaises(TypeError):
+            router.write_json(router.STATE_PATH, {"nothing": object()})
+        self.assertFalse(router.STATE_PATH.exists())
+        self.assertEqual(list(router.STATE_PATH.parent.glob("*.tmp")), [])
+
     def test_error_classification(self):
         cases = [("HTTP 429 rate limit", "rate_limit"), ("insufficient credits", "credits_exhausted"), ("401 invalid api key", "auth"), ("402 payment required", "payment"), ("HTTP 503", "transient")]
         for output, expected in cases:

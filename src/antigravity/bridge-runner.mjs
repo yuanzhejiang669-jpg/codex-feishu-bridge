@@ -1,8 +1,12 @@
 import { sessionStatusLines, sessionListDate, resetThreadUsage } from '../sessions/session-status.mjs';
+import { taskHelp } from "../commands/task-context.mjs";
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { AntigravityAcpClient, antigravityContent } from './acp-client.mjs';
+import { AntigravityAcpClient, antigravityContent, antigravityEnvironment } from './acp-client.mjs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
 import {
   MODEL_USAGE_NOTE,
@@ -521,7 +525,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     } finally { clearTimeout(timer); permissions.delete(token); }
   }
 
-  function newClient(session, event, onEvent = () => {}, targetOverride = null) {
+  function newClient(session, event, onEvent = () => {}, targetOverride = null, readerDir = '') {
+    const readOnly = Boolean(readerDir);
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
     assertOfficialAccount(catalogRoot, provider);
@@ -530,15 +535,16 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     const target = targetOverride || resolveSessionTarget(session, provider);
     return createClient({
       command: config.antigravityCli.command,
-      cwd: session?.antigravityWorkspace || config.workspace,
+      cwd: readerDir || session?.antigravityWorkspace || config.workspace,
+      sideReader: readOnly,
       geminiDir: target.geminiDir,
       appDataDir: target.appDataDir,
       logFile: path.join(config.logDir, 'antigravity-acp.log'),
       provider: { ...provider, apiKey },
-      permissionMode: selected.permissionMode,
-      additionalDirectories: [config.antigravityToolsRoot].filter(Boolean),
+      permissionMode: readOnly ? 'plan' : selected.permissionMode,
+      additionalDirectories: readOnly ? [] : [config.antigravityToolsRoot].filter(Boolean),
       idleTimeoutMs: config.codexIdleTimeoutMs,
-      onPermission: (request) => (selected.permissionMode === 'always-proceed' ? true : requestPermission(event, request)),
+      onPermission: (request) => !readOnly && (selected.permissionMode === 'always-proceed' ? true : requestPermission(event, request)),
       onEvent,
       onStarted: (child) => { activeChildren.set(child.pid, { child, label: 'Antigravity CLI' }); },
       onClosed: (child) => { activeChildren.delete(child.pid); },
@@ -1090,6 +1096,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     };
     const foregroundOnEvent = (item) => {
       const update = item.update;
+      if (item.type === 'tool_call' || item.type === 'tool_call_update') state?.captureChange?.(update);
       if (item.type === 'session_info_update' && update.title && !session.userRenamed) { session.title = update.title; saveSessions(); }
       if (item.type === 'usage_update') {
         const prevUsed = Number(session.lastContextUsage?.usedTokens || 0);
@@ -1396,6 +1403,91 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return entry;
   }
 
+  async function askSide(session, { signal, prompt, kind }) {
+    const selected = settings(session);
+    const provider = selectProvider(catalogRoot, selected.provider);
+    const target = { geminiDir: config.antigravityHome,
+      appDataDir: provider.mode === 'gemini-api' ? `antigravity-api-${provider.id}` : 'antigravity-cli' };
+    const release = accountLock.acquireOfficialLease(catalogRoot, provider);
+    let client, temporaryId, readerDir;
+    const stop = () => { client?.interrupt?.(); void client?.close?.(); };
+    try {
+      signal.throwIfAborted();
+      if (kind === 'quota') {
+        if (provider.mode !== 'official') return null;
+        const { stdout } = await promisify(execFile)(config.antigravityCli.command, ['usage', '--json'], {
+          cwd: config.stateDir, env: antigravityEnvironment(process.env, provider), windowsHide: true,
+          timeout: 15000, maxBuffer: 256 * 1024, signal,
+        });
+        return JSON.parse(stdout)?.command?.data;
+      }
+      // Native plan mode alone can advertise edit/command tools. Limit this
+      // request to a dedicated reader in a fresh, empty temporary workspace.
+      readerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feibridge-reader-'));
+      const agents = path.join(readerDir, '.agents', 'agents');
+      fs.mkdirSync(agents, { recursive: true });
+      fs.writeFileSync(path.join(agents, 'feibridge-reader.md'),
+        '---\nname: feibridge-reader\ndescription: Analyze supplied text only\ntools: []\nexcludeDefaultComponents: true\n---\nUse only the supplied text. Answer the user directly. Do not use tools or change state.\n',
+        { flag: 'wx', mode: 0o600 });
+      client = newClient(session, null, item => {
+        if (item.type === 'tool_call') stop();
+      }, target, readerDir);
+      clients.add(client);
+      signal.addEventListener('abort', stop, { once: true });
+      const opened = await client.openSession({ sessionId: '', mcpServers: [], mode: 'plan',
+        model: selected.model, effort: selected.reasoning });
+      temporaryId = opened.sessionId;
+      signal.throwIfAborted();
+      return (await client.prompt([{ type: 'text', text: prompt }])).text;
+    } finally {
+      signal.removeEventListener('abort', stop);
+      try { await client?.close(); } catch {}
+      clients.delete(client);
+      if (readerDir) {
+        const agents = path.join(readerDir, '.agents', 'agents');
+        try {
+          fs.unlinkSync(path.join(agents, 'feibridge-reader.md'));
+          for (const dir of [agents, path.dirname(agents), readerDir]) fs.rmdirSync(dir);
+        } catch { log?.('WARN', 'side reader directory not empty, retained'); }
+      }
+      try {
+        if (temporaryId && temporaryId !== session.antigravitySessionId && target.geminiDir === config.antigravityHome
+            && target.appDataDir !== 'antigravity') {
+          deleteAntigravityNativeConversation({ ...target, conversationId: temporaryId });
+        }
+      } catch { log?.('WARN', 'Antigravity side session was not idle; cleanup skipped'); }
+      finally { release(); }
+    }
+  }
+
+  async function forkSession(session, event) {
+    const selected = settings(session);
+    const provider = selectProvider(catalogRoot, selected.provider);
+    const target = resolveSessionTarget(session, provider);
+    if (target.appDataDir === 'antigravity') throw new Error('桌面原生会话请用 /fork summary 创建独立摘要分支');
+    const unlock = sharedSessions?.acquireAsync ? await sharedSessions.acquireAsync(session) : sharedSessions?.acquire(session);
+    let client, release;
+    try {
+      release = accountLock.acquireOfficialLease(catalogRoot, provider);
+      client = newClient(session, event, () => {}, target);
+      clients.add(client);
+      const init = await client.initialize();
+      const caps = init?.agentCapabilities || init?.agent_capabilities;
+      if (!(caps?.sessionCapabilities || caps?.session_capabilities)?.fork) throw new Error('ACP 不支持分支');
+      const result = await client.request('session/fork', { sessionId: session.antigravitySessionId,
+        cwd: session.antigravityWorkspace || config.workspace, mcpServers: [] }, 60000);
+      if (!result?.sessionId || result.sessionId === session.antigravitySessionId) throw new Error('未返回新分支');
+      return { antigravitySessionId: result.sessionId, antigravityHome: target.geminiDir,
+        antigravityAppDataDir: target.appDataDir, antigravityWorkspace: session.antigravityWorkspace || config.workspace,
+        antigravitySourceId: selected.provider };
+    } finally {
+      try { await client?.close(); } catch {}
+      clients.delete(client);
+      release?.();
+      unlock?.();
+    }
+  }
+
   async function probeModelsReadOnly(session, event, { forceRefresh = false } = {}) {
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
@@ -1601,6 +1693,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     if (command.name === '/help') {
       await reply([
         '**Antigravity Bot 命令**',
+        taskHelp,
         '',
         '`/help` — 显示帮助',
         '`/status` / `/now` / `/how` / `/context` — 查看内核、模型、渠道、后台保活与上下文状态',
@@ -1625,7 +1718,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         '`/cron help` — 定时任务：例如 `/cron add 每天 09:00 <提示词>`、`/cron list`、`/cron del <编号>`',
         '`/approve 请求码` / `/deny 请求码` — 回答工具授权请求',
         '',
-        '原生斜杠指令直接透传执行：`/goal`、`/compact`、`/plan`、`/boost`、`/teamwork`、`/swarm`、`/schedule`、`/browser`、`/grill-me`、`/learn`、`/btw` 及全部原生技能。',
+        '原生指令透传：`/goal`、`/compact`、`/boost`、`/teamwork`、`/swarm`、`/schedule`、`/browser`、`/grill-me`、`/learn` 及其他原生技能。`/plan` 仅规划本次任务，`/mode plan` 更改持续模式。',
         '不支持的指令（[原生限制]）：`/fast`、`/model test`。',
         '官方账号登录与手动切换请在客户端的 Antigravity 区域操作；不会自动轮换账号。',
       ].join('\n')); return true;
@@ -2476,5 +2569,5 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     for (const pending of permissions.values()) { clearTimeout(pending.timer); pending.resolve(false); }
     clients.clear(); permissions.clear();
   }
-  return { run, handleCommand, settings, stopBackground, hasBackground, retireWarm, hasWarm, syncWarmSessionStamp, close };
+  return { run, askSide, forkSession, handleCommand, settings, stopBackground, hasBackground, retireWarm, hasWarm, syncWarmSessionStamp, close };
 }

@@ -19,7 +19,7 @@ export function registerPendingSteerOnEnqueue({
   const chatId = chatIdOf(event);
   const messageId = messageIdOf(event);
   const job = chatId && activeJobs ? activeJobs.get(chatId) : null;
-  if (!job) return null;
+  if (!job || (event?.synthetic && event.targetRunMessageId && job.messageId !== event.targetRunMessageId)) return null;
   initJobSteerFields(job);
   const entry = {
     id: messageId,

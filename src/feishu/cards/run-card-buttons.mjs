@@ -22,7 +22,7 @@ function buttonColumn(label, type, value) {
   };
 }
 
-function buttonRow(buttons) {
+export function buttonRow(buttons) {
   return {
     tag: "column_set",
     flex_mode: "none",
@@ -39,8 +39,22 @@ export function runCardButtonElements(state, config) {
   const chatType = String(event.chat_type || "");
   if (!runMessageId || !chatId || !["p2p", "group"].includes(chatType)) return [];
   const base = { bridge: RUN_BUTTON_MARKER, v: 1, run_message_id: runMessageId, chat_id: chatId, chat_type: chatType };
+  const controls = state.taskControls;
 
   if (state.terminal === "running") {
+    if (controls) {
+      const rows = [buttonRow([
+        ["补充要求", "primary_filled", { ...base, action: "ask_steer" }],
+        ["临时插问", "default", { ...base, action: "ask_btw" }],
+        ["停止", "danger", { ...base, action: "stop" }],
+      ])];
+      if (controls.hasQueue?.()) rows.push(buttonRow([
+        ["查看队列", "default", { ...base, action: "queue" }],
+        ["只清队列", "default", { ...base, action: "clear_queue" }],
+        ["停并清空", "default", { ...base, action: "stop_queue" }],
+      ]));
+      return rows;
+    }
     return [
       buttonRow([
         ["停止", "danger", { ...base, action: "stop" }],
@@ -53,9 +67,14 @@ export function runCardButtonElements(state, config) {
   const isFailedOrStopped = state.terminal === "error" || state.terminal === "interrupted";
   const firstBtn = isFailedOrStopped && state.retryable === true
     ? ["重试", "primary_filled", { ...base, action: "retry" }]
-    : ["继续", "primary_filled", { ...base, action: "continue" }];
+    : ["继续", controls?.changeId ? "default" : "primary_filled", { ...base, action: "continue" }];
 
   return [
+    ...(controls?.changeId && !isFailedOrStopped ? [buttonRow([
+      ["查看变化", "primary_filled", { ...base, action: "changes", arg: controls.changeId }],
+      ["代码审查", "default", { ...base, action: "check_changes", arg: controls.changeId }],
+      ["新建分支", "default", { ...base, action: "branch", arg: controls.sessionId }],
+    ])] : []),
     buttonRow([
       firstBtn,
       ["新会话", "default", { ...base, action: "new" }],
@@ -66,7 +85,11 @@ export function runCardButtonElements(state, config) {
       ["模型列表", "default", { ...base, action: "model_list" }],
       ["渠道列表", "default", { ...base, action: "provider_list" }],
     ]),
-    buttonRow([
+    controls ? buttonRow([
+      ["状态额度", "default", { ...base, action: "usage" }],
+      ["先做计划", "default", { ...base, action: "ask_plan" }],
+      ["更多操作", "default", { ...base, action: "more" }],
+    ]) : buttonRow([
       ["查看状态", "default", { ...base, action: "status" }],
       ["定时任务", "default", { ...base, action: "cron_list" }],
       ["命令帮助", "default", { ...base, action: "help" }],

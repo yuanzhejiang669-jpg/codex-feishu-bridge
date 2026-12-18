@@ -239,7 +239,7 @@ export async function probeClaudeCapabilities({
   });
 }
 
-export function claudeArguments({ sessionId, resume, model, effort = 'high', permissionMode = 'manual',
+export function claudeArguments({ sessionId, resume, forkFrom = '', model, effort = 'high', permissionMode = 'manual',
   mcpConfigs = [], disableMcp = false, allowedTools = [], tools, additionalDirectories = [], persistSession = true }) {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(sessionId || '')) throw new Error('Claude session ID 无效');
   if (!model || /[\r\n\0]/.test(model)) throw new Error('Claude 模型无效');
@@ -248,6 +248,12 @@ export function claudeArguments({ sessionId, resume, model, effort = 'high', per
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
     '--include-partial-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permissionMode,
     '--model', model, '--effort', effort, resume ? '--resume' : '--session-id', sessionId];
+  if (forkFrom) {
+    if (resume || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(forkFrom) || forkFrom === sessionId) {
+      throw new Error('Claude 分支源无效');
+    }
+    args.push('--resume', forkFrom, '--fork-session');
+  }
   if (permissionMode === 'bypassPermissions') args.push('--dangerously-skip-permissions');
   if (!persistSession) args.push('--no-session-persistence');
   if (allowedTools.length) args.push('--allowedTools', allowedTools.join(','));
@@ -276,7 +282,7 @@ function apiRetryEvent(message) {
 }
 
 export class ClaudeCliClient {
-  constructor({ command, cwd, home, toolHome = home, provider, sessionId = crypto.randomUUID(), resume = false,
+  constructor({ command, cwd, home, toolHome = home, provider, sessionId = crypto.randomUUID(), resume = false, forkFrom = '',
     model = provider?.model, effort = 'high', permissionMode = 'manual', mcpConfigs = [],
     disableMcp = false, allowedTools = [], tools, additionalDirectories = [], environment = process.env, spawnProcess = spawn,
     persistSession = true, dispatchCommand = false, keepAlive = false, maxLineBytes = undefined,
@@ -284,7 +290,7 @@ export class ClaudeCliClient {
     onStarted = () => {}, onClosed = () => {}, totalTimeoutMs = 0, idleTimeoutMs = 60 * 60_000,
     upstreamTimeoutMs = 0, upstreamNoticeMs = DEFAULT_CLAUDE_UPSTREAM_NOTICE_MS,
     compactionTimeoutMs = 10 * 60_000, apiTimeoutMs = DEFAULT_CLAUDE_API_TIMEOUT_MS }) {
-    Object.assign(this, { command, cwd, home, toolHome, provider, sessionId, resume, model, effort, permissionMode,
+    Object.assign(this, { command, cwd, home, toolHome, provider, sessionId, resume, forkFrom, model, effort, permissionMode,
       mcpConfigs, disableMcp, allowedTools, tools, additionalDirectories, environment, spawnProcess, persistSession, dispatchCommand, keepAlive, onEvent, onPermission,
       onSession, onStarted, onClosed, totalTimeoutMs, idleTimeoutMs, upstreamTimeoutMs, upstreamNoticeMs, compactionTimeoutMs, apiTimeoutMs });
     this.maxLineBytes = resolveMaxLineBytes(maxLineBytes);
@@ -517,6 +523,10 @@ export class ClaudeCliClient {
       this.onEvent({ type: 'background_tasks', tasks: [...this.backgroundTasks.values()] });
       return;
     }
+    if (message.type === 'rate_limit_event') {
+      this.onEvent({ type: 'rate_limit', info: message.rate_limit_info });
+      return;
+    }
     if (message.type === 'system' && message.subtype === 'task_started') {
       const taskId = String(message.task_id || message.taskId || '').trim();
       if (taskId) {
@@ -603,6 +613,7 @@ export class ClaudeCliClient {
           this.waitForUpstream();
           this.onEvent({ type: 'tool_end', id: block.tool_use_id,
             name: this.seenTools.get(block.tool_use_id) || 'tool',
+            ...(message.tool_use_result?.filePath && { change: message.tool_use_result }),
             output: toolResultText(block.content), error: Boolean(block.is_error) });
         }
       }

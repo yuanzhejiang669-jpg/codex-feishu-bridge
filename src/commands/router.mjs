@@ -1,4 +1,6 @@
 import { sessionStatusLines, sessionListDate } from '../sessions/session-status.mjs';
+import { taskHelp } from "./task-context.mjs";
+import { INTERACTIVE_COMMANDS } from "./parser.mjs";
 import { codexEmptyCache, planCodexDeletion } from '../codex/deletion-plan.mjs';
 import { isOwnerDmContext } from "../sessions/access-control.mjs";
 import { requireSamePlan, historyCount } from '../sessions/delete-plan.mjs';
@@ -237,6 +239,20 @@ export function createCommandRouter(deps = {}) {
     const chatId = event.chat_id;
     const messageId = event.message_id || event.id || chatId;
     try {
+      if (command.name === "/resume") command = { ...command, name: command.rest ? "/switch" : "/list" };
+      if (event.synthetic && event.sessionGuard &&
+          !deps.interactionFeatures?.tasks?.matches(event, getSession(chatId, deps.eventAccessContext?.(event, chatId)))) {
+        await sendText(chatId, "会话已变化，旧卡片操作已取消。", "stale-command", messageId);
+        return;
+      }
+      if (command.name === "/steer" && event.synthetic && event.targetRunMessageId &&
+          activeCodexJobs.get(chatId)?.messageId !== event.targetRunMessageId) {
+        await sendText(chatId, "原任务已结束，补充要求没有转交给其他任务。", "expired-steer", messageId);
+        return;
+      }
+      if (INTERACTIVE_COMMANDS.has(command.name) && deps.interactionFeatures?.tasks) {
+        return await deps.interactionFeatures.tasks.handleCommand(event, command, recordChatScope(chatId, event));
+      }
       const accessCtx = recordChatScope(chatId, event);
       if (command.name === "/cron") {
         await deps.handleCronCommand(event, command);
@@ -271,7 +287,7 @@ export function createCommandRouter(deps = {}) {
         await sendMarkdown(chatId, await contextMarkdown(chatId), "context", messageId);
         return;
       case "/goal":
-        await handleGoalCommand(chatId, command.rest, messageId, event.chat_type || "");
+        await handleGoalCommand(chatId, command.rest, messageId, event.chat_type || "", event);
         return;
       case "/provider":
         await handleProviderCommand(chatId, command.rest, messageId, event.chat_type || "");
@@ -1038,7 +1054,7 @@ export function createCommandRouter(deps = {}) {
     );
   }
 
-  async function handleGoalCommand(chatId, rest, messageId, chatType = "") {
+  async function handleGoalCommand(chatId, rest, messageId, chatType = "", source = {}) {
     await syncChatSessionsWithCodex(chatId);
     const session = getSession(chatId);
     const text = String(rest || "").trim();
@@ -1086,7 +1102,7 @@ export function createCommandRouter(deps = {}) {
         }
         const goal = activeRun
           ? await updateGoalRunGoal(activeRun, { status: "active" })
-          : (await startGoalRun(chatId, { chat_id: chatId, ...(chatType ? { chat_type: chatType } : {}), message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal resume` }) }, session, { status: "active" })).goal;
+          : (await startGoalRun(chatId, { ...source, chat_id: chatId, ...(chatType ? { chat_type: chatType } : {}), message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal resume` }) }, session, { status: "active" })).goal;
         if (activeRun) await sendMarkdown(chatId, goalMarkdown(session, goal, "已恢复 Codex goal"), "goal-resume", messageId);
         return;
       }
@@ -1111,7 +1127,7 @@ export function createCommandRouter(deps = {}) {
         }
       }
       if (!activeRun) {
-        goal = (await startGoalRun(chatId, { chat_id: chatId, ...(chatType ? { chat_type: chatType } : {}), message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal ${text}` }) }, session, { objective: text, status: "active" })).goal;
+        goal = (await startGoalRun(chatId, { ...source, chat_id: chatId, ...(chatType ? { chat_type: chatType } : {}), message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal ${text}` }) }, session, { objective: text, status: "active" })).goal;
       }
       if (activeRun) await sendMarkdown(chatId, goalMarkdown(session, goal, "已更新 Codex goal"), "goal-set", messageId);
     } catch (error) {
@@ -2765,6 +2781,7 @@ export function createCommandRouter(deps = {}) {
   function helpMarkdown() {
     return [
       "**Codex Bot 命令**",
+      taskHelp,
       "",
       "`/help` — 显示帮助",
       "`/status` — 查看 bot、登录、事件监听、当前绑定状态",

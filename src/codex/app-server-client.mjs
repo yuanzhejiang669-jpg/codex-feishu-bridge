@@ -204,6 +204,14 @@ export class AppServerClient {
   }
 
   respondToServerRequest(message) {
+    if (this.onPlanQuestion && message.method === "item/tool/requestUserInput") {
+      void Promise.resolve().then(() => this.onPlanQuestion(message.params?.questions || []))
+        .then(answers => { if (!this.closed) this.write({ id: message.id, result: { answers } }); })
+        .catch(() => {
+          try { if (!this.closed) this.write({ id: message.id, error: { code: -32000, message: "Plan question cancelled" } }); } catch {}
+        });
+      return;
+    }
     if (this.denyServerRequests) {
       this.write({ id: message.id, error: { code: -32000, message: "Tool and approval requests are disabled during model verification" } });
       return;

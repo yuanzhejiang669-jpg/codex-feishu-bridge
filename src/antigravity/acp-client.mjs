@@ -16,13 +16,14 @@ function resolveMaxLineBytes(value) {
   return Math.min(MAX_ALLOWED_LINE_BYTES, Math.max(64 * 1024, Math.floor(candidate)));
 }
 
-export function antigravityArguments({ geminiDir, appDataDir = 'antigravity-cli', logFile, additionalDirectories = [], permissionMode = 'default' } = {}) {
+export function antigravityArguments({ geminiDir, appDataDir = 'antigravity-cli', logFile, additionalDirectories = [], permissionMode = 'default', sideReader = false } = {}) {
   const args = ['acp', '--process-per-session'];
+  if (sideReader) args.push('--agent', 'feibridge-reader');
   if (geminiDir) args.push('--gemini-dir', path.resolve(geminiDir));
   if (appDataDir) args.push('--app-data-dir', appDataDir);
   if (logFile) args.push('--log-file', path.resolve(logFile));
   for (const directory of additionalDirectories) if (directory) args.push('--add-dir', path.resolve(directory));
-  if (permissionMode === 'always-proceed') args.push('--dangerously-skip-permissions');
+  if (!sideReader && permissionMode === 'always-proceed') args.push('--dangerously-skip-permissions');
   return args;
 }
 
@@ -86,11 +87,11 @@ export function safeMessage(value, secrets = []) {
 
 export class AntigravityAcpClient {
   constructor({ command, cwd, geminiDir, appDataDir, logFile, provider, environment = process.env,
-    additionalDirectories = [], permissionMode = 'default', spawnProcess = spawn,
+    additionalDirectories = [], permissionMode = 'default', sideReader = false, spawnProcess = spawn,
     requestTimeoutMs = 60_000, idleTimeoutMs = 60 * 60_000, maxLineBytes = undefined,
     onEvent = () => {}, onPermission = async () => false, onStarted = () => {}, onClosed = () => {} } = {}) {
     Object.assign(this, { command, cwd, geminiDir, appDataDir, logFile, provider, environment, additionalDirectories,
-      permissionMode, spawnProcess, requestTimeoutMs, idleTimeoutMs, onEvent, onPermission, onStarted, onClosed });
+      permissionMode, sideReader, spawnProcess, requestTimeoutMs, idleTimeoutMs, onEvent, onPermission, onStarted, onClosed });
     this.pending = new Map(); this.permissions = new Map(); this.pendingTools = new Set(); this.nextId = 1;
     this.lineChunks = []; this.lineByteLength = 0;
     this.maxLineBytes = resolveMaxLineBytes(maxLineBytes);

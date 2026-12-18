@@ -220,6 +220,10 @@ export function createSessionInventory(deps = {}) {
       pendingNativeInputs: normalizeNativeInputs(session?.pendingNativeInputs),
       engine: session?.engine || 'codex',
       claudeSessionId: typeof session?.claudeSessionId === 'string' ? session.claudeSessionId : '',
+      ...(session?.claudeForkFrom && !session.claudeSessionId && {
+        claudeForkFrom: String(session.claudeForkFrom),
+        claudeForkProvider: String(session.claudeForkProvider || ''),
+      }),
       claudeSessionProvider: typeof session?.claudeSessionProvider === 'string' ? session.claudeSessionProvider : '',
       claudeSessionLineage: normalizeNativeLineage(session?.claudeSessionLineage),
       antigravitySessionId: typeof session?.antigravitySessionId === 'string' ? session.antigravitySessionId : '',

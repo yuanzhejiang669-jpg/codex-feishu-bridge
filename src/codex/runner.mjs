@@ -18,6 +18,7 @@ import {
   commitThreadBinding,
 } from "./thread-continuity.mjs";
 import { probeAppServerModel } from "./model-probe.mjs";
+import { askCodexSide } from "./side-turn.mjs";
 import {
   receiveNativeInput,
   nativeInputContext,
@@ -842,6 +843,7 @@ export function createCodexRunner(deps = {}) {
     const userContent = userTextFromContent(event.content) || goalPatch.objective || session.lastGoal?.objective || "Codex goal";
     const state = createRunState(session, event, userContent);
     state.goalMode = true;
+    deps.interactionFeatures?.tasks?.prepareRun(state);
     setRunGoalState(state, previewGoalFromPatch(session, goalPatch));
 
     let card = null;
@@ -1232,6 +1234,9 @@ export function createCodexRunner(deps = {}) {
           throw errorFromFailure(failure);
         }
 
+        if (message.method === "turn/diff/updated" && params.threadId === threadId) {
+          state.captureChange?.(params.diff, params.turnId || run.currentTurnId);
+        }
         if (reduceAppServerEvent(state, message)) stateChanged = true;
         if (stateChanged) await run.updateCard?.();
 
@@ -1251,6 +1256,7 @@ export function createCodexRunner(deps = {}) {
 
       const finalText = resultTextFromState(state) || goalRunFinalText(run);
       ensureRunDone(state, finalText);
+      deps.interactionFeatures?.tasks?.finishRun(state);
       state.meta.durationMs = Date.now() - startedAt;
       await run.updateCard?.();
       if (!run.card || !run.finalCardFlushOk) {
@@ -1435,6 +1441,36 @@ export function createCodexRunner(deps = {}) {
       });
     }
     return models.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async function askSide(session, request) {
+    const snapshot = runtimeOptionsForSession(session);
+    const cwd = path.join(CONFIG.stateDir, "side-requests");
+    fs.mkdirSync(cwd, { recursive: true });
+    const client = startAppServerClient({ ...snapshot, cwd, disableMcp: true, label: "codex-side" });
+    const stop = () => { void client.stop().catch(() => {}); };
+    request.signal.addEventListener("abort", stop, { once: true });
+    try {
+      await initializeAppServerClient(client);
+      request.signal.throwIfAborted();
+      if (request.kind === "quota") return await client.request("account/rateLimits/read", {}, 12000);
+      return await askCodexSide(client, { ...request, ...snapshot.settings, provider: snapshot.provider, cwd });
+    } finally {
+      request.signal.removeEventListener("abort", stop);
+      await client.stop();
+    }
+  }
+
+  async function forkCodexSession(session) {
+    if (sourceThreadIsBusy(session.codexThreadId)) throw new Error("源会话忙，请在任务结束后再分支");
+    return withAppServerThread(session, { createIfMissing: false }, async (client, threadId) => {
+      const params = deps.appServerResumeParams(session);
+      const fork = await client.request("thread/fork", { ...params, threadId }, 60000);
+      const id = fork?.thread?.id;
+      if (!id || id === threadId) throw new Error("没有返回独立的原生分支");
+      return { codexThreadId: id, codexWorkspace: session.codexWorkspace || CONFIG.workspace,
+        codexThreadProvider: session.codexThreadProvider, codexThreadAccount: session.codexThreadAccount };
+    });
   }
 
   async function testCurrentProviderModel(session, modelId) {
@@ -1656,6 +1692,7 @@ export function createCodexRunner(deps = {}) {
           });
           continue;
         }
+        if (message.method === "turn/diff/updated") liveState.captureChange?.(message.params?.diff);
         if (!firstTextSeen && (
           (message.method === "item/agentMessage/delta" && message.params?.delta?.trim())
           || (message.method === "item/completed" && message.params?.item?.type === "agentMessage"
@@ -2154,6 +2191,8 @@ export function createCodexRunner(deps = {}) {
 
   return {
     startAppServerClient,
+    askSide,
+    forkCodexSession,
     runtimeOptionsForSession,
     assertDefaultValuesUnchanged,
     prepareProviderBinding,

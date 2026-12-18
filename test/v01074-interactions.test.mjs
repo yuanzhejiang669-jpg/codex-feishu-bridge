@@ -1,0 +1,497 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { randomUUID } from "node:crypto";
+import { createCardActionHandler, parseRunButtonAction } from "../src/feishu/card-actions.mjs";
+import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
+import { createCommandRouter } from "../src/commands/router.mjs";
+import { createChangeCollector, parseChanges, gitChanges, changeText } from "../src/commands/changes.mjs";
+import { usageText, sessionStamp } from "../src/commands/task-context.mjs";
+import { parseCommand, needsEngineQueue, LEVEL_A_COMMANDS } from "../src/commands/parser.mjs";
+import { runCardButtonElements } from "../src/feishu/cards/run-card-buttons.mjs";
+import { buildQuickActionsCard } from "../src/feishu/cards/action-cards.mjs";
+import { changeCard, taskForm } from "../src/feishu/cards/task-controls.mjs";
+import { buildSyntheticEvent } from "../src/runtime/synthetic-events.mjs";
+import { askCodexSide } from "../src/codex/side-turn.mjs";
+import { claudeArguments } from "../src/claude/cli-client.mjs";
+
+const base = { chat_id: "oc_example", sender_id: "ou_owner", chat_type: "p2p", message_id: "om_1" };
+const cid = base.chat_id;
+const engines = ["codex", "claude", "antigravity"];
+const patch = (name, body = "-old\n+new\n") =>
+  `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -2 +2 @@\n${body}`;
+const rows = elements => elements.filter(el => el.tag === "column_set").map(row => row.columns.map(c => c.elements[0]));
+const labels = elements => rows(elements).map(row => row.map(b => b.text.content));
+const button = (elements, label) => rows(elements).flat().find(b => b.text.content === label);
+const input = fixture => fixture.cards.at(-1).body.elements.find(e => e.tag === "form").elements.at(-1);
+const submit = (name, extra = {}) => ({ message_id: "om_card", event_id: randomUUID(), chat_id: cid,
+  operator_id: base.sender_id, action_tag: "button", action_name: name, ...extra });
+function fixture(t, engine = "codex") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "feibridge-commands-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = {
+    id: "dedec011", engine, title: "父会话", messages: [{ at: 5, role: "user", content: "讨论论文" }],
+    [engine === "codex" ? "codexThreadId" : engine + "SessionId"]: randomUUID(),
+    codexThreadLineage: [{ threadId: "never-inherit" }], initialGoal: "原始问题",
+  };
+  let tick = 1000000;
+  const f = { source, session: source, output: [], cards: [], queued: [], deliveries: [], jobs: new Map(), questions: [],
+    settings: { provider: "openai", model: "model-a", reasoning: "high" },
+    advance: ms => { tick += ms; }, service: async () => "建议先列提纲，再动笔。", backlog: 0 };
+  const answer = async (chat, text) => { assert.equal(chat, cid); f.output.push(text); };
+  const side = async (s, req) => { f.questions.push(req); return f.service(req); };
+  const rt = f.rt = {
+    CONFIG: { engine, workspace: dir, stateDir: dir, features: { cardButtons: true } },
+    activeCodexJobs: f.jobs, eventDispatcher: { countForChat: () => f.backlog },
+    recordChatScope: () => ({}), getSession: () => f.session,
+    resetSession: (chat, title) => (f.session = { id: "bada5501", title, engine, messages: [] }),
+    saveSessions: () => {}, sendText: answer, sendMarkdown: answer,
+    isOwnerDm: (chat, ev) => chat === cid && ev?.sender_id === base.sender_id && ev.chat_type === "p2p",
+    effectiveSessionSettings: () => f.settings,
+    askSide: side, claudeBridge: { askSide: side, handleCommand: () => false },
+    antigravityBridge: { askSide: side, handleCommand: () => false, forkSession: async () => ({ antigravitySessionId: randomUUID() }) },
+    forkCodexSession: async () => ({ codexThreadId: randomUUID() }),
+    larkJsonWithData: async (_, data) => {
+      assert.equal(data.receive_id, cid);
+      assert.ok(Buffer.byteLength(data.content) <= 28000);
+      f.cards.push(JSON.parse(data.content));
+    },
+    log() {},
+  };
+  const tasks = f.tasks = createTaskInteractions(rt, {
+    now: () => tick,
+    enqueueSynthetic: options => f.queued.push(buildSyntheticEvent(options)),
+    sendAnchor: async () => ({ messageId: "om_anchor", chatId: cid }),
+    deliver: async (tool, data, ctx) => {
+      assert.equal(tool, "send_file");
+      assert.equal(ctx.chatId, cid);
+      f.deliveries.push(fs.readFileSync(data.file_path, "utf8"));
+    },
+  });
+  t.after(() => tasks.dispose());
+  rt.interactionFeatures = { tasks };
+  const router = createCommandRouter(rt);
+  const handler = createCardActionHandler({ isOwner: ({openId}) => openId === base.sender_id,
+    handleTaskAction: tasks.handleCard, now: () => tick });
+  f.cmd = (text, event = {}) => router.handleCommand({ ...base, ...event }, parseCommand(text, { engine }));
+  f.click = (btn, extra) => handler(submit("", { action_value: JSON.stringify(btn.behaviors[0].value), ...extra }));
+  f.type = (btn, text, extra) => handler(submit(btn.name, { form_value: JSON.stringify({ text }), ...extra }));
+  f.start = () => {
+    const state = { terminal: "running", event: { ...base }, session: f.session };
+    tasks.prepareRun(state);
+    return state;
+  };
+  f.grid = s => runCardButtonElements(s, rt.CONFIG);
+  return f;
+}
+
+for (const engine of engines) {
+  test(engine + " · integrated controls, native pass-through and dynamic phone layout", async t => {
+    const f = fixture(t, engine);
+    for (const cmd of ["/plan", "/btw", "/side", "/fork", "/branch", "/resume", "/recap", "/diff", "/review", "/usage", "/actions"]) {
+      assert.equal(parseCommand(cmd, { engine }).name, cmd);
+    }
+    assert.equal(parseCommand("/custom-skill 123", { engine }), null);
+    assert.equal(parseCommand("/btw  a\n   b", { engine }).rest, "a\n   b");
+    assert.ok(LEVEL_A_COMMANDS.has("/btw"));
+    assert.equal(needsEngineQueue(engine, { name: "/compact" }), engine !== "antigravity");
+    const state = f.start();
+    assert.deepEqual(labels(f.grid(state)), [["补充要求", "临时插问", "停止"]]);
+    f.backlog = 1;
+    assert.deepEqual(labels(f.grid(state))[1], ["查看队列", "只清队列", "停并清空"]);
+    state.terminal = "done";
+    const grid = f.grid(state);
+    assert.deepEqual(labels(grid)[2], ["状态额度", "先做计划", "更多操作"]);
+    assert.equal(grid.length, 3);
+    const extra = buildQuickActionsCard({ chatId: cid, chatType: "p2p", sessionId: f.source.id, engine }).body.elements;
+    assert.ok(button(extra, "持续执行"));
+    assert.equal(Boolean(parseCommand("/goal test", { engine })), engine === "codex");
+    for (const row of [...grid, ...extra].filter(e => e.tag === "column_set")) {
+      assert.ok(row.columns.length <= 3);
+      for (const col of row.columns) {
+        assert.equal(col.weight, 1);
+        assert.ok(col.elements[0].text.content.length <= 4);
+      }
+    }
+    state.terminal = "error"; state.retryable = true;
+    assert.equal(labels(f.grid(state))[0][0], "重试");
+  });
+
+  test(engine + " · BTW is independent and steer form can only target the original live job", async t => {
+    const f = fixture(t, engine);
+    f.jobs.set(cid, { messageId: base.message_id });
+    const grid = f.grid(f.start());
+    const original = JSON.stringify(f.source);
+    await f.click(button(grid, "临时插问"));
+    const ask = input(f);
+    assert.equal(ask.form_action_type, "submit");
+    assert.equal(ask.behaviors, undefined);
+    await f.type(ask, "什么叫消融实验？");
+    assert.equal(f.questions[0].kind, "btw");
+    assert.match(f.questions[0].prompt, /消融实验/);
+    assert.equal(f.queued.length, 0);
+    assert.equal(JSON.stringify(f.source), original);
+    assert.match(f.output.at(-1), /临时插问/);
+    await f.click(button(grid, "补充要求"));
+    await f.type(input(f), "保留参考文献");
+    assert.equal(f.queued.length, 1);
+    assert.equal(f.queued[0].targetRunMessageId, base.message_id);
+    assert.equal(JSON.parse(f.queued[0].content).text, "/steer 保留参考文献");
+    f.advance(3500);
+    await f.click(button(grid, "补充要求"));
+    f.jobs.set(cid, { messageId: "om_next" });
+    await f.type(input(f), "不要转交");
+    assert.equal(f.queued.length, 1);
+    assert.match(f.output.at(-1), /过期/);
+  });
+
+  test(engine + " · plan / adjust / confirm once, including session recheck at queued execution", async t => {
+    const f = fixture(t, engine);
+    const state = f.start();
+    state.terminal = "done";
+    await f.click(button(f.grid(state), "先做计划"));
+    await f.type(input(f), "为课题做一份报告");
+    const first = f.cards.at(-1);
+    assert.deepEqual(labels(first.body.elements), [["确认执行", "调整方案", "取消计划"]]);
+    assert.equal(f.queued.length, 0);
+    await f.click(button(first.body.elements, "调整方案"));
+    await f.type(input(f), "限制六页");
+    assert.match(f.questions.at(-1).prompt, /限制六页/);
+    const last = f.cards.at(-1);
+    await f.click(button(first.body.elements, "确认执行"));
+    assert.equal(f.queued.length, 0);
+    const ok = button(last.body.elements, "确认执行");
+    await Promise.all([f.click(ok), f.click(ok)]);
+    assert.equal(f.queued.length, 1);
+    assert.ok(f.tasks.matches(f.queued[0], f.session));
+    f.settings.provider = "other";
+    assert.equal(f.tasks.matches(f.queued[0], f.session), false);
+    assert.match(JSON.parse(f.queued[0].content).text, /课题/);
+  });
+
+  test(engine + " · fork keeps files shared without copying parent delete targets or the goal", async t => {
+    const f = fixture(t, engine);
+    await f.cmd("/fork 科普版");
+    assert.notEqual(f.session.id, f.source.id);
+    assert.equal(f.session.initialGoal, undefined);
+    assert.equal(f.session.codexThreadLineage, undefined);
+    assert.equal(f.session.title, "科普版");
+    assert.notEqual(f.session.messages, f.source.messages);
+    if (engine === "claude") {
+      assert.equal(f.session.claudeForkFrom, f.source.claudeSessionId);
+      assert.equal(f.session.claudeSessionId, undefined);
+    } else if (engine === "codex") assert.notEqual(f.session.codexThreadId, f.source.codexThreadId);
+    else assert.notEqual(f.session.antigravitySessionId, f.source.antigravitySessionId);
+    assert.match(f.output.at(-1), /\/resume dedec011/);
+  });
+}
+
+test("stale plan tokens, changed history, untrusted sender, cross-chat and reset are rejected", async t => {
+  const f = fixture(t);
+  await f.cmd("/plan 计划");
+  const plan = button(f.cards.at(-1).body.elements, "确认执行");
+  await f.click(plan, { operator_id: "ou_unknown" });
+  await f.click(plan, { chat_id: "oc_wrong" });
+  await f.cmd("/plan confirm");
+  assert.equal(f.queued.length, 0);
+  f.advance(31 * 60000);
+  await f.click(plan);
+  assert.equal(f.queued.length, 0);
+  await f.cmd("/plan 计划");
+  const newer = button(f.cards.at(-1).body.elements, "确认执行");
+  f.session.messages.push({ role: "user", content: "new", at: 8 });
+  await f.click(newer);
+  await f.cmd("/plan 计划");
+  const latest = button(f.cards.at(-1).body.elements, "确认执行");
+  const before = f.session.codexThreadId;
+  f.session.codexThreadId = randomUUID();
+  await f.click(latest);
+  assert.equal(f.queued.length, 0);
+  assert.notEqual(f.session.codexThreadId, before);
+  await f.cmd("/plan new", { chat_type: "group" });
+  assert.match(f.output.at(-1), /私聊/);
+  await f.cmd("/review", { synthetic: true, synthetic_source: "doc_comment" });
+  assert.match(f.output.at(-1), /私聊/);
+});
+
+test("planning choices go to that one request only, never a tool approval", async t => {
+  const f = fixture(t);
+  let shown;
+  const ready = new Promise(r => { shown = r; });
+  f.service = async ({ onQuestion }) => {
+    const pending = onQuestion([{ id: "audience", question: "听众是谁？", options: [{ label: "导师" }, { label: "同学" }] }]);
+    shown();
+    const answer = await pending;
+    assert.deepEqual(answer.audience.answers, ["同学"]);
+    return "按同学视角给出提纲";
+  };
+  const response = f.cmd("/plan 课题汇报");
+  await ready;
+  const select = button(f.cards.at(-1).body.elements, "选项 2");
+  await f.click(select);
+  await response;
+  assert.equal(f.queued.length, 0);
+  assert.ok(button(f.cards.at(-1).body.elements, "确认执行"));
+  f.advance(3500);
+  await f.click(select);
+  assert.match(f.output.at(-1), /过期/);
+});
+
+test("cancelling a side request never touches the primary run or another chat", async t => {
+  const f = fixture(t);
+  const main = { messageId: "om_busy" };
+  f.jobs.set(cid, main);
+  f.service = ({ signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("cancelled"))));
+  const waiting = f.cmd("/btw 随便问一下");
+  await new Promise(r => setImmediate(r));
+  await f.cmd("/btw 另一个问题");
+  assert.match(f.output.at(-1), /已有/);
+  await f.cmd("/btw cancel");
+  await waiting;
+  assert.equal(f.jobs.get(cid), main);
+  assert.equal(f.questions.length, 1);
+  assert.match(f.output.at(-1), /已取消/);
+});
+
+test("native changes are isolated, page safely, export faithfully and remove temporary patch", async t => {
+  const f = fixture(t);
+  const raw = patch("one.js", "-a\n+" + "中文🚀".repeat(1200) + "\n") + patch("two.md");
+  const state = f.start();
+  state.captureChange(raw);
+  state.terminal = "done";
+  f.tasks.finishRun(state);
+  assert.equal(state.captureChange, undefined);
+  const view = f.grid(state);
+  assert.deepEqual(labels(view)[0], ["查看变化", "代码审查", "新建分支"]);
+  await f.click(button(view, "查看变化"));
+  const first = f.cards.at(-1);
+  assert.ok(JSON.stringify(first).includes("```diff"));
+  assert.ok(JSON.stringify(first).includes("one.js"));
+  await f.click(button(first.body.elements, "下一页"));
+  assert.ok(JSON.stringify(f.cards.at(-1)).includes("第 2/"));
+  await f.click(button(first.body.elements, "下个文件"));
+  assert.ok(JSON.stringify(f.cards.at(-1)).includes("two.md"));
+  await f.click(button(first.body.elements, "下载补丁"));
+  assert.deepEqual(f.deliveries, [raw]);
+  assert.deepEqual(fs.readdirSync(f.rt.CONFIG.stateDir), []);
+  await f.cmd("/review");
+  assert.equal(f.questions.at(-1).kind, "review");
+  assert.match(f.questions.at(-1).prompt, /two\.md/);
+  f.advance(5000);
+  f.session = { ...f.session, id: "replacement" };
+  await f.click(button(first.body.elements, "下载补丁"));
+  assert.equal(f.deliveries.length, 1);
+  await f.cmd("/diff");
+  assert.match(f.output.at(-1), /没有可用/);
+  f.session = f.source;
+  f.advance(31 * 60000);
+  assert.equal(f.tasks.hasChanges(cid, f.session), false);
+});
+
+test("sensitive files, credential-like content and huge patches cannot leak via pagination or download", () => {
+  const s = parseChanges(patch(".env.local") + patch("bot.json") + patch("auth.json") + patch("key.js", "+password = 'not-a-real-value'\n") + patch("clean.js"));
+  assert.equal(s.hidden, 4);
+  assert.equal(s.files.length, 1);
+  assert.ok(!changeText(s).includes("password"));
+  const view = changeCard(base, { ...s, id: "1234567890abcdef" }, 0, 0);
+  assert.equal(button(view.body.elements, "下载补丁"), undefined);
+  assert.equal(parseChanges(patch("x", "x".repeat(450000))).partial, true);
+  assert.equal(parseChanges(""), null);
+  assert.equal(changeCard(base, s, 1, 1), null);
+  const xml = parseChanges(patch("view.md", "+```\n+<at id=all></at>\n"));
+  assert.match(changeCard(base, xml, 0, 0).body.elements[3].content, /^`{4}diff/);
+});
+
+test("Claude and ACP require completed successful edit evidence, and respect ACP updates without content", () => {
+  const collector = createChangeCollector();
+  const change = { filePath: "a.js", structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-a", "+b"] }] };
+  collector.claude({ type: "tool_end", error: true, change });
+  collector.acp({ toolCallId: "failed", content: [{ type: "diff", path: "never.js", oldText: "", newText: "a" }] });
+  collector.acp({ toolCallId: "failed", status: "failed" });
+  assert.equal(collector.finish(), null);
+  collector.claude({ type: "tool_end", error: false, change });
+  collector.acp({ toolCallId: "ok", content: [{ type: "diff", path: "b.js", oldText: "old", newText: "new" }] });
+  collector.acp({ toolCallId: "ok", status: "completed" });
+  const snapshot = collector.finish();
+  assert.deepEqual(snapshot.files.map(x => x.name), ["a.js", "b.js"]);
+  assert.equal(snapshot.files[1].added, 1);
+  assert.match(changeText(snapshot), /-old/);
+});
+
+test("workspace Git requires explicit root, never an ancestor or external diff command", async () => {
+  await assert.rejects(gitChanges(path.resolve("child"), async () => ({ stdout: process.cwd() })), /workspace-root/);
+  const seen = [];
+  const result = await gitChanges(process.cwd(), async (cmd, args, opts) => {
+    assert.equal(cmd, "git");
+    assert.equal(opts.shell, undefined);
+    seen.push(args);
+    return { stdout: seen.length === 1 ? process.cwd() : patch("index.js") };
+  });
+  assert.equal(result.files.length, 1);
+  assert.ok(seen[1].includes("--no-ext-diff") && seen[1].includes("--no-textconv") && seen[1].includes("HEAD"));
+  assert.match(result.source, /其他任务/);
+});
+
+test("model quota and context stay distinct; unknown balances never turn into 0", () => {
+  const s = {lastContextUsage:{ usedTokens: 123, contextWindow: 456 }};
+  assert.match(usageText(s, {}, "codex", { rateLimits: { primary: { usedPercent: 17 } } }), /剩余 83%/);
+  assert.match(usageText(s, {}, "claude", { info: { utilization: 0.1 } }), /剩余 90%/);
+  assert.match(usageText(s, {}, "antigravity", { groups: [{ buckets: [{ name: "pro", remaining_fraction: 0.66 }] }] }), /剩余 66%/);
+  assert.match(usageText(s, {}, "claude", null), /123 \/ 456 tokens[\s\S]*没有返回/);
+  assert.notEqual(sessionStamp(s, { model: "a" }), sessionStamp(s, { model: "b" }));
+});
+
+test("Codex planning is explicitly ephemeral with no tool roots; Claude fork has a fresh session id", async () => {
+  const calls = [];
+  const cli = { request: async (method, params) => {
+    calls.push({ method, params });
+    return method === "thread/start" ? { thread: { id: "s" }, modelProvider: "test", model: "m" } : { turn: { id: "t" } };
+  }};
+  const notifications = [
+    { method: "item/completed", params: { threadId: "other", item: { type: "agentMessage", text: "Do not mix" } } },
+    { method: "item/completed", params: { threadId: "s", item: { type: "plan", text: "plan contents" } } },
+    { method: "turn/completed", params: { threadId: "s", turn: { id: "t", status: "completed" } } },
+  ];
+  cli.nextNotification = () => notifications.shift();
+  assert.equal(await askCodexSide(cli, { kind: "plan", model: "m", provider: "test", prompt: "Question" }), "plan contents");
+  const start = calls[0].params;
+  assert.equal(start.ephemeral, true);
+  assert.equal(start.isolatedDynamicTools, true);
+  assert.deepEqual([start.dynamicTools, start.environments, start.selectedCapabilityRoots], [[], [], []]);
+  assert.equal(calls[1].params.collaborationMode.mode, "plan");
+  const forkFrom = randomUUID(), sessionId = randomUUID();
+  const args = claudeArguments({ model: "test", forkFrom, sessionId });
+  assert.ok(args.includes("--fork-session"));
+  assert.equal(args[args.indexOf("--session-id") + 1], sessionId);
+  assert.equal(args[args.indexOf("--resume") + 1], forkFrom);
+  assert.throws(() => claudeArguments({ model: "test", sessionId: forkFrom, forkFrom }), /分支/);
+});
+
+test("malformed task action payloads cannot be smuggled into message execution", () => {
+  assert.equal(parseRunButtonAction(submit("cfb_task_bad", { form_value: '{"text":"/delete 1"}' })), null);
+  const input = taskForm("plan", "aaaabbbbccccdddd").body.elements.at(-1).elements.at(-1);
+  assert.equal(parseRunButtonAction(submit(input.name, { form_value: '{"text":""}' })), null);
+  for (const [action, arg] of [["plan_ok", "1"], ["task_input", ""], ["changes", "foo;bar"], ["branch", "../../../"], ["get_patch", "file/path"]]) {
+    const value = { bridge: "codex_bridge_run", chat_id: cid, chat_type: "p2p", action, arg, run_message_id: "om_1" };
+    assert.equal(parseRunButtonAction(submit("", { action_value: value })), null);
+  }
+});
+
+test("H74-05 Windows process count includes the event bus, excludes other apps and avoids double counting",
+  { skip: process.platform !== "win32" }, async () => {
+    const { spawnSync } = await import("node:child_process");
+    const doc = fs.readFileSync(new URL("../docs/audit-and-upgrade-checklist.md", import.meta.url), "utf8");
+    const part = doc.slice(doc.indexOf("$childrenByParent = @{}"), doc.indexOf("function Read-SharedLines("));
+    assert.ok(part.includes("$busProcs") && !/Start-Process|Remove-Item|Stop-Process/i.test(part));
+    const script = `$ErrorActionPreference='Stop'
+function Make-ProcessRow($name,$num,$parent,$line) {
+  [pscustomobject]@{Name=$name;ProcessId=$num;ParentProcessId=$parent;CommandLine=$line}
+}
+$allProcs = @(
+  Make-ProcessRow 'node.exe' 1 0 'node codex-feishu-bridge.mjs'
+  Make-ProcessRow 'lark-cli.exe' 2 1 'event consume im.message.receive_v1'
+  Make-ProcessRow 'lark-cli.exe' 3 1 'event consume card.action.trigger'
+  Make-ProcessRow 'lark-cli.exe' 4 2 'event _bus --profile mock'
+  Make-ProcessRow 'lark-cli.exe' 5 111 'event _bus --profile unrelated'
+  Make-ProcessRow 'conhost.exe' 6 4 'console'
+  Make-ProcessRow 'codex.exe' 7 1 'app-server'
+)
+${part}
+if (($larkProcs.ProcessId -join ',') -ne '2,3,4' -or ($conProcs.ProcessId -join ',') -ne '6' -or ($engProcs.ProcessId -join ',') -ne '7') {throw 'process-count mismatch'}`;
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script,"utf16le").toString("base64")],
+      { windowsHide: true, timeout: 15000, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+test("H74-01 replacement plan is invalidated by cancel, and a consumed text form cannot be replayed", async t => {
+  const f = fixture(t);
+  await f.cmd("/plan");
+  const btn = input(f);
+  await f.type(btn, "第一版");
+  const c = f.cards.at(-1).body.elements;
+  await f.click(button(c, "取消计划"));
+  await f.click(button(c, "确认执行"));
+  f.advance(5000);
+  await f.type(btn, "不能再提交");
+  assert.equal(f.questions.length, 1);
+  assert.equal(f.queued.length, 0);
+});
+
+test("H74-02 all engines can issue a structured choice without tool permission, then only the agreed plan is executable", async t => {
+  for (const engine of engines) {
+    const f = fixture(t, engine);
+    let count = 0;
+    f.service = async ({ prompt }) => {
+      if (++count === 1) return JSON.stringify({ question:"准备几页？", choices:["十页","六页"] });
+      assert.match(prompt, /"selection":"六页"/);
+      return "汇报共六页。";
+    };
+    const p = f.cmd("/plan 论文汇报");
+    await new Promise(resolve => setImmediate(resolve));
+    await f.click(button(f.cards.at(-1).body.elements, "选项 2"));
+    await p;
+    assert.equal(count, 2);
+    assert.equal(f.queued.length, 0);
+    await f.click(button(f.cards.at(-1).body.elements, "确认执行"));
+    assert.equal(f.queued.length, 1);
+    assert.match(JSON.parse(f.queued[0].content).text, /共六页/);
+  }
+});
+
+test("H74-03 native request is isolated, card updates use the known message, and errors fall back to a new card", async t => {
+  const f = fixture(t);
+  const calls = [];
+  let rejected = false;
+  f.rt.larkJsonWithData = async (args, body) => {
+    const card = JSON.parse(body.content);
+    calls.push([args[1], args[2], card.header.title.content]);
+    if (args[1] === "PATCH" && !rejected) {
+      rejected = true;
+      throw new Error("offline");
+    }
+    return { code: 0, data: { message_id: "om_verified" } };
+  };
+  await f.cmd("/plan 计划");
+  assert.deepEqual(calls.slice(0, 3).map(x => x[0]), ["POST", "PATCH", "POST"]);
+  assert.ok(calls.filter(c => c[0] === "PATCH").every(c => c[1].endsWith("/om_verified")));
+  await f.cmd("/btw 示例");
+  assert.deepEqual(calls.slice(-2).map(x => x[0]), ["POST", "PATCH"]);
+  assert.equal(f.queued.length, 0);
+});
+
+test("H74-04 file selector stays bound to one snapshot and multiple goal turns retain only the latest per turn", async t => {
+  const f = fixture(t);
+  const state = f.start();
+  state.goalMode = true;
+  state.captureChange(patch("obsolete.js"), "t1");
+  state.captureChange(patch("first.js"), "t1");
+  state.captureChange(patch("second.js"), "t2");
+  state.terminal = "done";
+  f.tasks.finishRun(state);
+  await f.cmd("/diff");
+  const select = f.cards.at(-1).body.elements.find(el => el.tag === "select_static");
+  assert.equal(select.options.length, 2);
+  assert.ok(!JSON.stringify(select).includes("obsolete"));
+  const ev = submit("", { action_tag: "select_static", action_value: select.behaviors[0].value, option: select.options[1].value });
+  const parsed = parseRunButtonAction(ev);
+  assert.equal(parsed.arg, ev.option);
+  assert.equal(parseRunButtonAction({ ...ev, option: "0000000000000000.1.0" }), null);
+  await f.tasks.handleCard(parsed);
+  assert.ok(JSON.stringify(f.cards.at(-1)).includes("second.js"));
+});
+
+test("More is a short 3x3 menu; full panel and native goal submission remain reachable", async t => {
+  for (const engine of engines) {
+    const f = fixture(t, engine);
+    const opts = { chatId:cid, chatType:"p2p", engine, sessionId:f.source.id };
+    const grid = buildQuickActionsCard({ ...opts, compactMenu:true }).body.elements;
+    assert.deepEqual(rows(grid).map(x => x.length), [3, 3, 3]);
+    assert.ok(button(buildQuickActionsCard(opts).body.elements,"清空重置"));
+    await f.click(button(grid, "持续执行"));
+    await f.type(input(f), "做完所有核对步骤");
+    assert.equal(JSON.parse(f.queued[0].content).text, "/goal 做完所有核对步骤");
+    assert.ok(f.tasks.matches(f.queued[0], f.session));
+  }
+});

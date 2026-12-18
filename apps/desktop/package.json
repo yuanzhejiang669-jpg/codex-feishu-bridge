@@ -1,6 +1,6 @@
 {
   "name": "codex-feishu-bridge-desktop",
-  "version": "0.10.73",
+  "version": "0.10.74",
   "private": true,
   "description": "FeiBridge desktop console for local Codex, Claude and Antigravity assistants in Feishu",
   "desktopName": "codex-feishu-bridge.desktop",
@@ -42,7 +42,7 @@
     "extends": "electron-builder.yml"
   },
   "dependencies": {
-    "@larksuite/cli": "1.0.100",
+    "@larksuite/cli": "1.0.101",
     "@larksuiteoapi/node-sdk": "1.77.0",
     "electron-updater": "6.8.11",
     "node": "24.22.3",

@@ -95,12 +95,34 @@ function clipOptionText(text, max = 48) {
   return clean.length > max ? `${sliceSafeUtf16(clean, Math.max(0, max - 1))}…` : clean;
 }
 
-// Preserved for backward compatibility with older cards that still carry a `[更多]` button.
-export function buildQuickActionsCard({ chatId, chatType, runMessageId = "" } = {}) {
+export function buildQuickActionsCard({ chatId, chatType, runMessageId = "", engine = "", sessionId = "", compactMenu = false } = {}) {
   const safeChatId = String(chatId || "").trim();
   const safeChatType = String(chatType || "").trim();
   if (!safeChatId || !VALID_CHAT_TYPES.has(safeChatType)) return null;
   const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: runMessageId || `panel_${Date.now()}` });
+  const extra = engine && chatType === "p2p" ? [
+    weightedButtonRow([
+      ["持续执行", "default", { ...base, action: "ask_goal" }],
+      ["新建分支", "default", { ...base, action: "branch", arg: sessionId }],
+      ["回顾进度", "default", { ...base, action: "recap" }],
+    ]),
+    weightedButtonRow([
+      ["临时插问", "default", { ...base, action: "ask_btw" }],
+      ["查看变化", "default", { ...base, action: "changes" }],
+      ["查看队列", "default", { ...base, action: "queue" }],
+    ]),
+  ] : [];
+  if (extra.length && compactMenu) {
+    return {
+      schema: "2.0", config: { summary: { content: "更多操作" } },
+      header: { title: { tag: "plain_text", content: "更多操作" }, template: "blue" },
+      body: { elements: [...extra, weightedButtonRow([
+        ["定时任务", "default", { ...base, action: "cron_list" }],
+        ["详细状态", "default", { ...base, action: "status" }],
+        ["命令帮助", "default", { ...base, action: "help" }],
+      ]), noteMd("分支共用工作区。发送 /actions 可打开完整面板。")] },
+    };
+  }
   const card = {
     schema: "2.0",
     config: {
@@ -112,6 +134,7 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "" } = 
     },
     body: {
       elements: [
+        ...extra,
         weightedButtonRow([
           ["停止", "danger", { ...base, action: "stop", scope: "chat" }],
           ["会话列表", "primary_filled", { ...base, action: "list" }],
@@ -124,7 +147,7 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "" } = 
         ]),
         weightedButtonRow([
           ["定时任务", "default", { ...base, action: "cron_list" }],
-          ["查看队列", "default", { ...base, action: "queue" }],
+          extra.length ? ["先做计划", "default", { ...base, action: "ask_plan" }] : ["查看队列", "default", { ...base, action: "queue" }],
           ["清空队列", "default", { ...base, action: "clear_queue" }],
         ]),
         weightedButtonRow([
@@ -132,7 +155,9 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "" } = 
           ["全部帮助", "default", { ...base, action: "help" }],
           ["新会话", "default", { ...base, action: "new" }],
         ]),
-        noteMd("带参数命令需手动输入：/switch <序号> · /delete <区间> · /steer <补充> · /cron add <时间> <提示词>"),
+        noteMd(engine && chatType === "p2p"
+          ? "计划确认后才执行。新分支与原会话共用工作区。删除仍需预览和确认。"
+          : "带参数命令需手动输入：/switch <序号> · /delete <区间> · /steer <补充> · /cron add <时间> <提示词>"),
       ],
     },
   };
@@ -694,10 +719,10 @@ export function buildProviderControlCard({
   return null;
 }
 
-export async function sendInteractiveCard(larkJsonWithData, { chatId, card, dedupeKey = "", log = () => {} } = {}) {
+export async function sendInteractiveCard(larkJsonWithData, { chatId, card, dedupeKey = "", log = () => {}, onSent } = {}) {
   if (!larkJsonWithData || !chatId || !card) return false;
   try {
-    await larkJsonWithData(
+    const result = await larkJsonWithData(
       ["api", "POST", "/open-apis/im/v1/messages", "--as", "bot", "--params", JSON.stringify({ receive_id_type: "chat_id" })],
       {
         receive_id: chatId,
@@ -706,6 +731,7 @@ export async function sendInteractiveCard(larkJsonWithData, { chatId, card, dedu
         uuid: idempotencyKey(String(dedupeKey || `${chatId}:${Date.now()}`), "action-card"),
       },
     );
+    onSent?.(result?.data?.message_id || result?.message_id || "");
     return true;
   } catch (error) {
     log("WARN", "interactive action card send failed", {

@@ -30,7 +30,7 @@ export async function sendAnchorMessage(larkJsonWithData, { receiveIdType, recei
 
 // The returned object looks like a plain-text im.message.receive_v1 event from the owner.
 // `synthetic: true` makes handleEvent skip enrichEvent (which would overwrite content with the anchor text).
-export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, senderUnionId = "", text, eventId = "", replyToMessageId = "", targetRunMessageId = "", retryRunMessageId = "", deletePreviewMessageId = "" } = {}) {
+export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, senderUnionId = "", text, eventId = "", replyToMessageId = "", targetRunMessageId = "", retryRunMessageId = "", deletePreviewMessageId = "", sessionGuard = "" } = {}) {
   if (!SYNTHETIC_SOURCES.includes(source)) throw new Error(`unknown synthetic source: ${source}`);
   if ((!anchor?.messageId || !anchor?.chatId) && !replyToMessageId) throw new Error("synthetic event needs a real anchor message or reply target");
   if (!["p2p", "group"].includes(chatType)) throw new Error(`synthetic chat_type must be p2p or group, got: ${chatType}`);
@@ -46,6 +46,7 @@ export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, se
   return {
     synthetic: true,
     synthetic_source: source,
+    ...(source === "card" && sessionGuard && { sessionGuard }),
     ...(source === "card" && targetRunMessageId && { targetRunMessageId }),
     ...(source === "card" && retryRunMessageId && { retryRunMessageId }),
     ...(source === "card" && deletePreviewMessageId && { deletePreviewMessageId }),

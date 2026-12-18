@@ -1,0 +1,519 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { callFeishuTool } from "../claude/feishu-tools.mjs";
+import { sendInteractiveCard } from "../feishu/cards/action-cards.mjs";
+import { changeCard, choiceCard, planCard, taskForm, waitingCard, resultCard } from "../feishu/cards/task-controls.mjs";
+import { sliceSafeUtf16, wrapCodeBlock } from "../feishu/cards/primitives.mjs";
+import { createChangeCollector, parseChanges, gitChanges, changeText, safeSummary } from "./changes.mjs";
+import { forkBinding, recentText, sessionStamp, sidePrompt, usageText } from "./task-context.mjs";
+import { INTERACTIVE_COMMANDS } from "./parser.mjs";
+
+const id = () => randomBytes(8).toString("hex");
+const MIN = 60_000;
+const EXPIRED = "这次操作已过期或会话已变化，请从当前会话重新打开。";
+const BUSY = "当前有任务正在处理，请等它结束再操作。临时提问可以用 /btw。";
+const inputHint = { steer: "/steer 补充要求", plan: "/plan 目标", btw: "/btw 问题", goal: "/goal 目标", adjust: "/plan adjust 修改意见" };
+
+function timedMap(capacity, ttl, now) {
+  const data = new Map();
+  function prune() {
+    for (const [key, record] of data) if (record.until <= now()) data.delete(key);
+  }
+  return {
+    set(key, value) {
+      prune();
+      data.delete(key);
+      if (data.size >= capacity) data.delete(data.keys().next().value);
+      data.set(key, { until: now() + ttl, value });
+    },
+    get(key) { prune(); return data.get(key)?.value; },
+    delete: key => data.delete(key),
+    values() { prune(); return Array.from(data.values(), entry => entry.value).reverse(); },
+    clear: () => data.clear(),
+  };
+}
+
+export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, sendQuickActionsPanel,
+  now = Date.now, deliver = callFeishuTool, readGit = gitChanges } = {}) {
+  const { CONFIG: config, log = () => {} } = runtime;
+  const engine = config?.engine || "codex";
+  const service = engine === "claude" ? runtime.claudeBridge : engine === "antigravity" ? runtime.antigravityBridge : runtime;
+  const drafts = timedMap(32, 30 * MIN, now);
+  const forms = timedMap(100, 10 * MIN, now);
+  const changes = timedMap(8, 30 * MIN, now);
+  const allowances = timedMap(40, 30 * MIN, now);
+  const running = new Map();
+  const creating = new Set();
+  const stamp = (s, progress = true) => sessionStamp(s, runtime.effectiveSessionSettings(s), { progress });
+  const current = event => runtime.getSession(event.chat_id, runtime.eventAccessContext?.(event, event.chat_id));
+  const busy = chat => Boolean(runtime.activeCodexJobs?.has(chat) || runtime.activeGoalRuns?.has(chat)
+    || runtime.eventDispatcher?.isChatBusy?.(chat) || runtime.eventDispatcher?.countForChat?.(chat)
+    || service?.hasBackground?.(chat));
+  const allowed = event => event.chat_type === "p2p" && runtime.isOwnerDm?.(event.chat_id, event)
+    && (!event.synthetic || event.synthetic_source === "card");
+  const reply = (event, text, tag = "task-notice") =>
+    runtime.sendText(event.chat_id, text, tag, event.message_id);
+  const answer = (event, text, tag) =>
+    runtime.sendMarkdown(event.chat_id, text, tag, event.message_id);
+
+  async function show(event, card, tag, onSent) {
+    if (!config?.features?.cardButtons || !card || Buffer.byteLength(JSON.stringify(card)) > 28000) return false;
+    return sendInteractiveCard(runtime.larkJsonWithData, {
+      chatId: event.chat_id, card, onSent, dedupeKey: `${tag}:${event.event_id || event.message_id}`,
+      log: level => log(level, "task card could not be delivered", { tag }),
+    });
+  }
+
+  // Only patch a message ID returned by our own send, never an arbitrary
+  // message from a callback. A failed update still has a fresh-send fallback.
+  async function replace(messageId, card) {
+    if (!/^om_[a-zA-Z0-9_-]+$/.test(messageId || "") || !card || Buffer.byteLength(JSON.stringify(card)) > 28000) return false;
+    try {
+      const result = await runtime.larkJsonWithData(["api", "PATCH", "/open-apis/im/v1/messages/" + messageId, "--as", "bot"],
+        { content: JSON.stringify(card) }, { timeoutMs: 8000, attempts: 1 });
+      return result?.ok !== false && (!result?.code || result.code === 0);
+    } catch { return false; }
+  }
+
+  function findChanges(chat, session, token = "") {
+    const matches = item => item?.chat === chat && item.sessionId === session?.id;
+    const item = token ? changes.get(token) : changes.values().find(item => !item.git && matches(item));
+    if (!matches(item) || item.stamp !== stamp(session, false)) return null;
+    return item;
+  }
+  function keepChanges(chat, session, value, git = false) {
+    if (!value) return null;
+    const item = { ...value, git, chat, sessionId: session.id, stamp: stamp(session, false), id: id() };
+    changes.set(item.id, item);
+    return item;
+  }
+
+  // Hooks live on the transient card state only. No patch, draft, or form text
+  // is written into sessions.json, the logs, or button callback values.
+  function prepareRun(state) {
+    const { event, session } = state;
+    if (!allowed(event)) return;
+    drafts.delete(event.chat_id);
+    const collector = engine === "codex" ? null : createChangeCollector();
+    const turns = new Map();
+    let length = 0, partial = false;
+    state.taskControls = { sessionId: session.id, hasQueue: () => runtime.eventDispatcher?.countForChat?.(event.chat_id) > 0 };
+    state.captureChange = (item, turnId = "turn") => {
+      try {
+        if (engine === "codex") {
+          length -= turns.get(turnId)?.length || 0;
+          if (typeof item !== "string" || length + item.length > 400000 || (turns.size >= 64 && !turns.has(turnId))) {
+            turns.delete(turnId);
+            partial = true;
+          } else {
+            turns.set(turnId, item);
+            length += item.length;
+          }
+        }
+        else if (engine === "claude") collector.claude(item);
+        else collector.acp(item);
+      } catch { log("WARN", "skipped malformed edit metadata"); }
+    };
+    state.captureLimit = info => {
+      try {
+        if (info) allowances.set(event.chat_id, { info, sessionId: session.id, provider: session.providerOverride,
+          channel: runtime.effectiveSessionSettings(session).provider });
+      } catch { allowances.delete(event.chat_id); }
+    };
+    state.completeChanges = () => {
+      const value = collector ? collector.finish() : parseChanges([...turns.values()].join(""),
+        state.goalMode ? "本次目标的分轮变更" : "本轮原生变更");
+      if (value && partial) value.partial = true;
+      const item = keepChanges(event.chat_id, session, value);
+      if (item?.files.length) state.taskControls.changeId = item.id;
+    };
+  }
+  function finishRun(state) {
+    if (!state?.completeChanges || state.terminal !== "done") return;
+    try { state.completeChanges(); } catch { log("WARN", "edit preview unavailable"); }
+    delete state.captureChange;
+    delete state.captureLimit;
+    delete state.completeChanges;
+  }
+
+  function rememberForm(event, session, kind, extra = {}) {
+    const key = id();
+    forms.set(key, { chat: event.chat_id, sender: event.sender_id, kind, sessionId: session.id, ...extra });
+    return key;
+  }
+  async function openForm(event, session, kind, extra = {}) {
+    if (["plan", "goal", "adjust"].includes(kind) && busy(event.chat_id)) return reply(event, BUSY);
+    const token = rememberForm(event, session, kind, { ...extra, guard: stamp(session, !["btw", "steer"].includes(kind)) });
+    if (!await show(event, taskForm(kind, token), "input-" + token)) {
+      forms.delete(token);
+      await reply(event, "请直接发送 " + inputHint[kind]);
+    }
+  }
+
+  function clearQuestion(job) {
+    if (job.question) {
+      for (const key of job.question.ids) forms.delete(key);
+      job.question.resolve(null);
+      job.question = null;
+    }
+  }
+  async function askQuestions(event, session, job, questions) {
+    if (!Array.isArray(questions) || !questions.length || questions.length > 5 || job.question) throw new Error("invalid questions");
+    const answers = Object.create(null);
+    for (const question of questions) {
+      if (!question?.id || question.isSecret || !question.question || job.abort.signal.aborted) throw new Error("invalid question");
+      const remember = value => rememberForm(event, session, "answer", { question: job.id, value });
+      const token = remember("");
+      const choices = (Array.isArray(question.options) ? question.options : []).slice(0, 6)
+        .filter(c => typeof c?.label === "string" && c.label && c.label.length <= 160)
+        .map(c => ({ label: c.label, description: sliceSafeUtf16(String(c.description || ""), 75), token: remember(c.label) }));
+      const wait = new Promise(resolve => { job.question = { resolve, ids: [token, ...choices.map(c => c.token)] }; });
+      try {
+        if (!await show(event, choiceCard(event, question, token, choices), "choice-" + token)) {
+          await reply(event, safeSummary(question.question) + "\n/plan answer " + token + " 你的答复", "question-" + token);
+        }
+        const value = await wait;
+        if (!value) throw new Error("cancelled");
+        answers[question.id] = { answers: [value] };
+      } finally { clearQuestion(job); }
+    }
+    return answers;
+  }
+
+  function submitAnswer(event, session, token, input) {
+    const job = running.get(event.chat_id);
+    const form = forms.get(token);
+    if (!job?.question?.ids.includes(token) || form?.chat !== event.chat_id || form.question !== job.id
+      || form.sender !== event.sender_id || form.sessionId !== session.id || !input || input.length > 2000) {
+      return reply(event, EXPIRED);
+    }
+    job.question.resolve(input);
+    clearQuestion(job);
+    return reply(event, "已收到选择，正在继续规划。", "choice-" + token);
+  }
+
+  function abortJob(job) {
+    clearQuestion(job);
+    job.abort.abort();
+  }
+
+  async function ask(event, session, job, input, guard) {
+    const request = async data => {
+      job.abort.signal.throwIfAborted();
+      return service.askSide(session, { kind: job.kind, prompt: sidePrompt(job.kind, data, session),
+        signal: job.abort.signal, onQuestion: questions => askQuestions(event, session, job, questions) });
+    };
+    const response = await request(input);
+    if (job.kind !== "plan" || typeof response !== "string" || response.length > 4000) return response;
+    // Isolated engines may have no interactive tool. A single structured
+    // question can only produce a choice, never a tool approval or execution.
+    let question;
+    try { question = JSON.parse(response.trim().replace(/^```(?:json)?\s*|\s*```$/gi, "")); }
+    catch { return response; }
+    if (!question?.question || typeof question.question !== "string" || !Array.isArray(question.choices)) return response;
+    if (guard !== stamp(current(event)) || busy(event.chat_id)) throw new Error("expired");
+    const result = await askQuestions(event, session, job, [{ id: "selection", question: safeSummary(question.question),
+      options: question.choices.filter(x => typeof x === "string").map(x => ({ label: safeSummary(x) })) }]);
+    if (guard !== stamp(current(event)) || busy(event.chat_id)) throw new Error("expired");
+    return request({ ...input, question: question.question, selection: result.selection.answers[0] });
+  }
+
+  async function side(event, session, kind, input) {
+    const chat = event.chat_id;
+    if (kind === "plan" && busy(chat)) return reply(event, BUSY);
+    if (running.has(chat) || running.size >= 3) return reply(event, "已有独立请求正在处理，请等待回复或在相应卡片上取消。");
+    const guard = stamp(session, kind === "plan");
+    const job = { id: id(), kind, abort: new AbortController() };
+    running.set(chat, job);
+    if (kind === "plan") drafts.delete(chat);
+    const timeout = setTimeout(() => { job.expired = true; abortJob(job); }, kind === "plan" ? 10 * MIN : 3 * MIN);
+    timeout.unref?.();
+    const key = "side_" + job.id;
+    const recorded = runtime.recordActiveRunSafely?.({ chatId: chat, messageId: key, sessionId: session.id,
+      startedAt: now(), cardId: "", cardMessageId: "" }, "independent-start");
+    const label = { plan: "正在规划", btw: "正在回答插问", recap: "正在回顾进度", review: "正在审查代码", explain: "正在解释变化" }[kind];
+    const waiting = show(event, waitingCard(event, job.id, label), key, value => { job.messageId = value; });
+    let settled = false;
+    try {
+      const result = await ask(event, session, job, input, guard);
+      await waiting;
+      job.abort.signal.throwIfAborted();
+      if (guard !== stamp(current(event), kind === "plan")) return reply(event, EXPIRED);
+      const text = String(result || "").trim();
+      if (!text) throw new Error("empty reply");
+      if (kind !== "plan") {
+        const name = { btw: "临时插问", recap: "进度回顾", review: "代码审查", explain: "变化说明" }[kind];
+        settled = await replace(job.messageId, resultCard(name, safeSummary(text)));
+        if (!settled) await answer(event, `**${name}**\n\n${safeSummary(text)}`, key + "-answer");
+        return;
+      }
+      if (busy(chat) || text.length > 12000) return reply(event, "计划过长或主任务已变化，没有提交执行。请缩小范围后重试。");
+      const plan = { id: id(), guard, text: safeSummary(text), request: input.request, sender: event.sender_id };
+      drafts.set(chat, plan);
+      const view = planCard(event, plan);
+      settled = await replace(job.messageId, view);
+      if (!settled && !await show(event, view, "plan-" + plan.id)) {
+        await answer(event, `**计划待确认**\n\n${plan.text}\n\n确认执行请发 /plan confirm ${plan.id}\n调整请发 /plan adjust 修改意见，取消请发 /plan cancel`, "plan-" + plan.id);
+      }
+    } catch {
+      if (!job.abort.signal.aborted || job.expired) {
+        await reply(event, job.expired ? "这次独立请求已超时，主任务未受影响。" : "当前引擎未完成独立请求，未改动主会话。请检查模型、登录和额度后重试。", key + "-failed");
+      }
+    } finally {
+      clearTimeout(timeout);
+      clearQuestion(job);
+      running.delete(chat);
+      await waiting;
+      if (!settled && job.messageId) {
+        await replace(job.messageId, resultCard("独立请求", job.abort.signal.aborted ? "本次请求已停止。" : "请求已结束，请查看后续消息。"));
+      }
+      if (recorded) runtime.clearActiveRunSafely?.(key, "independent-finished");
+    }
+  }
+
+  async function enqueueChecked(event, session, text, label, guard) {
+    if (guard !== stamp(session) || busy(event.chat_id)) return reply(event, EXPIRED);
+    const anchor = await sendAnchor({ receiveIdType: "chat_id", receiveId: event.chat_id,
+      text: label, dedupeKey: "task:" + (event.event_id || event.message_id) });
+    if (anchor?.chatId !== event.chat_id || guard !== stamp(current(event)) || busy(event.chat_id)) return reply(event, EXPIRED);
+    enqueueSynthetic({ source: "card", senderOpenId: event.sender_id, senderUnionId: event.sender_union_id,
+      chatType: "p2p", anchor, text, sessionGuard: guard });
+  }
+
+  async function revise(event, session, action, token, extra = "") {
+    const chat = event.chat_id;
+    const plan = drafts.get(chat);
+    if (!plan || (token && token !== plan.id) || event.sender_id !== plan.sender || stamp(session) !== plan.guard) return reply(event, EXPIRED);
+    if (action === "cancel") {
+      drafts.delete(chat);
+      return reply(event, "计划已取消，未提交执行。");
+    }
+    if (busy(chat)) return reply(event, BUSY);
+    if (action === "adjust" && !extra) return openForm(event, session, "adjust", { planId: plan.id });
+    if (action === "adjust") return side(event, session, "plan", { request: plan.request, previous: plan.text, revision: extra });
+    if (token !== plan.id) return reply(event, EXPIRED);
+    drafts.delete(chat);
+    const text = `请按我刚确认的方案执行。以本次已确认的目标和范围为限，遵循现有权限和安全要求。\n原始目标：${plan.request}\n确认方案：\n${plan.text}`;
+    await enqueueChecked(event, session, text, "已确认计划，准备执行", plan.guard);
+  }
+
+  async function fork(event, session, title, ctx) {
+    const chat = event.chat_id;
+    if (busy(chat) || creating.has(chat) || running.has(chat)) return reply(event, BUSY);
+    const summary = /^summary(?:\s|$)/i.test(title);
+    const guard = stamp(session);
+    const clean = title.replace(/^summary(?:\s|$)/i, "").trim();
+    const label = sliceSafeUtf16((clean || "分支 · " + session.title).replace(/[\r\n\0]/g, " "), 70);
+    creating.add(chat);
+    try {
+      const binding = await forkBinding(runtime, event, session, summary);
+      if (!binding) return reply(event, "还没有可继承的记录。请先在源会话完成一次对话。");
+      if (guard !== stamp(current(event)) || busy(chat)) return reply(event, EXPIRED);
+      const shared = runtime.sessionStore?.shared;
+      let child;
+      if (shared?.bindNativeSession) {
+        child = shared.bindNativeSession(chat, { title: label, ...binding }, ctx);
+      } else {
+        child = runtime.resetSession(chat, label, ctx);
+        Object.assign(child, binding);
+        runtime.saveSessions();
+      }
+      drafts.delete(chat);
+      const detail = summary ? "仅承接近期文字。" : engine === "claude" ? "首条消息将从原记录创建独立 Claude 分支，在此之前请保留源记录。" : "已取得独立原生会话。";
+      return await reply(event, `已切换至「${label}」(${child.id})。${detail}文件仍在同一个工作区。返回原会话请发 /resume ${session.id}。`, "fork");
+    } catch {
+      return reply(event, "未能确认分支创建成功。请先用 /list 核对。原生分支不可用时可发 /fork summary 标题，仅继承近期文字。", "fork-error");
+    } finally { creating.delete(chat); }
+  }
+
+  async function download(event, value) {
+    if (!value || value.hidden || value.partial || !value.files.length) return reply(event, "差异不完整或含受保护内容，不能导出补丁。");
+    const dir = await fs.mkdtemp(path.join(config.stateDir, "diff-"));
+    const file = path.join(dir, "changes-" + value.id + ".diff");
+    try {
+      await fs.writeFile(file, changeText(value), { flag: "wx", mode: 0o600 });
+      await deliver("send_file", { file_path: file }, { chatId: event.chat_id, messageId: event.message_id,
+        workspace: dir, larkCli: config.larkCli, larkProfileHome: config.larkProfileHome, maxBytes: 512 * 1024 });
+    } finally {
+      await fs.unlink(file).catch(() => log("WARN", "temporary patch could not be removed"));
+      await fs.rmdir(dir).catch(() => {});
+    }
+  }
+
+  async function diff(event, session, op = "", token = "") {
+    const chat = event.chat_id;
+    let [key, file = 0, page = 0] = token.split(".");
+    let value;
+    if (op === "git") {
+      const cwd = session.codexWorkspace || session.claudeWorkspace || session.antigravityWorkspace || config.workspace;
+      try { value = keepChanges(chat, session, await readGit(cwd), true); }
+      catch { return reply(event, "当前工作区根目录没有可用的 Git 基线，或改动过大。未读取上级目录。"); }
+    } else {
+      value = findChanges(chat, session, key);
+    }
+    if (!value) return reply(event, key ? EXPIRED : op === "git" ? "Git 没有返回已跟踪文件的变化。" :
+      "当前会话没有可用的近期差异。引擎未回传、快照过期或程序重启时，可用 /diff git 核对整个仓库的已跟踪改动。");
+    if (!value.files.length) return reply(event, "没有可展示的文本差异。受保护、二进制或过大的文件已跳过。");
+    if (op === "download") return download(event, value);
+    if (op === "review" || op === "explain") {
+      const text = changeText(value);
+      const partial = value.partial || value.hidden || text.length > 24000;
+      if (partial) await reply(event, "本次只分析可展示的前 24,000 个字符，未覆盖全部改动。", "partial-diff");
+      return side(event, session, op, { source: value.source, partial: Boolean(partial), patch: sliceSafeUtf16(text, 24000) });
+    }
+    if (op && op !== "git") {
+      const match = /^(\d{1,3})(?:\s+(\d{1,4}))?$/.exec(op);
+      if (!match) return reply(event, "用法：/diff、/diff 2 1、/diff explain、/diff download 或 /diff git");
+      file = Number(match[1]) - 1; page = Number(match[2] || 1) - 1;
+    }
+    const view = changeCard(event, value, Number(file), Number(page));
+    if (!view) return reply(event, "文件或页码超出范围，请从 /diff 重新查看。");
+    if (key && value.messageId && value.messageId === event.reply_to_message_id && await replace(value.messageId, view)) return;
+    if (!await show(event, view, `diff-${value.id}-${file}-${page}`, messageId => { value.messageId = messageId; })) {
+      const entry = value.files[Number(file)];
+      await answer(event, `${value.source} · ${Number(file) + 1}/${value.files.length} 项 · ${Number(page) + 1}/${entry.pages.length} 页\n\n`
+        + wrapCodeBlock(entry.pages[Number(page)], "diff"), "diff-text");
+    }
+  }
+
+  async function usage(event, session) {
+    const selected = runtime.effectiveSessionSettings(session);
+    let limits = null;
+    if (engine === "claude") {
+      const cached = allowances.get(event.chat_id);
+      if (cached?.sessionId === session.id && cached.provider === session.providerOverride && cached.channel === selected.provider) limits = cached;
+    } else if (engine === "antigravity" || selected.provider === "openai") {
+      try { limits = await service.askSide(session, { kind: "quota", signal: AbortSignal.timeout(18000) }); }
+      catch { /* Never show a stale estimate or a raw account error. */ }
+    }
+    await answer(event, usageText(session, selected, engine, limits, busy(event.chat_id)), "usage");
+  }
+
+  async function input(event, session, token, text) {
+    const form = forms.get(token);
+    if (!form || form.chat !== event.chat_id || form.sender !== event.sender_id || form.sessionId !== session.id) return reply(event, EXPIRED);
+    if (form.kind === "answer") return submitAnswer(event, session, token, form.value || text);
+    forms.delete(token);
+    if (!text || form.guard !== stamp(session, !["btw", "steer"].includes(form.kind))) return reply(event, EXPIRED);
+    if (form.kind === "steer") {
+      if (runtime.activeCodexJobs?.get(event.chat_id)?.messageId !== form.runId) return reply(event, EXPIRED);
+      return enqueueSynthetic({ source: "card", senderOpenId: event.sender_id, senderUnionId: event.sender_union_id,
+        chatType: "p2p", anchor: { chatId: event.chat_id, messageId: event.message_id },
+        replyToMessageId: event.reply_to_message_id, targetRunMessageId: form.runId, text: "/steer " + text });
+    }
+    if (form.kind === "goal") return enqueueChecked(event, session, "/goal " + text, "已提交持续目标", form.guard);
+    if (form.kind === "adjust") return revise(event, session, "adjust", form.planId, text);
+    if (form.kind === "plan") return side(event, session, "plan", { request: text });
+    if (form.kind === "btw") return side(event, session, "btw", text);
+    return reply(event, EXPIRED);
+  }
+
+  async function handleCard(parsed) {
+    const { chatId: chat, runMessageId, action, arg = "" } = parsed;
+    const event = {
+      chat_id: chat, chat_type: parsed.chatType, sender_id: parsed.operatorOpenId, sender_union_id: parsed.operatorUnionId,
+      message_id: "synthetic_action_" + (parsed.eventId || randomUUID()), event_id: parsed.eventId,
+      reply_to_message_id: parsed.cardMessageId, synthetic: true, synthetic_source: "card",
+    };
+    try {
+      if (!event.sender_union_id && runtime.attachSenderUnionId) Object.assign(event, await runtime.attachSenderUnionId(event));
+      if (!allowed(event)) return;
+      const ctx = runtime.recordChatScope(chat, event);
+      const session = runtime.getSession(chat, ctx);
+      switch (action) {
+        case "ask_steer":
+          if (runtime.activeCodexJobs?.get(chat)?.messageId !== runMessageId) return await reply(event, "找不到这条正在运行的任务，尚未追加要求。");
+          return await openForm(event, session, "steer", { runId: runMessageId });
+        case "ask_btw": return await openForm(event, session, "btw");
+        case "ask_goal": return await openForm(event, session, "goal");
+        case "ask_plan": return await openForm(event, session, "plan");
+        case "plan_ok": return await revise(event, session, "confirm", arg);
+        case "plan_edit": return await revise(event, session, "adjust", arg);
+        case "plan_cancel": return await revise(event, session, "cancel", arg);
+        case "task_input":
+        case "reply_choice": return await input(event, session, arg, parsed.input);
+        case "cancel_side": {
+          const job = running.get(chat);
+          if (job?.id !== arg) return await reply(event, "这次请求已经结束。");
+          abortJob(job);
+          return await reply(event, "独立请求已取消，主任务不受影响。");
+        }
+        case "changes": return await diff(event, session, "", arg);
+        case "check_changes": return await diff(event, session, "review", arg);
+        case "explain_changes": return await diff(event, session, "explain", arg);
+        case "get_patch": return await diff(event, session, "download", arg);
+        case "usage": return await usage(event, session);
+        case "branch": return await (arg === session.id ? fork(event, session, "", ctx) : reply(event, EXPIRED));
+        case "recap": return await recap(event, session);
+      }
+      return await reply(event, EXPIRED);
+    } catch {
+      return reply(event, "未能确认操作完成，请查看当前会话状态或发送 /actions。", "interaction-failed");
+    }
+  }
+
+  function recap(event, session) {
+    if (!recentText(session)) return reply(event, "这条会话暂时没有可回顾的文字。");
+    return side(event, session, "recap", "");
+  }
+
+  async function handleCommand(event, cmd, ctx) {
+    if (!INTERACTIVE_COMMANDS.has(cmd.name)) return false;
+    if (!allowed(event)) {
+      await reply(event, "此操作需要在主用户与 Bot 的私聊中发起。");
+      return true;
+    }
+    const chat = event.chat_id;
+    const session = runtime.getSession(chat, ctx);
+    const rest = cmd.rest || "";
+    const job = running.get(chat);
+    if (rest.length > 6000) { await reply(event, "输入过长，请缩短到 6000 字以内。"); return true; }
+    switch (cmd.name) {
+      case "/actions":
+        if (!await sendQuickActionsPanel({ chatId: chat, chatType: event.chat_type, runMessageId: event.message_id, eventId: event.event_id })) {
+          await reply(event, "快捷卡片不可用，请直接发送 /help。");
+        }
+        break;
+      case "/usage": await usage(event, session); break;
+      case "/recap": await recap(event, session); break;
+      case "/diff": await diff(event, session, rest); break;
+      case "/review": await diff(event, session, "review"); break;
+      case "/branch":
+      case "/fork": await fork(event, session, rest, ctx); break;
+      case "/side":
+      case "/btw":
+        if (rest === "cancel") {
+          if (job?.kind !== "btw") await reply(event, "当前没有正在回答的插问。");
+          else { abortJob(job); await reply(event, "插问已取消，主任务继续。"); }
+        } else if (rest) await side(event, session, "btw", rest);
+        else await openForm(event, session, "btw");
+        break;
+      case "/plan": {
+        const plan = drafts.get(chat);
+        const arg = /^(confirm|adjust|answer|cancel)(?:\s+([\s\S]*))?$/.exec(rest);
+        if (!rest && plan && stamp(session) === plan.guard) {
+          if (!await show(event, planCard(event, plan), "preview")) await answer(event, plan.text + "\n/plan confirm " + plan.id, "preview");
+        } else if (!rest) await openForm(event, session, "plan");
+        else if (arg?.[1] === "cancel" && job?.kind === "plan") {
+          abortJob(job); await reply(event, "规划已停止，未提交执行。");
+        } else if (arg?.[1] === "answer") {
+          const parts = /^([a-f0-9]{16})\s+([\s\S]+)$/.exec(arg[2] || "");
+          await submitAnswer(event, session, parts?.[1], parts?.[2]);
+        } else if (arg) await revise(event, session, arg[1], arg[1] === "confirm" ? arg[2] : plan?.id, arg[2]);
+        else await side(event, session, "plan", { request: rest });
+        break;
+      }
+      default: return false;
+    }
+    return true;
+  }
+
+  function dispose() {
+    for (const job of running.values()) abortJob(job);
+    for (const map of [drafts, forms, changes, allowances]) map.clear();
+  }
+  return { handleCard, handleCommand, prepareRun, finishRun, dispose,
+    matches: (event, session) => allowed(event) && event.sessionGuard === stamp(session),
+    hasChanges: (chat, session) => Boolean(session && findChanges(chat, session)?.files.length) };
+}

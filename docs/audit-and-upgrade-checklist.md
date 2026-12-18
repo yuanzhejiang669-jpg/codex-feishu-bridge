@@ -107,6 +107,7 @@
 - [ ] **可选监听子进程自愈**：`card.action.trigger`、文档评论、机器人菜单等附加消费进程意外退出后具备指数退避自愈（2s–60s），且不产生重复关闭回调。
 
 ### L1.2 实时卡片、公式渲染与按钮交互
+- [ ] **任务卡与单次请求（v0.10.74）**。私聊实测 `/actions`、`/btw`、`/plan`、`/recap`、`/usage`、`/diff`、`/review`、`/fork` 和 `/resume`。任务运行、队列出现、正常结束、生成变更、失败重试、规划与调整分别看手机窄屏。转发、过期、重复点击、换人、换会话和回调失败不能误执行。检查表单 submit 没有冲突的 behaviors，卡片更新失败可回退，组聊不可导出私聊变更。
 - [ ] **首包直发与节流刷卡（`src/feishu/cards/managed-card.mjs` / `run-card.mjs`）**：首包 Leading-Edge 立即发出（`card.lastFlushAt = 0`，无 400ms 空等）；流式刷卡 Promise 链使用 `.catch(() => {}).then(...)` 防单次失败毒化后续更新；终态严守飞书 Card 2.0 28 KB 字节预算与 UTF-16 安全截断（不劈裂 Emoji 代理项）。
 - [ ] **终态卡片降噪**：普通回复完成后的卡片底部仅保留单条蓝色折叠条（`**N 个步骤已完成**`，最多保留最近 20 条明细），不自动展开红色报错卡片。
 - [ ] **Markdown 与公式排版（`primitives.mjs` / `formula-renderer.mjs`）**：缩进引用、窄表格、围栏代码块、`file:///` 路径与 KaTeX/Playwright 公式异步升级正常；公式临时 PNG 必在 `finally` 清理且浏览器有空闲关闭定时器。
@@ -122,9 +123,10 @@
   5. **防伪造识图**：严禁在底层偷偷调用 OCR 提取文字后对外宣称“原生识图成功”；验收时必须使用**不含任何文字、需要辨认颜色与空间位置的测试图**验证真视觉（见 `L5.1`）。
 - [ ] **纯附件暂存与 `/steer` 竞态**：纯图片/文件静默暂存，后续普通消息或 `/steer` 原子认领；`/clearqueue` / `/clearqueueall` 推进代次（`steer-generation.mjs`）并清理未消费附件。
 
-### L1.4 三引擎执行器、全量 31 个斜杠命令、`/cron` 与防静默降级
+### L1.4 三引擎执行器、斜杠命令、`/cron` 与防静默降级
 - [ ] **30 分钟热会话保活、单写者互斥与热池强制复用（`v0.10.64` 教训）**：Codex / Claude / Antigravity 统一保持 `30 * 60_000`（30 分钟）空闲热保活（`codex-feishu-bridge.mjs:165-168`），单 Bot 最多 1 个热会话；Antigravity 后台观察退出平滑降级入热池（`demoteBackgroundToWarm`）；切模型/渠道/权限模式或 `/new`/`/reset` 立即退休旧热进程，且 `app-server-pool.mjs` 在退休旧空闲进程时必须 `await stop()` 退出后再拉起新进程。**Codex 单写者红线**：新版 Codex CLI 对单 thread 强制独占写锁（`already has an active writer`），因此 `src/codex/runner.mjs` 中所有操作已有 thread 的路径（`runCodexAppServer`、`compactAppServerThread`、`withAppServerThread`、`runGoalLoop`、`prepareProviderBinding`）必须统一经 `appServerPool` 复用同一热进程，严禁绕过热池另起第二个 `codex app-server`（由 `L4 第 1 步` 自动扫描强制拦截）。
-- [ ] **全量 31 个斜杠命令与别名全覆盖（对照 `src/commands/parser.mjs`）**：
+- [ ] **斜杠命令与别名全覆盖（对照 `src/commands/parser.mjs`）**：
+  - 私聊交互见 L1.2，另验 `/side`、`/branch`、`/fork summary`、`/diff git`、`/plan answer`。Claude 的 `/goal` 经 stream-json 原生执行，反重力透传，Codex 保留原生控制器。所有引擎要测未知技能透传。
   - 会话管理（11）：`/new`、`/reset`、`/list`、`/sessions`、`/switch`、`/rename`、`/delete`、`/del`、`/rm`、`/confirm`（`/confirm delete`）、`/compact`
   - 状态与控制（10）：`/help`、`/how`、`/status`、`/now`、`/context`、`/stop`、`/stopall`、`/queue`、`/clearqueue`、`/clearqueueall`
   - 模型、渠道与模式（7）：`/model`（`list|refresh|save|clear|effort`）、`/effort`、`/provider`（`list|save|clear`）、`/fast`、`/mode`（Antigravity）、`/goal`（Codex）、`/steer`
@@ -227,6 +229,7 @@ node --test test/interrupted-upgrade.test.mjs apps/desktop/test/restart-selectio
   - 根目录 `watch-codex-feishu-bridge.ps1`、`install-*-watchdog.ps1`、`start-*.ps1`、`stop-*.ps1`（独立 CLI/守护脚本）：保持 PowerShell 5.1 AST 语法通过，与桌面端受管 Bot 互斥不冲突。
 
 ### L2.7 外部 CLI 升级兼容矩阵
+v0.10.74 的本机协议测试组合为 Codex 0.179.0、Claude Code 2.1.352、Antigravity 1.6.0、Lark CLI 1.0.101。表中的历史版本仅供回归。升级后须以实际进程握手为准。使用独立 Home 和仅本机的模拟上游验证临时请求与分支，另列真实渠道验收情况。禁止用本地模拟代替飞书实发实收。
 外部 CLI 升级极易引发协议或本地存储格式破坏，每次升级任一外部 CLI 时必须核对下表关键适配文件并重跑对应 `smoke:*` 套件：
 
 | 外部 CLI | 当前已验证版本基线（2026-12-14） | 协议/存储高风险适配文件 | 必跑兼容验收 |
@@ -576,12 +579,19 @@ foreach ($bp in $botProcs) { [void]$botPids.Add([int]$bp.ProcessId) }
 $larkProcs = @($allProcs | Where-Object { $_.Name -eq 'lark-cli.exe' -and $botPids.Contains([int]$_.ParentProcessId) })
 $larkPids  = [System.Collections.Generic.HashSet[int]]::new()
 foreach ($lp in $larkProcs) { [void]$larkPids.Add([int]$lp.ProcessId) }
+# 1.0.100/101 的 event _bus 由消费进程拉起，父 PID 不是 Bridge。仅计入已知消费进程的子进程。
+$busProcs = @($allProcs | Where-Object {
+  $_.Name -eq 'lark-cli.exe' -and $larkPids.Contains([int]$_.ParentProcessId) -and
+    $_.CommandLine -match '\bevent\s+_bus\b'
+})
+foreach ($lp in $busProcs) { [void]$larkPids.Add([int]$lp.ProcessId) }
+$larkProcs += $busProcs
 $conProcs  = @($allProcs | Where-Object { $_.Name -eq 'conhost.exe' -and ($botPids.Contains([int]$_.ParentProcessId) -or $larkPids.Contains([int]$_.ParentProcessId)) })
 $knownPids = [System.Collections.Generic.HashSet[int]]::new()
 foreach ($p in ($deskProcs + $botProcs + $larkProcs + $conProcs)) { [void]$knownPids.Add([int]$p.ProcessId) }
 $engProcs  = [System.Collections.Generic.List[object]]::new()
 $queue     = [System.Collections.Generic.Queue[int]]::new()
-foreach ($bp in $botProcs) { $queue.Enqueue([int]$bp.ProcessId) }
+foreach ($bp in ($botProcs + $larkProcs)) { $queue.Enqueue([int]$bp.ProcessId) }
 while ($queue.Count -gt 0) {
   $cur = $queue.Dequeue()
   if ($childrenByParent.ContainsKey($cur)) {
@@ -977,6 +987,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H72-02 | P0 | 用个人目录、项目原件、共享绑定、活跃任务、非空目录和零步 CLI 摘要作对照 | `/delete empty-cache` 仅主用户私聊可见。与 residue 确认码不通用，确认前重查，只能移除受管空条目 |
 | H73-01 | P1 | 从旧版升级到飞桥，核对单翼图标、侧栏、窗口、托盘、快捷方式与卸载项 | Windows 保留 appId、可执行文件名、安装路径和数据根目录。核对旧快捷方式兼容、新图标多尺寸、窄窗口不换行、Ubuntu 路径及启动项 |
 | H73-02 | P0 | Codex 主用户私聊预览闲置空会话，模拟未命名、已命名、占用、输入、历史、文件变更、链接和磁盘写入失败 | `/delete empty-cache` 只移除当前 Bot 当前私聊已预览的闲置空记录。保留当前会话、用户设置与历史。一次性确认，异常时内存与磁盘均保留 |
+| H74-01 | P0 | 主人卡片被转发、原任务结束、会话或渠道已换、确认连续点击、表单过期 | 不泄露私聊差异。只能给原任务补充要求，操作只消费一次，变更范围时拒绝执行 |
+| H74-02 | P1 | 同时运行主请求和临时插问，取消独立请求，规划中调整一次再确认 | 插问不进入主队列、不改主记录。仅新方案能执行一次，取消时清理在途标记 |
+| H74-03 | P1 | Codex 隔离请求、Claude stream-json、Antigravity ACP 与受限配置 | 隔离线程显式禁用环境和能力根目录，Claude 不持久化插问，反重力不向临时请求开放文件和命令工具。核查临时请求退出和分支 ID |
+| H74-04 | P0 | 原始变更含凭据、受保护文件、超长行、嵌套围栏，跨会话点旧补丁 | 敏感或不完整项不可下载。只导出所选会话可见内容，临时补丁随投递清理 |
+| H74-05 | P2 | 对照真实消息、卡片消费者与其 event _bus 子进程，再加入无关 Lark 进程 | 统计包含受管总线，排除无关进程，子进程不重复计数 |
+| H74-06 | P2 | Windows 短暂占用 Firecrawl 的状态文件，另测持续拒绝替换与 JSON 序列化失败 | 短暂占用可恢复，持续占用时有限次重试并报错。旧状态不变，临时文件清理 |
 
 #### 复查依据与已有自动化入口
 
@@ -998,6 +1014,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [0.10.71](../apps/desktop/docs/release-0.10.71.md) | 4 | `empty-new-session-lifecycle.test.mjs`、`v01070-delete-history.test.mjs`、`claude-session-deletion.test.mjs` | `v01071-atomic-state.test.cjs` |
 | [0.10.72](../apps/desktop/docs/release-0.10.72.md) | 2 | `v01070-delete-history.test.mjs`、`v01072-managed-cache.test.mjs` | 在隔离 Home 中验证 Codex 原生归档、恢复和本机目录隔离 |
 | [0.10.73](../apps/desktop/docs/release-0.10.73.md) | 2 | `v01073-empty-cache.test.mjs`、`v01073-feibridge.test.cjs` | 对照旧安装的身份、桌面启动和空记录保护。用临时数据检查失败回滚 |
+| [0.10.74](../apps/desktop/docs/release-0.10.74.md) | 6 | `v01074-interactions.test.mjs`、`tools/firecrawl-router/test_server.py` | 真机确认按钮、持久化隔离、原生 CLI 与新版飞书事件监听 |
 
 在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 
@@ -1014,7 +1031,8 @@ $historyTests = @(
   'test/claude-shared-sessions.test.mjs', 'test/claude-session-deletion.test.mjs', 'test/cloakbrowser-isolation.test.mjs',
   'test/empty-new-session-lifecycle.test.mjs', 'apps/desktop/test/v01071-atomic-state.test.cjs',
   'test/v01072-managed-cache.test.mjs',
-  'test/v01073-empty-cache.test.mjs', 'apps/desktop/test/v01073-feibridge.test.cjs'
+  'test/v01073-empty-cache.test.mjs', 'apps/desktop/test/v01073-feibridge.test.cjs',
+  'test/v01074-interactions.test.mjs'
 )
 & node --test --test-concurrency=1 @historyTests
 if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
@@ -1174,7 +1192,7 @@ function Measure-BridgeScenarioCoverage {
     }
   }
   # 防止整段表格被误删后分母缩小。新增编号可直接参与计分。
-  $counts = @(15,3,2,7,3,5,17,2,15,8,8,4,2,2)
+  $counts = @(15,3,2,7,3,5,17,2,15,8,8,4,2,2,6)
   $baseline = @(
     for ($i=0; $i -lt $counts.Count; $i++) {
       for ($j=1; $j -le $counts[$i]; $j++) { 'H{0}-{1:00}' -f (60+$i),$j }

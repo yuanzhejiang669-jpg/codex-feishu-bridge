@@ -10,6 +10,7 @@ import {
   SWITCH_SESSION_ARG_PATTERN,
 } from "./cards/action-cards.mjs";
 import { RUN_BUTTON_MARKER } from "./cards/run-card-buttons.mjs";
+import { parseTaskSubmit, TASK_ACTIONS, taskArg } from "./cards/task-controls.mjs";
 
 // Each static button behaves as if the owner had typed `text` into the chat.
 export const RUN_BUTTON_ACTIONS = Object.freeze({
@@ -131,6 +132,7 @@ function parseFormSubmitAction(event) {
 
 function validateSpecialActionArg(action, rawArg) {
   const arg = String(rawArg ?? "").trim();
+  if (TASK_ACTIONS.has(action)) return taskArg(action, arg);
   if (action === "switch_session") {
     return SWITCH_SESSION_ARG_PATTERN.test(arg) ? arg : null;
   }
@@ -147,6 +149,7 @@ function validateSpecialActionArg(action, rawArg) {
 // Returns null for anything that is not one of our bridge interactive card controls.
 export function parseRunButtonAction(event) {
   const actionTag = String(event?.action_tag || "");
+  if (actionTag === "button" && String(event?.action_name || "").startsWith("cfb_task_")) return parseTaskSubmit(event);
   if (actionTag !== "button" && actionTag !== "select_static") return null;
   if (actionTag === "button" && FORM_SUBMIT_MAP.has(String(event?.action_name || "").trim())) {
     return parseFormSubmitAction(event);
@@ -154,10 +157,12 @@ export function parseRunButtonAction(event) {
   let value = parseJsonObject(event?.action_value);
   if (!value || value.bridge !== RUN_BUTTON_MARKER) return null;
   const action = String(value.action || "");
-  if (actionTag === "select_static" && action !== "switch_session") return null;
+  if (actionTag === "select_static" && !["switch_session", "changes"].includes(action)) return null;
+  if (actionTag === "select_static" && action === "changes" &&
+      (!/^[a-f0-9]{16}$/.test(value.arg) || !String(event.option || "").startsWith(value.arg + "."))) return null;
   if (action === "apply_model_form" || action === "apply_provider_form") return null;
   const isStatic = Object.prototype.hasOwnProperty.call(RUN_BUTTON_ACTIONS, action);
-  const isSpecial = SPECIAL_CARD_ACTIONS.includes(action);
+  const isSpecial = SPECIAL_CARD_ACTIONS.includes(action) || TASK_ACTIONS.has(action);
   if (!isStatic && !isSpecial) return null;
 
   let arg = "";
@@ -173,6 +178,7 @@ export function parseRunButtonAction(event) {
   const chatType = String(value.chat_type || "");
   if (!runMessageId || !chatId || !["p2p", "group"].includes(chatType)) return null;
   if (event?.chat_id && String(event.chat_id) !== chatId) return null;
+  if (TASK_ACTIONS.has(action) && (chatType !== "p2p" || !event.chat_id || !event.message_id)) return null;
   const operatorUnionId = String(event?.operator_union_id || event?.operator?.union_id || "").trim();
   const chatScoped = value.scope === "chat";
   return {
@@ -196,6 +202,7 @@ export function createCardActionHandler({
   enqueueSynthetic,
   notify,
   sendQuickActionsPanel = null,
+  handleTaskAction = null,
   sendResetConfirmCard = null,
   getRunPrompt = null,
   getRetryInput = null,
@@ -258,6 +265,14 @@ export function createCardActionHandler({
       return;
     }
 
+    if (TASK_ACTIONS.has(parsed.action) || parsed.action === "task_input") {
+      const key = `task:${parsed.chatId}:${parsed.cardMessageId}:${parsed.action}:${parsed.arg || ""}`;
+      if (parsed.eventId && seenRecently("event:" + parsed.eventId, dedupeWindowMs)) return;
+      if (seenRecently(key, shortDebounceMs)) return;
+      await handleTaskAction?.(parsed);
+      return;
+    }
+
     if (parsed.action === "more") {
       const key = `more:${parsed.chatId}:${parsed.cardMessageId || parsed.runMessageId}`;
       if (seenRecently(key, shortDebounceMs)) {
@@ -266,6 +281,7 @@ export function createCardActionHandler({
       }
       if (typeof sendQuickActionsPanel === "function") {
         const sent = await sendQuickActionsPanel({
+          compactMenu: true,
           chatId: parsed.chatId,
           chatType: parsed.chatType,
           runMessageId: parsed.runMessageId,

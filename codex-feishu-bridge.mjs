@@ -87,6 +87,7 @@ import { createSessionInventory } from "./src/sessions/inventory.mjs";
 import { createRunCardRenderer } from "./src/feishu/cards/run-card.mjs";
 import { createCodexRunner } from "./src/codex/runner.mjs";
 import { createCommandRouter } from "./src/commands/router.mjs";
+import { LEVEL_A_COMMANDS, needsEngineQueue } from "./src/commands/parser.mjs";
 import { createBridgeLifecycle } from "./src/runtime/lifecycle.mjs";
 import { applyFeatureConfig, createInteractionFeatures } from "./src/runtime/interaction-features.mjs";
 
@@ -668,11 +669,6 @@ const eventReplayGuard = createEventReplayGuard({
   graceMs: CONFIG.eventReplayGraceMs,
 });
 const chatCommandQueue = createChatCommandQueue();
-const LEVEL_A_COMMANDS = new Set([
-  "/help", "/status", "/now", "/how", "/queue",
-  "/clearqueue", "/clearqueueall", "/stop", "/stopall",
-  "/approve", "/deny",
-]);
 const eventDispatcher = createEventDispatcher({
   maxConcurrent: CONFIG.maxConcurrent,
   chatIdOf,
@@ -715,7 +711,7 @@ const bridgeRuntime = {
   desktopCodexStateDbPath, desktopCodexSessionIndexPath, desktopCodexGlobalStatePath, desktopCodexSidebarLockPath,
   deletedThreadsFileName, shouldMirrorDesktopCodexHome,
   seenEvents, rememberEvent, activeRunStore, activeRuns, clearActiveRun, recordActiveRun, saveActiveRuns, touchActiveRun,
-  clearActiveRunSafely, recordActiveRunSafely, touchActiveRunSafely, eventAccessContext, recordChatScope, isOwnerDm,
+  clearActiveRunSafely, recordActiveRunSafely, touchActiveRunSafely, eventAccessContext, recordChatScope, isOwnerDm, attachSenderUnionId,
   pendingAttachmentStore, addPendingAttachments, cleanupPendingAttachments, dropPendingAttachmentsByMessageId,
   dropPendingAttachmentsForMessage, takePendingAttachments, withAttachmentLock,
   recalledMessageStore, isMessageRecalled, rememberRecalledMessage,
@@ -922,16 +918,7 @@ function handleRecallEvent(rawEvent) {
 }
 
 function isLevelCCommand(command) {
-  if (!command?.name) return false;
-  if (CONFIG.engine === 'claude') {
-    return command.name === '/compact'
-      || (command.name === '/model' && /^test(?:\s|$)/i.test(String(command.rest || '').trim()));
-  }
-  if (CONFIG.engine === 'codex') {
-    return command.name === '/compact'
-      || (command.name === '/model' && /^(?:test|check)(?:\s|$)/i.test(String(command.rest || '').trim()));
-  }
-  return false;
+  return needsEngineQueue(CONFIG.engine, command);
 }
 
 function routeSideEvent(eventKey, event) { return bridgeRuntime.interactionFeatures?.routeSideEvent(eventKey, event) ?? false; }
@@ -977,8 +964,8 @@ async function handleOutOfBandCommand(rawEvent, command) {
     senderId: event.sender_id,
     messageType: event.message_type,
     command: command.name,
-    commandText: String(command.text || "").slice(0, 200),
-    contentPreview: userTextFromContent(event.content).slice(0, 200),
+    commandText: command.name,
+    contentPreview: command.name,
   });
   const executeCommand = async () => {
     try {
@@ -1168,10 +1155,16 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   await syncChatSessionsWithCodex(chatId, { ensureRunnableCurrent: false, reason: "message-preflight", event });
   const accessCtx = recordChatScope(chatId, event);
   const session = getSession(chatId, accessCtx);
+  const tasks = bridgeRuntime.interactionFeatures?.tasks;
+  if (event.synthetic && event.sessionGuard && !tasks?.matches(event, session)) {
+    await sendText(chatId, "会话、渠道或任务进度已变化，已取消旧卡片的操作。", "stale-action", messageId);
+    return;
+  }
   if (await maybeRouteMessageToGoal(chatId, event, session, userContent, messageId)) {
     return;
   }
   const cardState = createRunState(session, event, userContent);
+  tasks?.prepareRun(cardState);
   bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, userContent, event.attachments, attachmentFailures.length > 0, event.retryOriginalMessageId || messageId);
   let card = null;
   let activeRunRecorded = recordActiveRunSafely({
@@ -1186,6 +1179,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   let latestCardState = cardState;
   let lastCardTickAt = Date.now();
   const updateCard = async (state) => {
+    if (state.terminal === "done") tasks?.finishRun(state);
     latestCardState = state;
     if (!card) return;
     if (activeRunRecorded && state.terminal === "running") touchActiveRunSafely(messageId);
@@ -1364,6 +1358,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     const sessionUpdatedAtBeforeTurn = session.updatedAt ?? null;
     appendHistory(session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`);
     const result = await runCodex(event, session, cardState, updateCard, { sessionUpdatedAtBeforeTurn });
+    tasks?.finishRun(cardState);
     await awaitCardOpenBounded();
     appendHistory(session, "assistant", result.text);
     codexRunner.syncWarmSessionStamp?.(chatId, session);

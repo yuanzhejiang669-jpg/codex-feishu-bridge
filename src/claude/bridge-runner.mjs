@@ -840,11 +840,37 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
+  async function askSide(session, { signal, prompt }) {
+    const selected = settings(session);
+    const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
+    const client = createClient({
+      command: config.claudeCli.command, cwd: session.claudeWorkspace || config.workspace,
+      home: sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome,
+      toolHome: config.claudeHome, provider, sessionId: crypto.randomUUID(), resume: false,
+      model: selected.model, effort: selected.reasoning, permissionMode: 'plan',
+      persistSession: false, disableMcp: true, tools: '', keepAlive: false,
+      onPermission: async () => false,
+      onStarted: child => activeChildren.set(child.pid, { child, label: 'Claude side' }),
+      onClosed: child => activeChildren.delete(child.pid),
+    });
+    const stop = () => { client.interrupt?.(); void client.close?.(); };
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      signal.throwIfAborted();
+      return (await client.run(claudeContent(prompt, []))).result;
+    } finally {
+      signal.removeEventListener('abort', stop);
+      await client.close?.();
+    }
+  }
+
   async function runInternal(event, session, state, onState, contentOverride, options = {}) {
     if (session.engine && session.engine !== 'claude') throw new Error('该会话属于其他内核，请新建 Claude 会话');
     const selected = settings(session);
     const definition = providers().find((item) => item.id === selected.provider);
     const runtimeProvider = resolveProviderRuntimePayload(definition, selected.model);
+    const forkFrom = !session.claudeSessionId && session.claudeForkFrom || '';
+    if (forkFrom && session.claudeForkProvider !== selected.provider) throw new Error('请切回建立分支时的渠道，再发送分支的首条消息。');
     const handoffPrepared = prepareClaudeCrossProviderHandoff(session, selected.provider);
     if (handoffPrepared !== 'unchanged') {
       await retireWarmSession(event.chat_id, 'provider-change');
@@ -881,6 +907,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     let releaseSession = null;
 
     const turnOnSession = (id) => {
+      if (forkFrom && (!id || id === forkFrom)) throw new Error('Claude 未创建独立分支');
+      session.claudeForkFrom = '';
+      session.claudeForkProvider = '';
       session.engine = 'claude';
       session.claudeSessionId = id;
       session.claudeSessionProvider = selected.provider;
@@ -888,6 +917,8 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     };
     const turnOnPermission = (request) => (selected.permissionMode === 'bypassPermissions' ? true : requestPermission(event, request));
     const turnOnEvent = (item) => {
+      if (item.type === 'tool_end') state?.captureChange?.(item);
+      if (item.type === 'rate_limit') state?.captureLimit?.(item.info);
       if (item.type === 'permission_cancelled') {
         for (const [token, pending] of permissions) if (pending.id === item.id) { pending.resolve(false); permissions.delete(token); }
       }
@@ -1079,7 +1110,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       if (!reusedWarm) {
         client = createClient({ command: config.claudeCli.command, cwd: workspace,
           home: nativeHome, toolHome: config.claudeHome, provider: runtimeProvider,
-          sessionId, resume: Boolean(session.claudeSessionId), model: selected.model, effort: selected.reasoning,
+          sessionId, resume: Boolean(session.claudeSessionId), forkFrom, model: selected.model, effort: selected.reasoning,
           permissionMode: selected.permissionMode, disableMcp: config.disableMcp, keepAlive: IDLE_TTL_MS > 0,
           allowedTools: ['Read', 'Glob', 'Grep', 'LS', 'Skill', 'mcp__feishu_bridge__current_conversation'],
           additionalDirectories: [config.claudeToolsRoot, workspace !== config.workspace ? config.workspace : ''].filter((dir) => dir && fs.existsSync(dir)),
@@ -1336,6 +1367,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         ? (sharedSessions.acquireAsync ? await sharedSessions.acquireAsync(session, 'reset') : sharedSessions.acquire(session, 'reset'))
         : null;
       try {
+        session.claudeForkFrom = ''; session.claudeForkProvider = '';
         session.claudeSessionId = ''; session.claudeSessionProvider = ''; session.pendingProviderHandoff = null; session.initialGoal = ''; session.messages = []; session.lastContextUsage = null; session.lastContextPeakUsage = null; session.lastTokenUsage = null;
         session.lastCompactedAt = null;
         if (sharedSessions?.saveSessionsAsync) await sharedSessions.saveSessionsAsync();
@@ -1474,7 +1506,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
     if (['/goal', '/fast'].includes(command.name)) {
       await reply(command.name === '/goal'
-        ? 'Codex 原生 Goal 是 Codex 专属能力，当前 Claude CLI 未接入等价接口。可直接发送目标让 Claude 执行。'
+        ? '请通过普通消息发送 /goal 完成条件，由 Claude Code 原生处理。'
         : 'Codex Fast 是 Codex 专属服务档位，不能直接应用于 Claude 渠道。当前 Claude 模型和思考强度保持原设置。'); return true;
     }
     return false;
@@ -1501,5 +1533,5 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     permissions.clear();
     for (const timer of permissionTimers) clearTimeout(timer);
   }
-  return { run, settings, handleCommand, stopBackground, hasBackground, backgroundTaskCount, retireWarm, hasWarm, syncWarmSessionStamp, close };
+  return { run, settings, askSide, handleCommand, stopBackground, hasBackground, backgroundTaskCount, retireWarm, hasWarm, syncWarmSessionStamp, close };
 }

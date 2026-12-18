@@ -3,6 +3,7 @@ import path from "node:path";
 import { handleCronCommand as runCronCommand } from "../commands/cron-command.mjs";
 import { createBotMenuHandler } from "../feishu/bot-menu.mjs";
 import { createCardActionHandler } from "../feishu/card-actions.mjs";
+import { createTaskInteractions } from "../commands/task-interactions.mjs";
 import {
   buildDeleteConfirmCard,
   buildModelControlCard,
@@ -86,9 +87,11 @@ export function createInteractionFeatures(runtime) {
     return { text, originalMessageId: entry.originalMessageId, attachments: entry.attachments.map(item => ({ ...item })) };
   }
 
-  async function sendQuickActionsPanel({ chatId, chatType, runMessageId = "", eventId = "" } = {}) {
+  async function sendQuickActionsPanel({ chatId, chatType, runMessageId = "", eventId = "", compactMenu = false } = {}) {
     if (!features.cardButtons) return false;
-    const card = buildQuickActionsCard({ chatId, chatType, runMessageId });
+    const session = chatType === "p2p" ? runtime.getSession?.(chatId) : null;
+    const card = buildQuickActionsCard({ chatId, chatType, runMessageId, engine: session && CONFIG.engine,
+      sessionId: session?.id, compactMenu });
     if (!card) return false;
     return sendInteractiveCard(runtime.larkJsonWithData, {
       chatId,
@@ -244,7 +247,9 @@ export function createInteractionFeatures(runtime) {
     });
   }
 
+  const tasks = createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, sendQuickActionsPanel });
   const handleCardAction = createCardActionHandler({
+    handleTaskAction: tasks.handleCard,
     isOwner,
     isRunActive: (runMessageId, chatId = "") => {
       const runs = runtime.activeRuns?.runs || {};
@@ -313,6 +318,7 @@ export function createInteractionFeatures(runtime) {
   }
 
   function dispose() {
+    tasks.dispose();
     scheduler?.stop();
     scheduler = null;
   }
@@ -320,6 +326,7 @@ export function createInteractionFeatures(runtime) {
   runtime.shutdownCallbacks?.add(dispose);
   return {
     features,
+    tasks,
     isOwner,
     cronJobs,
     rememberRunPrompt,

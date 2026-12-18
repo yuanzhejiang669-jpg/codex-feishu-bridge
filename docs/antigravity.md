@@ -28,7 +28,7 @@ Only IDs accepted by the current CLI's native model directory are selectable. Op
 
 Bridge commands: `/help`, `/new`, `/reset`, `/list`, `/sessions`, `/switch`, `/rename`, `/delete`, `/confirm`, `/status`, `/now`, `/how`, `/context`, `/provider`, `/model`, `/effort`, `/mode`, `/approve`, `/deny`, `/stop`, `/stopall`, `/queue`, `/clearqueue`, `/clearqueueall`.
 
-Native Skills and native slash commands such as `/compact` and `/plan` travel through the regular task queue. `/context` reads native usage events; it is not sent to the model as a fake native command. Model and effort values are checked by the native CLI, without silent fallback. `/provider save` and `/model save` set this Bot's defaults; `clear` removes the corresponding session overrides.
+Native skills, `/compact` and `/goal` travel through the regular task queue. Since v0.10.74, `/plan` and `/btw` use a separate ACP request with an isolated reader profile. `/mode plan` still sets the persistent permission mode. `/fork` calls `session/fork` on supported managed sessions. For desktop conversations use `/fork summary`. `/usage` queries official quota when available. `/context` reads native usage events. The CLI checks model and effort values. `/provider save` and `/model save` set defaults and `clear` removes the corresponding session overrides.
 
 `/delete` previews and confirms removal of the shared Bridge binding across Bots. **It does not erase native Antigravity history or workspace files.**
 

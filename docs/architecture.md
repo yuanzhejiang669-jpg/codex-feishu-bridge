@@ -1,5 +1,11 @@
 # 架构说明
 
+## 单任务交互与临时请求（v0.10.74）
+
+普通消息继续经过原队列和热进程池。`src/commands/parser.mjs` 按命令决定是否可立即处理。`src/commands/task-interactions.mjs` 在主人私聊中管理临时请求、表单、方案和差异快照。`src/feishu/cards/task-controls.mjs` 负责构造飞书卡片。交互回调复用原有主人校验。计划确认和持续目标回到原执行链，排队取出时再次检查会话与设置。插问、规划、回顾、审查各自使用当前渠道的独立请求，不续写主线程。两次同名请求仍按事件区分。
+
+代码差异来源由 `src/commands/changes.mjs` 标记。Codex 取本轮聚合差异，Claude 取成功的结构化编辑结果，反重力取 ACP 成功编辑的前后文本。只在显式 `/diff git` 时读取 Git 仓库，避免普通消息触发目录扫描。快照最多 8 份，各 384 KiB，30 分钟内可查看。大变更和过滤项明确标注。逐项、逐页在原卡更新，失败时回退到新卡或文本。
+
 飞桥 FeiBridge（原 Codex Feishu Bridge）由 **桌面管理层（Electron 统一三引擎控制台）** 与 **Bridge 消息执行层（Node.js 多引擎运行内核）** 组成。桌面客户端负责安装运行时、管理三引擎受管 Bot、账号与渠道凭据、跨引擎 MCP / Skills、进程生命周期与应用内更新；Bridge 引擎负责将飞书消息事件分发给对应的本机 CLI 引擎，并将实时进度与结果回写飞书。
 
 桌面快捷方式显示「飞桥」，窗口与托盘使用「飞桥 FeiBridge」。Windows 通过原 appId、可执行文件名和卸载注册项识别安装。Ubuntu 保留原 DEB 包名、安装目录和启动命令。图标由 `apps/desktop/resources/icon.svg` 统一生成。

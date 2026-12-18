@@ -30,10 +30,13 @@ automatically without `save`. `/model save effort` saves only effort, not a
 temporary model selection. Configured compaction window is displayed separately
 from the model's unreported context capacity.
 
-Codex native Goal and Codex Fast service tiers have no equivalent integration in
-this Claude adapter. Their commands explain the limitation without falling
-through to a Codex client or reporting false success. Claude CLI/model/provider
-capabilities and SDK-supplied proprietary tools are not asserted to be identical.
+Since v0.10.74, Claude Code handles `/goal` in its stream-json session. Send `/stop`
+to interrupt a running turn and `/goal clear` to clear the native goal. The
+Codex-specific `/fast` service tier remains unavailable through this adapter.
+The [task controls](../apps/desktop/docs/release-0.10.74.md) include `/plan`,
+`/btw`, `/diff` and `/usage`. The first prompt in a new Claude branch uses
+`--resume <source> --fork-session --session-id <new>`. Retain the original until
+that first turn succeeds. Changes to files in the shared workspace affect both.
 
 Native protocol verification uses an isolated Home and local mock Anthropic SSE
 gateway. It checks a real shell tool plus steering and a manual compact boundary;

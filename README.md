@@ -18,7 +18,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.73 未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.74 未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -108,7 +108,20 @@
 /confirm delete <序号>     # 二次确认后执行安全清理
 
 # 运行与队列控制
-/steer <补充说明>          # 向进行中任务补充要求（Codex / Claude 支持流式注入）
+/steer <补充说明>          # 对正在运行的任务补充要求
+/btw <问题>                # 独立插问，不排在当前任务后面
+/plan <任务>               # 只规划一次，核对方案再执行
+/plan adjust <修改意见>    # 调整最新预览，旧确认失效
+/plan cancel               # 停止规划或放弃待确认方案
+/goal <完成条件>           # 使用当前引擎的原生持续执行，可能消耗额外额度
+/recap                     # 基于近期聊天回顾进度
+/fork [标题]               # 创建独立会话分支，工作区仍然共享
+/resume [序号或 ID]        # 打开列表或切回已有会话
+/diff                      # 查看本会话最近一次可用的代码变更
+/diff git                  # 显式核对当前 Git 仓库相对 HEAD 的已跟踪变化
+/review                    # 请当前引擎只读审查最近的变更片段
+/usage                     # 查看上下文和可核实的渠道额度
+/actions                   # 更多操作面板
 /stop    /stop queue  /stop all  /stopall
 /queue   /clearqueue  /clearqueueall
 /compact [focus]           # 触发原生上下文压缩
@@ -175,7 +188,8 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.73 更新说明（飞桥新图标与三引擎空缓存清理）](apps/desktop/docs/release-0.10.73.md)**
+- **[v0.10.74 更新说明（三引擎先规划、临时插问、分支与代码变化）](apps/desktop/docs/release-0.10.74.md)**
+- [v0.10.73 更新说明（飞桥新图标与三引擎空缓存清理）](apps/desktop/docs/release-0.10.73.md)
 - **[v0.10.72 更新说明（换渠道后自动归档、桌面索引与空缓存核对）](apps/desktop/docs/release-0.10.72.md)**
 - **[v0.10.71 更新说明（写盘失败保护、重载队列和纯数字会话 ID）](apps/desktop/docs/release-0.10.71.md)**
 - **[v0.10.70 更新说明（跨渠道会话删除、历史缓存和侧栏标题）](apps/desktop/docs/release-0.10.70.md)**

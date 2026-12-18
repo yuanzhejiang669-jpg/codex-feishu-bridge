@@ -314,7 +314,8 @@ test('Antigravity /model shows real active ID, /model list shows clean base mode
 test('Codex parser supports /effort and passes unknown native /skills through; protocol preserves codexWorkspace', () => {
   assert.deepEqual(parseCommand('/effort high', { engine: 'codex' }), { name: '/effort', rest: 'high', text: '/effort high' });
   assert.deepEqual(parseCommand('/effort clear', { engine: 'codex' }), { name: '/effort', rest: 'clear', text: '/effort clear' });
-  assert.equal(parseCommand('/plan refactor auth', { engine: 'codex' }), null);
+  assert.deepEqual(parseCommand('/plan refactor auth', { engine: 'codex' }),
+    { name: '/plan', rest: 'refactor auth', text: '/plan refactor auth' });
   assert.equal(parseCommand('/my-custom-skill arg', { engine: 'codex' }), null);
 
   const protocol = createAppServerProtocol({
@@ -454,7 +455,10 @@ test('Claude defaults to bypassPermissions, raises line limit to >=128MiB, fixes
 });
 
 test('Antigravity supports native /goal & /compact pass-through plus batch/range /delete 1 3-4 across Bridge & native stores with busy/SEC-001 guards', async (t) => {
-  for (const cmd of ['/goal build x', '/compact', '/plan step 1', '/boost deep', '/teamwork big', '/swarm run', '/schedule every 5m', '/browser open', '/grill-me', '/learn', '/btw hi']) {
+  for (const cmd of ['/plan step 1', '/btw hi']) {
+    assert.equal(parseCommand(cmd, { engine: 'antigravity' }).name, cmd.split(' ')[0]);
+  }
+  for (const cmd of ['/goal build x', '/compact', '/boost deep', '/teamwork big', '/swarm run', '/schedule every 5m', '/browser open', '/grill-me', '/learn']) {
     assert.equal(parseCommand(cmd, { engine: 'antigravity' }), null, `${cmd} should pass through natively`);
   }
   assert.equal(parseCommand('/steer 1', { engine: 'antigravity' })?.name, '/steer');

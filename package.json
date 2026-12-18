@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0",
+    "diff": "9.0.0",
     "katex": "^0.19.1",
     "markdown-it": "^15.0.0",
     "playwright-core": "^1.55.0",
