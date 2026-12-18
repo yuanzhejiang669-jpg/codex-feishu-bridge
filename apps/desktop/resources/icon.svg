@@ -1,8 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <rect width="1024" height="1024" rx="208" fill="#20252b"/>
-  <path d="M250 326h142v72H322v228h70v72H250V326zm524 0H632v72h70v228h-70v72h142V326z" fill="#f2c94c"/>
-  <rect x="438" y="438" width="148" height="148" rx="32" fill="#f7f8fa"/>
-  <path d="M392 512h46m148 0h46" stroke="#2f8a70" stroke-width="52" stroke-linecap="round"/>
-  <circle cx="512" cy="512" r="28" fill="#2f8a70"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254">
+  <title>飞桥 FeiBridge</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#0082fc"/>
+      <stop offset=".48" stop-color="#0149f9"/>
+      <stop offset="1" stop-color="#0014e0"/>
+    </linearGradient>
+  </defs>
+  <rect x="21" y="24" width="1212" height="1206" rx="254" fill="url(#sky)"/>
+  <path fill="#fff" d="M117 942V869Q117 865 120 861
+    C238 721 419 684 589 640
+    C804 585 1039 471 1164 307Q1171 301 1168 313
+    C1120 508 984 637 791 690
+    C917 686 1020 622 1110 574Q1117 571 1113 579
+    C1072 686 989 717 897 762
+    Q829 796 829 869V942Q829 948 823 948H762Q756 948 756 942V921
+    C756 822 654 756 524 756C414 756 292 809 245 915
+    Q243 920 243 926V942Q243 948 237 948H123Q117 948 117 942Z"/>
 </svg>
 

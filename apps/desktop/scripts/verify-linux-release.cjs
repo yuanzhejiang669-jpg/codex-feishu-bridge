@@ -38,6 +38,14 @@ try {
   visit(temporary);
   if (roots.length !== 1) throw new Error(`Expected one packaged Linux resources directory, found ${roots.length}`);
   const resources = roots[0];
+  if (path.relative(temporary, path.dirname(resources)) !== 'opt/Codex Feishu Bridge') {
+    throw new Error('Ubuntu upgrade must keep the previous installation directory');
+  }
+  const launchEntry = fs.readFileSync(path.join(temporary, 'usr/share/applications', packageJson.desktopName), 'utf8');
+  if (!/^Name=飞桥 FeiBridge$/m.test(launchEntry) ||
+      !/^Exec=.*\/opt\/Codex Feishu Bridge\/codex-feishu-bridge/m.test(launchEntry)) {
+    throw new Error('FeiBridge app name or Ubuntu launcher path mismatch');
+  }
   const nodePath = path.join(resources, "tools", "node");
   const larkPath = path.join(resources, "tools", "lark-cli");
   const manifestPath = path.join(resources, "tools", "manifest.json");

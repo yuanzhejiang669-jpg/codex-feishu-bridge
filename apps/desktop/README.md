@@ -1,4 +1,6 @@
-# Codex Feishu Bridge Desktop
+# 飞桥 FeiBridge Desktop
+
+The **[v0.10.73 release notes](docs/release-0.10.73.md)** describe the new desktop identity and the owner-only empty-cache command for all three engines. The existing Codex Feishu Bridge installation and Bot data remain in place.
 
 The integrated three-engine desktop console manages **Codex CLI**, **Claude Code CLI**, and **Antigravity CLI (ACP)** Bots, provider credentials, shared MCP/Skills libraries, Android wireless ADB control, and optional encrypted Feishu Direct HTTPS API acceleration.
 
@@ -12,12 +14,12 @@ The **[v0.10.70 release notes](docs/release-0.10.70.md)** cover deletion across 
 
 See also the release notes for [v0.10.68](docs/release-0.10.68.md), [v0.10.67](docs/release-0.10.67.md), [v0.10.66](docs/release-0.10.66.md), [v0.10.65](docs/release-0.10.65.md), [v0.10.64](docs/release-0.10.64.md), [v0.10.63](docs/release-0.10.63.md), [v0.10.62](docs/release-0.10.62.md), [v0.10.61](docs/release-0.10.61.md), [v0.10.60](docs/release-0.10.60.md), [v0.10.59](docs/release-0.10.59.md), and [v0.10.50–v0.10.58](docs/release-0.10.58.md).
 
-The v0.10.72 release includes Windows and Ubuntu x64 installers. There is no macOS installer for this release. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
+The v0.10.73 release includes Windows and Ubuntu x64 installers. There is no macOS installer for this release. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
 
 ## User workflow
 
 1. Download the installer for your platform from the [latest stable GitHub release](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases/latest).
-2. Launch **Codex Feishu Bridge** from the normal OS application entry.
+2. Launch **飞桥** (FeiBridge) from the normal OS application entry.
 3. Confirm runtime compatibility on the System page.
 4. Create a Bot with existing Feishu credentials or in-client QR registration, or adopt a compatible legacy Bot.
 5. Configure Providers and selectively migrate MCP servers and Skills into isolated Codex Homes.

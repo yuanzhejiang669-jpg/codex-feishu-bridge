@@ -1,5 +1,5 @@
 appId: io.github.codex-feishu-bridge.desktop
-productName: Codex Feishu Bridge
+productName: 飞桥 FeiBridge
 copyright: Copyright 2026 Codex Feishu Bridge contributors
 
 directories:
@@ -38,6 +38,8 @@ extraResources:
       - "**/*"
 
 win:
+  # Preserve the install path, updater entry point and saved login items.
+  executableName: Codex Feishu Bridge
   artifactName: Codex-Feishu-Bridge-Setup-${version}.${ext}
   icon: resources/icon.ico
   extraResources:
@@ -51,6 +53,7 @@ win:
         - x64
 
 nsis:
+  shortcutName: 飞桥
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
@@ -58,6 +61,7 @@ nsis:
   deleteAppDataOnUninstall: false
 
 mac:
+  executableName: Codex Feishu Bridge
   artifactName: Codex-Feishu-Bridge-${version}-mac-${arch}.${ext}
   icon: resources/icon.png
   category: public.app-category.developer-tools
@@ -83,6 +87,10 @@ dmg:
   sign: false
 
 linux:
+  # The deb build keeps the legacy /opt prefix for in-place upgrades.
+  desktop:
+    entry:
+      Name: 飞桥 FeiBridge
   artifactName: Codex-Feishu-Bridge-${version}-linux-${arch}.${ext}
   icon: resources/icon.png
   category: Development

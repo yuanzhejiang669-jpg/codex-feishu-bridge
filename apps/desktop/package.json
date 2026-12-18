@@ -1,8 +1,8 @@
 {
   "name": "codex-feishu-bridge-desktop",
-  "version": "0.10.72",
+  "version": "0.10.73",
   "private": true,
-  "description": "Windows, macOS, and Linux desktop client for Codex Feishu Bridge",
+  "description": "FeiBridge desktop console for local Codex, Claude and Antigravity assistants in Feishu",
   "desktopName": "codex-feishu-bridge.desktop",
   "main": "src/main/index.cjs",
   "homepage": "https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge",
@@ -30,7 +30,7 @@
     "verify:release": "node scripts/verify-release.cjs",
     "dist:win": "npm run check:windows-script && npm run proxy:install && npm run smoke:protocol-proxy && npm run generate:icons && npm run stage:engine && electron-builder --win --x64 --publish never && npm run checksums && npm run verify:release",
     "dist:mac": "npm run proxy:install && npm run smoke:protocol-proxy && npm run generate:icons && npm run stage:engine && npm run prepare:mac-tools && node scripts/run-electron-builder.cjs --mac dmg zip --x64 --arm64 --publish never && npm run checksums:mac && node scripts/verify-mac-release.cjs",
-    "dist:linux": "npm run proxy:install && npm run smoke:protocol-proxy && npm run generate:icons && npm run stage:engine && npm run prepare:linux-tools && node scripts/run-electron-builder.cjs --linux deb --x64 --publish never && npm run checksums:linux && node scripts/verify-linux-release.cjs"
+    "dist:linux": "npm run proxy:install && npm run smoke:protocol-proxy && npm run generate:icons && npm run stage:engine && npm run prepare:linux-tools && node scripts/run-electron-builder.cjs --linux deb --x64 -c.productName=\"Codex Feishu Bridge\" --publish never && npm run checksums:linux && node scripts/verify-linux-release.cjs"
   },
   "devDependencies": {
     "electron": "43.1.0",

@@ -242,10 +242,11 @@ try {
         throw "Installed executable version mismatch: expected $ExpectedVersion, actual $installedVersion"
     }
 
-    $uninstall = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -like 'Codex Feishu Bridge*' } |
-        Sort-Object DisplayVersion -Descending |
-        Select-Object -First 1
+    # The NSIS appId (and therefore its uninstall key) stays fixed across the rename.
+    $uninstall = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\b45c75ab-9460-5829-bd9d-6c299cca9287' -ErrorAction SilentlyContinue
+    if ($uninstall -and (($uninstall.DisplayIcon -replace ',0$', '').Trim('"') -ne $installedFullPath)) {
+        throw 'Windows uninstall registry points at a different executable'
+    }
     if ($null -eq $uninstall -or (Normalize-ReleaseVersion $uninstall.DisplayVersion) -ne (Normalize-ReleaseVersion $ExpectedVersion)) {
         throw "Windows uninstall registry version mismatch: $($uninstall.DisplayVersion)"
     }

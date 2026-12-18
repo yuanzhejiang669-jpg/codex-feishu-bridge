@@ -154,7 +154,7 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
-              --title "Codex Feishu Bridge $GITHUB_REF_NAME" --generate-notes --latest
+              --title "飞桥 FeiBridge $GITHUB_REF_NAME" --generate-notes --latest
           fi
 
   publish-linux:
@@ -184,5 +184,5 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "$deb" "$checksums" --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$GITHUB_REF_NAME" "$deb" "$checksums" --repo "$GITHUB_REPOSITORY" \
-              --title "Codex Feishu Bridge ${version} Ubuntu" --generate-notes --prerelease
+              --title "飞桥 FeiBridge ${version} Ubuntu" --generate-notes --prerelease
           fi

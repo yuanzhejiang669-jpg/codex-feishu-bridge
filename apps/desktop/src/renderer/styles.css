@@ -157,15 +157,9 @@ a:focus-visible,
 }
 
 .brand-mark {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, #1D4ED8 0%, #4F46E5 100%);
-  color: #FFFFFF;
-  font-weight: 700;
-  font-size: var(--text-sm);
-  display: grid;
-  place-items: center;
+  display: block;
+  width: 32px;
+  height: 32px;
   flex-shrink: 0;
 }
 
@@ -1387,6 +1381,15 @@ a:focus-visible,
 @media (max-width: 1020px) {
   :root {
     --sidebar-w: 184px;
+  }
+
+  .nav-item {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+
+  .nav-badge {
+    padding-inline: 4px;
   }
 
   .kpi-grid {

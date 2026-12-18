@@ -16,7 +16,12 @@ if ($InstalledExecutable) {
   $workingDirectory = Split-Path $target -Parent
 } else {
   if (-not $ShortcutPath) {
-    $ShortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Codex Feishu Bridge.lnk'
+    $programs = [Environment]::GetFolderPath('Programs')
+    # Build the Unicode shortcut name without depending on the PowerShell 5.1 code page.
+    $ShortcutPath = Join-Path $programs ('{0}{1}.lnk' -f [char]0x98DE, [char]0x6865)
+    if (-not (Test-Path -LiteralPath $ShortcutPath -PathType Leaf)) {
+      $ShortcutPath = Join-Path $programs 'Codex Feishu Bridge.lnk'
+    }
   }
   $launchPath = (Resolve-Path -LiteralPath $ShortcutPath).Path
   $links = New-Object -ComObject WScript.Shell

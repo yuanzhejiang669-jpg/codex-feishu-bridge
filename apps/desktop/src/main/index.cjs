@@ -1166,6 +1166,8 @@ function revealMainWindow() {
 }
 
 const windowReadiness = createWindowReadiness(revealMainWindow);
+const desktopName = "飞桥 FeiBridge";
+const desktopIcon = path.join(__dirname, "..", "renderer", "icon.png");
 
 function showMainWindow() {
   windowReadiness.requestShow();
@@ -1173,13 +1175,12 @@ function showMainWindow() {
 
 function createTray() {
   if (tray || smokeTest || capturePath) return;
-  const iconPath = path.join(__dirname, "..", "renderer", "icon.png");
-  const icon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  const icon = nativeImage.createFromPath(desktopIcon).resize({ width: 16, height: 16 });
   if (icon.isEmpty()) return;
   tray = new Tray(icon);
-  tray.setToolTip("Codex Feishu Bridge");
+  tray.setToolTip(desktopName);
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: "打开 Codex 飞书 Bridge", click: showMainWindow },
+    { label: "打开飞桥", click: showMainWindow },
     { type: "separator" },
     {
       label: "仅退出界面（保持后台 Bot 运行）",
@@ -1222,7 +1223,8 @@ function createWindow({ showOnReady = false } = {}) {
     minHeight: 620,
     show: false,
     backgroundColor: "#f4f6f9",
-    title: "Codex Feishu Bridge",
+    title: desktopName + " · 本地智能体控制台",
+    icon: desktopIcon,
     webPreferences: {
       preload: path.join(__dirname, "..", "preload", "index.cjs"),
       contextIsolation: true,
@@ -1307,6 +1309,16 @@ function createWindow({ showOnReady = false } = {}) {
                   if (sub12pxSamples.length < 5) sub12pxSamples.push({ tag: el.tagName, text: el.textContent.trim().slice(0, 40), fontSize });
                 }
               }
+              const logo = document.querySelector('.brand-mark');
+              const brandTitle = document.querySelector('.brand-title');
+              const brandReady = logo?.complete && logo.naturalWidth > 0 && brandTitle?.textContent === '飞桥 FeiBridge'
+                && ['.brand', '.brand-title', '.brand-sub', '[data-view="system"] .nav-left'].every(selector => {
+                  const el = document.querySelector(selector);
+                  if (!el || el.scrollWidth > el.clientWidth) return false;
+                  const style = getComputedStyle(el);
+                  const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5;
+                  return selector === '.brand' || el.offsetHeight <= Math.ceil(line);
+                });
               const botsTable = document.querySelector('#bots-table');
               const botsViewBotListTopY = botsTable ? Math.round(botsTable.getBoundingClientRect().top) : null;
               const wizardSupportsAllThreeEngines = ['codex', 'claude', 'antigravity'].every(
@@ -1319,6 +1331,7 @@ function createWindow({ showOnReady = false } = {}) {
                 navViews,
                 activeView: document.querySelector('.nav-item.active')?.dataset.view || '',
                 horizontalOverflow,
+                brandReady: Boolean(brandReady),
                 sub12pxTextCount,
                 sub12pxSamples,
                 botsViewBotListTopY,
@@ -1335,6 +1348,7 @@ function createWindow({ showOnReady = false } = {}) {
               report.version !== `v${app.getVersion()}`
               || report.errorBandVisible !== false
               || !navMatches
+              || report.brandReady !== true
               || report.horizontalOverflow !== false
               || report.sub12pxTextCount !== 0
               || (captureView === 'bots' && (typeof report.botsViewBotListTopY !== 'number' || report.botsViewBotListTopY > 220))

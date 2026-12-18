@@ -76,7 +76,9 @@ export function artifactRevision(files) {
 
 export function requireSamePlan(before, after) {
   if (!before || JSON.stringify(before) !== JSON.stringify(after)) {
-    throw new Error('会话绑定、渠道历史或文件范围已变化，请重新 /list 并 /delete 预览。');
+    const error = new Error('会话绑定、渠道历史或文件范围已变化，请重新 /list 并 /delete 预览。');
+    error.code = 'DELETE_PLAN_CHANGED';
+    throw error;
   }
 }
 

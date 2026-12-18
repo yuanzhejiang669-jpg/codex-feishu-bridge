@@ -878,7 +878,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 
 ### L5.5 历史故障回归表
 
-初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，`v0.10.72` 新增桌面本机目录和受管空缓存 2 组，合计 91 组。压缩原件、承接标题、摘要复核和目录快照分别扩展 H70-01、H70-03、H70-06 和 H70-04。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
+初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，`v0.10.72` 新增桌面本机目录和受管空缓存 2 组，`v0.10.73` 新增改名升级和 Codex 空会话保护 2 组，合计 93 组。压缩原件、承接标题、摘要复核和目录快照分别扩展 H70-01、H70-03、H70-06 和 H70-04。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
 
 | 编号 | 级别 | 复查动作 | 通过标准及证据 |
 | --- | --- | --- | --- |
@@ -973,6 +973,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H71-04 | P1 | 三引擎分别预览八位纯数字 ID、冲突 ID，Codex 复核跨工作区的列表序号 | 保留前导零，拒绝歧义与 ID 混排，不把 ID 当成序号。删除预览沿用最近列表的工作区范围 |
 | H72-01 | P0 | 同号的本机、云端、其他线程并存，预览后更名、重建、占用或更换主机类型 | 仅移除本机对应行并更新目录版本，范围变化时保护全部原件。回写的已删索引可再次预览 |
 | H72-02 | P0 | 用个人目录、项目原件、共享绑定、活跃任务、非空目录和零步 CLI 摘要作对照 | `/delete empty-cache` 仅主用户私聊可见。与 residue 确认码不通用，确认前重查，只能移除受管空条目 |
+| H73-01 | P1 | 从旧版升级到飞桥，核对单翼图标、侧栏、窗口、托盘、快捷方式与卸载项 | Windows 保留 appId、可执行文件名、安装路径和数据根目录。核对旧快捷方式兼容、新图标多尺寸、窄窗口不换行、Ubuntu 路径及启动项 |
+| H73-02 | P0 | Codex 主用户私聊预览闲置空会话，模拟未命名、已命名、占用、输入、历史、文件变更、链接和磁盘写入失败 | `/delete empty-cache` 只移除当前 Bot 当前私聊已预览的闲置空记录。保留当前会话、用户设置与历史。一次性确认，异常时内存与磁盘均保留 |
 
 #### 复查依据与已有自动化入口
 
@@ -993,6 +995,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [0.10.70](../apps/desktop/docs/release-0.10.70.md) | 8 | `v01070-delete-history.test.mjs`、`claude-shared-sessions.test.mjs`、`claude-session-deletion.test.mjs`、`cloakbrowser-isolation.test.mjs` | 复核各 Bot 缓存、受管浏览器目录与打包后的引擎 |
 | [0.10.71](../apps/desktop/docs/release-0.10.71.md) | 4 | `empty-new-session-lifecycle.test.mjs`、`v01070-delete-history.test.mjs`、`claude-session-deletion.test.mjs` | `v01071-atomic-state.test.cjs` |
 | [0.10.72](../apps/desktop/docs/release-0.10.72.md) | 2 | `v01070-delete-history.test.mjs`、`v01072-managed-cache.test.mjs` | 在隔离 Home 中验证 Codex 原生归档、恢复和本机目录隔离 |
+| [0.10.73](../apps/desktop/docs/release-0.10.73.md) | 2 | `v01073-empty-cache.test.mjs`、`v01073-feibridge.test.cjs` | 对照旧安装的身份、桌面启动和空记录保护。用临时数据检查失败回滚 |
 
 在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 
@@ -1008,7 +1011,8 @@ $historyTests = @(
   'test/v01069-session-and-retry.test.mjs', 'test/v01070-delete-history.test.mjs',
   'test/claude-shared-sessions.test.mjs', 'test/claude-session-deletion.test.mjs', 'test/cloakbrowser-isolation.test.mjs',
   'test/empty-new-session-lifecycle.test.mjs', 'apps/desktop/test/v01071-atomic-state.test.cjs',
-  'test/v01072-managed-cache.test.mjs'
+  'test/v01072-managed-cache.test.mjs',
+  'test/v01073-empty-cache.test.mjs', 'apps/desktop/test/v01073-feibridge.test.cjs'
 )
 & node --test --test-concurrency=1 @historyTests
 if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
@@ -1168,7 +1172,7 @@ function Measure-BridgeScenarioCoverage {
     }
   }
   # 防止整段表格被误删后分母缩小。新增编号可直接参与计分。
-  $counts = @(15,3,2,7,3,5,17,2,15,8,8,4,2)
+  $counts = @(15,3,2,7,3,5,17,2,15,8,8,4,2,2)
   $baseline = @(
     for ($i=0; $i -lt $counts.Count; $i++) {
       for ($j=1; $j -le $counts[$i]; $j++) { 'H{0}-{1:00}' -f (60+$i),$j }

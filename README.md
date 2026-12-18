@@ -1,4 +1,6 @@
-# Codex 飞书 Bridge
+# 飞桥 FeiBridge
+
+**飞桥** 是 Codex Feishu Bridge 的新名称。原有 Bot、账号、会话和工作区沿用原配置，Windows 旧版可直接升级。
 
 将飞书 Bot 统一接入本机 **Codex CLI**、**Claude Code CLI** 与 **Antigravity CLI（ACP）** 的桌面控制台与执行桥接器。桌面客户端负责运行环境检测、三引擎多 Bot 创建与接管、账号与渠道凭据加密管理、跨引擎 MCP / Skills 工具库与应用内更新；Bridge 引擎负责将飞书消息、图片与文件附件交给对应本机 Agent，并把实时进度卡片、工具调用、数学公式与最终交付物回写飞书。
 
@@ -16,11 +18,11 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.72 未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.73 未发布 macOS 安装包。
 
 安装后快速上手：
 
-1. 打开 **Codex Feishu Bridge**，在 **总览** 确认三引擎 CLI 运行时（Codex / Claude Code / Antigravity）及 MCP 工具链状态。
+1. 打开 **飞桥**，在 **总览** 确认三引擎 CLI 运行时（Codex / Claude Code / Antigravity）及 MCP 工具链状态。
 2. 在 **渠道与账号** 按引擎配置官方登录或第三方 Provider（所有第三方渠道在保存前执行真实模型目录与连通性验证，密钥存入系统安全凭据库）。
 3. 点击右上角 **+ 新建 Bot**，选择执行引擎，单个扫码创建或切换到 **批量空间工厂 (1-16)** 批量生成受管 Bot 队列（新注册 Bot 自动启用加密飞书直连加速）；也可在 **Bot 中心** 接管已有旧脚本部署的 Bot，或在详情抽屉 **配置与授权 -> 飞书直连加速** 一键开启直连提速。
 4. 在 **工具与技能** 查看跨引擎 MCP 统一健康矩阵、运行无副作用探针、管理 **Android 手机无线 ADB 控制**，并将 Codex 的 MCP / Skills 选择性迁移到 Claude Code 与 Antigravity 共享工具库。
@@ -102,7 +104,7 @@
 /rename <新标题>
 /delete <序号|范围>        # 预览所选会话和关联的历史线程
 /delete residue            # 在主用户私聊中预览旧版本已删除会话的缓存
-/delete empty-cache        # 在 Claude 或反重力主用户私聊中预览受管空目录或空摘要
+/delete empty-cache        # 主用户私聊预览闲置空会话（Codex）、空目录（Claude）或空摘要（反重力）
 /confirm delete <序号>     # 二次确认后执行安全清理
 
 # 运行与队列控制
@@ -173,6 +175,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.73 更新说明（飞桥新图标与三引擎空缓存清理）](apps/desktop/docs/release-0.10.73.md)**
 - **[v0.10.72 更新说明（换渠道后自动归档、桌面索引与空缓存核对）](apps/desktop/docs/release-0.10.72.md)**
 - **[v0.10.71 更新说明（写盘失败保护、重载队列和纯数字会话 ID）](apps/desktop/docs/release-0.10.71.md)**
 - **[v0.10.70 更新说明（跨渠道会话删除、历史缓存和侧栏标题）](apps/desktop/docs/release-0.10.70.md)**
