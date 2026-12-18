@@ -97,11 +97,34 @@ $names = @($before.Keys)
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare managed Bot recovery' }
 
 $requestedStops = @{}
+$launchGuards = [System.Collections.Generic.List[IO.FileStream]]::new()
 $installVerified = $false
 $guard = Join-Path $PSScriptRoot '..\src\main\services\upgrade-guard.cjs'
 function Assert-BotsStopped {
     & $node -e "require(process.argv[1]).ensureStopped(process.argv[2])" $guard $DataRoot
     if ($LASTEXITCODE -ne 0) { throw 'Bot state changed during shutdown. Upgrade cancelled.' }
+}
+# Both legacy and current desktop supervisors replace launch-config.json
+# before spawning a detached Bridge. Pin the existing file against replacement
+# during the stop window. Readers and the Bot's own idle check remain available.
+function Lock-BridgeLaunchConfigs($Snapshot, $Root, $Handles) {
+    foreach ($item in $Snapshot.bots) {
+        $state = Join-Path (Join-Path $Root $item.name) 'state'
+        $file = Join-Path $state 'launch-config.json'
+        if ((Get-Item -LiteralPath $state -Force).Attributes -band [IO.FileAttributes]::ReparsePoint -or
+            (Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Linked launch configuration: $($item.name)"
+        }
+        $Handles.Add([IO.File]::Open($file, 'Open', 'Read', 'Read'))
+        $launch = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+        if ($launch.instance -cne $item.name) {
+            throw "Launch configuration identity mismatch: $($item.name)"
+        }
+    }
+}
+function Unlock-BridgeLaunchConfigs($Handles) {
+    foreach ($handle in $Handles) { $handle.Dispose() }
+    $Handles.Clear()
 }
 function Restore-CancelledUpgrade {
     # A later Bot may have refused while an earlier stop was still in flight.
@@ -137,7 +160,12 @@ function Restore-CancelledUpgrade {
     throw 'Bot recovery could not be confirmed. Check pending-update-recovery.json and the installed client.'
 }
 try {
-    foreach ($bot in $latest.bots) {
+    Lock-BridgeLaunchConfigs $latest $runtimeRoot $launchGuards
+    $locked = Get-UpgradeSnapshot
+    if ($locked.active -or (Get-UpgradeSignature $locked) -ne $idleSignature) {
+        throw 'Bot activity or identity changed while reserving launch configurations.'
+    }
+    foreach ($bot in $locked.bots) {
         $stateDir = Join-Path (Join-Path $runtimeRoot $bot.name) 'state'
         $pidText = [IO.File]::ReadAllText((Join-Path $stateDir 'bridge.pid')).Trim()
         if ($pidText -ne [string]$bot.pid) { throw "Bot changed before stop: $($bot.name)" }
@@ -191,6 +219,11 @@ try {
     if ($remaining) { throw 'Installed desktop client did not exit before upgrade' }
 
     Assert-BotsStopped
+    Unlock-BridgeLaunchConfigs $launchGuards
+    if ((Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash -ne $ExpectedSha256) {
+        throw 'Installer changed during shutdown'
+    }
+    Assert-BotsStopped
     $installer = Start-Process -FilePath $InstallerPath -ArgumentList @('/S') -WindowStyle Hidden -Wait -PassThru
     if ($installer.ExitCode -ne 0) {
         throw "Installer failed with exit code $($installer.ExitCode)"
@@ -218,6 +251,7 @@ try {
     }
     $installVerified = $true
 } finally {
+    Unlock-BridgeLaunchConfigs $launchGuards
     # If the install failed after closing the desktop, relaunch the current version.
     $stillRunning = Get-CimInstance Win32_Process -Filter "Name='Codex Feishu Bridge.exe'" | Where-Object {
         $_.SessionId -eq $desktopSession -and $_.ExecutablePath -eq $installedFullPath -and $_.CommandLine -notmatch '--type='

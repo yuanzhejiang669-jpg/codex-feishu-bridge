@@ -146,3 +146,76 @@ test("upgrade inspects real instance paths, non-null runs and verified Bridge ow
   fs.writeFileSync(lock, JSON.stringify({ ...owner, pid: 105 }));
   assert.throws(inspect, /identity/);
 });
+
+test("S33 standalone upgrade fences desktop auto-recovery while preserving the final idle and restart checks", () => {
+  const ps = read("scripts/verify-installed-upgrade.ps1");
+  const lock = ps.indexOf("Lock-BridgeLaunchConfigs $latest");
+  const inspect = ps.indexOf("$locked = Get-UpgradeSnapshot");
+  const stop = ps.indexOf("foreach ($bot in $locked.bots)");
+  const desktopExited = ps.indexOf("Installed desktop client did not exit");
+  const release = ps.indexOf("Unlock-BridgeLaunchConfigs $launchGuards");
+  const installer = ps.indexOf("Start-Process -FilePath $InstallerPath");
+  assert.ok(lock > ps.indexOf("$latest = Get-UpgradeSnapshot") && lock < inspect && inspect < stop);
+  assert.match(ps.slice(inspect, stop), /\$locked\.active -or \(Get-UpgradeSignature \$locked\) -ne \$idleSignature/);
+  assert.match(ps.slice(stop, desktopExited), /A Bridge restarted during shutdown/);
+  assert.ok(desktopExited < release && release < installer);
+  assert.match(ps.slice(release, installer), /Installer changed during shutdown/);
+  assert.match(ps.slice(release, installer), /Assert-BotsStopped/);
+  assert.match(ps.slice(installer), /finally\s*\{\s*Unlock-BridgeLaunchConfigs \$launchGuards/);
+});
+
+test("S33 a concurrent desktop launch is blocked before spawn and works after cancellation, including a partial guard", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb guard "));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const service = path.join(desktopRoot, "src/main/services/supervisor.cjs");
+  const probe = path.join(root, "probe.cjs");
+  const instances = path.join(root, "CodexFeishuBridge", "instances");
+  const file = name => path.join(instances, name, "state", "launch-config.json");
+  for (const name of ["one", "two"]) {
+    fs.mkdirSync(path.dirname(file(name)), { recursive: true });
+    fs.writeFileSync(file(name), JSON.stringify({ instance: name, sample: 7 }));
+  }
+  fs.writeFileSync(probe, [
+    'const {startManagedBotDirect}=require(process.env.CFB_TEST_SERVICE);',
+    'const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");',
+    'const blocked=process.argv[2]==="locked";',
+    '(async()=>{for(const name of ["one","two"]){',
+    '  const file=path.join(__dirname,"CodexFeishuBridge","instances",name,"state","launch-config.json");',
+    '  let spawns=0;',
+    '  const options={localAppData:__dirname,dataRoot:__dirname,larkCliPath:"fixture",platform:"linux",nodePath:"fixture",engineRoot:__dirname,',
+    '    spawnProcess:()=>{spawns++;throw Error("spawn-test-only")}};',
+    '  const launch=()=>startManagedBotDirect({name,workspace:__dirname,engine:"codex"},__dirname,options);',
+    '  if(blocked){',
+    '    await assert.rejects(launch,err=>["EPERM","EBUSY","EACCES"].includes(err.code));',
+    '    assert.equal(spawns,0); assert.equal(JSON.parse(fs.readFileSync(file)).sample,7);',
+    '    assert.throws(()=>fs.rmSync(file),err=>["EPERM","EACCES","EBUSY"].includes(err.code));',
+    '  }else{await assert.rejects(launch,/spawn-test-only/);assert.equal(spawns,1)}',
+    '}})().catch(e=>{console.error(e);process.exitCode=1})',
+  ].join("\n"));
+  const script = read("scripts/verify-installed-upgrade.ps1");
+  const block = script.slice(script.indexOf("function Lock-BridgeLaunchConfigs"), script.indexOf("function Restore-CancelledUpgrade"));
+  const cmd = [
+    "$ErrorActionPreference='Stop'",
+    block,
+    "$ProgressPreference='SilentlyContinue'; $env:NODE_TEST_CONTEXT=$null",
+    "$handles=[System.Collections.Generic.List[IO.FileStream]]::new()",
+    "$one=[pscustomobject]@{name='one'}; $two=[pscustomobject]@{name='two'}",
+    "$both=[pscustomobject]@{bots=@($one,$two)}",
+    "try { Lock-BridgeLaunchConfigs $both $env:CFB_TEST_ROOT $handles",
+    "  & $env:CFB_TEST_NODE $env:CFB_TEST_PROBE locked; if($LASTEXITCODE){throw 'guard failed'}",
+    "} finally { Unlock-BridgeLaunchConfigs $handles }",
+    "$broken=[pscustomobject]@{bots=@($one,[pscustomobject]@{name='missing'})}",
+    "$failed=$false",
+    "try { Lock-BridgeLaunchConfigs $broken $env:CFB_TEST_ROOT $handles } catch { $failed=$true } finally { Unlock-BridgeLaunchConfigs $handles }",
+    "if(!$failed -or $handles.Count){throw 'partial guard failure'}",
+    "& $env:CFB_TEST_NODE $env:CFB_TEST_PROBE released; if($LASTEXITCODE){throw 'blocked recovery'}",
+  ].join("\n");
+  execFileSync("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", Buffer.from(cmd, "utf16le").toString("base64"),
+  ], { windowsHide: true, timeout: 20000, cwd: root, env: {
+    ...process.env, CFB_TEST_ROOT: instances, CFB_TEST_PROBE: probe, CFB_TEST_NODE: process.execPath, CFB_TEST_SERVICE: service,
+  } });
+  for (const name of ["one","two"]) assert.equal(JSON.parse(fs.readFileSync(file(name))).instance, name);
+});
