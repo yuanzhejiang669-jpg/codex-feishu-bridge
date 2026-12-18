@@ -126,10 +126,10 @@
 ### L1.4 三引擎执行器、斜杠命令、`/cron` 与防静默降级
 - [ ] **30 分钟热会话保活、单写者互斥与热池强制复用（`v0.10.64` 教训）**：Codex / Claude / Antigravity 统一保持 `30 * 60_000`（30 分钟）空闲热保活（`codex-feishu-bridge.mjs:165-168`），单 Bot 最多 1 个热会话；Antigravity 后台观察退出平滑降级入热池（`demoteBackgroundToWarm`）；切模型/渠道/权限模式或 `/new`/`/reset` 立即退休旧热进程，且 `app-server-pool.mjs` 在退休旧空闲进程时必须 `await stop()` 退出后再拉起新进程。**Codex 单写者红线**：新版 Codex CLI 对单 thread 强制独占写锁（`already has an active writer`），因此 `src/codex/runner.mjs` 中所有操作已有 thread 的路径（`runCodexAppServer`、`compactAppServerThread`、`withAppServerThread`、`runGoalLoop`、`prepareProviderBinding`）必须统一经 `appServerPool` 复用同一热进程，严禁绕过热池另起第二个 `codex app-server`（由 `L4 第 1 步` 自动扫描强制拦截）。
 - [ ] **斜杠命令与别名全覆盖（对照 `src/commands/parser.mjs`）**：
-  - 私聊交互见 L1.2，另验 `/side`、`/branch`、`/fork summary`、`/diff git`、`/plan answer`。Claude 的 `/goal` 经 stream-json 原生执行，反重力透传，Codex 保留原生控制器。所有引擎要测未知技能透传。
+  - 私聊交互（11）见 L1.2，检查 `/actions`、`/btw`、`/side`、`/plan`、`/fork`、`/branch`、`/diff`、`/review`、`/recap`、`/resume`、`/usage`。另验 `/fork summary`、`/diff git`、`/plan answer`，子命令不重复计数。所有引擎都要测未知技能透传。
   - 会话管理（11）：`/new`、`/reset`、`/list`、`/sessions`、`/switch`、`/rename`、`/delete`、`/del`、`/rm`、`/confirm`（`/confirm delete`）、`/compact`
   - 状态与控制（10）：`/help`、`/how`、`/status`、`/now`、`/context`、`/stop`、`/stopall`、`/queue`、`/clearqueue`、`/clearqueueall`
-  - 模型、渠道与模式（7）：`/model`（`list|refresh|save|clear|effort`）、`/effort`、`/provider`（`list|save|clear`）、`/fast`、`/mode`（Antigravity）、`/goal`（Codex）、`/steer`
+  - 模型、渠道与模式（7）：`/model`（`list|refresh|save|clear|effort`）、`/effort`、`/provider`（`list|save|clear`）、`/fast`、`/mode`（Antigravity）、`/goal`（Codex 由 Bridge 控制，Claude 经 stream-json 传给 CLI，反重力透传）、`/steer`
   - 审批与定时（3）：`/approve`、`/deny`、`/cron`
   - 并验证原生 Skill 透传与各引擎能力差异的准确提示。
 - [ ] **`/cron` 定时任务专项（`src/runtime/cron-jobs.mjs` + `src/commands/cron-command.mjs`）**：
@@ -890,7 +890,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 
 ### L5.5 历史故障回归表
 
-初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，`v0.10.72` 新增桌面本机目录和受管空缓存 2 组，`v0.10.73` 新增改名升级和 Codex 空会话保护 2 组，合计 93 组。压缩原件、承接标题、摘要复核和目录快照分别扩展 H70-01、H70-03、H70-06 和 H70-04。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
+初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，`v0.10.72` 新增桌面本机目录和受管空缓存 2 组，`v0.10.73` 新增改名升级和 Codex 空会话保护 2 组，`v0.10.74` 新增任务交互、隔离、变更保护、进程统计与 Windows 文件占用 6 组，合计 99 组。压缩原件、承接标题、摘要复核和目录快照分别扩展 H70-01、H70-03、H70-06 和 H70-04。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
 
 | 编号 | 级别 | 复查动作 | 通过标准及证据 |
 | --- | --- | --- | --- |
@@ -1053,7 +1053,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
 | S01 | P1 | 同一事件分别在排队前、运行中、完成后及正常重启后再次送达 | 按事件 ID 查到一次执行、一个终态，另一个新事件能正常处理 |
 | S02 | P1 | 排队期间撤回消息，延迟其附件到达 | 撤回任务不启动，下一轮不携带旧附件 |
 | S03 | P1 | 同一会话先发图片再发文字，交错发 `/steer`、`/clearqueue` 和新消息 | 已清除内容不再投递，保留的附件只归属预期轮次 |
-| S04 | P1 | 对三个引擎分别验证 L1.4 命令、别名和不适用分支 | 对照 `src/commands/parser.mjs` 记录每个组合的本地处理、原生透传或限制提示。当前基线为 31 个名称 × 3 个引擎，87 个由 Bridge 识别，另 6 个核对透传路径。识别命令不等于引擎支持功能 |
+| S04 | P1 | 对三个引擎分别验证 L1.4 命令、别名和不适用分支 | 对照 `src/commands/parser.mjs` 逐项记录 `parseCommand` 结果。v0.10.74 共 42 个名称 × 3 个引擎，119 项由 Bridge 识别，7 项返回 `null`。分别核查 Codex 的 `/mode`、`/approve`、`/deny`，Claude 的 `/mode`、`/goal`，反重力的 `/goal`、`/compact` 在后续链路中如何处理。单独记录原生支持、权限限制和透传结果 |
 | S05 | P1 | 文字、图片、文件和长答复分别经直连及 CLI 回退投递，含超限与不支持视觉的情况 | 原文、附件及卡片终态可核对，必要时明确提示降级，无静默丢图或重复回复 |
 | S06 | P2 | 卡片已显示后让公式渲染或其中一个上传失败，接着发送普通消息 | 原文可读，未失败的内容顺序正确，新消息不阻塞，临时资源可回收 |
 
