@@ -877,7 +877,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 
 ### L5.5 历史故障回归表
 
-初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，合计 85 组。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
+初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，合计 89 组。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
 
 | 编号 | 级别 | 复查动作 | 通过标准及证据 |
 | --- | --- | --- | --- |
@@ -966,6 +966,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H70-06 | P1 | 反重力混合受管 CLI 与桌面记录，模拟忙碌与数据库写失败 | 保护客户端侧栏对话。错误可见，失败时保留绑定供重试 |
 | H70-07 | P0 | 两个 Bot 跨目录切换后删除，另测未选绑定、旧副本与失效快照 | Claude 和反重力共享清理不跨用户、不越过受管目录，旧副本不会恢复或重新落盘 |
 | H70-08 | P0 | 从已运行的 Bot 环境启动另一个受管实例并提供独立输出路径 | 自动生成的浏览器目录不被其他 Bot 继承。用户指定的独立目录仍有效 |
+| H71-01 | P0 | 模拟密钥替换被拒、解密暂不可用及恢复 | 旧密文和内存值保留，无临时密钥残留。可重新读取并成功换新 |
+| H71-02 | P0 | 写入中断、空间不足、短写、文件占用、Bot 配置及数据迁移提交失败 | 文件始终为完整旧值或新值。原有配置可用，故障解除后可重试，重复迁移保持一致 |
+| H71-03 | P1 | 三引擎重载队列、信任列表及在途状态分别放入带 BOM 的配置和损坏样例 | 合法配置能用，结构异常时不覆盖原文件。损坏的在途状态不能当作空闲 |
+| H71-04 | P1 | 三引擎分别预览八位纯数字 ID、冲突 ID，Codex 复核跨工作区的列表序号 | 保留前导零，拒绝歧义与 ID 混排，不把 ID 当成序号。删除预览沿用最近列表的工作区范围 |
 
 #### 复查依据与已有自动化入口
 
@@ -984,6 +988,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [0.10.68](../apps/desktop/docs/release-0.10.68.md) | 15 | `v01068-stability.test.mjs` | `v01068-stability.test.cjs` |
 | [0.10.69](../apps/desktop/docs/release-0.10.69.md) | 8 | `v01069-session-and-retry.test.mjs` | `restart-selection-ui.test.cjs` |
 | [0.10.70](../apps/desktop/docs/release-0.10.70.md) | 8 | `v01070-delete-history.test.mjs`、`claude-shared-sessions.test.mjs`、`claude-session-deletion.test.mjs`、`cloakbrowser-isolation.test.mjs` | 复核各 Bot 缓存、受管浏览器目录与打包后的引擎 |
+| [0.10.71](../apps/desktop/docs/release-0.10.71.md) | 4 | `empty-new-session-lifecycle.test.mjs`、`v01070-delete-history.test.mjs`、`claude-session-deletion.test.mjs` | `v01071-atomic-state.test.cjs` |
 
 在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 
@@ -997,7 +1002,8 @@ $historyTests = @(
   'apps/desktop/test/restart-selection-ui.test.cjs',
   'test/v01068-stability.test.mjs', 'apps/desktop/test/v01068-stability.test.cjs',
   'test/v01069-session-and-retry.test.mjs', 'test/v01070-delete-history.test.mjs',
-  'test/claude-shared-sessions.test.mjs', 'test/claude-session-deletion.test.mjs', 'test/cloakbrowser-isolation.test.mjs'
+  'test/claude-shared-sessions.test.mjs', 'test/claude-session-deletion.test.mjs', 'test/cloakbrowser-isolation.test.mjs',
+  'test/empty-new-session-lifecycle.test.mjs', 'apps/desktop/test/v01071-atomic-state.test.cjs'
 )
 & node --test --test-concurrency=1 @historyTests
 if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
@@ -1157,7 +1163,7 @@ function Measure-BridgeScenarioCoverage {
     }
   }
   # 防止整段表格被误删后分母缩小。新增编号可直接参与计分。
-  $counts = @(15,3,2,7,3,5,17,2,15,8,8)
+  $counts = @(15,3,2,7,3,5,17,2,15,8,8,4)
   $baseline = @(
     for ($i=0; $i -lt $counts.Count; $i++) {
       for ($j=1; $j -le $counts[$i]; $j++) { 'H{0}-{1:00}' -f (60+$i),$j }

@@ -469,11 +469,13 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return results.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
   }
 
-  function resolveBridgeOrNativeTarget(event, target) {
+  function resolveBridgeOrNativeTarget(event, target, { forDeletion = false } = {}) {
     const accessCtx = accessContextFor(event);
     const chat = getChatState(event.chat_id, accessCtx);
     const trimmed = String(target || '').trim();
-    const direct = chat.sessions.find((item) => item.id === trimmed || item.antigravitySessionId === trimmed);
+    const matches = chat.sessions.filter((item) => item.id === trimmed || item.antigravitySessionId === trimmed);
+    if (forDeletion && matches.length > 1) return null;
+    const direct = matches[0];
     if (direct) return { kind: 'bridge', session: direct };
     if (/^[1-9]\d*$/.test(trimmed)) {
       const view = listViews.get(viewKey(event));
@@ -489,8 +491,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         throw new Error('请先 /list 获取最新会话序号');
       }
     }
-    const nativeMatch = collectNativeConversations(chat, accessCtx)
-      .find((item) => item.conversationId === trimmed || item.conversationId.startsWith(trimmed));
+    if (forDeletion && trimmed.length < 6) return null;
+    const nativeMatches = collectNativeConversations(chat, accessCtx)
+      .filter((item) => item.conversationId === trimmed || item.conversationId.startsWith(trimmed));
+    if (forDeletion && nativeMatches.length !== 1) return null;
+    const nativeMatch = nativeMatches[0];
     if (nativeMatch) return { kind: 'native', native: nativeMatch };
     return null;
   }
@@ -1763,7 +1768,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       }
       const directIdMatch = rawSpec.length >= 6 && !/[\s,，、]/.test(rawSpec)
         && chat.sessions.some((item) => item.id === rawSpec || item.antigravitySessionId === rawSpec);
-      if (!directIdMatch) {
+      if (!directIdMatch && !/^\d{8}$/.test(rawSpec)) {
         for (const token of rawSpec.split(/[\s,，、]+/)) {
           if (/^\d+(?:[-~～]\d+)?$/.test(token) && token.split(/[-~～]/).some((part) => Number(part) > 10_000)) {
             await reply('会话序号超出范围，请先发送 `/list` 或 `/list all` 查看有效序号。');
@@ -1867,7 +1872,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           }
         }
       } else {
-        const resolved = resolveBridgeOrNativeTarget(event, parsed.target);
+        const resolved = resolveBridgeOrNativeTarget(event, parsed.target, { forDeletion: true });
         if (!resolved || !pushResolved(resolved, 1)) {
           await reply(`未找到可访问的会话：${rawSpec}，请先发送 /list 或 /list all 查看可用序号。`);
           return true;

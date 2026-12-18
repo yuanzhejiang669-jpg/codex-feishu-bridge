@@ -1,6 +1,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+const { writeAtomicFile } = require("./atomic-file.cjs");
+
 const LINUX_MARKER = "X-Codex-Feishu-Bridge-Autostart=true";
 
 function quoteDesktopExec(value) {
@@ -54,16 +56,13 @@ function createWindowsStartup(app, options = {}) {
     if (platform === "linux") {
       const destination = linuxAutostartPath(options.home || app.getPath("home"));
       let existing = "";
-      try { existing = fs.readFileSync(destination, "utf8"); } catch {}
+      try { existing = fs.readFileSync(destination, "utf8"); } catch (error) { if (error.code !== "ENOENT") throw error; }
       if (existing && !existing.includes(LINUX_MARKER)) {
         throw new Error(`Linux 登录启动文件已被其他程序占用：${destination}`);
       }
       if (enabled === true) {
         fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
-        const temporary = `${destination}.${process.pid}.tmp`;
-        fs.writeFileSync(temporary, linuxDesktopEntry(executablePath), { encoding: "utf8", mode: 0o600 });
-        fs.rmSync(destination, { force: true });
-        fs.renameSync(temporary, destination);
+        writeAtomicFile(destination, linuxDesktopEntry(executablePath));
       } else if (existing.includes(LINUX_MARKER)) {
         fs.rmSync(destination, { force: true });
       }

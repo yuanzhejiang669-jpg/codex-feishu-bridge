@@ -105,6 +105,7 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
   }
   function selection(text, knownItems = null) {
     const trimmed = String(text || '').trim();
+    if (knownItems && /^\d{8}$/.test(trimmed)) return { target: trimmed };
     if (knownItems && trimmed.length >= 6 && !/[\s,，、]/.test(trimmed)
       && knownItems.some((item) => item.id === trimmed || item.nativeId === trimmed)) {
       return { target: trimmed };
@@ -126,7 +127,7 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
     const allChats = getChats ? getChats() : { [event.chat_id]: chat };
     const selectedBridgeIds = new Set(items.filter((item) => item.kind !== 'native').map((item) => item.id));
     const activePath = config.stateDir && path.join(config.stateDir, 'active-runs.json');
-    const active = activePath && optionalStat(activePath) ? JSON.parse(fs.readFileSync(activePath, 'utf8')) : null;
+    const active = activePath && optionalStat(activePath) ? JSON.parse(fs.readFileSync(activePath, 'utf8').replace(/^\uFEFF/, "")) : null;
     if (active && (!active.runs || typeof active.runs !== 'object' || Array.isArray(active.runs))) throw new Error('运行记录异常，已拒绝删除。');
     const runs = [...activeJobs.values(), ...Object.values(active?.runs || {}).filter(Boolean)];
     const checked = items.map((item) => {
@@ -207,10 +208,13 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
         } else {
           items = list.filter((item) => item.id === parsed.target || item.nativeId === parsed.target
             || (item.kind === 'native' && parsed.target.length >= 6 && item.nativeId.startsWith(parsed.target)));
+          if (items.length > 1) throw new Error('匹配多个会话，请使用完整 ID 或列表序号。');
           if (!items.length && canAccessNative && typeof collectNativeSessions === 'function') {
             const nativeList = collectNativeSessions(visibleChat, accessCtx) || [];
-            const matchIdx = nativeList.findIndex((item) => item.sessionId === parsed.target
+            const matches = nativeList.filter((item) => item.sessionId === parsed.target
               || (parsed.target.length >= 6 && item.sessionId.startsWith(parsed.target)));
+            if (matches.length > 1) throw new Error('匹配多个会话，请使用完整 ID 或列表序号。');
+            const matchIdx = nativeList.indexOf(matches[0]);
             if (matchIdx >= 0) {
               const matched = nativeList[matchIdx];
               items = [{

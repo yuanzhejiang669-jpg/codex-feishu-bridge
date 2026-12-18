@@ -1275,7 +1275,7 @@ export function createSessionInventory(deps = {}) {
 
   const lastListOptionsByChat = new Map();
 
-  async function listChatSessionsSynced(chatId, options = {}) {
+  async function listChatSessionsSynced(chatId, options = lastListOptionsByChat.get(chatId) || {}) {
     await syncChatSessionsWithCodex(chatId);
     const chatState = getChatState(chatId);
     chatState.sessions = dedupeSessions(chatState.sessions.map(normalizeSessionIdentity)).slice(0, sessionListLimit());
@@ -1287,20 +1287,22 @@ export function createSessionInventory(deps = {}) {
     return await mergedSessionEntries(chatId, resolvedOptions);
   }
 
-  async function findSessionEntry(chatId, target) {
+  async function findSessionEntry(chatId, target, { forDeletion = false } = {}) {
     const lastOptions = lastListOptionsByChat.get(chatId) || {};
     const sessionsList = await listChatSessionsSynced(chatId, lastOptions);
     const raw = String(target || "").trim();
-    const index = Number(raw);
-    const matchIndex = Number.isInteger(index) && index >= 1 && index <= sessionsList.length
-      ? index - 1
-      : sessionsList.findIndex((item) => (
-          item.id === raw
-          || item.id.startsWith(raw)
-          || item.codexThreadId === raw
-          || item.codexThreadId?.startsWith(raw)
-          || codexThreadLink(item.codexThreadId) === raw
-        ));
+    if (!raw) return null;
+    const index = /^[1-9]\d{0,4}$/.test(raw) ? Number(raw) : 0;
+    let matchIndex = index > 0 && index <= sessionsList.length ? index - 1 : -1;
+    if (matchIndex < 0) {
+      let matches = sessionsList.filter((item) => item.id === raw || item.codexThreadId === raw
+        || (item.codexThreadId && codexThreadLink(item.codexThreadId) === raw));
+      if (!matches.length && (!forDeletion || raw.length >= 6)) {
+        matches = sessionsList.filter((item) => item.id?.startsWith(raw) || item.codexThreadId?.startsWith(raw));
+      }
+      if (forDeletion && matches.length !== 1) return null;
+      matchIndex = sessionsList.indexOf(matches[0]);
+    }
     if (matchIndex < 0) return null;
     return {
       entry: sessionsList[matchIndex],

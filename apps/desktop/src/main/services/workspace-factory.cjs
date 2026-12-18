@@ -24,7 +24,7 @@ function atomicWrite(destination, text) {
 
 function readQueue(dataRoot) {
   try {
-    const state = JSON.parse(fs.readFileSync(queuePath(dataRoot), "utf8"));
+    const state = JSON.parse(fs.readFileSync(queuePath(dataRoot), "utf8").replace(/^\uFEFF/, ""));
     state.bots = (state.bots || []).map((bot) => bot.status === "registering" ? {
       ...bot,
       status: "failed",
@@ -247,7 +247,7 @@ async function registerFactoryBot(name, options, onProgress = () => {}) {
     const created = await options.registerBot(registrationInput, options.registrationOptions, (progress) => {
       onProgress({ ...progress, botName: bot.name, botLabel: bot.label });
     });
-    const createdConfig = JSON.parse(fs.readFileSync(created.configPath, "utf8"));
+    const createdConfig = JSON.parse(fs.readFileSync(created.configPath, "utf8").replace(/^\uFEFF/, ""));
     createdConfig.provider = state.factory.providerReference;
     createdConfig.workspaceFactory = { spaceName: state.factory.spaceName, slug: state.factory.slug };
     atomicWrite(created.configPath, `${JSON.stringify(createdConfig, null, 2)}\n`);

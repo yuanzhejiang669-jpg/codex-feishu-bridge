@@ -1,23 +1,29 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { writeAtomicFile } = require('./atomic-file.cjs');
 const TOML = require('smol-toml');
 const fileFor = root => path.join(root, 'codex-pending-reloads.json');
 function read(root) {
-  try { return JSON.parse(fs.readFileSync(fileFor(root), 'utf8')); }
+  try {
+    const state = JSON.parse(fs.readFileSync(fileFor(root), 'utf8').replace(/^\uFEFF/, ''));
+    if (!state?.bots || typeof state.bots !== 'object' || Array.isArray(state.bots)
+        || Object.values(state.bots).some(entry => !entry || typeof entry !== 'object' || Array.isArray(entry))) {
+      throw new Error('重载队列格式损坏，已保留原文件');
+    }
+    return state;
+  }
   catch (e) { if (e.code !== 'ENOENT') throw e; return { version: 1, bots: {} }; }
 }
 function write(root, state) {
-  fs.mkdirSync(root, { recursive: true }); const file = fileFor(root), temp = file + '.' + crypto.randomUUID() + '.tmp';
-  try { fs.writeFileSync(temp, JSON.stringify(state, null, 2) + '\n'); fs.renameSync(temp, file); }
-  finally { fs.rmSync(temp, { force: true }); }
+  writeAtomicFile(fileFor(root), JSON.stringify(state, null, 2) + '\n');
 }
 function queueCodexCredentialReload(dataRoot, bots, envKey) {
   const state = read(dataRoot), names = [];
   for (const bot of bots) {
     if (['claude', 'antigravity'].includes(bot.engine) || bot.provider?.mode === 'custom' && bot.provider.envKey === envKey) continue;
     let config;
-    try { config = TOML.parse(fs.readFileSync(path.join(bot.codexHome, 'config.toml'), 'utf8')); }
+    try { config = TOML.parse(fs.readFileSync(path.join(bot.codexHome, 'config.toml'), 'utf8').replace(/^\uFEFF/, "")); }
     catch (e) { if (e.code === 'ENOENT') continue; throw e; }
     if (!Object.values(config.model_providers || {}).some(p => p.env_key === envKey)) continue;
     state.bots[bot.name] = { revision: crypto.randomUUID(), requestedAt: Date.now(), stoppedByUpdate: false };

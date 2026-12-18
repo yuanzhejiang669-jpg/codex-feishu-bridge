@@ -1,4 +1,4 @@
-const crypto = require("node:crypto");
+const { writeAtomicFile } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
@@ -145,23 +145,7 @@ function removeProviderDefinition(text, id, clearSelection = false) {
 }
 
 function writeTextAtomic(destination, text) {
-  const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
-  const backup = `${destination}.${crypto.randomUUID()}.bak`;
-  const existed = fs.existsSync(destination);
-  fs.mkdirSync(path.dirname(destination), { recursive: true });
-  try {
-    fs.writeFileSync(temporary, text, "utf8");
-    if (existed) fs.renameSync(destination, backup);
-    fs.renameSync(temporary, destination);
-    fs.rmSync(backup, { force: true });
-  } catch (error) {
-    fs.rmSync(temporary, { force: true });
-    if (fs.existsSync(backup)) {
-      fs.rmSync(destination, { force: true });
-      fs.renameSync(backup, destination);
-    }
-    throw error;
-  }
+  writeAtomicFile(destination, text);
 }
 
 function runPowerShell(script, env = process.env) {

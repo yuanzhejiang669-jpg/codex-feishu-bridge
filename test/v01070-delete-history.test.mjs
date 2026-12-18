@@ -389,3 +389,16 @@ test('H70-03 startup replaces the default handoff title but preserves an explici
   await f.deps.ensureCodexDesktopSidebarIndexed(f.current);
   assert.equal((await f.deps.loadCodexThreadRecord(f.current)).title, 'custom');
 });
+
+test('H71-04 Antigravity uses exact padded IDs and rejects conflicting aliases and ranges', async (t) => {
+  const f = agFixture(t);
+  f.item.id = f.chat.currentSessionId = '00000001';
+  assert.match(await f.send('/delete', f.item.id), /confirm delete 00000001/);
+  assert.doesNotMatch(await f.send('/delete', '00000002'), /确认删除请输入/);
+  f.chat.sessions.push({ ...f.item, antigravitySessionId: f.keep });
+  assert.doesNotMatch(await f.send('/delete', '00000001'), /确认删除请输入/);
+  assert.ok(parseDeleteSelectionSpec('00000001-00000002').error);
+  assert.ok(parseDeleteSelectionSpec('00000001 2').error);
+  assert.deepEqual(parseDeleteSelectionSpec('00000000'), { target: '00000000' });
+  assert.ok([f.active, f.old, f.external, f.keep].every((id) => fs.existsSync(f.file(id))));
+});

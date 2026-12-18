@@ -352,7 +352,7 @@ export function createCodexRunner(deps = {}) {
     try {
       const target = path.join(CONFIG.stateDir, 'runtime-backends.json');
       let previous;
-      try { previous = JSON.parse(fs.readFileSync(target, 'utf8')); } catch {}
+      try { previous = JSON.parse(fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, "")); } catch {}
       const backends = previous?.bridgePid === process.pid ? (previous.backends || []) : [];
       const live = backends.filter((item) => {
         if (item.pid === client.child?.pid) return false;

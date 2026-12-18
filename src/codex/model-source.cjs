@@ -113,22 +113,18 @@ function setTopLevelString(text, name, value) {
 }
 
 function writeAtomic(destination, text) {
-  const id = crypto.randomUUID();
-  const temporary = `${destination}.${id}.tmp`;
-  const backup = `${destination}.${id}.bak`;
-  const existed = fs.existsSync(destination);
+  const temporary = destination + "." + crypto.randomUUID() + ".tmp";
   fs.mkdirSync(path.dirname(destination), { recursive: true });
+  const fd = fs.openSync(temporary, "wx", 0o600);
   try {
-    fs.writeFileSync(temporary, text, "utf8");
-    if (existed) fs.renameSync(destination, backup);
+    try {
+      fs.writeFileSync(fd, text, "utf8");
+      if (fs.fstatSync(fd).size !== Buffer.byteLength(text)) throw new Error("Incomplete model configuration");
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
     fs.renameSync(temporary, destination);
-    fs.rmSync(backup, { force: true });
   } catch (error) {
     fs.rmSync(temporary, { force: true });
-    if (fs.existsSync(backup)) {
-      fs.rmSync(destination, { force: true });
-      fs.renameSync(backup, destination);
-    }
     throw error;
   }
 }

@@ -91,7 +91,7 @@ function findValue(value, key) {
 function resolveLiveContext(context) {
   if (!context?.contextFile) return context;
   try {
-    const live = JSON.parse(fs.readFileSync(context.contextFile, 'utf8'));
+    const live = JSON.parse(fs.readFileSync(context.contextFile, 'utf8').replace(/^\uFEFF/, ""));
     if (live && typeof live === 'object') {
       return {
         ...context,

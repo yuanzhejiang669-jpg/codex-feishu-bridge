@@ -1,16 +1,22 @@
 const crypto = require('node:crypto');
+const { writeAtomicFile } = require('./atomic-file.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 
 function statePath(dataRoot, engine = 'claude') { return path.join(dataRoot, engine === 'antigravity' ? 'antigravity-pending-restarts.json' : 'claude-pending-restarts.json'); }
 function readPending(dataRoot, engine) {
-  try { return JSON.parse(fs.readFileSync(statePath(dataRoot, engine), 'utf8')); }
+  try {
+    const state = JSON.parse(fs.readFileSync(statePath(dataRoot, engine), 'utf8').replace(/^\uFEFF/, ''));
+    if (!state?.bots || typeof state.bots !== 'object' || Array.isArray(state.bots)
+        || Object.values(state.bots).some(entry => !entry || typeof entry !== 'object' || Array.isArray(entry))) {
+      throw new Error('重载队列格式损坏，已保留原文件');
+    }
+    return state;
+  }
   catch (error) { if (error.code === 'ENOENT') return { schemaVersion: 1, bots: {} }; throw error; }
 }
 function writePending(dataRoot, state, engine) {
-  const file = statePath(dataRoot, engine); const temporary = `${file}.${crypto.randomUUID()}.tmp`;
-  fs.mkdirSync(dataRoot, { recursive: true });
-  fs.writeFileSync(temporary, JSON.stringify(state, null, 2)+'\n', 'utf8'); fs.renameSync(temporary, file);
+  writeAtomicFile(statePath(dataRoot, engine), JSON.stringify(state, null, 2) + '\n');
 }
 function clearClaudePending(dataRoot, names, engine = 'claude') {
   const state = readPending(dataRoot, engine);

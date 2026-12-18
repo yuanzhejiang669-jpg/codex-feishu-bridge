@@ -52,7 +52,7 @@ function normalizeModels(models, defaultModel = "") {
 
 function readRegistry(dataRoot) {
   try {
-    const parsed = JSON.parse(fs.readFileSync(registryPath(dataRoot), "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(registryPath(dataRoot), "utf8").replace(/^\uFEFF/, ""));
     const legacyPort = Number(parsed.port) || DEFAULT_PORT;
     const providers = (Array.isArray(parsed.providers) ? parsed.providers : []).map((provider, index) => ({
       id: String(provider.id || "").trim(),

@@ -2,6 +2,12 @@ export function parseDeleteSelectionSpec(value) {
   const text = String(value || "").trim();
   const tokens = text.split(/[\s,，、]+/).filter(Boolean);
   if (!tokens.length) return { error: "empty" };
+  // Eight decimal digits can be a complete local ID, even 00000000.
+  // Never coerce one to a position, including in ranges or confirmations.
+  if (/^\d{8}$/.test(text)) return { target: text };
+  if (tokens.some((token) => /^\d+(?:[-~～]\d+)?$/.test(token) && token.split(/[-~～]/).some((n) => n.length >= 8))) {
+    return { error: "无效序号或区间，纯数字会话 ID 请单独输入。" };
+  }
 
   if (tokens.length > 10_000) return { error: "会话序号过多，请分批操作。" };
   const indexes = [];

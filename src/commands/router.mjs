@@ -796,26 +796,10 @@ export function createCommandRouter(deps = {}) {
       return;
     }
 
-    let singleTarget = selection.target || "";
-    if (selection.indexes && selection.indexes.length === 1 && !selection.isBatch) {
-      const candidate = String(target || "").trim();
-      const currentList = await listChatSessionsSynced(chatId);
-      if (
-        selection.indexes[0] > currentList.length
-        && currentList.some((item) => (
-          item.id === candidate
-          || item.id?.startsWith(candidate)
-          || item.codexThreadId === candidate
-          || item.codexThreadId?.startsWith(candidate)
-        ))
-      ) {
-        singleTarget = candidate;
-      }
-    }
-
-    const match = singleTarget ? await findSessionEntry(chatId, singleTarget) : null;
+    const singleTarget = selection.target;
+    const match = singleTarget ? await findSessionEntry(chatId, singleTarget, { forDeletion: true }) : null;
     if (singleTarget && !match) {
-      await sendText(chatId, "没有找到这个会话。发送 /list 查看可删除的会话。", "delete-miss", messageId);
+      await sendText(chatId, "未找到唯一匹配的会话。请用 /list 核对序号或提供完整 ID。", "delete-miss", messageId);
       return;
     }
     const indexes = match ? [match.index] : selection.indexes;

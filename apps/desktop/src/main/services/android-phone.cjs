@@ -203,7 +203,7 @@ function readSavedEndpoints(options = {}) {
   const filePath = endpointsFilePath(options);
   try {
     if (!fs.existsSync(filePath)) return [];
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
     return (Array.isArray(parsed?.endpoints) ? parsed.endpoints : [])
       .map((item) => String(item || "").trim())
       .filter((ep) => /^[A-Za-z0-9._-]+:\d{1,5}$/.test(ep))

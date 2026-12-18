@@ -39,12 +39,12 @@ function validateMcp(value) {
 }
 
 function readMcp(dataRoot, engine) {
-  try { return validateMcp(JSON.parse(fs.readFileSync(mcpPath(dataRoot, engine), 'utf8'))); }
+  try { return validateMcp(JSON.parse(fs.readFileSync(mcpPath(dataRoot, engine), 'utf8').replace(/^\uFEFF/, ""))); }
   catch (error) { if (error.code === 'ENOENT') return { mcpServers: {} }; throw error; }
 }
 
 function saveClaudeMcp(raw, options) {
-  const value = validateMcp(typeof raw === 'string' ? JSON.parse(raw) : raw);
+  const value = validateMcp(typeof raw === 'string' ? JSON.parse(raw.replace(/^\uFEFF/, '')) : raw);
   if (options.toolEngine === 'antigravity') {
     for (const [name, server] of Object.entries(value.mcpServers)) {
       if (server.type && !['stdio', 'http', 'sse'].includes(server.type)) throw new Error(`MCP ${name} 的传输类型不受 Antigravity ACP 支持`);
@@ -85,7 +85,7 @@ function migrateClaudeCapabilities(selection, options) {
     return source;
   });
   const sourceFile = path.join(options.sourceCodexHome, 'config.toml');
-  const sourceConfig = (selection.mcp || []).length ? TOML.parse(fs.readFileSync(sourceFile, 'utf8')) : {};
+  const sourceConfig = (selection.mcp || []).length ? TOML.parse(fs.readFileSync(sourceFile, 'utf8').replace(/^\uFEFF/, "")) : {};
   for (const name of new Set(selection.mcp || [])) if (!sourceConfig.mcp_servers?.[name]) throw new Error(`源 MCP 不存在：${name}`);
   const config = readMcp(options.dataRoot, options.toolEngine);
   fs.mkdirSync(skillsRoot(options.dataRoot, options.toolEngine), { recursive: true });

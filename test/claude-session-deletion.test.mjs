@@ -334,3 +334,15 @@ test('H70-07 a newly appended turn invalidates an otherwise unchanged Claude pre
   assert.match((await f.send('/confirm', 'delete 1-2')).text, /已变化/);
   assert.ok(f.files.every((file) => fs.existsSync(file)));
 });
+
+test('H71-04 Claude only allows an unambiguous session ID and preserves the displayed index', async (t) => {
+  const f = fixture(t);
+  f.sessions[1].id = '00000001';
+  f.deletion.rememberList(f.event, f.sessions);
+  assert.match((await f.send('/delete', '00000001')).text, /confirm delete 2/);
+  assert.doesNotMatch((await f.send('/delete', '00000002')).text, /确认删除请输入/);
+  f.sessions[2].id = '00000001';
+  f.deletion.rememberList(f.event, f.sessions);
+  assert.match((await f.send('/delete', '00000001')).text, /匹配多个/);
+  assert.ok(f.files.every((file) => fs.existsSync(file)));
+});

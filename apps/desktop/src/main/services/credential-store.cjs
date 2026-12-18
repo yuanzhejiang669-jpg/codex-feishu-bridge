@@ -1,6 +1,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+const { writeAtomicFile } = require("./atomic-file.cjs");
+
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 
 function createCredentialStore(options) {
@@ -32,12 +34,7 @@ function createCredentialStore(options) {
     }
     const encrypted = options.encrypt(String(value));
     if (!Buffer.isBuffer(encrypted) || encrypted.length === 0) throw new Error("Provider credential encryption failed");
-    fs.mkdirSync(root, { recursive: true });
-    const temporary = `${destination}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, encrypted);
-    fs.chmodSync(temporary, 0o600);
-    fs.rmSync(destination, { force: true });
-    fs.renameSync(temporary, destination);
+    writeAtomicFile(destination, encrypted);
     process.env[normalized] = String(value);
   }
 

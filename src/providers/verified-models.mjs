@@ -4,7 +4,7 @@ import { writeJsonFileAtomicSync } from '../utils/json.mjs';
 
 export function createVerifiedModelStore(file, { ttlMs = 24 * 60 * 60_000, now = Date.now } = {}) {
   let state;
-  try { state = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  try { state = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, "")); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   state ||= { version: 1, salt: crypto.randomBytes(32).toString('hex'), entries: {} };
   function scope(identity) { return crypto.createHmac('sha256', state.salt).update(identity).digest('hex'); }

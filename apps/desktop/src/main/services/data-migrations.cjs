@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const { writeAtomicFile } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -84,8 +85,6 @@ function migrateDesktopData(dataRoot, options = {}) {
   let resultingVersion = before.schemaVersion;
   const destination = statePath(dataRoot);
   const originalState = before.exists ? fs.readFileSync(destination) : null;
-  const temporary = path.join(transactionRoot, "desktop-state.json");
-  const backup = path.join(transactionRoot, "desktop-state.backup.json");
   let stateReplaced = false;
 
   try {
@@ -102,19 +101,13 @@ function migrateDesktopData(dataRoot, options = {}) {
       appVersion: String(options.appVersion || ""),
       migratedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(temporary, `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
-    if (before.exists) fs.renameSync(destination, backup);
-    fs.renameSync(temporary, destination);
+    writeAtomicFile(destination, JSON.stringify(nextState, null, 2) + "\n");
     stateReplaced = true;
-    fs.rmSync(backup, { force: true });
     fs.rmSync(transactionRoot, { recursive: true, force: true });
     return inspectDataSchema(dataRoot);
   } catch (error) {
-    if (fs.existsSync(backup)) {
-      fs.rmSync(destination, { force: true });
-      fs.renameSync(backup, destination);
-    } else if (stateReplaced) {
-      if (originalState) fs.writeFileSync(destination, originalState);
+    if (stateReplaced) {
+      if (originalState) writeAtomicFile(destination, originalState);
       else fs.rmSync(destination, { force: true });
     }
     for (const rollback of rollbackActions.reverse()) {

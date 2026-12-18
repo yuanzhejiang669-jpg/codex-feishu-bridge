@@ -102,7 +102,7 @@ function assertOwnedChild(root, target, label) {
 function pruneFactoryQueue(dataRoot, removedNames) {
   const queuePath = path.join(dataRoot, "workspace-factory.json");
   try {
-    const queue = JSON.parse(fs.readFileSync(queuePath, "utf8"));
+    const queue = JSON.parse(fs.readFileSync(queuePath, "utf8").replace(/^\uFEFF/, ""));
     queue.bots = (queue.bots || []).filter((bot) => !removedNames.has(bot.name));
     if (!queue.bots.length) fs.rmSync(queuePath, { force: true });
     else fs.writeFileSync(queuePath, `${JSON.stringify(queue, null, 2)}\n`, "utf8");

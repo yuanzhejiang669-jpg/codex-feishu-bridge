@@ -1,4 +1,4 @@
-const crypto = require("node:crypto");
+const { writeAtomicFile } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -70,33 +70,12 @@ function writeDesktopSettings(dataRoot, patch = {}) {
     }
   }
   const next = normalizeSettings({ ...current, ...patch });
-  fs.mkdirSync(dataRoot, { recursive: true });
-  const id = crypto.randomUUID();
-  const destination = settingsPath(dataRoot);
-  const temporary = `${destination}.${id}.tmp`;
-  const backup = `${destination}.${id}.bak`;
-  const existed = fs.existsSync(destination);
-  try {
-    fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-    if (existed) fs.renameSync(destination, backup);
-    fs.renameSync(temporary, destination);
-    fs.rmSync(backup, { force: true });
-    return { ...next, error: "" };
-  } catch (error) {
-    fs.rmSync(temporary, { force: true });
-    if (fs.existsSync(backup)) {
-      fs.rmSync(destination, { force: true });
-      fs.renameSync(backup, destination);
-    }
-    throw error;
-  }
+  writeAtomicJsonFile(settingsPath(dataRoot), next);
+  return { ...next, error: "" };
 }
 
 function writeAtomicJsonFile(filePath, value) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  writeAtomicFile(filePath, JSON.stringify(value, null, 2) + "\n");
 }
 
 function queueAllManagedBotsReload(dataRoot, options = {}) {

@@ -123,7 +123,7 @@ async function listDesktopModelSources(options) {
   const accountDetails = await accountState(options, homes);
   const accounts = require(path.join(options.engineRoot, "src", "codex", "openai-accounts.cjs"));
   for (const home of homes) {
-    try { home.login.email = accounts.authIdentity(JSON.parse(fs.readFileSync(path.join(home.codexHome, "auth.json"), "utf8"))).email; } catch {}
+    try { home.login.email = accounts.authIdentity(JSON.parse(fs.readFileSync(path.join(home.codexHome, "auth.json"), "utf8").replace(/^\uFEFF/, ""))).email; } catch {}
   }
   return { codexPath: options.codexPath, homes, ...accountDetails };
 }

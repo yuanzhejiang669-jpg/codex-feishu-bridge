@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const { inspectClaudeRuntime, normalizeEngine } = require('./agent-engines.cjs');
 const { inspectAntigravityRuntime } = require('./antigravity.cjs');
 const crypto = require("node:crypto");
+const { writeAtomicFile } = require("./atomic-file.cjs");
 const os = require("node:os");
 const path = require("node:path");
 const { execFileSync, spawn } = require("node:child_process");
@@ -460,11 +461,7 @@ async function waitForMacosProviderEnvironment(codexHome, options = {}) {
 }
 
 function writeJsonAtomic(destination, value) {
-  const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
-  fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  fs.rmSync(destination, { force: true });
-  fs.renameSync(temporary, destination);
+  writeAtomicFile(destination, JSON.stringify(value, null, 2) + "\n");
 }
 
 function posixRuntimePaths(options, name) {
@@ -755,23 +752,8 @@ function clearManagedBotActiveRuns(name, options) {
 function setManagedBotAutoStart(name, enabled, options) {
   const bot = findManagedBot(name, options);
   const destination = bot.configPath;
-  const id = crypto.randomUUID();
-  const temporary = `${destination}.${id}.tmp`;
-  const backup = `${destination}.${id}.bak`;
-  try {
-    fs.writeFileSync(temporary, `${JSON.stringify({ ...bot, autoStart: enabled === true, configPath: undefined }, null, 2)}\n`, "utf8");
-    fs.renameSync(destination, backup);
-    fs.renameSync(temporary, destination);
-    fs.rmSync(backup, { force: true });
-    return findManagedBot(name, options);
-  } catch (error) {
-    fs.rmSync(temporary, { force: true });
-    if (fs.existsSync(backup)) {
-      fs.rmSync(destination, { force: true });
-      fs.renameSync(backup, destination);
-    }
-    throw error;
-  }
+  writeJsonAtomic(destination, { ...bot, autoStart: enabled === true, configPath: undefined });
+  return findManagedBot(name, options);
 }
 
 const pendingBotStarts = new Map();

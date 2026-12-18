@@ -13,7 +13,7 @@ import { createSharedClaudeSessionStore } from "../src/claude/shared-sessions.mj
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CODEX_THREAD_ID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
-function makeCodexHarness({ keepEmptySessionMs = 0 } = {}) {
+function makeCodexHarness({ keepEmptySessionMs = 0, mirror = false } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "empty-session-codex-"));
   const stateDir = path.join(tmpDir, "state");
   const codexHome = path.join(tmpDir, "codex-home");
@@ -52,6 +52,13 @@ function makeCodexHarness({ keepEmptySessionMs = 0 } = {}) {
     log: () => {},
   });
 
+  const mirrorRows = new Map();
+  const mirrorDb = path.join(tmpDir, "mirror", "state_5.sqlite");
+  if (mirror) {
+    CONFIG.desktopCodexHome = path.dirname(mirrorDb);
+    fs.mkdirSync(CONFIG.desktopCodexHome);
+    fs.writeFileSync(mirrorDb, "");
+  }
   const dbRows = new Map([
     [existingThreadId, {
       id: existingThreadId,
@@ -77,11 +84,11 @@ function makeCodexHarness({ keepEmptySessionMs = 0 } = {}) {
     codexSessionIndexPath: path.join(codexHome, "session_index.jsonl"),
     codexGlobalStatePath: path.join(codexHome, ".codex-global-state.json"),
     codexSidebarLockPath: path.join(codexHome, ".codex-feishu-sidebar-sync.lock"),
-    desktopCodexStateDbPath: "",
+    desktopCodexStateDbPath: mirror ? mirrorDb : "",
     desktopCodexSessionIndexPath: "",
     desktopCodexGlobalStatePath: "",
     desktopCodexSidebarLockPath: "",
-    shouldMirrorDesktopCodexHome: false,
+    shouldMirrorDesktopCodexHome: mirror,
     CODEX_THREAD_ID_PATTERN,
     getChatState: store.getChatState,
     getSession: store.getSession,
@@ -93,7 +100,7 @@ function makeCodexHarness({ keepEmptySessionMs = 0 } = {}) {
     isOwnerDm: () => true,
     recordChatScope: () => null,
     shorten: (text, max) => String(text || "").slice(0, max),
-    sqliteJson: async () => [...dbRows.values()].filter((row) => !deletedThreadIds.has(row.id)),
+    sqliteJson: async (db) => [...(db === mirrorDb ? mirrorRows : dbRows).values()].filter((row) => !deletedThreadIds.has(row.id)),
     loadCodexThreadRecord: async (id) => (deletedThreadIds.has(id) ? null : (dbRows.get(id) || null)),
     loadCodexThreadRecordFromDb: async (id) => (deletedThreadIds.has(id) ? null : (dbRows.get(id) || null)),
     registeredCodexHomeRegistry: () => ({ homes: [], instances: [], stateDirs: [stateDir], instancesRoots: [] }),
@@ -140,6 +147,8 @@ function makeCodexHarness({ keepEmptySessionMs = 0 } = {}) {
 
   return {
     tmpDir,
+    dbRows,
+    mirrorRows,
     chatId,
     existingThreadId,
     store,
@@ -355,3 +364,52 @@ for (const engine of ["claude", "antigravity"]) {
     }
   });
 }
+
+test("H71-04 Codex treats padded IDs as IDs and refuses an ambiguous or unknown selection", async (t) => {
+  const h = makeCodexHarness();
+  t.after(h.cleanup);
+  const { chatId, inventory, router, store } = h;
+  const command = (name, rest) => router.handleCommand({ chat_id: chatId, message_id: name + rest }, { name, rest });
+  const original = store.getSession(chatId);
+  original.id = "00000001";
+  store.getChatState(chatId).currentSessionId = original.id;
+  store.saveSessions();
+  await command("/new", "new");
+  const list = await inventory.listChatSessionsSynced(chatId);
+  assert.equal(list.length, 2);
+  assert.equal(list[1].id, original.id);
+  await command("/delete", original.id);
+  assert.equal(h.sent.at(-1).tag, "delete-preview");
+  assert.match(h.sent.at(-1).text, /confirm delete 2/);
+  await command("/delete", "00000002");
+  assert.equal(h.sent.at(-1).tag, "delete-miss");
+  await command("/confirm", "delete 2");
+  assert.equal(h.sent.at(-1).tag, "confirm-miss");
+  const chat = store.getChatState(chatId);
+  chat.sessions[0].id = "aabbcc01";
+  chat.sessions[1].id = "aabbcc02";
+  chat.currentSessionId = chat.sessions[0].id;
+  store.saveSessions();
+  await command("/delete", "aabbcc");
+  assert.equal(h.sent.at(-1).tag, "delete-miss");
+  assert.deepEqual(h.deletedThreadCalls, []);
+  assert.equal(store.getChatState(chatId).sessions.length, 2);
+});
+
+test("H71-04 Codex delete follows the last /list all workspace scope", async (t) => {
+  const h = makeCodexHarness({ mirror: true });
+  t.after(h.cleanup);
+  const id = "019a0000-0000-7000-8000-000000000077";
+  const external = path.join(h.tmpDir, "other-workspace");
+  fs.mkdirSync(external);
+  h.mirrorRows.set(id, { ...h.dbRows.get(h.existingThreadId), id, title: "outside", cwd: external, updated_at_ms: Date.now() });
+  const normal = await h.inventory.listChatSessionsSynced(h.chatId, { includeAllWorkspaces: false });
+  assert.ok(!normal.some((s) => s.codexThreadId === id));
+  const all = await h.inventory.listChatSessionsSynced(h.chatId, { includeAllWorkspaces: true });
+  const index = all.findIndex((s) => s.codexThreadId === id) + 1;
+  assert.ok(index > 0);
+  await h.router.handleCommand({ chat_id: h.chatId, message_id: "a" }, { name: "/delete", rest: String(index) });
+  assert.equal(h.sent.at(-1).tag, "delete-preview");
+  assert.ok(h.sent.at(-1).text.includes(id));
+  assert.deepEqual(h.deletedThreadCalls, []);
+});

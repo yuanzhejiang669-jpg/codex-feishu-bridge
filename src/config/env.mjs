@@ -145,7 +145,7 @@ export function resolveLarkConfigAppId(profile, options = {}) {
   const homeDir = larkProfileHome || String(options?.homeDir || os.homedir());
   try {
     const configPath = path.join(homeDir, ".lark-cli", "config.json");
-    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, ""));
     const apps = Array.isArray(parsed?.apps) ? parsed.apps : [];
     const app = wanted
       ? apps.find((item) => String(item?.name || "").trim() === wanted)

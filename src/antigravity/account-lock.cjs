@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 function alive(pid) { if (!Number.isInteger(Number(pid)) || Number(pid) <= 0) return false; try { process.kill(Number(pid), 0); return true; } catch (error) { return error.code !== 'ESRCH'; } }
 function assertLoginClosed(root) {
   const file = path.join(root, 'antigravity-login-session.json');
-  let login; try { login = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  let login; try { login = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, "")); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
   if (alive(login.pid)) throw new Error('官方账号登录窗口仍在使用，请关闭窗口后再使用 Bot 或保存账号');
   fs.rmSync(file, { force: true });
 }
@@ -19,7 +19,7 @@ function liveLeases(root) {
   const results = [];
   for (const file of files.filter((name) => name.endsWith('.json'))) {
     const full = path.join(directory, file); let lease;
-    try { lease = JSON.parse(fs.readFileSync(full, 'utf8')); } catch { throw new Error('无法核对 Antigravity 活动账号，已拒绝切换'); }
+    try { lease = JSON.parse(fs.readFileSync(full, 'utf8').replace(/^\uFEFF/, "")); } catch { throw new Error('无法核对 Antigravity 活动账号，已拒绝切换'); }
     if (alive(lease.pid)) results.push(lease); else fs.rmSync(full, { force: true });
   }
   return results;

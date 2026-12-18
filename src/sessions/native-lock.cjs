@@ -5,11 +5,11 @@ const crypto = require('node:crypto');
 const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
 
 function read(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, "")); }
   catch (error) { if (error.code === 'ENOENT') return fallback; throw error; }
 }
 async function readAsync(file, fallback) {
-  try { return JSON.parse(await fsp.readFile(file, 'utf8')); }
+  try { return JSON.parse((await fsp.readFile(file, 'utf8')).replace(/^\uFEFF/, '')); }
   catch (error) { if (error.code === 'ENOENT') return fallback; throw error; }
 }
 function alive(pid) {
@@ -19,13 +19,23 @@ function alive(pid) {
 }
 function writeJsonFileAtomicSync(file, value) {
   const temp = file + '.' + crypto.randomUUID() + '.tmp';
-  fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
-  fs.renameSync(temp, file);
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temp, file);
+  } catch (error) {
+    if (error.code !== 'EEXIST') fs.rmSync(temp, { force: true });
+    throw error;
+  }
 }
 async function writeJsonFileAtomicAsync(file, value) {
   const temp = file + '.' + crypto.randomUUID() + '.tmp';
-  await fsp.writeFile(temp, JSON.stringify(value), { mode: 0o600 });
-  await fsp.rename(temp, file);
+  try {
+    await fsp.writeFile(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+    await fsp.rename(temp, file);
+  } catch (error) {
+    if (error.code !== 'EEXIST') await fsp.rm(temp, { force: true });
+    throw error;
+  }
 }
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

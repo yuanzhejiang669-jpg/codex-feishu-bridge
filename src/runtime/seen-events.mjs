@@ -101,7 +101,7 @@ export function createSeenEventsStore({
 
 function loadSeen(seenPath) {
   try {
-    const parsed = JSON.parse(fs.readFileSync(seenPath, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(seenPath, "utf8").replace(/^\uFEFF/, ""));
     return new Set(Array.isArray(parsed) ? parsed : []);
   } catch {
     return new Set();
