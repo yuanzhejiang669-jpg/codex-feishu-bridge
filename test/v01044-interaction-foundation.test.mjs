@@ -231,7 +231,7 @@ test("v0.10.44 wiring: main, router, parser and run card contain the exact hooks
   assert.match(main, /startConsumer\(\);\n\s+bridgeRuntime\.interactionFeatures\?\.start\(\);/);
 
   const router = fs.readFileSync(path.join(ROOT, "src/commands/router.mjs"), "utf8");
-  assert.match(router, /const accessCtx = recordChatScope\(chatId, event\);\n\s+if \(command\.name === "\/cron"\) \{\n\s+await deps\.handleCronCommand\(event, command\);\n\s+return;\n\s+\}\n\s+if \(CONFIG\.engine === 'antigravity'/);
+  assert.match(router, /const accessCtx = recordChatScope\(chatId, event\);\n\s+if \(command\.name === "\/cron"\) \{\n\s+await deps\.handleCronCommand\(event, command\);\n\s+return;\n\s+\}\n\s+if \([^\n]*await handleDeletedResidue\(event, command, accessCtx\)\) return;\n\s+if \(CONFIG\.engine === 'antigravity'/);
 
   const runCard = fs.readFileSync(path.join(ROOT, "src/feishu/cards/run-card.mjs"), "utf8");
   assert.match(runCard, /elements\.push\(\.\.\.runCardButtonElements\(state, CONFIG\)\);\n\s+state\.cardOverflowText = "";/);

@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonFileAtomicSync } from '../utils/json.mjs';
+import { assertExclusiveRefs, requireSamePlan } from '../sessions/delete-plan.mjs';
 import nativeLock from '../sessions/native-lock.cjs';
 import {
   buildAccessContext,
   canAccessSession,
+  isOwnerDmContext,
   readOrBindPrimaryOwnerIdentity,
 } from '../sessions/access-control.mjs';
 const { lockDirectory, lockDirectoryAsync } = nativeLock;
@@ -111,6 +113,7 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
       if (!dir.isDirectory() || dir.isSymbolicLink()) continue;
       const bot = read(path.join(managed, dir.name, 'bot.json'), null);
       if (bot?.engine !== engine || !(isAntigravity ? bot.antigravityHome : bot.claudeHome) || !bot.workspace) continue;
+      if (bot.name !== dir.name || !/^[a-zA-Z0-9_-]{1,100}$/.test(bot.name)) continue;
       values.push({ bot: bot.name, home: path.resolve(isAntigravity ? bot.antigravityHome : bot.claudeHome), workspace: path.resolve(bot.workspace),
         stateFile: path.join(instancesRoot, bot.name, 'state', 'sessions.json') });
     }
@@ -141,23 +144,25 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
     pool.schemaVersion = 2;
     return pool;
   }
-  function withCatalog(work) {
+  function withCatalog(work, afterWrite) {
     const release = lockDirectory(path.join(root, '.catalog.lock'), { bot: config.larkProfile, purpose: 'catalog' }, 2_000);
     try {
       const pool = readCatalog();
       pool.schemaVersion = 2;
       const result = work(pool);
       writeJsonFileAtomicSync(catalogFile, pool);
+      afterWrite?.(pool);
       return result;
     } finally { release(); }
   }
-  async function withCatalogAsync(work) {
+  async function withCatalogAsync(work, afterWrite) {
     const release = await lockDirectoryAsync(path.join(root, '.catalog.lock'), { bot: config.larkProfile, purpose: 'catalog' }, 2_000);
     try {
       const pool = readCatalog();
       pool.schemaVersion = 2;
       const result = await work(pool);
       writeJsonFileAtomicSync(catalogFile, pool);
+      afterWrite?.(pool);
       return result;
     } finally { release(); }
   }
@@ -260,19 +265,19 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
     }
     return current;
   }
-  function saveSessions() {
-    const pool = withCatalog(applyLocalSessionsToCatalog);
+  function persistLocal(pool) {
     for (const [chatId, chat] of Object.entries(local.chats)) {
       refresh(chat, pool, chatContexts.get(chatId) || resolveAccessContext(chatId));
     }
     writeJsonFileAtomicSync(sessionsPath, local);
   }
+  // Keep per-Bot snapshots under the same lock as the catalog. Otherwise an
+  // earlier save can put a deleted conversation back into a sibling's cache.
+  function saveSessions() {
+    withCatalog(applyLocalSessionsToCatalog, persistLocal);
+  }
   async function saveSessionsAsync() {
-    const pool = await withCatalogAsync(applyLocalSessionsToCatalog);
-    for (const [chatId, chat] of Object.entries(local.chats)) {
-      refresh(chat, pool, chatContexts.get(chatId) || resolveAccessContext(chatId));
-    }
-    writeJsonFileAtomicSync(sessionsPath, local);
+    await withCatalogAsync(applyLocalSessionsToCatalog, persistLocal);
   }
   function getChatState(chatId, accessCtx = null) {
     const chat = local.chats[chatId] ||= { currentSessionId: '', sessions: [] };
@@ -402,29 +407,92 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
       return () => { for (const release of releases.reverse()) release(); };
     } catch (error) { for (const release of releases.reverse()) release(); throw error; }
   }
-  function remove(ids, accessCtx = null) {
-    const ctx = resolveAccessContext(accessCtx?.chatId || accessCtx?.chat_id || '', accessCtx);
-    withCatalog((pool) => {
-      for (const id of ids) {
-        const existing = pool.sessions[id];
-        if (existing && !canAccessSession(existing, ctx)) {
-          throw new Error('无权删除不属于当前作用域的会话');
-        }
+  function planCacheRemoval(ids, pool, legacy = null) {
+    const changes = [];
+    const seen = new Set();
+    for (const origin of sources()) {
+      if (!origin.stateFile) continue;
+      const target = path.resolve(origin.stateFile);
+      const key = homeKey(target);
+      if (seen.has(key) || !fs.existsSync(target)) continue;
+      seen.add(key);
+      if (fs.lstatSync(target).isSymbolicLink() || homeKey(fs.realpathSync(target)) !== key) {
+        throw new Error('共享会话缓存路径包含链接，已停止清理。');
       }
-      for (const id of ids) { delete pool.sessions[id]; pool.deleted[id] = Date.now(); }
-    });
+      const data = read(target);
+      if (!data?.chats || typeof data.chats !== 'object') throw new Error('共享会话缓存损坏，无法确认删除范围。');
+      let changed = false;
+      for (const chat of Object.values(data.chats)) {
+        if (!Array.isArray(chat?.sessions)) continue;
+        const kept = chat.sessions.filter((item) => {
+          const owner = pool.sessions[item.id];
+          if (!ids.has(item.id) || (item.engine && item.engine !== engine)) return true;
+          if (legacy) {
+            // Only already-deleted records from this owner's DM are eligible.
+            if (owner || !Object.hasOwn(pool.deleted, item.id) || !canAccessSession(item, legacy.ctx)) return true;
+            if (!/^[a-zA-Z0-9_-]{1,100}$/.test(item.id)) return true;
+            assertIdle(item);
+            legacy.rows.push({ id: item.id, digest: crypto.createHash('sha256').update(key + JSON.stringify(item)).digest('hex') });
+          } else if (!owner) return true;
+          if (item.originChatId && owner?.originChatId && item.originChatId !== owner.originChatId) return true;
+          if (item.ownerUnionId && owner?.ownerUnionId && item.ownerUnionId !== owner.ownerUnionId) return true;
+          changed = true;
+          if (chat.currentSessionId === item.id) chat.currentSessionId = '';
+          return false;
+        });
+        chat.sessions = kept;
+      }
+      if (changed) changes.push({ target, data });
+    }
+    return changes;
   }
-  async function removeAsync(ids, accessCtx = null) {
-    const ctx = resolveAccessContext(accessCtx?.chatId || accessCtx?.chat_id || '', accessCtx);
-    await withCatalogAsync((pool) => {
-      for (const id of ids) {
-        const existing = pool.sessions[id];
-        if (existing && !canAccessSession(existing, ctx)) {
-          throw new Error('无权删除不属于当前作用域的会话');
-        }
+
+  function deletedCacheResidue(ctx, approved = null) {
+    if (!isOwnerDmContext(ctx)) throw new Error('仅允许主用户私聊核对已删除缓存。');
+    const inspect = (pool) => {
+      const rows = [];
+      const changes = planCacheRemoval(new Set(Object.keys(pool.deleted)), pool, { ctx, rows });
+      rows.sort((a, b) => a.digest.localeCompare(b.digest));
+      if (approved) {
+        requireSamePlan(approved, rows);
+        for (const { target, data } of changes) writeJsonFileAtomicSync(target, data);
+        const rest = planCacheRemoval(new Set(Object.keys(pool.deleted)), pool, { ctx, rows: [] });
+        if (rest.length) throw new Error('部分 Bot 的缓存未清理，请重新预览。');
       }
-      for (const id of ids) { delete pool.sessions[id]; pool.deleted[id] = Date.now(); }
-    });
+      return rows;
+    };
+    if (!approved) return inspect(readCatalog());
+    return withCatalog(inspect);
+  }
+
+  function checkRemoval(pool, ids, ctx, refs) {
+    for (const id of ids) {
+      const current = pool.sessions[id];
+      if (!current || !canAccessSession(current, ctx)) throw new Error('无权删除不属于当前作用域的会话或会话已删除');
+    }
+    assertExclusiveRefs(Object.values(pool.sessions).filter((s) => !ids.has(s.id)), engine, refs);
+  }
+  function checkDeleteScope(ids, accessCtx, refs) {
+    checkRemoval(readCatalog(), new Set(ids), resolveAccessContext(accessCtx?.chatId || '', accessCtx), refs);
+  }
+  function removal(ids, accessCtx, { refs = [], commit } = {}) {
+    const ctx = resolveAccessContext(accessCtx?.chatId || accessCtx?.chat_id || '', accessCtx);
+    const selected = new Set(ids);
+    return (pool) => {
+      checkRemoval(pool, selected, ctx, refs);
+      const changes = selected.size ? planCacheRemoval(selected, pool) : [];
+      // The synchronous callback rechecks the snapshot after acquiring the
+      // catalog lock. Leave the bindings available for retry on any error.
+      commit?.();
+      for (const { target, data } of changes) writeJsonFileAtomicSync(target, data);
+      for (const id of selected) { delete pool.sessions[id]; pool.deleted[id] = Date.now(); }
+    };
+  }
+  function remove(ids, accessCtx = null, options) {
+    withCatalog(removal(ids, accessCtx, options));
+  }
+  async function removeAsync(ids, accessCtx = null, options) {
+    await withCatalogAsync(removal(ids, accessCtx, options));
   }
   return {
     sessions: local, getChatState, getSession, resetSession, saveSessions, saveSessionsAsync,
@@ -432,7 +500,7 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
       catalogFile, ownerFile, accessContextForEvent, sessionHome, bindNativeSession,
       withCatalog, withCatalogAsync, saveSessionsAsync,
       acquire, acquireAsync, acquireMany, acquireManyAsync,
-      assertIdle, busy, remove, removeAsync,
+      assertIdle, busy, checkDeleteScope, deletedCacheResidue, remove, removeAsync,
     },
   };
 }

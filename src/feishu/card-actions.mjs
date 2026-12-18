@@ -231,6 +231,7 @@ export function createCardActionHandler({
       source: "card",
       ...(!parsed.chatScoped && ["stop", "stop_queue"].includes(parsed.action) && { targetRunMessageId: parsed.runMessageId }),
       ...(parsed.action === "retry" && { retryRunMessageId: parsed.runMessageId }),
+      ...(parsed.action === "confirm_delete" && { deletePreviewMessageId: parsed.runMessageId }),
       anchor,
       ...(useDirect && { eventId: parsed.eventId, replyToMessageId: parsed.cardMessageId }),
       chatType: parsed.chatType,

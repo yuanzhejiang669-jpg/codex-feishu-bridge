@@ -1,6 +1,6 @@
 {
   "name": "codex-feishu-bridge-desktop",
-  "version": "0.10.69",
+  "version": "0.10.70",
   "private": true,
   "description": "Windows, macOS, and Linux desktop client for Codex Feishu Bridge",
   "desktopName": "codex-feishu-bridge.desktop",
@@ -50,6 +50,9 @@
     "smol-toml": "1.9.1"
   },
   "overrides": {
-    "axios": "1.21.1"
+    "axios": "1.21.1",
+    "electron-updater": {
+      "semver": "7.8.6"
+    }
   }
 }

@@ -51,6 +51,90 @@ function fixture(t) {
   return { root, configs, sources, make, bridge, readPool: () => JSON.parse(fs.readFileSync(path.join(root, 'shared', 'sessions.json'))) };
 }
 
+
+test('H70-07 confirmed deletion removes cross-home history and sibling copies, preserving other data', async (t) => {
+  const f = fixture(t), a = f.make(0), b = f.make(1);
+  const keep = a.resetSession('chat', 'keep');
+  keep.claudeSessionId = crypto.randomUUID();
+  a.saveSessions();
+  const item = a.resetSession('chat', 'target');
+  const oldId = crypto.randomUUID();
+  item.claudeSessionId = crypto.randomUUID();
+  item.claudeSessionLineage = [{ sessionId: oldId, home: f.configs[1].claudeHome }];
+  item.messages = [{ role: 'user', content: 'test-only-marker' }];
+  a.saveSessions();
+  b.getChatState('other');
+  b.saveSessions();
+  const files = [item.claudeSessionId, oldId, keep.claudeSessionId].map((id, i) => {
+    const folder = path.join(f.configs[i % 2].claudeHome, 'projects', 'fixture');
+    fs.mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, id + '.jsonl');
+    fs.writeFileSync(file, 'test-only-marker');
+    return file;
+  });
+  assert.ok(fs.readFileSync(f.sources[1].stateFile, 'utf8').includes('test-only-marker'));
+  const ui = f.bridge(0, a);
+  await ui.send('/delete', item.id);
+  assert.match(ui.replies.at(-1), /包含 1 条历史会话/);
+  const spec = ui.replies.at(-1).match(/confirm delete (\d+)/)[1];
+  await ui.send('/confirm', 'delete ' + spec);
+  assert.match(ui.replies.at(-1), /已删除 1 条/);
+  assert.deepEqual(files.map((file) => fs.existsSync(file)), [false, false, true]);
+  assert.ok(!fs.readFileSync(f.sources[1].stateFile, 'utf8').includes('test-only-marker'));
+  b.saveSessions();
+  assert.ok(!fs.readFileSync(f.sources[1].stateFile, 'utf8').includes('test-only-marker'));
+  assert.ok(f.readPool().sessions[keep.id]);
+  assert.ok(f.readPool().deleted[item.id]);
+});
+
+test('H70-07 a changed history, sibling claim or untrusted origin cannot expand deletion scope', async (t) => {
+  const f = fixture(t), a = f.make(0);
+  const keep = a.resetSession('chat', 'keep');
+  keep.claudeSessionId = crypto.randomUUID();
+  a.saveSessions();
+  const item = a.resetSession('chat', 'target');
+  item.claudeSessionId = crypto.randomUUID();
+  item.claudeSessionLineage = [{ sessionId: crypto.randomUUID(), home: f.configs[0].claudeHome }];
+  a.saveSessions();
+  const ui = f.bridge(0, a);
+  await ui.send('/delete', '1');
+  assert.match(ui.replies.at(-1), /包含 1 条/);
+  item.claudeSessionLineage[0].sessionId = crypto.randomUUID();
+  a.saveSessions();
+  await ui.send('/confirm', 'delete 1');
+  assert.match(ui.replies.at(-1), /已变化/);
+  item.claudeSessionLineage[0].sessionId = keep.claudeSessionId;
+  a.saveSessions();
+  await ui.send('/delete', '1');
+  assert.match(ui.replies.at(-1), /其他会话绑定/);
+  item.claudeSessionLineage[0].home = f.root;
+  a.saveSessions();
+  await ui.send('/delete', '1');
+  assert.match(ui.replies.at(-1), /不属于/);
+  assert.ok(f.readPool().sessions[item.id]);
+});
+
+test('H70-07 legacy cache cleanup requires the same approved snapshot and a prior deletion', (t) => {
+  const f = fixture(t), a = f.make(0);
+  const item = a.resetSession('chat', 'old');
+  item.messages = [{ role: 'user', content: 'cache-marker' }];
+  a.saveSessions();
+  const file = f.sources[0].stateFile;
+  const original = fs.readFileSync(file, 'utf8');
+  const ctx = a.shared.accessContextForEvent({ chat_id: 'chat', chat_type: 'p2p', sender_id: 'ou_owner1' });
+  assert.deepEqual(a.shared.deletedCacheResidue(ctx), []);
+  a.shared.remove([item.id], ctx);
+  fs.writeFileSync(file, original);
+  const preview = a.shared.deletedCacheResidue(ctx);
+  assert.equal(preview.length, 1);
+  assert.throws(() => a.shared.deletedCacheResidue({ ...ctx, chatType: 'group' }, preview), /主用户/);
+  fs.writeFileSync(file, original.replace('cache-marker', 'changed'));
+  assert.throws(() => a.shared.deletedCacheResidue(ctx, preview), /已变化/);
+  a.shared.deletedCacheResidue(ctx, a.shared.deletedCacheResidue(ctx));
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('changed'));
+  assert.ok(f.readPool().deleted[item.id]);
+});
+
 test('all Bots see new sessions while current selection and original native storage remain independent', (t) => {
   const f = fixture(t); const a = f.make(0);
   const first = a.resetSession('chat', 'from one');

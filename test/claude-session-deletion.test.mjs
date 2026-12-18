@@ -326,3 +326,11 @@ test('Claude /list all supports direct /delete and /confirm delete for native CL
   assert.equal(fs.existsSync(remainingNativeFile), false);
   assert.equal(fs.readFileSync(workspaceFile, 'utf8'), 'important project file');
 });
+
+test('H70-07 a newly appended turn invalidates an otherwise unchanged Claude preview', async (t) => {
+  const f = fixture(t, 2);
+  assert.match((await f.send('/delete', '1 2')).text, /待删除/);
+  fs.appendFileSync(f.files[1], '\nnew turn');
+  assert.match((await f.send('/confirm', 'delete 1-2')).text, /已变化/);
+  assert.ok(f.files.every((file) => fs.existsSync(file)));
+});

@@ -63,7 +63,10 @@ export function loadJsonWithCorruptBackup(
 export function writeJsonFileAtomicSync(file, value, { space = 2 } = {}) {
   const json = JSON.stringify(value, null, space);
   if (json === undefined) throw new TypeError("JSON value is not serializable");
+  writeTextFileAtomicSync(file, json);
+}
 
+export function writeTextFileAtomicSync(file, text) {
   const directory = path.dirname(file);
   const tempFile = path.join(
     directory,
@@ -74,7 +77,7 @@ export function writeJsonFileAtomicSync(file, value, { space = 2 } = {}) {
     fs.mkdirSync(directory, { recursive: true });
     const mode = existingFileMode(file);
     fd = fs.openSync(tempFile, "wx", mode);
-    fs.writeFileSync(fd, json, "utf8");
+    fs.writeFileSync(fd, text, "utf8");
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;

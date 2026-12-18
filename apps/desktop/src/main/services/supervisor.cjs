@@ -309,6 +309,12 @@ function processEnvironment(options, bot = null) {
     ...(configuredIdleTimeoutMs !== "" ? { CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS: configuredIdleTimeoutMs } : {}),
     PATH: [...toolDirs, process.env.PATH || ""].join(path.delimiter),
   };
+  // A desktop restarted from a Bridge process can inherit the caller's
+  // generated paths. Only explicit, non-managed overrides are portable.
+  for (const key of ['PLAYWRIGHT_MCP_USER_DATA_DIR', 'PLAYWRIGHT_MCP_OUTPUT_DIR']) {
+    const dir = String(environment[key] || '').trim().replace(/\\/g, '/');
+    if (/\/CodexFeishuBridge\/instances\/[^/]+\/state\/browser-(profiles|output)\/cloakbrowser\/?$/i.test(dir)) delete environment[key];
+  }
   if (bot?.name) {
     const instanceStateDir = path.join(managedRuntimeRoot(options.localAppData, bot.name), "state");
     if (!String(environment.PLAYWRIGHT_MCP_USER_DATA_DIR || "").trim()) {

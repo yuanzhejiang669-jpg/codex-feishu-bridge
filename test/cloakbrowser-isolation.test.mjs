@@ -65,6 +65,20 @@ test('shared placeholders and default paths are isolated while concrete custom p
   assert.deepEqual(resolveCloakBrowserDirs({}, {}), { userDataDir: '', outputDir: '' });
 });
 
+test('managed paths inherited from a different Bot are replaced, explicitly set external paths are retained', (t) => {
+  const root = fixture(t);
+  const inherited = path.join(root, 'CodexFeishuBridge', 'instances', 'sibling', 'state', 'browser-profiles', 'cloakbrowser');
+  const override = path.join(root, 'my-output');
+  withBrowserEnv(t, { PLAYWRIGHT_MCP_USER_DATA_DIR: inherited, PLAYWRIGHT_MCP_OUTPUT_DIR: override });
+  const options = { dataRoot: root, localAppData: root, platform: 'win32', nodePath: process.execPath, larkCliPath: 'lark' };
+  const env = processEnvironment(options, { name: 'receiver', engine: 'codex' });
+  assert.match(env.PLAYWRIGHT_MCP_USER_DATA_DIR, /instances[\\/]receiver[\\/]state[\\/]/);
+  assert.equal(env.PLAYWRIGHT_MCP_OUTPUT_DIR, override);
+  const dirs = resolveCloakBrowserDirs({ stateDir: path.join(root, 'receiver') });
+  assert.equal(dirs.userDataDir, path.join(root, 'receiver', 'browser-profiles', 'cloakbrowser'));
+  assert.equal(dirs.outputDir, override);
+});
+
 test('desktop injects instance-local paths only for a managed Bot and preserves explicit overrides', (t) => {
   const root = fixture(t);
   const options = { dataRoot: path.join(root, 'data'), localAppData: path.join(root, 'runtime'), nodePath: process.execPath,

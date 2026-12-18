@@ -378,12 +378,41 @@ export function isInAntigravityDesktopSidebar({ geminiDir, appDataDir = 'antigra
   }
 }
 
+function checkedStore(geminiDir, appDataDir) {
+  if (!/^antigravity(?:-cli|-api-[a-zA-Z0-9_.-]+)?$/.test(appDataDir) || !path.isAbsolute(geminiDir)) {
+    throw new Error('Antigravity 会话目录无效，已拒绝删除。');
+  }
+  const base = path.join(geminiDir, appDataDir);
+  for (const entry of [base, ...['conversation_summaries.db', 'conversation_summaries.db-wal',
+    'conversation_summaries.db-shm', 'conversation_summaries.db-journal'].map((f) => path.join(base, f))]) {
+    if (fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error('Antigravity 会话目录或索引包含链接，已拒绝删除。');
+    }
+  }
+  return base;
+}
+
+function assertStoreIdle(db, id) {
+  const fields = new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map((column) => column.name));
+  if (!fields.has('status')) throw new Error('无法核对 Antigravity 会话状态，已拒绝删除。');
+  const idle = fields.has('not_fully_idle') ? 'not_fully_idle' : '0 AS not_fully_idle';
+  const row = db.prepare(`SELECT status, ${idle} FROM conversation_summaries WHERE conversation_id = ?`).get(id);
+  if (row && (row.status ? isStatusRunning(row.status) : Number(row.not_fully_idle))) {
+    throw new Error(`对话 ${id.slice(0, 8)} 正在 Antigravity 客户端中运行，请等待结束后再删除。`);
+  }
+}
+
 export function antigravityNativeArtifacts({ geminiDir, appDataDir = 'antigravity', conversationId } = {}) {
   const id = String(conversationId || '').trim();
-  if (!geminiDir || !id || !UUID_RE.test(id)) return [];
-  const baseDir = path.join(path.resolve(geminiDir), appDataDir);
+  if (!geminiDir || !id || !UUID_RE.test(id)) throw new Error('Antigravity 原生会话 ID 无效，已拒绝删除。');
+  const baseDir = checkedStore(geminiDir, appDataDir);
   if (!fs.existsSync(baseDir)) return [];
   const root = fs.realpathSync(baseDir);
+  const index = path.join(root, 'conversation_summaries.db');
+  if (fs.existsSync(index)) {
+    const db = new DatabaseSync(index, { readOnly: true });
+    try { assertStoreIdle(db, id); } finally { db.close(); }
+  }
   const candidates = [
     path.join(root, 'conversations', `${id}.db`),
     path.join(root, 'conversations', `${id}.db-wal`),
@@ -399,11 +428,17 @@ export function antigravityNativeArtifacts({ geminiDir, appDataDir = 'antigravit
   ];
   const found = [];
   for (const target of candidates) {
-    try {
-      const st = fs.lstatSync(target);
-      if (st.isSymbolicLink() || !isInsideRoot(root, target)) continue;
-      found.push(target);
-    } catch {}
+    const parent = path.dirname(target);
+    if (fs.lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error('Antigravity 会话目录包含链接，已拒绝删除。');
+    }
+    const st = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (st.isSymbolicLink() || !isInsideRoot(root, fs.realpathSync(target)) ||
+        (path.basename(parent) === 'brain' ? !st.isDirectory() : !st.isFile())) {
+      throw new Error('Antigravity 会话路径或文件类型异常，已拒绝删除。');
+    }
+    found.push(target);
   }
   return found;
 }
@@ -413,52 +448,37 @@ export function deleteAntigravityNativeConversation({ geminiDir, appDataDir = 'a
   if (!geminiDir || !id || !UUID_RE.test(id)) {
     throw new Error(`Antigravity 原生会话 ID 无效，已拒绝删除：${id}`);
   }
-  if (isAntigravityConversationBusy({ geminiDir, appDataDir, conversationId: id })) {
-    throw new Error(`对话 ${id.slice(0, 8)} 正在 Antigravity 客户端中运行，请等待结束后再删除。`);
+  const baseDir = checkedStore(geminiDir, appDataDir);
+  if (appDataDir === 'antigravity' && isInAntigravityDesktopSidebar({ geminiDir, appDataDir, conversationId: id })) {
+    throw new Error('客户端侧边栏管理的会话仅允许解除飞书关联。');
   }
-  const baseDir = path.join(path.resolve(geminiDir), appDataDir);
   const dbPath = path.join(baseDir, 'conversation_summaries.db');
   const artifacts = antigravityNativeArtifacts({ geminiDir, appDataDir, conversationId: id });
   const removedPaths = [];
-  for (const target of artifacts) {
-    const isPrimaryStore = target.endsWith(`${path.sep}conversations${path.sep}${id}.db`)
-      || target.endsWith(`${path.sep}conversations${path.sep}${id}.pb`);
-    try {
-      fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      removedPaths.push(target);
-    } catch (error) {
-      if (isPrimaryStore) {
-        throw new Error(`对话 ${id.slice(0, 8)} 的会话文件正被 Antigravity 客户端占用，无法删除（${error?.code || error?.message || error}）`);
-      }
-    }
-  }
   let db;
-  if (fs.existsSync(dbPath)) {
-    try {
+  try {
+    if (fs.existsSync(dbPath)) {
       db = new DatabaseSync(dbPath);
-      db.exec('PRAGMA busy_timeout = 3000;');
-      const tables = new Set(
-        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => String(row.name)),
-      );
-      db.exec('BEGIN IMMEDIATE;');
-      if (tables.has('conversation_summaries')) {
-        db.prepare('DELETE FROM conversation_summaries WHERE conversation_id = ?').run(id);
-      }
-      if (tables.has('conversations_fts')) {
-        try {
-          db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(id);
-        } catch {}
-      }
+      db.exec('PRAGMA busy_timeout = 3000; BEGIN IMMEDIATE;');
+      assertStoreIdle(db, id);
+      const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
+      db.prepare('DELETE FROM conversation_summaries WHERE conversation_id = ?').run(id);
+      if (tables.has('conversations_fts')) db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(id);
       if (tables.has('conversation_parents')) {
         db.prepare('DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?').run(id, id);
       }
-      db.exec('COMMIT;');
-    } catch (error) {
-      try { db?.exec('ROLLBACK;'); } catch {}
-      throw new Error(`清理 Antigravity 会话索引失败：${error?.message || error}`);
-    } finally {
-      try { db?.close(); } catch {}
     }
+    for (const target of artifacts) {
+      fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      if (fs.existsSync(target)) throw new Error('本地会话文件仍被占用。');
+      removedPaths.push(target);
+    }
+    db?.exec('COMMIT;');
+  } catch (error) {
+    try { db?.exec('ROLLBACK;'); } catch {}
+    throw new Error(`清理 Antigravity 会话 ${id.slice(0, 8)} 未完成，请核对文件占用后重新预览。${error?.code || error.message}`);
+  } finally {
+    try { db?.close(); } catch {}
   }
   return { deleted: true, conversationId: id, removedPaths };
 }

@@ -49,7 +49,8 @@ function appendCodexLineage(existing, entries) {
     if (idx >= 0) lineage[idx] = { ...lineage[idx], ...normalized };
     else lineage.push(normalized);
   }
-  return lineage.slice(-32);
+  // The history also defines deletion scope. Do not drop older native IDs.
+  return lineage;
 }
 
 // Prepares a thread binding on the target provider/account without mutating

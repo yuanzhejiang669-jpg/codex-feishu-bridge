@@ -1717,6 +1717,13 @@ export function createCodexRunner(deps = {}) {
       }
       ensureRunDone(liveState, finalText);
       liveState.meta.durationMs = durationMs;
+      if (consumedProviderHandoff?.sourceNativeId && deps.archiveAfterHandoff) {
+        try {
+          await deps.archiveAfterHandoff(client, session, consumedProviderHandoff);
+        } catch (error) {
+          log("WARN", "previous thread archive deferred", { threadId, code: error?.code || "unavailable" });
+        }
+      }
       scheduleAppServerThreadMaintenance(threadId, "turn/completed");
       if (state) {
         await flushState();
@@ -1781,7 +1788,7 @@ export function createCodexRunner(deps = {}) {
               at: Date.now(),
             });
           }
-          session.codexThreadLineage = lineage.slice(-32);
+          session.codexThreadLineage = lineage;
           resetThreadUsage(session);
           session.codexThreadId = '';
           session.codexThreadProvider = '';

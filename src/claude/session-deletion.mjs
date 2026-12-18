@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { artifactRevision, assertExclusiveRefs, nativeRefs, requireSamePlan, trustedNativeHome } from '../sessions/delete-plan.mjs';
 import { isOwnerDmContext } from '../sessions/access-control.mjs';
 import { compressIndexes, parseDeleteSelectionSpec } from '../sessions/delete-selection.mjs';
 
@@ -126,8 +127,9 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
     const selectedBridgeIds = new Set(items.filter((item) => item.kind !== 'native').map((item) => item.id));
     const activePath = config.stateDir && path.join(config.stateDir, 'active-runs.json');
     const active = activePath && optionalStat(activePath) ? JSON.parse(fs.readFileSync(activePath, 'utf8')) : null;
+    if (active && (!active.runs || typeof active.runs !== 'object' || Array.isArray(active.runs))) throw new Error('运行记录异常，已拒绝删除。');
     const runs = [...activeJobs.values(), ...Object.values(active?.runs || {}).filter(Boolean)];
-    return items.map((item) => {
+    const checked = items.map((item) => {
       if (item.kind === 'native') {
         if (!isOwnerDmContext(accessCtx)) {
           throw new Error('仅主用户私聊允许删除本机原生 Claude CLI 会话');
@@ -147,7 +149,7 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
         if (!home || !config.claudeDesktopHome || !sameRealPath(home, config.claudeDesktopHome)) {
           throw new Error('原生 Claude 会话目录无效，已拒绝删除');
         }
-        return { ...item, home, artifacts: claudeSessionArtifacts(home, item.nativeId) };
+        return { ...item, refs: [{ home, nativeId: item.nativeId, current: true, artifacts: claudeSessionArtifacts(home, item.nativeId).sort() }] };
       }
       const current = chat.sessions.find((row) => row.id === item.id);
       if (!current || (current.claudeSessionId || '') !== item.nativeId) throw new Error('会话绑定已变化，请重新 /list 并 /delete 预览');
@@ -156,15 +158,21 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
         throw new Error('所选会话正在运行中，请等待任务结束或先 /stop');
       }
       sharedSessions?.assertIdle(current, { ignoreDeleteLease: true });
-      if (item.nativeId && !sharedSessions) for (const [chatId, state] of Object.entries(allChats)) {
-        if (state.sessions?.some((row) => row.claudeSessionId === item.nativeId
-          && (chatId !== event.chat_id || !selectedBridgeIds.has(row.id)))) {
-          throw new Error('原生会话仍被其他会话绑定，已拒绝删除');
-        }
-      }
-      const home = sharedSessions ? sharedSessions.sessionHome(current) : config.claudeHome;
-      return { ...item, home, artifacts: claudeSessionArtifacts(home, item.nativeId) };
+      const refs = nativeRefs(current, 'claude').map((ref) => {
+        const home = trustedNativeHome({ engine: 'claude', config, sharedSessions, home: ref.home });
+        if (runs.some((run) => run.threadId === ref.nativeId)) throw new Error('所选会话的历史记录正在运行，已取消删除。');
+        sharedSessions?.assertIdle({ ...current, claudeSessionId: ref.nativeId }, { ignoreDeleteLease: true });
+        return { ...ref, home, artifacts: claudeSessionArtifacts(home, ref.nativeId).sort() };
+      });
+      return { ...item, refs, revision: current.updatedAt || 0 };
     });
+    const refs = checked.flatMap((item) => item.refs);
+    for (const ref of refs) ref.revision = artifactRevision(ref.artifacts);
+    const unselected = Object.entries(allChats).flatMap(([chatId, state]) => (state.sessions || [])
+      .filter((s) => !selectedBridgeIds.has(s.id) || (!sharedSessions && chatId !== event.chat_id)));
+    if (!sharedSessions) assertExclusiveRefs(unselected, 'claude', refs);
+    sharedSessions?.checkDeleteScope?.([...selectedBridgeIds], accessCtx, refs);
+    return checked;
   }
   async function handle(event, command, reply) {
     if (!['/delete', '/del', '/rm', '/confirm'].includes(command.name)) return false;
@@ -221,7 +229,9 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
         const checked = precheck(event, items);
         const confirmText = compressIndexes(items.map((item) => item.index));
         const expiresAt = now() + ttl;
-        pending.set(key, { items, confirmText, expiresAt });
+        pending.set(key, { items, checked, confirmText, expiresAt, source: event.message_id || event.id });
+        const refs = checked.flatMap((item) => item.refs);
+        const history = refs.filter((ref) => !ref.current);
         const hasNative = items.some((item) => item.kind === 'native');
         const hasBridge = items.some((item) => item.kind !== 'native');
         const desc = hasNative && !hasBridge
@@ -233,7 +243,8 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
             : '确认后将删除所选 Bridge 会话绑定、对应原生聊天记录及其会话数据目录。工作区文件保留。';
         const previewText = ['**Claude 会话删除确认**', '',
           desc,
-          `待删除：${items.length} 条；本地会话记录路径：${new Set(checked.flatMap((item) => item.artifacts)).size} 个`,
+          `待删除：${items.length} 条；本地会话记录路径：${new Set(refs.flatMap((ref) => ref.artifacts)).size} 个`,
+          ...(history.length ? [`包含 ${history.length} 条历史会话，一并删除。${history.slice(0, 12).map((ref) => ref.nativeId.slice(0, 8)).join('、')}${history.length > 12 ? '…' : ''}`] : []),
           ...items.map((item) => `${item.index}. ${item.title} (${item.id})${item.kind === 'native' ? ' · 原生 CLI' : (item.id === visibleChat.currentSessionId ? ' · 当前会话' : '')}`),
           '', `确认有效期：${new Date(expiresAt).toLocaleString('zh-CN')}`,
           `确认删除请输入：\`/confirm delete ${confirmText}\``].join('\n');
@@ -251,38 +262,42 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
       if (!match) throw new Error('用法：/confirm delete <预览中的序号或区间>，请先 /delete 预览');
       const parsed = selection(match[1]);
       const confirmation = pending.get(key);
-      if (!confirmation || !parsed.indexes || compressIndexes(parsed.indexes) !== confirmation.confirmText) {
+      if (!confirmation || (event.synthetic_source === "card" && (!confirmation.source || confirmation.source !== event.deletePreviewMessageId)) || !parsed.indexes || compressIndexes(parsed.indexes) !== confirmation.confirmText) {
         throw new Error('删除确认不存在、已过期或与预览不一致，请重新 /delete 预览');
       }
+      pending.delete(key);
       const accessCtx = ctxFor(event);
       const bridgeItems = confirmation.items.filter((item) => item.kind !== 'native');
       releaseDelete = bridgeItems.length && sharedSessions
         ? (sharedSessions.acquireManyAsync ? await sharedSessions.acquireManyAsync(bridgeItems) : sharedSessions.acquireMany(bridgeItems))
         : null;
       const checked = precheck(event, confirmation.items);
-      if (typeof onBeforeDelete === 'function') {
-        await onBeforeDelete({
-          sessionIds: bridgeItems.map((item) => item.id),
-          nativeIds: checked.map((item) => item.nativeId).filter(Boolean),
-        });
-      }
-      // No awaits between final precheck, file removal and binding persistence.
-      // Other incoming messages cannot start a turn inside this critical section.
-      const failures = [];
-      const removedBridge = new Set();
-      let removedNativeCount = 0;
-      for (const item of checked) {
-        try {
-          for (const artifact of item.artifacts) {
-            checkTree(fs.realpathSync(item.home), artifact);
+      requireSamePlan(confirmation.checked, checked);
+      const refs = checked.flatMap((item) => item.refs);
+      const removedBridge = new Set(bridgeItems.map((item) => item.id));
+      const removedNativeCount = checked.filter((item) => item.kind === 'native').length;
+      await onBeforeDelete?.({
+        sessionIds: [...removedBridge],
+        nativeIds: refs.map((ref) => ref.nativeId),
+      });
+      const commit = () => {
+        requireSamePlan(confirmation.checked, precheck(event, confirmation.items));
+        for (const ref of refs) {
+          for (const artifact of ref.artifacts) {
+            checkTree(fs.realpathSync(ref.home), artifact);
             fs.rmSync(artifact, { recursive: true, force: true });
           }
-          if (item.kind === 'native') removedNativeCount += 1;
-          else removedBridge.add(item.id);
-        } catch (error) { failures.push(`${item.id}：${error.message}`); }
+          if (claudeSessionArtifacts(ref.home, ref.nativeId).length) throw new Error('Claude 本地记录仍有残留，请重新预览。');
+        }
+      };
+      // Re-check the complete plan synchronously under the catalog lock.
+      if (sharedSessions?.checkDeleteScope) {
+        sharedSessions.remove([...removedBridge], accessCtx, { refs, commit });
+      } else {
+        commit();
+        if (removedBridge.size) sharedSessions?.remove([...removedBridge], accessCtx);
       }
       if (removedBridge.size) {
-        sharedSessions?.remove([...removedBridge], accessCtx);
         const chat = getChatState(event.chat_id, accessCtx);
         chat.sessions = chat.sessions.filter((item) => !removedBridge.has(item.id));
         if (!chat.sessions.some((item) => item.id === chat.currentSessionId)) chat.currentSessionId = chat.sessions[0]?.id || '';
@@ -297,8 +312,8 @@ export function createClaudeSessionDeletion({ config, getChatState, getChats, sa
         : (removedNativeCount > 0 ? '（原生 CLI 会话，本地记录已清理）' : '');
       await reply([`已删除 ${totalRemoved} 条 Claude 会话${summarySuffix}。`,
         chatAfter.sessions.length ? '可用 /list 或 /list all 查看剩余会话。' : '下一次对话将创建新会话。',
-        ...failures.map((error) => `未完成删除：${error}`)].join('\n'));
-    } catch (error) { await reply(error.message); }
+        ...(refs.some((ref) => !ref.current) ? [`已核对 ${refs.length} 条原生记录，含渠道历史。`] : [])].join('\n'));
+    } catch (error) { await reply(command.name === '/confirm' ? `删除未完成，请核对剩余记录并重新预览。${error.message}` : error.message); }
     finally { releaseDelete?.(); }
     return true;
   }

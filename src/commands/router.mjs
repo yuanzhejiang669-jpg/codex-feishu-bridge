@@ -1,5 +1,8 @@
 import { sessionStatusLines, sessionListDate } from '../sessions/session-status.mjs';
-import { createHash } from "node:crypto";
+import { planCodexDeletion } from '../codex/deletion-plan.mjs';
+import { isOwnerDmContext } from "../sessions/access-control.mjs";
+import { requireSamePlan, historyCount } from '../sessions/delete-plan.mjs';
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { durationConfigLabel } from "../config/env.mjs";
@@ -163,6 +166,46 @@ export function createCommandRouter(deps = {}) {
   const testCurrentProviderModel = (...args) => deps.testCurrentProviderModel(...args);
   const assertCurrentProviderModelAvailable = (...args) => deps.assertCurrentProviderModelAvailable(...args);
 
+  const residueViews = new Map();
+  async function handleDeletedResidue(event, command, ctx) {
+    const target = String(command.rest || "").trim();
+    const preview = command.name === "/delete" && target === "residue";
+    const confirm = command.name === "/confirm" && /^delete\s+residue(?:\s|$)/.test(target);
+    const key = JSON.stringify([event.chat_id, event.sender_id]);
+    if (!preview && !confirm) {
+      if (["/delete", "/del", "/rm"].includes(command.name)) residueViews.delete(key);
+      return false;
+    }
+    const reply = (text) => sendMarkdown(event.chat_id, text, "delete-residue", event.message_id || event.id);
+    if (!isOwnerDmContext(ctx) || event.synthetic) throw new Error("仅支持主用户在私聊中手动核对历史残留。");
+    if (activeCodexJobs.has(event.chat_id)) throw new Error("当前对话有任务运行，请稍后再核对。");
+    const codex = CONFIG.engine === "codex";
+    const inspect = codex ? deps.deletedCodexResidue : deps.sessionStore?.shared?.deletedCacheResidue;
+    if (!inspect) throw new Error("此实例未启用受管会话库。");
+    for (const [id, view] of residueViews) if (view.expiresAt <= Date.now()) residueViews.delete(id);
+    const prior = residueViews.get(key);
+    residueViews.delete(key);
+    if (confirm && (!prior || target !== prior.confirmText)) throw new Error("确认不存在、已过期或不匹配，请重新 /delete residue 预览。");
+    const approved = confirm ? prior.rows : null;
+    const rows = codex ? await inspect(approved) : inspect(ctx, approved);
+    const count = new Set(rows.map((row) => row.id)).size;
+    if (confirm) {
+      await reply(`已核对并清理 ${count} 个已删除会话的残留。保留删除标记，防止旧缓存恢复。`);
+    } else if (!count) {
+      await reply("未发现符合条件的已删除会话缓存。现存会话及归档文件均保留。");
+    } else {
+      const confirmText = `delete residue ${randomBytes(4).toString("hex")}`;
+      residueViews.set(key, { rows, confirmText, expiresAt: Date.now() + (CONFIG.deleteConfirmTtlMs || 300_000) });
+      const scope = codex ? "仅清理本机已标记删除且无活跃记录和原始文件的历史数据库记录及侧栏索引。"
+        : `仅清理这个引擎下各 Bot 缓存里已标记删除的 ${rows.length} 份共享会话副本。`;
+      await reply([`**${ENGINE_LABEL} 删除残留预览（${count} 个会话）**`, scope,
+        [...new Set(rows.map((r) => r.id.slice(0, 8)))].slice(0, 30).join("、") + (count > 30 ? "…" : ""),
+        "保留现存会话、归档文件、工作区和飞书聊天。确认后无法恢复。",
+        `如确认清理，请发送 \`/confirm ${confirmText}\``].join("\n\n"));
+    }
+    return true;
+  }
+
   async function handleCommand(event, command) {
     const chatId = event.chat_id;
     const messageId = event.message_id || event.id || chatId;
@@ -172,6 +215,7 @@ export function createCommandRouter(deps = {}) {
         await deps.handleCronCommand(event, command);
         return;
       }
+      if (["/delete", "/del", "/rm", "/confirm"].includes(command.name) && await handleDeletedResidue(event, command, accessCtx)) return;
       if (CONFIG.engine === 'antigravity' && await antigravityBridge.handleCommand(event, command)) return;
       log("INFO", "command received", { messageId, chatId, command: command.name });
       if (CONFIG.engine === 'claude' && await claudeBridge.handleCommand(event, command)) return;
@@ -254,10 +298,10 @@ export function createCommandRouter(deps = {}) {
       case "/delete":
       case "/del":
       case "/rm":
-        await handleDeleteCommand(chatId, command.rest, messageId, event.chat_type || "");
+        await handleDeleteCommand(chatId, command.rest, messageId, event.chat_type || "", event);
         return;
       case "/confirm":
-        await handleConfirmCommand(chatId, command.rest, messageId);
+        await handleConfirmCommand(chatId, command.rest, messageId, event);
         return;
       case "/switch":
         await handleSwitchCommand(chatId, command.rest, messageId);
@@ -573,7 +617,7 @@ export function createCommandRouter(deps = {}) {
 
   function deletePreviewMarkdown({ entry, record, index, expiresAt }) {
     const threadId = String(entry.codexThreadId || record.id || "").trim();
-    const isLocalEmpty = !threadId;
+    const isLocalEmpty = !threadId && !entry.plan.history.length;
     const status = threadListStatusText(entry);
     const currentNote = entry._isCurrent ? "是。删除后会清理当前 Bridge 绑定，下一条普通消息会创建新会话。" : "否";
     return [
@@ -585,7 +629,9 @@ export function createCommandRouter(deps = {}) {
       "",
       `序号：${index}`,
       `标题：${entry.title || record.title || "未命名会话"}`,
-      `Thread：${codexThreadLink(threadId)}`,
+      threadId ? `Thread：${codexThreadLink(threadId)}` : "",
+      ...historyPreview([entry]),
+      ...(!isLocalEmpty ? ["同时清理本机已关联的归档、回合记录、目标及线程记忆。保留工作区和飞书消息。"] : []),
       `本地会话：${entry.id || ""}`,
       `状态：${status}`,
       `是否当前会话：${currentNote}`,
@@ -597,17 +643,42 @@ export function createCommandRouter(deps = {}) {
     ].join("\n");
   }
 
-  async function resolveDeleteItemsByIndexes(chatId, indexes) {
-    const list = await listChatSessionsSynced(chatId);
+  function historyPreview(items) {
+    const ids = items.flatMap((item) => item.plan.history);
+    const extra = items.reduce((n, item) => n + Math.max(0, item.plan.scopes.length - 1), 0);
+    return [
+      ...(ids.length ? [`**将一并删除 ${ids.length} 条历史线程及其本地记录**`,
+        ids.slice(0, 12).map((id) => id.slice(0, 8)).join("、") + (ids.length > 12 ? "…" : "")] : []),
+      ...(extra ? [`另有 ${extra} 条指向相同线程的共享绑定，将一并解除。`] : []),
+    ];
+  }
+
+  async function codexDeletePlans(chatId, items, event) {
+    const plans = planCodexDeletion({ chatId, items, sessions, config: CONFIG,
+      registry: registeredCodexHomeRegistry(), activeJobs: activeCodexJobs,
+      ownerDm: Boolean(deps.isOwnerDm?.(chatId, event)) });
+    if (deps.previewCodexThreadFiles) {
+      for (const [i, item] of items.entries()) {
+        plans[i].files = [];
+        for (const id of [...plans[i].history, item.threadId].filter(Boolean)) {
+          plans[i].files.push(await deps.previewCodexThreadFiles(id));
+        }
+      }
+    }
+    return plans;
+  }
+
+  async function resolveDeleteItemsByIndexes(chatId, indexes, exact) {
+    const list = exact ? null : await listChatSessionsSynced(chatId);
     const items = [];
     const errors = [];
     for (const index of indexes) {
-      if (index < 1 || index > list.length) {
+      if (!exact && (index < 1 || index > list.length)) {
         errors.push(`序号 ${index} 超出当前列表范围。`);
         continue;
       }
 
-      const entry = list[index - 1];
+      const entry = exact || list[index - 1];
       const threadId = String(entry.codexThreadId || "").trim();
       if (!threadId) {
         if (!isDeletableLocalEmptyEntry(chatId, entry)) {
@@ -647,6 +718,7 @@ export function createCommandRouter(deps = {}) {
         index,
         threadId,
         localOnly: false,
+        bound: entry._codexOnly === false,
         sessionId: entry.id || "",
         title: entry.title || record?.title || "",
         rolloutPath: record?.rollout_path || entry._rolloutPath || "",
@@ -672,7 +744,7 @@ export function createCommandRouter(deps = {}) {
       })
       .filter(Boolean)
       .join("；");
-    const allLocalOnly = items.length > 0 && items.every((item) => item.localOnly && !item.threadId);
+    const allLocalOnly = items.length > 0 && items.every((item) => item.localOnly && !item.threadId && !item.plan.history.length);
     const lines = [
       "**Codex 会话批量删除确认**",
       "",
@@ -681,6 +753,8 @@ export function createCommandRouter(deps = {}) {
         : "这会执行 Codex++ 等价的本地删除：删除 Codex 本地索引记录、清理关联表、删除 rollout 会话文件，并移除飞书绑定（尚未创建原生 thread 的本地空会话仅移除飞书记录）。",
       "",
       `待删除：${items.length} 条`,
+      ...historyPreview(items),
+      ...(!allLocalOnly ? ["同时清理本机已关联的归档、回合记录、目标及线程记忆。保留工作区和飞书消息。"] : []),
       summary ? `分类：${summary}` : "",
       items.some((item) => item.isCurrent) ? "包含当前会话：是。确认后会清理当前 Bridge 绑定，下一条普通消息会创建新会话。" : "",
       `确认有效期：${formatTime(expiresAt)}`,
@@ -692,26 +766,10 @@ export function createCommandRouter(deps = {}) {
     return lines.join("\n");
   }
 
-  function pendingDeleteItems(pending) {
-    if (Array.isArray(pending?.items) && pending.items.length) return pending.items;
-    if (pending?.threadId || (pending?.localOnly && pending?.sessionId)) {
-      return [{
-        index: pending.index,
-        threadId: pending.threadId || "",
-        localOnly: Boolean(pending.localOnly || !pending.threadId),
-        sessionId: pending.sessionId || "",
-        title: pending.title || "",
-        rolloutPath: pending.rolloutPath || "",
-        sources: Array.isArray(pending.sources) ? [...pending.sources] : [],
-        status: pending.status || "",
-        group: pending.group || "",
-        isCurrent: Boolean(pending.isCurrent),
-      }];
+  async function handleDeleteCommand(chatId, target, messageId, chatType = "", event = {}) {
+    for (const [key, previous] of pendingDeleteConfirmations) {
+      if (previous.chatId === chatId && previous.sender === (event.sender_id || '')) pendingDeleteConfirmations.delete(key);
     }
-    return [];
-  }
-
-  async function handleDeleteCommand(chatId, target, messageId, chatType = "") {
     const sendDeletePreview = async (markdownText, confirmSpec) => {
       const sentAsCard = await deps.interactionFeatures?.sendDeletePreviewCard?.({
         chatId,
@@ -755,129 +813,42 @@ export function createCommandRouter(deps = {}) {
       }
     }
 
-    if (selection.indexes && !singleTarget) {
-      const { items, errors } = await resolveDeleteItemsByIndexes(chatId, selection.indexes);
-      if (errors.length || items.length !== selection.indexes.length) {
-        await sendMarkdown(
-          chatId,
-          [
-            "**Codex 会话删除预检失败**",
-            "",
-            ...errors.map((line) => `- ${line}`),
-            "",
-            "请重新发送 `/list` 确认序号后再删除。",
-          ].join("\n"),
-          "delete-precheck-error",
-          messageId,
-        );
-        return;
-      }
-
-      const expiresAt = Date.now() + CONFIG.deleteConfirmTtlMs;
-      const confirmText = compressIndexes(items.map((item) => item.index));
-      const key = deleteConfirmationKey(chatId, confirmText);
-      cleanupPendingDeleteConfirmations();
-      pendingDeleteConfirmations.set(key, {
-        chatId,
-        index: confirmText,
-        items,
-        createdAt: Date.now(),
-        expiresAt,
-      });
-
-      await sendDeletePreview(
-        items.length === 1
-          ? deletePreviewMarkdown({
-              entry: { ...items[0], id: items[0].sessionId, codexThreadId: items[0].threadId, _isCurrent: Boolean(items[0].isCurrent) },
-              record: { id: items[0].threadId, title: items[0].title, rollout_path: items[0].rolloutPath },
-              index: items[0].index,
-              expiresAt,
-            })
-          : deleteBatchPreviewMarkdown({ items, expiresAt, confirmText }),
-        confirmText,
-      );
-      return;
-    }
-
-    const match = await findSessionEntry(chatId, singleTarget);
-    if (!match) {
+    const match = singleTarget ? await findSessionEntry(chatId, singleTarget) : null;
+    if (singleTarget && !match) {
       await sendText(chatId, "没有找到这个会话。发送 /list 查看可删除的会话。", "delete-miss", messageId);
       return;
     }
-
-    const entry = match.entry;
-    const threadId = String(entry.codexThreadId || "").trim();
-    if (!threadId) {
-      if (!isDeletableLocalEmptyEntry(chatId, entry)) {
-        await sendText(chatId, "这个条目还没有 Codex 原生 thread，不能执行 Codex++ 等价删除。", "delete-no-thread", messageId);
-        return;
-      }
-      if (activeJobUsesSession(entry.id)) {
-        await sendText(chatId, "这个会话正在运行中，先 /stop 或等待任务结束后再删除。", "delete-busy", messageId);
-        return;
-      }
-      cleanupPendingDeleteConfirmations();
-      const expiresAt = Date.now() + CONFIG.deleteConfirmTtlMs;
-      pendingDeleteConfirmations.set(deleteConfirmationKey(chatId, match.index), {
-        chatId,
-        threadId: "",
-        localOnly: true,
-        sessionId: entry.id || "",
-        index: match.index,
-        title: entry.title || "",
-        rolloutPath: "",
-        sources: Array.isArray(entry._sources) ? [...entry._sources] : [],
-        status: threadListStatusText(entry),
-        group: threadListGroup(entry),
-        isCurrent: Boolean(entry._isCurrent),
-        createdAt: Date.now(),
-        expiresAt,
-      });
-      await sendDeletePreview(
-        deletePreviewMarkdown({ entry, record: { id: "", title: entry.title || "", rollout_path: "" }, index: match.index, expiresAt }),
-        match.index,
-      );
+    const indexes = match ? [match.index] : selection.indexes;
+    const { items, errors } = await resolveDeleteItemsByIndexes(chatId, indexes, match?.entry);
+    if (errors.length || items.length !== indexes.length) {
+      await sendMarkdown(chatId, ["**Codex 会话删除预检失败**", ...errors, "请重新发送 /list 核对会话。"].join("\n"), "delete-precheck-error", messageId);
       return;
     }
-    if (entry._deletable === false) {
-      await sendText(chatId, `这个条目不可删除：${entry._deleteBlockReason || "来源信息不足"}`, "delete-blocked", messageId);
+    try {
+      const plans = await codexDeletePlans(chatId, items, event);
+      for (const [i, item] of items.entries()) item.plan = plans[i];
+    } catch (error) {
+      await sendText(chatId, error.message, "delete-precheck-error", messageId);
       return;
     }
-    if (threadIsActiveAnywhere(threadId)) {
-      await sendText(chatId, "这个会话正在运行中，先 /stop 或等待任务结束后再删除。", "delete-busy", messageId);
-      return;
-    }
-
-    const record = await loadCodexThreadRecord(threadId) || {
-      id: threadId,
-      title: entry.title || readCodexSessionIndexTitle(threadId) || "",
-      rollout_path: entry._rolloutPath || "",
-    };
-
-    cleanupPendingDeleteConfirmations();
     const expiresAt = Date.now() + CONFIG.deleteConfirmTtlMs;
-    pendingDeleteConfirmations.set(deleteConfirmationKey(chatId, match.index), {
-      chatId,
-      threadId,
-      sessionId: entry.id || "",
-      index: match.index,
-      title: entry.title || record.title || "",
-      rolloutPath: record.rollout_path || entry._rolloutPath || "",
-      sources: Array.isArray(entry._sources) ? [...entry._sources] : [],
-      status: threadListStatusText(entry),
-      group: threadListGroup(entry),
-      isCurrent: Boolean(entry._isCurrent),
-      createdAt: Date.now(),
-      expiresAt,
+    const confirmText = compressIndexes(items.map((item) => item.index));
+    const key = deleteConfirmationKey(chatId, confirmText);
+    cleanupPendingDeleteConfirmations();
+    pendingDeleteConfirmations.set(key, {
+      chatId, sender: event.sender_id || "", source: messageId, index: confirmText, items, createdAt: Date.now(), expiresAt,
     });
-
-    await sendDeletePreview(
-      deletePreviewMarkdown({ entry, record, index: match.index, expiresAt }),
-      match.index,
-    );
+    const first = items[0];
+    await sendDeletePreview(items.length === 1
+      ? deletePreviewMarkdown({
+          entry: { ...first, id: first.sessionId, codexThreadId: first.threadId, _isCurrent: first.isCurrent },
+          record: { id: first.threadId, title: first.title, rollout_path: first.rolloutPath },
+          index: first.index, expiresAt,
+        })
+      : deleteBatchPreviewMarkdown({ items, expiresAt, confirmText }), confirmText);
   }
 
-  async function handleConfirmCommand(chatId, rest, messageId) {
+  async function handleConfirmCommand(chatId, rest, messageId, event = {}) {
     if (activeCodexJobs.has(chatId)) {
       await sendText(chatId, "当前聊天有任务正在运行，请先 /stop 或等待结束后再执行 /delete。", "confirm-busy", messageId);
       return;
@@ -895,26 +866,18 @@ export function createCommandRouter(deps = {}) {
     cleanupPendingDeleteConfirmations();
     const key = deleteConfirmationKey(chatId, confirmText);
     const pending = pendingDeleteConfirmations.get(key);
-    if (!pending || pending.chatId !== chatId) {
+    if (!pending || pending.chatId !== chatId || pending.sender !== (event.sender_id || "") ||
+        (event.synthetic_source === "card" && (!pending.source || pending.source !== event.deletePreviewMessageId))) {
       await sendText(chatId, "删除确认不存在或已过期。请重新发送 /delete <序号或区间>。", "confirm-miss", messageId);
       return;
     }
 
-    const items = pendingDeleteItems(pending);
-    if (!items.length) {
-      pendingDeleteConfirmations.delete(key);
-      await sendText(chatId, "删除确认内容为空或损坏。请重新发送 /delete。", "confirm-miss", messageId);
-      return;
-    }
-
-    const busy = [];
-    for (const item of items) {
-      if ((item.threadId && threadIsActiveAnywhere(item.threadId)) || (item.sessionId && activeJobUsesSession(item.sessionId))) {
-        busy.push(item.index);
-      }
-    }
-    if (busy.length) {
-      await sendText(chatId, `这些会话正在运行中，先 /stop 或等待任务结束后再删除：${busy.join("、")}`, "confirm-busy", messageId);
+    pendingDeleteConfirmations.delete(key);
+    const items = pending.items;
+    try {
+      requireSamePlan(items.map((item) => item.plan), await codexDeletePlans(chatId, items, event));
+    } catch (error) {
+      await sendMarkdown(chatId, `**Codex 会话删除失败**\n\n${error.message}`, "delete-error", messageId);
       return;
     }
 
@@ -925,6 +888,12 @@ export function createCommandRouter(deps = {}) {
       try {
         if ((item.threadId && threadIsActiveAnywhere(item.threadId)) || (item.sessionId && activeJobUsesSession(item.sessionId))) {
           throw new Error(`会话已开始运行，已跳过删除：${item.threadId || item.sessionId}`);
+        }
+        const [currentPlan] = await codexDeletePlans(chatId, [item], event);
+        requireSamePlan(item.plan, currentPlan);
+        for (const [pos, id] of item.plan.history.entries()) {
+          if (threadIsActiveAnywhere(id)) throw new Error("历史线程正在运行，请稍后重试。");
+          await deleteCodexLocalThread(id, item.plan.files?.[pos]);
         }
         if (!item.threadId && item.localOnly && item.sessionId) {
           const bridgeRemoved = removeLocalEmptySessionFromBridge(chatId, item.sessionId);
@@ -942,7 +911,8 @@ export function createCommandRouter(deps = {}) {
           });
           continue;
         }
-        const result = await deleteCodexLocalThread(item.threadId);
+        if (threadIsActiveAnywhere(item.threadId)) throw new Error("会话已开始运行，请稍后重试。");
+        const result = await deleteCodexLocalThread(item.threadId, item.plan.files?.at(-1));
         const registry = registeredCodexHomeRegistry();
         const sameHomeStateDirs = stateDirsForCodexHome(registry, CONFIG.codexHome);
         const externalBindings = removeThreadFromRegisteredBridgeSessions(
@@ -966,7 +936,6 @@ export function createCommandRouter(deps = {}) {
         failures.push({ item, error });
       }
     }
-    pendingDeleteConfirmations.delete(key);
 
     if (failures.length && !successes.length) {
       await sendMarkdown(
@@ -985,7 +954,7 @@ export function createCommandRouter(deps = {}) {
     const single = successes.length === 1 && failures.length === 0;
     const singleLocalOnly = single && Boolean(successes[0].result.localOnly);
     const status = singleLocalOnly
-      ? "Codex 本地空会话已删除"
+      ? (successes[0].item.plan.history.length ? "Codex 会话及关联历史已删除" : "Codex 本地空会话已删除")
       : single && successes[0].result.rolloutError
       ? "Codex 会话已从本地库删除，但 rollout 文件删除失败"
       : single && successes[0].result.sidebarIndexError
@@ -1005,7 +974,7 @@ export function createCommandRouter(deps = {}) {
             `本地会话：${successes[0].item.sessionId || ""}`,
             `飞书绑定清理：${successes[0].bridgeRemoved} 条`,
             successes[0].item.isCurrent ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
-            "说明：该会话尚未创建 Codex 原生 thread，未涉及本地原生文件。",
+            successes[0].item.plan.history.length ? `已核对历史线程 ${successes[0].item.plan.history.length} 条。` : "说明：该会话尚未创建 Codex 原生 thread，未涉及本地原生文件。",
           ].filter(Boolean).join("\n")
         : single
         ? [
@@ -1013,6 +982,7 @@ export function createCommandRouter(deps = {}) {
             "",
             `标题：${successes[0].item.title || successes[0].result.title || "未命名会话"}`,
             `Thread：${codexThreadLink(successes[0].item.threadId)}`,
+            successes[0].item.plan.history.length ? `已核对并清理历史线程 ${successes[0].item.plan.history.length} 条。` : "",
             successes[0].item.status ? `删除前状态：${successes[0].item.status}` : "",
             `飞书绑定清理：${successes[0].bridgeRemoved} 条`,
             successes[0].item.isCurrent ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
@@ -1029,6 +999,7 @@ export function createCommandRouter(deps = {}) {
             `**${status}**`,
             "",
             `成功：${successes.length} 条`,
+            `其中关联历史线程 ${successes.reduce((n, s) => n + s.item.plan.history.length, 0)} 条`,
             `失败：${failures.length} 条`,
             `飞书绑定清理：${bridgeRemovedTotal} 条`,
             successes.some(({ item }) => item.isCurrent) ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
@@ -2788,7 +2759,8 @@ export function createCommandRouter(deps = {}) {
       "`/sessions` / `/list [all]` — 列出飞书会话和 Codex 侧边栏会话（`/list all` 包含全部工作区与残留记录）",
       "`/switch <序号或ID>` — 切换到已有 Codex 会话",
       "`/rename 新标题` / `/rename <序号> 新标题` — 修改当前会话或 /list 指定会话标题",
-      "`/delete <序号或ID>` — 删除 Codex 本地会话；支持 `1 2 3`、`1-18`、`3-7 8-12`，需 `/confirm delete <序号或区间>` 确认",
+      "`/delete <序号或ID>` — 预览当前和历史线程，支持 `1 2 3`、`1-18`、`3-7 8-12`，需 `/confirm delete <序号或区间>` 确认",
+      "`/delete residue` — 主用户私聊预览已删除会话的历史缓存，另行确认清理",
       "`/reset` — 清空当前会话上下文",
       "`/stop` — 停止当前 Codex 任务",
       "`/stop queue` — 停止当前任务，并清空当前聊天的等待队列",
@@ -3087,12 +3059,13 @@ export function createCommandRouter(deps = {}) {
     }
     const countText = hiddenResidue ? `共 ${visibleItems.length} 个，隐藏残留 ${hiddenResidue} 个` : `共 ${visibleItems.length} 个`;
     const lines = [`**Codex 会话列表（${countText}）**`, ""];
-    if (mode === "all") lines.push("模式：全部记录（包含侧边栏/镜像残留）。", "");
+    if (mode === "all") lines.push("全部工作区，含侧边栏和镜像残留。跨渠道历史按会话合并列出。", "");
     if (mode === "residue") lines.push("模式：只看残留记录。", "");
     let previousGroup = "";
     visibleItems.forEach(({ session, index }) => {
       const marker = session._isCurrent || session.id === currentId ? " ← 当前" : "";
-      const thread = codexThreadLink(session.codexThreadId);
+      const history = historyCount(session, 'codex');
+      const thread = codexThreadLink(session.codexThreadId) + (history ? ` · 历史 ${history} 条` : "");
       const group = threadListGroup(session);
       if (group !== previousGroup) {
         if (previousGroup) lines.push("");
@@ -3286,7 +3259,6 @@ export function createCommandRouter(deps = {}) {
     deletePreviewMarkdown,
     resolveDeleteItemsByIndexes,
     deleteBatchPreviewMarkdown,
-    pendingDeleteItems,
     handleDeleteCommand,
     handleConfirmCommand,
     handleGoalCommand,

@@ -6,10 +6,14 @@ const SHARED_DEFAULT_PATH_PATTERN = /(?:^|\/)(?:browser-(?:profiles|artifacts|ou
 
 export function resolveCloakBrowserDirs(config, env = process.env) {
   const stateDir = String(config?.stateDir || "").trim();
-  const userDataDir = String(env?.PLAYWRIGHT_MCP_USER_DATA_DIR || "").trim()
-    || (stateDir ? path.join(stateDir, "browser-profiles", "cloakbrowser") : "");
-  const outputDir = String(env?.PLAYWRIGHT_MCP_OUTPUT_DIR || "").trim()
-    || (stateDir ? path.join(stateDir, "browser-output", "cloakbrowser") : "");
+  const resolveDir = (raw, folder) => {
+    const dir = String(raw || "").trim();
+    const managed = /\/CodexFeishuBridge\/instances\/[^/]+\/state\/browser-(profiles|output)\/cloakbrowser\/?$/i;
+    if (!stateDir || (dir && !managed.test(dir.replace(/\\/g, "/")))) return dir;
+    return path.join(stateDir, folder, "cloakbrowser");
+  };
+  const userDataDir = resolveDir(env?.PLAYWRIGHT_MCP_USER_DATA_DIR, "browser-profiles");
+  const outputDir = resolveDir(env?.PLAYWRIGHT_MCP_OUTPUT_DIR, "browser-output");
   return { userDataDir, outputDir };
 }
 

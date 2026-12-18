@@ -20,6 +20,7 @@ import accountLock from './account-lock.cjs';
 import { feishuMcpConfiguration, updateFeishuToolContext } from '../claude/feishu-tools.mjs';
 import { applyCloakBrowserIsolationToServer, resolveCloakBrowserDirs } from '../config/cloakbrowser.mjs';
 import { buildAccessContext, isOwnerDmContext } from '../sessions/access-control.mjs';
+import { artifactRevision, assertExclusiveRefs, nativeRefs, requireSamePlan, trustedNativeHome, historyCount } from '../sessions/delete-plan.mjs';
 import { compressIndexes, parseDeleteSelectionSpec } from '../sessions/delete-selection.mjs';
 import {
   STEER_CANCELLED_BY_CLEARQUEUE_REPLY,
@@ -1441,6 +1442,43 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
   }
 
+  function deletionPlan(event, items, ctx, confirming = false) {
+    const chat = getChatState(event.chat_id, ctx);
+    const ids = items.filter((i) => i.kind === 'bridge').map((i) => i.id);
+    const targets = [];
+    for (const item of items) {
+      const session = item.kind === 'bridge' ? chat.sessions.find((s) => s.id === item.id) : null;
+      if (item.kind === 'bridge' && (!session || (session.antigravitySessionId || '') !== item.nativeId ||
+        (session.engine && session.engine !== 'antigravity'))) throw new Error('会话绑定已变化，请重新 /list 并 /delete 预览');
+      if (!session && !isOwnerDmContext(ctx)) throw new Error('仅主用户私聊允许删除本机原生对话');
+      if (session && [...activeJobs.values()].some((job) => job.sessionId === session.id)) {
+        throw new Error(`会话「${item.title}」正在运行，不能删除`);
+      }
+      if (session) sharedSessions?.assertIdle(session, { ignoreDeleteLease: confirming });
+      const refs = session ? nativeRefs(session, 'antigravity')
+        : [{ nativeId: item.nativeId, current: true, home: item.geminiDir, appDataDir: item.appDataDir }];
+      for (const ref of refs) {
+        const home = ref.home || (ref.current && item.geminiDir) || config.antigravityHome;
+        const geminiDir = trustedNativeHome({ engine: 'antigravity', sharedSessions, config, home });
+        const appDataDir = ref.appDataDir || (ref.current && item.appDataDir) || 'antigravity-cli';
+        const target = { geminiDir, appDataDir, conversationId: ref.nativeId };
+        const desktopOwned = isDesktopSidebarOwned(target);
+        if (session) sharedSessions?.assertIdle({ ...session, antigravitySessionId: ref.nativeId }, { ignoreDeleteLease: confirming });
+        if ([...activeJobs.values()].some((job) => job.threadId === ref.nativeId)) throw new Error('会话正在运行，已取消删除。');
+        const artifacts = desktopOwned ? [] : antigravityNativeArtifacts(target).sort();
+        targets.push({ ...target, nativeId: ref.nativeId, desktopOwned, current: ref.current, id: item.id, title: item.title,
+          updatedAt: session?.updatedAt || 0, artifacts, revision: artifactRevision(artifacts) });
+      }
+    }
+    if (!sharedSessions) {
+      const other = Object.entries(getChats?.() || { [event.chat_id]: chat }).flatMap(([id, state]) =>
+        (state.sessions || []).filter((s) => id !== event.chat_id || !ids.includes(s.id)));
+      assertExclusiveRefs(other, 'antigravity', targets);
+    }
+    sharedSessions?.checkDeleteScope?.(ids, ctx, targets);
+    return targets;
+  }
+
   async function handleCommand(event, command) {
     const accessCtx = accessContextFor(event);
     const chat = getChatState(event.chat_id, accessCtx);
@@ -1564,7 +1602,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         '`/list [all]` / `/sessions [all]` — 列出共享会话（`/list all` 同时列出 Antigravity 客户端侧边栏对话）',
         '`/switch <序号或ID>` — 切换到已有飞书会话或客户端侧边栏对话续聊',
         '`/rename [序号] 新标题` — 修改当前或指定会话名称',
-        '`/delete <序号或区间>` — 预览删除（支持 `1 3-14`、`2,5-8`）；需 `/confirm delete <序号或区间>` 确认（客户端侧边栏对话只解绑，需在客户端左侧栏右键删除）',
+        ...(sharedSessions ? ['`/delete residue` — 主用户私聊核对已删除会话的缓存副本'] : []),
+        '`/delete <序号或区间>` — 预览当前和历史记录（支持 `1 3-14`、`2,5-8`）；需 `/confirm delete <序号或区间>` 确认（客户端侧边栏对话只解绑，需在客户端左侧栏右键删除）',
         '`/provider [list|渠道ID|save|clear]` — 查看、切换或保存当前渠道',
         '`/model` / `/model list` / `/model refresh` / `/model capability` — 查看模型状态、刷新目录或查看支持强度',
         '`/model <模型ID> [强度]` — 切换当前会话模型与思考强度',
@@ -1614,7 +1653,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             id: item.id,
             updatedAt: Number(item.updatedAt || item.createdAt || 0),
             current: item.id === chat.currentSessionId,
-            label: `${item.id === chat.currentSessionId ? '● ' : ''}${item.title} · ${item.id}${item.antigravityOriginBot ? ` · ${item.antigravityOriginBot}` : ''}${showSidebarTag ? ' · 客户端侧边栏' : ''}${sessionListDate(item)}`,
+            label: `${item.id === chat.currentSessionId ? '● ' : ''}${item.title} · ${item.id}${item.antigravityOriginBot ? ` · ${item.antigravityOriginBot}` : ''}${showSidebarTag ? ' · 客户端侧边栏' : ''}${historyCount(item, 'antigravity') ? ` · 历史 ${historyCount(item, 'antigravity')} 条` : ''}${sessionListDate(item)}`,
           };
         }),
         ...visibleNative.map((item) => {
@@ -1713,6 +1752,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       target.title = (match ? match[2] : command.rest.trim()).slice(0, 160); target.userRenamed = true; saveSessions(); await reply(`已重命名：${target.title}`); return true;
     }
     if (['/delete', '/del', '/rm'].includes(command.name)) {
+      deleteViews.delete(viewKey(event));
       if (activeJobs.has(event.chat_id) || backgroundSessions.has(event.chat_id)) {
         await reply('当前聊天有任务或后台等待唤醒会话正在运行，请先 /stop 或等待结束后再执行 /delete。'); return true;
       }
@@ -1849,29 +1889,15 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         return true;
       }
 
-      let artifactCount = 0;
-      for (const item of resolvedItems) {
-        if (item.kind === 'bridge') {
-          const found = chat.sessions.find((s) => s.id === item.id);
-          if (!found) throw new Error('会话绑定已变化，请重新 /list 预览');
-          if ([...activeJobs.values()].some((job) => job.sessionId === found.id)) {
-            throw new Error(`会话「${item.title}」正在运行，不能删除`);
-          }
-          sharedSessions?.assertIdle(found);
-        }
-        if (item.nativeId && item.geminiDir && !item.desktopOwned) {
-          if (isAntigravityConversationBusy({ geminiDir: item.geminiDir, appDataDir: item.appDataDir, conversationId: item.nativeId })) {
-            throw new Error(`对话「${item.title}」正在 Antigravity 客户端中运行，请等待结束后再删除。`);
-          }
-          artifactCount += antigravityNativeArtifacts({ geminiDir: item.geminiDir, appDataDir: item.appDataDir, conversationId: item.nativeId }).length;
-        }
-      }
-
+      const targets = deletionPlan(event, resolvedItems, accessCtx);
+      const artifactCount = new Set(targets.flatMap((ref) => ref.artifacts)).size;
+      const history = targets.filter((ref) => !ref.current && !ref.desktopOwned);
+      const protectedCount = targets.filter((ref) => ref.desktopOwned).length;
       const confirmText = parsed.indexes ? compressIndexes(resolvedItems.map((item) => item.index)) : rawSpec;
       const ttl = Number(config.deleteConfirmTtlMs) > 0 ? Number(config.deleteConfirmTtlMs) : 5 * 60_000;
       const expiresAt = Date.now() + ttl;
       deleteViews.set(viewKey(event), {
-        items: resolvedItems, desktopOnlyItems, confirmText, isIndexSpec: Boolean(parsed.indexes), at: Date.now(), expiresAt,
+        items: resolvedItems, targets, desktopOnlyItems, confirmText, source: event.message_id || event.id, isIndexSpec: Boolean(parsed.indexes), at: Date.now(), expiresAt,
       });
 
       const previewLines = resolvedItems.slice(0, 20).map((item) => (
@@ -1882,6 +1908,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         '**Antigravity 会话删除确认**',
         '',
         `待删除：${resolvedItems.length} 条（关联本地会话文件/目录 ${artifactCount} 个）；工作区代码与文件完整保留。`,
+        ...(history.length ? [`含 ${history.length} 条历史会话，将一并删除。${history.slice(0, 12).map((ref) => ref.nativeId.slice(0, 8)).join('、')}${history.length > 12 ? '…' : ''}`] : []),
+        ...(protectedCount ? [`保留客户端侧边栏的 ${protectedCount} 条原生记录，仅解除飞书关联。`] : []),
         ...previewLines,
         ...(desktopOnlyItems.length ? ['', ...desktopGuide(desktopOnlyItems)] : []),
         '',
@@ -1903,7 +1931,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       }
       const pending = deleteViews.get(viewKey(event));
       const match = command.rest.trim().match(/^delete\s+(.+)$/i);
-      if (!pending || !match || Date.now() > (pending.expiresAt || pending.at + 5 * 60_000)) {
+      if (!pending || !match || (event.synthetic_source === "card" && (!pending.source || pending.source !== event.deletePreviewMessageId)) || Date.now() > (pending.expiresAt || pending.at + 5 * 60_000)) {
         await reply('删除确认无效或过期，请重新 /delete 预览。');
         return true;
       }
@@ -1918,71 +1946,45 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         return true;
       }
 
+      deleteViews.delete(viewKey(event));
       const bridgeItems = pending.items.filter((item) => item.kind === 'bridge');
-      const nativeItems = pending.items.filter((item) => item.kind === 'native');
-      const bridgeTargets = bridgeItems.map((item) => {
-        const found = chat.sessions.find((s) => s.id === item.id);
-        if (!found || String(found.antigravitySessionId || '').trim() !== item.nativeId) {
-          throw new Error('会话绑定已变化，请重新 /list 并 /delete 预览');
-        }
-        if ([...activeJobs.values()].some((job) => job.sessionId === found.id)) {
-          throw new Error(`会话「${item.title}」正在运行，不能删除`);
-        }
-        return { item, session: found };
-      });
-      for (const item of pending.items) {
-        if (item.nativeId && item.geminiDir && !item.desktopOwned
-          && isAntigravityConversationBusy({ geminiDir: item.geminiDir, appDataDir: item.appDataDir, conversationId: item.nativeId })) {
-          throw new Error(`对话「${item.title}」正在 Antigravity 客户端中运行，已取消本次删除。`);
-        }
-      }
-
-      const release = bridgeTargets.length && sharedSessions
-        ? (sharedSessions.acquireManyAsync
-          ? await sharedSessions.acquireManyAsync(bridgeTargets.map((entry) => entry.session))
-          : sharedSessions.acquireMany(bridgeTargets.map((entry) => entry.session)))
+      const removeIds = bridgeItems.map((i) => i.id);
+      const targets = deletionPlan(event, pending.items, accessCtx);
+      requireSamePlan(pending.targets, targets);
+      const release = bridgeItems.length && sharedSessions
+        ? (sharedSessions.acquireManyAsync ? await sharedSessions.acquireManyAsync(bridgeItems) : sharedSessions.acquireMany(bridgeItems))
         : null;
-      await retireWarmMatching({
-        sessionIds: bridgeTargets.map((entry) => entry.session.id),
-        nativeIds: pending.items.map((item) => item.nativeId),
-      });
-      let removedBridgeCount = 0;
+      const unboundDesktop = targets.filter((ref) => ref.desktopOwned);
       let removedNativeCount = 0;
-      const deletedNativeIds = new Set();
-      const unboundDesktop = bridgeTargets.filter(({ item }) => item.desktopOwned).map(({ item }) => item);
+      const removedBridgeCount = removeIds.length;
       try {
-        if (bridgeTargets.length) {
-          const removeIds = bridgeTargets.map((entry) => entry.session.id);
+        await retireWarmMatching({ sessionIds: removeIds, nativeIds: targets.map((ref) => ref.nativeId) });
+        const commit = () => {
+          requireSamePlan(pending.targets, deletionPlan(event, pending.items, accessCtx, true));
+          const deleted = new Set();
+          for (const target of targets) {
+            if (target.desktopOwned) continue;
+            const key = JSON.stringify([target.geminiDir, target.appDataDir, target.nativeId]);
+            if (deleted.has(key)) continue;
+            deleteAntigravityNativeConversation(target);
+            deleted.add(key);
+            removedNativeCount += 1;
+          }
+        };
+        if (sharedSessions?.checkDeleteScope) {
+          await sharedSessions.removeAsync(removeIds, accessCtx, { refs: targets, commit });
+        } else {
+          commit();
+          if (removeIds.length && sharedSessions?.removeAsync) await sharedSessions.removeAsync(removeIds, accessCtx);
+          else if (removeIds.length) sharedSessions?.remove(removeIds, accessCtx);
+        }
+        if (removeIds.length) {
           const removeSet = new Set(removeIds);
-          if (sharedSessions?.removeAsync) await sharedSessions.removeAsync(removeIds, accessCtx);
-          else sharedSessions?.remove(removeIds, accessCtx);
           chat.sessions = chat.sessions.filter((item) => !removeSet.has(item.id));
           if (removeSet.has(chat.currentSessionId)) chat.currentSessionId = chat.sessions[0]?.id || '';
           if (sharedSessions?.saveSessionsAsync) await sharedSessions.saveSessionsAsync();
           else saveSessions();
-          removedBridgeCount = removeIds.length;
         }
-        for (const { item } of bridgeTargets) {
-          // Desktop-owned conversations are only unbound; their files stay under the Desktop app's control.
-          if (item.desktopOwned) continue;
-          if (item.nativeId && item.geminiDir && !deletedNativeIds.has(`${item.geminiDir}\0${item.appDataDir}\0${item.nativeId}`)) {
-            try {
-              deleteAntigravityNativeConversation({ geminiDir: item.geminiDir, appDataDir: item.appDataDir, conversationId: item.nativeId });
-              deletedNativeIds.add(`${item.geminiDir}\0${item.appDataDir}\0${item.nativeId}`);
-              removedNativeCount += 1;
-            } catch {}
-          }
-        }
-        for (const item of nativeItems) {
-          if (!isOwnerDmContext(accessCtx)) throw new Error('仅主用户私聊允许删除本机原生对话');
-          if (item.desktopOwned) continue;
-          const key = `${item.geminiDir}\0${item.appDataDir}\0${item.nativeId}`;
-          if (deletedNativeIds.has(key)) continue;
-          deleteAntigravityNativeConversation({ geminiDir: item.geminiDir, appDataDir: item.appDataDir, conversationId: item.nativeId });
-          deletedNativeIds.add(key);
-          removedNativeCount += 1;
-        }
-        deleteViews.delete(viewKey(event));
         listViews.delete(viewKey(event));
       } finally { release?.(); }
       const desktopLeft = [...unboundDesktop, ...(pending.desktopOnlyItems || [])];

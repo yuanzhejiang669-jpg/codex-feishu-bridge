@@ -3,6 +3,7 @@ export function parseDeleteSelectionSpec(value) {
   const tokens = text.split(/[\s,，、]+/).filter(Boolean);
   if (!tokens.length) return { error: "empty" };
 
+  if (tokens.length > 10_000) return { error: "会话序号过多，请分批操作。" };
   const indexes = [];
   const invalid = [];
   const nonNumeric = [];
@@ -16,6 +17,10 @@ export function parseDeleteSelectionSpec(value) {
       if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < 1 || start > end) {
         invalid.push(token);
         continue;
+      }
+      // Bound the total expansion, including repeated or overlapping ranges.
+      if (!Number.isSafeInteger(end) || end > 10_000 || indexes.length + end - start + 1 > 10_000) {
+        return { error: "会话序号超出范围，请分批操作。" };
       }
       for (let index = start; index <= end; index += 1) indexes.push(index);
       continue;

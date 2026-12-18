@@ -68,7 +68,8 @@ export function appendNativeLineage(list, entry) {
   };
   const filtered = normalized.filter((item) => item.sessionId !== id);
   filtered.push(next);
-  return filtered.slice(-32);
+  // Keep every distinct native ID for the lifetime of its logical session.
+  return filtered;
 }
 
 export function lineageSessionIds(list) {
