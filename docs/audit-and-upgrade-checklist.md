@@ -219,6 +219,8 @@ node --test test/interrupted-upgrade.test.mjs apps/desktop/test/restart-selectio
 
 ### L2.6 MCP 工具链、用户 OAuth 与历史辅助组件定位
 - [ ] **跨引擎 MCP 矩阵**：`codex_browser_control`（Edge 扩展桥 `:18795`）、`cloakbrowser`（按 Bot 隔离目录）、`codex_desktop_control`、`codex_android_control`（支付/密码硬拦截）、`feishu_bridge` MCP 探针零外网副作用；`windows-store-codex.cjs` 自愈失效 `node_repl` 路径。
+  - 浏览器直连与代理的结果及新标签列表应一致，CDP 脚本异常须返回失败。仅在默认调试端口拒绝连接且未指定目标时自动使用已连接的扩展，禁止切换指定标签或重复导航。Tavily 读取缓存状态时不得创建或改写状态文件及锁文件。
+  - Windows 浏览器扩展桥自动修复须在独立回环端口验证 WMI 和备用启动路径。两者均不得弹出终端，启动脚本退出后仍应能通过鉴权健康检查，原有 Edge 连接不受测试影响。
 - [ ] **用户 OAuth 授权（`lark-user-auth.cjs`）**：校验 `desktop:authorize-lark-user` / `desktop:cancel-lark-user-auth` 授权、超时取消与子进程回收正常，不泄露用户令牌。
 - [ ] **历史/辅助组件边界声明**：
   - `control-panel.mjs` / `src/control-panel/`（网页控制面板，现为独立辅助入口，核心管理已迁移至 Electron 桌面端）：变更共享模块时仍须跑 `check-control-panel-static.mjs` 保证语法与静态资源完整；

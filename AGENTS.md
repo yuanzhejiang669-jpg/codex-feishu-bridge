@@ -2,7 +2,8 @@
 
 ## Global Audit And Upgrade Checklist
 
-Whenever the user asks to inspect/audit this client for bugs, check stability, or plan/execute an upgrade, **read and follow [`docs/audit-and-upgrade-checklist.md`](docs/audit-and-upgrade-checklist.md)** layer by layer (`L0` Red Lines -> `L1` Feishu Core Chat -> `L2` Desktop & Cross-Layer Contracts -> `L3` UX/Compatibility/Docs -> `L4` Static Checks, Build, Safe Silent Upgrade & GitHub Sync).
+Whenever the user asks to inspect/audit this client for bugs, check stability, or plan/execute an upgrade, **read and follow [`docs/audit-and-upgrade-checklist.md`](docs/audit-and-upgrade-checklist.md)** layer by layer (`L0` Red Lines -> `L1` Feishu Core Chat -> `L2` Desktop & Cross-Layer Contracts -> `L3` UX/Compatibility/Docs -> `L4` Static Checks, Build, Safe Silent Upgrade & GitHub Sync -> `L5` End-to-End Testing, Long-Term Monitoring, Recovery Drills & Reporting).
+- Investigate failures beyond the checklist. Mark unconfirmed reports as unverified. For confirmed defects, add or update checklist entries and regression tests, merging duplicate cases.
 
 ## Release And Device Synchronization
 
