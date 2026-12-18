@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonFileAtomicSync } from '../utils/json.mjs';
-import { assertExclusiveRefs, requireSamePlan } from '../sessions/delete-plan.mjs';
+import { artifactRevision, assertExclusiveRefs, nativeRefs, requireSamePlan } from '../sessions/delete-plan.mjs';
+import { emptyCliSummaries } from '../antigravity/native-sessions.mjs';
+import { claudeSessionArtifacts } from './session-deletion.mjs';
 import nativeLock from '../sessions/native-lock.cjs';
 import {
   buildAccessContext,
@@ -465,6 +467,90 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
     return withCatalog(inspect);
   }
 
+  // Separate owner-only preview. These never-started caches have no durable
+  // deletion marker and must never expand the scope of /delete residue.
+  function emptyNativeCache(ctx, approved = null) {
+    if (!isOwnerDmContext(ctx)) throw new Error('仅允许主用户私聊核对空缓存。');
+    const inspect = () => {
+      const pool = readCatalog();
+      const origins = sources();
+      const protectedIds = new Set();
+      const collect = (items) => {
+        for (const session of items) {
+          for (const ref of nativeRefs(session, engine)) protectedIds.add(ref.nativeId.toLowerCase());
+        }
+      };
+      collect(Object.values(pool.sessions));
+      const leases = path.join(root, 'leases');
+      if (fs.existsSync(leases) && fs.readdirSync(leases).length) throw new Error('有共享任务占用，请稍后核对空缓存。');
+      const seen = new Set();
+      for (const { stateFile } of origins) {
+        if (!stateFile || seen.has(homeKey(stateFile))) continue;
+        seen.add(homeKey(stateFile));
+        const jobs = path.join(path.dirname(stateFile), 'active-runs.json');
+        for (const file of [stateFile, jobs]) {
+          const st = fs.lstatSync(file, { throwIfNoEntry: false });
+          if (st && (!st.isFile() || st.isSymbolicLink() || homeKey(fs.realpathSync(file)) !== homeKey(file))) {
+            throw new Error('会话状态路径异常，已保留缓存。');
+          }
+        }
+        const runs = read(jobs, { runs: {} })?.runs;
+        if (!runs || typeof runs !== 'object' || Array.isArray(runs) || Object.keys(runs).length) {
+          throw new Error('有 Bot 正在运行或状态不明，请稍后核对空缓存。');
+        }
+        const chats = read(stateFile, { chats: {} })?.chats;
+        if (!chats || typeof chats !== 'object' || Array.isArray(chats)) throw new Error('会话缓存异常，已停止清理。');
+        for (const chat of Object.values(chats)) collect(chat.sessions || []);
+      }
+      for (const chat of Object.values(local.chats)) collect(chat.sessions || []);
+      const dataRoot = path.dirname(root);
+      const desktop = isAntigravity ? config.antigravityDesktopGeminiDir : config.claudeDesktopHome;
+      const safe = (home) => fs.existsSync(home) && !fs.lstatSync(home).isSymbolicLink() &&
+        homeKey(fs.realpathSync(home)) === homeKey(home) && (!desktop || homeKey(home) !== homeKey(desktop));
+      if (isAntigravity) {
+        const home = path.join(dataRoot, 'antigravity-home');
+        if (homeKey(configuredHome) !== homeKey(home) || !safe(home)) {
+          if (approved) requireSamePlan(approved, []);
+          return [];
+        }
+        const workspaces = origins.filter((s) => homeKey(s.home) === homeKey(home)).map((s) => s.workspace);
+        return emptyCliSummaries({ geminiDir: home, workspaces, protectedIds, approved });
+      }
+      const rows = [];
+      const homes = new Set();
+      for (const origin of origins) {
+        if (!/^[a-zA-Z0-9_-]{1,100}$/.test(origin.bot)) continue;
+        const home = path.join(dataRoot, 'claude-homes', origin.bot);
+        if (homeKey(origin.home) !== homeKey(home) || !safe(home) || homes.has(homeKey(home))) continue;
+        homes.add(homeKey(home));
+        const folder = path.join(home, 'session-env');
+        if (!safe(folder)) continue;
+        for (const dir of fs.readdirSync(folder, { withFileTypes: true })) {
+          const id = dir.name;
+          if (!dir.isDirectory() || dir.isSymbolicLink() || protectedIds.has(id.toLowerCase()) ||
+              !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) continue;
+          const target = path.join(folder, id);
+          const files = claudeSessionArtifacts(home, id);
+          if (files.length !== 1 || files[0] !== target || fs.readdirSync(target).length) continue;
+          rows.push({ id, target, stamp: artifactRevision([target])[0] });
+        }
+      }
+      rows.sort((a, b) => a.target.localeCompare(b.target));
+      if (approved) {
+        requireSamePlan(approved, rows);
+        for (const { target, stamp } of rows) {
+          if (!safe(target) || artifactRevision([target])[0] !== stamp) throw new Error('空目录已变化，请重新预览。');
+          fs.rmdirSync(target); // Never recursively remove a directory that has gained content.
+          if (fs.existsSync(target)) throw new Error('空目录清理未完成，请重新预览。');
+        }
+      }
+      return rows;
+    };
+    if (!approved) return inspect();
+    const release = lockDirectory(path.join(root, '.catalog.lock'), { bot: config.larkProfile, purpose: 'empty-cache' }, 2_000);
+    try { return inspect(); } finally { release(); }
+  }
+
   function checkRemoval(pool, ids, ctx, refs) {
     for (const id of ids) {
       const current = pool.sessions[id];
@@ -500,7 +586,7 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
       catalogFile, ownerFile, accessContextForEvent, sessionHome, bindNativeSession,
       withCatalog, withCatalogAsync, saveSessionsAsync,
       acquire, acquireAsync, acquireMany, acquireManyAsync,
-      assertIdle, busy, checkDeleteScope, deletedCacheResidue, remove, removeAsync,
+      assertIdle, busy, checkDeleteScope, deletedCacheResidue, emptyNativeCache, remove, removeAsync,
     },
   };
 }

@@ -16,7 +16,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.71 未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.72 未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -102,6 +102,7 @@
 /rename <新标题>
 /delete <序号|范围>        # 预览所选会话和关联的历史线程
 /delete residue            # 在主用户私聊中预览旧版本已删除会话的缓存
+/delete empty-cache        # 在 Claude 或反重力主用户私聊中预览受管空目录或空摘要
 /confirm delete <序号>     # 二次确认后执行安全清理
 
 # 运行与队列控制
@@ -172,6 +173,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.72 更新说明（换渠道后自动归档、桌面索引与空缓存核对）](apps/desktop/docs/release-0.10.72.md)**
 - **[v0.10.71 更新说明（写盘失败保护、重载队列和纯数字会话 ID）](apps/desktop/docs/release-0.10.71.md)**
 - **[v0.10.70 更新说明（跨渠道会话删除、历史缓存和侧栏标题）](apps/desktop/docs/release-0.10.70.md)**
 - **[v0.10.69 更新说明（账号切换、图文重试、三引擎会话状态与 Windows 独立启动）](apps/desktop/docs/release-0.10.69.md)**

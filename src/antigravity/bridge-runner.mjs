@@ -31,6 +31,7 @@ import {
 } from '../runtime/steer-generation.mjs';
 import {
   antigravityNativeArtifacts,
+  antigravityIndexRevision,
   deleteAntigravityNativeConversation,
   getAntigravityConversationStamp,
   getAntigravityConversationState,
@@ -1472,6 +1473,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         if ([...activeJobs.values()].some((job) => job.threadId === ref.nativeId)) throw new Error('会话正在运行，已取消删除。');
         const artifacts = desktopOwned ? [] : antigravityNativeArtifacts(target).sort();
         targets.push({ ...target, nativeId: ref.nativeId, desktopOwned, current: ref.current, id: item.id, title: item.title,
+          indexRevision: desktopOwned ? null : antigravityIndexRevision(target),
           updatedAt: session?.updatedAt || 0, artifacts, revision: artifactRevision(artifacts) });
       }
     }
@@ -1608,6 +1610,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         '`/switch <序号或ID>` — 切换到已有飞书会话或客户端侧边栏对话续聊',
         '`/rename [序号] 新标题` — 修改当前或指定会话名称',
         ...(sharedSessions ? ['`/delete residue` — 主用户私聊核对已删除会话的缓存副本'] : []),
+        ...(sharedSessions ? ['`/delete empty-cache` — 主用户私聊预览受管 CLI 的空摘要，另行确认清理'] : []),
         '`/delete <序号或区间>` — 预览当前和历史记录（支持 `1 3-14`、`2,5-8`）；需 `/confirm delete <序号或区间>` 确认（客户端侧边栏对话只解绑，需在客户端左侧栏右键删除）',
         '`/provider [list|渠道ID|save|clear]` — 查看、切换或保存当前渠道',
         '`/model` / `/model list` / `/model refresh` / `/model capability` — 查看模型状态、刷新目录或查看支持强度',

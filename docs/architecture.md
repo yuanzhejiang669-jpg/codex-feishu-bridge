@@ -83,10 +83,18 @@ Codex Feishu Bridge Desktop (Electron)
 
 ## 会话管理与两步删除模型
 
-- **Codex 会话列表**：`/list` 合并当前 Bot 绑定、`state_5.sqlite`、`sessions/**/rollout-*.jsonl`、`session_index.jsonl`、`.codex-global-state.json` 及同一 Codex Home 下其他实例绑定，并标注来源。
+切换 Codex 渠道或账号后，首次发送按新渠道创建原生线程。成功收到有效回复后，`archiveAfterHandoff` 持侧栏锁核对上一条线程与新线程，只对归属明确、可恢复且未被另用的旧线程调用 `thread/archive`。原件仍由原生归档管理。标题修复只针对带承接前缀的字段，保留首条消息。自动归档和全量索引同步分别控制。
+
+`src/codex/desktop-catalog.mjs` 处理独立的 `sqlite/codex.db`。只匹配 `host_id=local` 且主机类型为本机的精确线程号。删除计划包含当前和历史的 `.jsonl`、`.jsonl.zst`、桌面目录行及本机状态行的快照。确认时重新核对，桌面目录使用事务和版本号更新，完成后复查。桌面应用内存中的旧列表可能要到下一次刷新才会更新。
+
+独立的 `.codex-global-state.sqlite` 只核对全局的项目归属提示、目录映射、置顶列表和本机未读标记。按目标 ID 计算快照并保留同一数组中其他 ID。账号权限、云端未读记录和其他偏好保留。
+
+- **Codex 会话列表**：`/list` 合并当前 Bot 绑定、`state_5.sqlite`、`sessions/**/rollout-*.jsonl` 及其 `.zst` 压缩版本、`session_index.jsonl`、`.codex-global-state.json` 及同一 Codex Home 下其他实例绑定，并标注来源。压缩文件只读文件名和属性。
 - **Claude / Antigravity 共享会话**：通过跨进程锁与单会话租约管理共享目录；跨 Bot `/switch` 会保留原始工作区与原生会话 ID，同时拒绝两台 Bot 并发操作同一会话。
 - **两步安全删除**：
   1. `/delete <序号|范围>` 仅生成并锁定当前列表对应的目标会话快照预览。
   2. `/confirm delete <序号>` 在有效期内二次核验活跃状态、会话归属与路径边界后执行清理。按原生 ID 一并核对跨渠道历史。Claude 和 Antigravity 将删除标记与受管 Bot 的本地会话缓存置于同一共享目录锁保护下。Antigravity 自有侧栏对话仅解绑，其余受管记录按预览清理。
+
+`/delete empty-cache` 单独检查受管 Claude 环境空目录和反重力 CLI 零步空摘要。共享库锁内重新核对所有受管 Bot 的缓存、租约、在途记录和原件。Claude 只移除仍为空的目录，反重力在事务里逐条校验摘要。个人 Home、自定义路径、工作区和二进制缓存不参与。
 
 原生文件删除与数据库操作不能保证跨文件回滚。部分失败时请按回执重新核对。`/delete residue` 在主用户私聊中独立预览已标记删除的旧缓存，使用一次性确认码。任何删除操作均不会删除工作区源代码、渠道密钥、运行日志或飞书聊天记录。

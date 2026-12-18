@@ -169,8 +169,10 @@ export function createCommandRouter(deps = {}) {
   const residueViews = new Map();
   async function handleDeletedResidue(event, command, ctx) {
     const target = String(command.rest || "").trim();
-    const preview = command.name === "/delete" && target === "residue";
-    const confirm = command.name === "/confirm" && /^delete\s+residue(?:\s|$)/.test(target);
+    const preview = command.name === "/delete" && ["residue", "empty-cache"].includes(target);
+    const confirm = command.name === "/confirm" && /^delete\s+(residue|empty-cache)(?:\s|$)/.test(target);
+    const empty = preview ? target === "empty-cache" : /^delete\s+empty-cache(?:\s|$)/.test(target);
+    const mode = empty ? "empty-cache" : "residue";
     const key = JSON.stringify([event.chat_id, event.sender_id]);
     if (!preview && !confirm) {
       if (["/delete", "/del", "/rm"].includes(command.name)) residueViews.delete(key);
@@ -180,25 +182,32 @@ export function createCommandRouter(deps = {}) {
     if (!isOwnerDmContext(ctx) || event.synthetic) throw new Error("仅支持主用户在私聊中手动核对历史残留。");
     if (activeCodexJobs.has(event.chat_id)) throw new Error("当前对话有任务运行，请稍后再核对。");
     const codex = CONFIG.engine === "codex";
-    const inspect = codex ? deps.deletedCodexResidue : deps.sessionStore?.shared?.deletedCacheResidue;
+    if (empty && codex) throw new Error("Codex 请使用 /delete residue 核对已删除会话的缓存。");
+    const inspect = codex ? deps.deletedCodexResidue : empty
+      ? deps.sessionStore?.shared?.emptyNativeCache : deps.sessionStore?.shared?.deletedCacheResidue;
     if (!inspect) throw new Error("此实例未启用受管会话库。");
     for (const [id, view] of residueViews) if (view.expiresAt <= Date.now()) residueViews.delete(id);
     const prior = residueViews.get(key);
     residueViews.delete(key);
-    if (confirm && (!prior || target !== prior.confirmText)) throw new Error("确认不存在、已过期或不匹配，请重新 /delete residue 预览。");
+    if (confirm && (!prior || target !== prior.confirmText)) throw new Error(`确认不存在、已过期或不匹配，请重新 /delete ${mode} 预览。`);
     const approved = confirm ? prior.rows : null;
     const rows = codex ? await inspect(approved) : inspect(ctx, approved);
-    const count = new Set(rows.map((row) => row.id)).size;
-    if (confirm) {
+    const count = empty ? rows.length : new Set(rows.map((row) => row.id)).size;
+    if (empty && (confirm || !count)) {
+      await reply(confirm ? `已核对并清理 ${count} 条受管空缓存。保留现存对话、工作区和客户端文件。` : "未发现可清理的受管空缓存。");
+    } else if (confirm) {
       await reply(`已核对并清理 ${count} 个已删除会话的残留。保留删除标记，防止旧缓存恢复。`);
     } else if (!count) {
       await reply("未发现符合条件的已删除会话缓存。现存会话及归档文件均保留。");
     } else {
-      const confirmText = `delete residue ${randomBytes(4).toString("hex")}`;
+      const confirmText = `delete ${mode} ${randomBytes(4).toString("hex")}`;
       residueViews.set(key, { rows, confirmText, expiresAt: Date.now() + (CONFIG.deleteConfirmTtlMs || 300_000) });
-      const scope = codex ? "仅清理本机已标记删除且无活跃记录和原始文件的历史数据库记录及侧栏索引。"
+      const scope = codex ? "仅清理本机已标记删除且无活跃记录和原始文件的历史数据库记录及侧栏索引。包括本机桌面目录，保留压缩原件和归档。"
         : `仅清理这个引擎下各 Bot 缓存里已标记删除的 ${rows.length} 份共享会话副本。`;
-      await reply([`**${ENGINE_LABEL} 删除残留预览（${count} 个会话）**`, scope,
+      const emptyScope = CONFIG.engine === "antigravity"
+        ? "仅清理受管 CLI 中无绑定、无原件、没有输入和执行步骤的空摘要。保留客户端目录和二进制缓存。"
+        : "仅清理受管 Bot 下无绑定、无原件的 session-env 空目录。保留非空目录及个人 Claude 目录。";
+      await reply([empty ? `**${ENGINE_LABEL} 空缓存预览（${count} 条）**` : `**${ENGINE_LABEL} 删除残留预览（${count} 个会话）**`, empty ? emptyScope : scope,
         [...new Set(rows.map((r) => r.id.slice(0, 8)))].slice(0, 30).join("、") + (count > 30 ? "…" : ""),
         "保留现存会话、归档文件、工作区和飞书聊天。确认后无法恢复。",
         `如确认清理，请发送 \`/confirm ${confirmText}\``].join("\n\n"));
@@ -625,7 +634,7 @@ export function createCommandRouter(deps = {}) {
       "",
       isLocalEmpty
         ? "这会仅移除飞书 Bridge 本地空会话记录（尚未创建 Codex 原生 thread，不影响 Codex 本地库与工作区文件）。"
-        : "这会执行 Codex++ 等价的本地删除：删除 Codex 本地索引记录、清理关联表、删除 rollout 会话文件，并移除飞书绑定。",
+        : "确认后将移除飞书绑定，并清理对应的 Codex 本地记录、会话原件和本机桌面索引。",
       "",
       `序号：${index}`,
       `标题：${entry.title || record.title || "未命名会话"}`,
@@ -643,6 +652,14 @@ export function createCommandRouter(deps = {}) {
     ].join("\n");
   }
 
+  function desktopScope(items, completed = false) {
+    const homes = items.flatMap((item) => (item.plan.files || []).flat());
+    const desktop = homes.filter((home) => home.desktop || home.desktopHints).length;
+    const compressed = homes.flatMap((home) => home.files || []).filter(([file, stamp]) => stamp && /\.jsonl\.zst$/i.test(file)).length;
+    if (!desktop && !compressed) return '';
+    return `${completed ? '已清理并复核' : '本次包含'}本机桌面索引 ${desktop} 条、压缩原件 ${compressed} 份。${completed ? '若最近列表尚未刷新，请重开桌面端。' : '保留云端和其他设备的记录。'}`;
+  }
+
   function historyPreview(items) {
     const ids = items.flatMap((item) => item.plan.history);
     const extra = items.reduce((n, item) => n + Math.max(0, item.plan.scopes.length - 1), 0);
@@ -650,7 +667,8 @@ export function createCommandRouter(deps = {}) {
       ...(ids.length ? [`**将一并删除 ${ids.length} 条历史线程及其本地记录**`,
         ids.slice(0, 12).map((id) => id.slice(0, 8)).join("、") + (ids.length > 12 ? "…" : "")] : []),
       ...(extra ? [`另有 ${extra} 条指向相同线程的共享绑定，将一并解除。`] : []),
-    ];
+      desktopScope(items),
+    ].filter(Boolean);
   }
 
   async function codexDeletePlans(chatId, items, event) {
@@ -750,7 +768,7 @@ export function createCommandRouter(deps = {}) {
       "",
       allLocalOnly
         ? "这会仅移除所选飞书 Bridge 本地空会话记录（均尚未创建 Codex 原生 thread，不影响 Codex 本地库与工作区文件）。"
-        : "这会执行 Codex++ 等价的本地删除：删除 Codex 本地索引记录、清理关联表、删除 rollout 会话文件，并移除飞书绑定（尚未创建原生 thread 的本地空会话仅移除飞书记录）。",
+        : "确认后将移除飞书绑定，并清理对应的 Codex 本地记录、会话原件和本机桌面索引。空会话仅移除飞书记录。",
       "",
       `待删除：${items.length} 条`,
       ...historyPreview(items),
@@ -959,6 +977,7 @@ export function createCommandRouter(deps = {}) {
             `飞书绑定清理：${successes[0].bridgeRemoved} 条`,
             successes[0].item.isCurrent ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
             successes[0].item.plan.history.length ? `已核对历史线程 ${successes[0].item.plan.history.length} 条。` : "说明：该会话尚未创建 Codex 原生 thread，未涉及本地原生文件。",
+            desktopScope([successes[0].item], true),
           ].filter(Boolean).join("\n")
         : single
         ? [
@@ -967,6 +986,7 @@ export function createCommandRouter(deps = {}) {
             `标题：${successes[0].item.title || successes[0].result.title || "未命名会话"}`,
             `Thread：${codexThreadLink(successes[0].item.threadId)}`,
             successes[0].item.plan.history.length ? `已核对并清理历史线程 ${successes[0].item.plan.history.length} 条。` : "",
+            desktopScope([successes[0].item], true),
             successes[0].item.status ? `删除前状态：${successes[0].item.status}` : "",
             `飞书绑定清理：${successes[0].bridgeRemoved} 条`,
             successes[0].item.isCurrent ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
@@ -984,6 +1004,7 @@ export function createCommandRouter(deps = {}) {
             "",
             `成功：${successes.length} 条`,
             `其中关联历史线程 ${successes.reduce((n, s) => n + s.item.plan.history.length, 0)} 条`,
+            desktopScope(successes.map(({ item }) => item), true),
             `失败：${failures.length} 条`,
             `飞书绑定清理：${bridgeRemovedTotal} 条`,
             successes.some(({ item }) => item.isCurrent) ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
@@ -2745,6 +2766,7 @@ export function createCommandRouter(deps = {}) {
       "`/rename 新标题` / `/rename <序号> 新标题` — 修改当前会话或 /list 指定会话标题",
       "`/delete <序号或ID>` — 预览当前和历史线程，支持 `1 2 3`、`1-18`、`3-7 8-12`，需 `/confirm delete <序号或区间>` 确认",
       "`/delete residue` — 主用户私聊预览已删除会话的历史缓存，另行确认清理",
+      ...(CONFIG.engine === "codex" ? [] : ["`/delete empty-cache` — 主用户私聊单独预览受管空目录或空摘要，另行确认清理"]),
       "`/reset` — 清空当前会话上下文",
       "`/stop` — 停止当前 Codex 任务",
       "`/stop queue` — 停止当前任务，并清空当前聊天的等待队列",

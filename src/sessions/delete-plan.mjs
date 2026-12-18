@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 const fields = {
   codex: ['codexThreadId', 'codexThreadLineage'],
@@ -8,6 +9,11 @@ const fields = {
 };
 
 const clean = (value) => String(value ?? '').trim();
+
+// Match the final, complete UUID, never a parent directory or a backup suffix.
+export function codexRolloutId(file) {
+  return /^rollout-(?:.+-)?([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.jsonl(?:\.zst)?$/i.exec(path.basename(file))?.[1] || '';
+}
 
 // Only durable native references belong here. Never infer ownership from titles,
 // text, file timestamps, a provider name, or a common working directory.
@@ -55,11 +61,17 @@ export function assertExclusiveRefs(others, engine, refs) {
 }
 
 export function artifactRevision(files) {
-  return files.map((file) => {
+  function stamp(file) {
     const stat = fs.lstatSync(file, { bigint: true });
-    if (stat.isSymbolicLink()) throw new Error('会话路径包含链接，已拒绝删除。');
-    return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':');
-  });
+    if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) throw new Error('会话路径包含链接或无效条目，已拒绝删除。');
+    const identity = [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':');
+    if (!stat.isDirectory()) return identity;
+    // A nested transcript can change without changing its parent's mtime.
+    const digest = createHash('sha256').update(identity);
+    for (const name of fs.readdirSync(file).sort()) digest.update(JSON.stringify([name, stamp(path.join(file, name))]));
+    return digest.digest('hex');
+  }
+  return files.map(stamp);
 }
 
 export function requireSamePlan(before, after) {

@@ -10,6 +10,7 @@ import { collapseContinuationEntries, normalizeThreadContinuity } from "../codex
 import { normalizeNativeLineage, normalizePendingProviderHandoff } from "../providers/context-handoff.mjs";
 import { normalizeProviderSwitch } from "../providers/session-switch.mjs";
 import { normalizeNativeInputs } from "./native-inputs.mjs";
+import { codexRolloutId } from "./delete-plan.mjs";
 import {
   contextUsageFromTokenUsage,
   maxContextUsage,
@@ -229,6 +230,7 @@ export function createSessionInventory(deps = {}) {
       antigravityWorkspace: typeof session?.antigravityWorkspace === 'string' ? session.antigravityWorkspace : '',
       antigravityOriginBot: typeof session?.antigravityOriginBot === 'string' ? session.antigravityOriginBot : '',
       userRenamed: session?.userRenamed === true,
+      codexRenamedThreadId: String(session?.codexRenamedThreadId || "").trim(),
       claudeSessionHome: typeof session?.claudeSessionHome === 'string' ? session.claudeSessionHome : '',
       claudeWorkspace: typeof session?.claudeWorkspace === 'string' ? session.claudeWorkspace : '',
       claudeOriginBot: typeof session?.claudeOriginBot === 'string' ? session.claudeOriginBot : '',
@@ -911,7 +913,7 @@ export function createSessionInventory(deps = {}) {
 
   function readRolloutSummary(rolloutPath) {
     const result = {
-      threadId: threadIdFromPath(rolloutPath),
+      threadId: codexRolloutId(rolloutPath || "") || threadIdFromPath(rolloutPath),
       title: "",
       createdAt: 0,
       updatedAt: 0,
@@ -922,6 +924,9 @@ export function createSessionInventory(deps = {}) {
       result.updatedAt = stat.mtimeMs || 0;
       result.createdAt = stat.birthtimeMs || result.updatedAt;
     } catch {}
+    // Read only the filename and stat of compressed transcripts. The native
+    // runtime owns their content and any future decompression.
+    if (/\.zst$/i.test(rolloutPath)) return result;
     try {
       const fd = fs.openSync(rolloutPath, "r");
       const buffer = Buffer.alloc(128 * 1024);
@@ -946,7 +951,7 @@ export function createSessionInventory(deps = {}) {
   function listRolloutFiles(codexHome = CONFIG.codexHome) {
     const root = path.join(codexHome, "sessions");
     const files = [];
-    if (!fs.existsSync(root)) return files;
+    if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink()) return files;
     const stack = [root];
     while (stack.length) {
       const dir = stack.pop();
@@ -958,9 +963,10 @@ export function createSessionInventory(deps = {}) {
       }
       for (const item of entries) {
         const fullPath = path.join(dir, item.name);
+        if (item.isSymbolicLink()) continue;
         if (item.isDirectory()) {
           stack.push(fullPath);
-        } else if (item.isFile() && item.name.endsWith(".jsonl") && item.name.includes("rollout")) {
+        } else if (item.isFile() && codexRolloutId(item.name)) {
           files.push(fullPath);
         }
       }
@@ -1369,6 +1375,10 @@ export function createSessionInventory(deps = {}) {
         const sameEntry = sourceChatId === chatId && entry?.id && session.id === entry.id;
         const sameThread = threadId && String(session.codexThreadId || "").trim() === threadId;
         if (!sameEntry && !sameThread) continue;
+        if (threadId && session.codexRenamedThreadId !== threadId) {
+          session.codexRenamedThreadId = threadId;
+          changed = true;
+        }
         if (session.title !== nextTitle) {
           session.title = nextTitle;
           changed = true;

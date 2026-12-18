@@ -160,6 +160,24 @@ function makeCodexHarness({ keepEmptySessionMs = 0, mirror = false } = {}) {
   };
 }
 
+test("H70-01 inventory discovers compressed originals by exact filename without parsing binary content", async () => {
+  const h = makeCodexHarness();
+  try {
+    const id = '019a0000-0000-7000-8000-000000000002';
+    const dir = path.join(h.tmpDir, 'codex-home', 'sessions', h.existingThreadId);
+    fs.mkdirSync(dir);
+    const compressed = path.join(dir, 'rollout-' + id + '.jsonl.zst');
+    fs.writeFileSync(compressed, JSON.stringify({ title: 'must not read' }));
+    fs.writeFileSync(compressed + '.bak', 'backup');
+    assert.equal(h.inventory.listRolloutFiles().length, 2);
+    const summary = h.inventory.readRolloutSummary(compressed);
+    assert.equal(summary.threadId, id);
+    assert.equal(summary.title, '');
+    const entries = await h.inventory.listChatSessionsSynced(h.chatId, { includeAllWorkspaces: true });
+    assert.ok(entries.some((row) => row.codexThreadId === id));
+  } finally { h.cleanup(); }
+});
+
 test("codex-feishu-bridge.mjs defaults keepEmptySessionMs to 0 (disabled) via parseDurationMs", () => {
   const source = fs.readFileSync(path.join(ROOT, "codex-feishu-bridge.mjs"), "utf8");
   assert.match(

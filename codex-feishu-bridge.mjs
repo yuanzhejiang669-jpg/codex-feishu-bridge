@@ -208,6 +208,7 @@ const CONFIG = {
   streamRecoveryEnabled: (process.env.CODEX_FEISHU_STREAM_RECOVERY || "1") !== "0",
   streamRecoveryMaxAttempts: Number(process.env.CODEX_FEISHU_STREAM_RECOVERY_MAX_ATTEMPTS || "1"),
   syncSidebar: !['claude', 'antigravity'].includes(process.env.CODEX_FEISHU_ENGINE) && (process.env.CODEX_FEISHU_SYNC_SIDEBAR || "0") !== "0",
+  autoArchiveHandoff: !['claude', 'antigravity'].includes(process.env.CODEX_FEISHU_ENGINE) && process.env.CODEX_FEISHU_AUTO_ARCHIVE_HANDOFF !== "0",
   sidebarReconcileIntervalMs: parseDurationMs(process.env.CODEX_FEISHU_SIDEBAR_RECONCILE_INTERVAL_MS, 60_000),
   syncSessionsFromCodex: !['claude', 'antigravity'].includes(process.env.CODEX_FEISHU_ENGINE) && (process.env.CODEX_FEISHU_SYNC_SESSIONS_FROM_CODEX || "1") !== "0",
   keepEmptySessionMs: parseDurationMs(process.env.CODEX_FEISHU_KEEP_EMPTY_SESSION_MS, 0),

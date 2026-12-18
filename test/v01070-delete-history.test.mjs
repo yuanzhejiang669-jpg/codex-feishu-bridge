@@ -94,6 +94,186 @@ function fixture(t) {
   return { root, home, stateDir, db, history, index, globalState, tombstones, previous, current, outside, logs, s, chat, active, deps, send };
 }
 
+function desktopFixture(f) {
+  const folder = path.join(f.home, 'sqlite');
+  fs.mkdirSync(folder);
+  const db = path.join(folder, 'codex.db');
+  sql(db, (cx) => {
+    cx.exec(`CREATE TABLE local_thread_catalog_hosts(host_id TEXT PRIMARY KEY, host_kind TEXT);
+      INSERT INTO local_thread_catalog_hosts VALUES('local','local'),('chatgpt','chatgpt');
+      CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT, display_title TEXT, observation_sequence INTEGER,
+        missing_candidate INTEGER, pending_observed_title INTEGER, originator TEXT, PRIMARY KEY(host_id,thread_id));
+      CREATE TABLE local_thread_catalog_metadata(id INTEGER PRIMARY KEY,catalog_revision INTEGER);
+      INSERT INTO local_thread_catalog_metadata VALUES(1,0);
+      CREATE TABLE local_thread_catalog_sync_state(host_id TEXT PRIMARY KEY,observation_sequence INTEGER);
+      INSERT INTO local_thread_catalog_sync_state VALUES('local',10);
+      CREATE TABLE active_chat_turns(thread_id TEXT);
+      CREATE TABLE local_thread_catalog_scan_checkpoints(host_id TEXT PRIMARY KEY);`);
+  });
+  const insert = (id, host = 'local') => sql(db, (cx) => cx.prepare(
+    "INSERT INTO local_thread_catalog VALUES(?,?,?,3,0,0,'codex-feishu-bridge')").run(host, id, handoff));
+  for (const id of [f.previous, f.current, f.outside]) insert(id);
+  insert(f.current, 'chatgpt');
+  const row = (id, host = 'local') => sql(db, (cx) => cx.prepare(
+    'SELECT * FROM local_thread_catalog WHERE host_id=? AND thread_id=?').get(host, id));
+  const revision = () => sql(db, (cx) => cx.prepare('SELECT catalog_revision FROM local_thread_catalog_metadata').get().catalog_revision);
+  return { db, row, revision, insert };
+}
+
+test('H72-01 remove only the selected local settings hints, preserving remote, permissions and unrelated IDs in the same array', async (t) => {
+  const f = fixture(t);
+  const settings = path.join(f.home, '.codex-global-state.sqlite');
+  const local = 'local:' + 'a'.repeat(64);
+  const ids = [f.previous, f.current, f.outside];
+  const rootKey = 'electron-owner-value:thread-workspace-root-hints:profile';
+  const read = (key, scope = 'global') => sql(settings, (db) =>
+    JSON.parse(db.prepare('SELECT value FROM settings WHERE scope=? AND key=?').get(scope, key).value));
+  sql(settings, (db) => {
+    db.exec('CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key)) WITHOUT ROWID');
+    const add = (key, obj, scope = 'global') => db.prepare('INSERT INTO settings VALUES(?,?,?)').run(scope, key, JSON.stringify(obj));
+    add('projectless-thread-ids', ids);
+    add('projectless-thread-ids', ids, 'other');
+    add('heartbeat-thread-permissions-by-id', { [f.current]: 'keep' });
+    add(rootKey, Object.fromEntries(ids.map((id) => [id, 'workspace'])));
+    add('electron-thread-read-state-v1', { version: 1, unreadByIdentity: { account: { [local]: ids, remote: ids } } });
+  });
+  assert.match(await f.send('/delete', '1'), /本机桌面索引 2 条/);
+  assert.match(await f.send('/confirm', 'delete 1'), /会话已删除/);
+  assert.deepEqual(read('projectless-thread-ids'), [f.outside]);
+  assert.deepEqual(read('projectless-thread-ids', 'other'), ids);
+  assert.deepEqual(read('heartbeat-thread-permissions-by-id'), { [f.current]: 'keep' });
+  assert.deepEqual(read(rootKey), { [f.outside]: 'workspace' });
+  assert.deepEqual(read('electron-thread-read-state-v1').unreadByIdentity.account, { [local]: [f.outside], remote: ids });
+});
+
+test('S28 a busy desktop database blocks deletion before originals are touched, then permits a fresh confirmation', async (t) => {
+  const f = fixture(t);
+  const d = desktopFixture(f);
+  const writer = new DatabaseSync(d.db);
+  try {
+    assert.match(await f.send('/delete', '1'), /本机桌面索引 2 条/);
+    writer.exec('BEGIN EXCLUSIVE');
+    assert.match(await f.send('/confirm', 'delete 1'), /删除失败/);
+    assert.ok(f.logs.every((p) => fs.existsSync(p)));
+    writer.exec('ROLLBACK');
+  } finally { writer.close(); }
+  assert.equal(d.revision(), 0);
+  await f.send('/delete', '1');
+  assert.match(await f.send('/confirm', 'delete 1'), /会话已删除/);
+});
+
+test('H72-01 compacted history and desktop catalog are previewed, removed and rechecked only on the local host', async (t) => {
+  const f = fixture(t);
+  const d = desktopFixture(f);
+  const compressed = f.logs[0] + '.zst';
+  fs.renameSync(f.logs[0], compressed);
+  sql(f.db, (cx) => cx.prepare('UPDATE threads SET rollout_path=? WHERE id=?').run(compressed, f.previous));
+  const keep = f.logs[1] + '.zst.bak';
+  fs.writeFileSync(keep, 'unchanged');
+  assert.match(await f.send('/delete', '1'), /本机桌面索引 2 条、压缩原件 1 份/);
+  assert.ok(fs.existsSync(compressed) && d.row(f.previous));
+  assert.match(await f.send('/confirm', 'delete 1'), /已清理并复核本机桌面索引 2 条、压缩原件 1 份/);
+  assert.ok(!fs.existsSync(compressed) && !d.row(f.previous) && !d.row(f.current));
+  assert.equal(d.revision(), 2);
+  assert.ok(d.row(f.current, 'chatgpt') && d.row(f.outside));
+  assert.equal(fs.readFileSync(keep, 'utf8'), 'unchanged');
+  assert.equal(f.deps.codexThreadResidueExists(await f.deps.inspectCodexThreadResidue(f.previous, f.home)), false);
+});
+
+for (const cause of ['rename', 'active', 'scan', 'wrong-host', 'new compressed file', 'unexpected trigger', 'row changed']) {
+  test('S22 desktop delete rechecks the entire selection before touching history: ' + cause, async (t) => {
+    const f = fixture(t);
+    const d = desktopFixture(f);
+    assert.match(await f.send('/delete', '1'), /本机桌面索引 2 条/);
+    if (cause === 'new compressed file') fs.writeFileSync(f.logs[1] + '.zst', 'new');
+    if (cause === 'row changed') sql(f.db, (cx) => cx.prepare("UPDATE threads SET title='new' WHERE id=?").run(f.current));
+    sql(d.db, (cx) => {
+      if (cause === 'rename') cx.prepare("UPDATE local_thread_catalog SET display_title='mine' WHERE thread_id=?").run(f.current);
+      if (cause === 'active') cx.prepare('INSERT INTO active_chat_turns VALUES(?)').run(f.current);
+      if (cause === 'scan') cx.exec("INSERT INTO local_thread_catalog_scan_checkpoints VALUES('local')");
+      if (cause === 'wrong-host') cx.exec("UPDATE local_thread_catalog_hosts SET host_kind='ssh' WHERE host_id='local'");
+      if (cause === 'unexpected trigger') cx.exec("CREATE TRIGGER bad AFTER DELETE ON local_thread_catalog BEGIN SELECT 1; END");
+    });
+    assert.match(await f.send('/confirm', 'delete 1'), /删除失败/);
+    assert.equal(d.revision(), 0);
+    assert.ok(d.row(f.previous) && d.row(f.current) && f.logs.every((p) => fs.existsSync(p)));
+  });
+}
+
+test('H70-02 a restored desktop entry is residue, a compressed original or pending handoff is protected', async (t) => {
+  const f = fixture(t);
+  const d = desktopFixture(f);
+  const ghost = uuid(), original = uuid(), pending = uuid();
+  for (const id of [ghost, original, pending]) d.insert(id);
+  const archive = path.join(f.home, 'archived_sessions', 'rollout-' + original + '.jsonl.zst');
+  fs.writeFileSync(archive, 'keep');
+  write(f.tombstones, { threads: { [ghost]: {}, [original]: {}, [pending]: {} } });
+  f.chat.sessions.push({ id: 'pending', pendingProviderHandoff: { sourceNativeId: pending } });
+  const plan = await f.deps.deletedCodexResidue();
+  assert.deepEqual(plan.map((v) => v.id), [ghost]);
+  await f.deps.deletedCodexResidue(plan);
+  assert.ok(!d.row(ghost) && d.row(original) && d.row(pending) && fs.existsSync(archive));
+  assert.equal(d.revision(), 1);
+  assert.deepEqual(await f.deps.deletedCodexResidue(), []);
+});
+
+test('H70-03 archive defaults on without full sidebar sync, respects pins, ownership, opt out and keeps the original', async (t) => {
+  const f = fixture(t);
+  const d = desktopFixture(f);
+  f.deps.CONFIG.syncSidebar = false;
+  const old = path.join(f.home, 'sessions', path.basename(f.logs[0]));
+  fs.renameSync(f.logs[0], old);
+  sql(f.db, (cx) => cx.prepare('UPDATE threads SET rollout_path=?, archived=0 WHERE id=?').run(old, f.previous));
+  const calls = [];
+  const client = { request: async (method, { threadId }) => {
+    calls.push([method, threadId]);
+    fs.renameSync(old, f.logs[0]);
+    sql(f.db, (cx) => cx.prepare('UPDATE threads SET rollout_path=?, archived=1 WHERE id=?').run(f.logs[0], threadId));
+  } };
+  const run = () => f.deps.archiveAfterHandoff(client, f.s, { sourceNativeId: f.previous, createdAt: Date.now() });
+  f.deps.CONFIG.autoArchiveHandoff = false;
+  assert.equal(await run(), false);
+  delete f.deps.CONFIG.autoArchiveHandoff;
+  f.s.codexRenamedThreadId = f.previous;
+  assert.equal(await run(), false);
+  delete f.s.codexRenamedThreadId;
+  const pins = path.join(f.home, '.codex-global-state.sqlite');
+  sql(pins, (cx) => {
+    cx.exec('CREATE TABLE settings(key TEXT, value TEXT)');
+    cx.prepare("INSERT INTO settings VALUES('unified-sidebar-pinned-order-v1',?)").run(JSON.stringify([{ threadId: f.previous }]));
+  });
+  assert.equal(await run(), false);
+  sql(pins, (cx) => cx.exec('DELETE FROM settings'));
+  f.chat.sessions.push({ id: 'other', pendingProviderHandoff: { sourceNativeId: f.previous } });
+  assert.equal(await run(), false);
+  f.chat.sessions.pop();
+  assert.deepEqual(calls, []);
+  assert.equal(await run(), true);
+  assert.deepEqual(calls, [['thread/archive', f.previous]]);
+  assert.ok(!d.row(f.previous) && d.row(f.current) && f.logs.every((p) => fs.existsSync(p)));
+  assert.equal(f.deps.loadDeletedThreadIds().size, 0);
+});
+
+test('H70-03 normalize generated previews but leave prompts, native names and cloud labels alone', async (t) => {
+  const f = fixture(t);
+  const d = desktopFixture(f);
+  sql(f.db, (cx) => {
+    cx.exec('ALTER TABLE threads ADD COLUMN preview TEXT; ALTER TABLE threads ADD COLUMN first_user_message TEXT;');
+    cx.prepare('UPDATE threads SET title=?, preview=?, first_user_message=? WHERE id=?').run(f.s.title, handoff, handoff, f.current);
+  });
+  await f.deps.ensureCodexDesktopSidebarIndexed(f.current);
+  const row = await f.deps.loadCodexThreadRecord(f.current);
+  assert.equal(row.preview, f.s.title);
+  assert.equal(row.first_user_message, handoff);
+  assert.equal(d.row(f.current).display_title, f.s.title);
+  assert.equal(d.row(f.current).observation_sequence, 11);
+  assert.equal(d.row(f.current, 'chatgpt').display_title, handoff);
+  sql(d.db, (cx) => cx.prepare("UPDATE local_thread_catalog SET display_title='手动名称' WHERE thread_id=?").run(f.current));
+  await f.deps.ensureCodexDesktopSidebarIndexed(f.current);
+  assert.equal(d.row(f.current).display_title, '手动名称');
+  assert.equal(d.revision(), 1);
+});
+
 test('H70-01 Codex removes the whole confirmed lineage, projections and hints, keeping unrelated data', async (t) => {
   const f = fixture(t);
   const lookalike = path.join(f.home, 'sessions', 'rollout-' + f.current + '-extra.jsonl');
@@ -290,13 +470,15 @@ test('H70-06 Antigravity preview includes CLI history and leaves Desktop-owned c
   assert.deepEqual(sql(f.db, (db) => db.prepare('SELECT conversation_id FROM conversation_summaries').all().map((r) => r.conversation_id)), [f.keep]);
 });
 
-for (const scenario of ['running', 'altered', 'failure', 'untrusted-home']) {
+for (const scenario of ['running', 'altered', 'failure', 'index change', 'ignored delete', 'untrusted-home']) {
   test('H70-06 Antigravity aborts before forgetting the binding: ' + scenario, async (t) => {
     const f = agFixture(t);
     await f.send('/delete', '1');
     if (scenario === 'altered') f.item.antigravitySessionLineage[0].sessionId = f.keep;
     if (scenario === 'running') sql(f.db, (db) => db.prepare("UPDATE conversation_summaries SET status='RUNNING' WHERE conversation_id=?").run(f.old));
     if (scenario === 'failure') sql(f.db, (db) => db.exec("CREATE TRIGGER locked BEFORE DELETE ON conversation_summaries BEGIN SELECT RAISE(ABORT,'locked'); END;"));
+    if (scenario === 'index change') sql(f.db, (db) => db.prepare("UPDATE conversation_summaries SET status='idle' WHERE conversation_id=?").run(f.active));
+    if (scenario === 'ignored delete') sql(f.db, (db) => db.exec("CREATE TRIGGER locked BEFORE DELETE ON conversation_summaries BEGIN SELECT RAISE(IGNORE); END;"));
     if (scenario === 'untrusted-home') f.item.antigravitySessionLineage[0].home = path.dirname(f.item.antigravityHome);
     await assert.rejects(f.send('/confirm', 'delete 1'), /已变化|正在|未完成|受管范围/);
     assert.equal(f.chat.sessions.length, 1);

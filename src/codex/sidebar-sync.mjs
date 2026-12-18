@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -16,8 +17,12 @@ import {
   sqliteTableSet as querySqliteTableSet,
   upsertCodexThreadRow,
 } from "./sqlite-store.mjs";
-import { nativeRefs, requireSamePlan } from "../sessions/delete-plan.mjs";
-import { discoverCodexHomeRegistry, loadRegisteredBridgeBindings, stateDirsForCodexHome } from "../sessions/codex-home-registry.mjs";
+import { codexRolloutId, nativeRefs, requireSamePlan } from "../sessions/delete-plan.mjs";
+import { discoverCodexHomeRegistry } from "../sessions/codex-home-registry.mjs";
+import { protectedCodexReferences } from "./deletion-plan.mjs";
+import {
+  archiveCatalogSnapshot, desktopCatalogSnapshot, desktopHints, desktopThreadPinned, normalizeDesktopTitle, removeDesktopEntry,
+} from "./desktop-catalog.mjs";
 import {
   readJsonFile,
   recordsMatchColumns,
@@ -624,7 +629,8 @@ export function createCodexSidebarSync(deps = {}) {
 
   const handoffTitle = /^\[跨渠道会话上下文承接\]\s*本飞书会话/;
   function handoffSidebarTitle(record) {
-    if (!handoffTitle.test(record.title) || record.name) return '';
+    if ((!handoffTitle.test(record.title) && !handoffTitle.test(record.preview) && !handoffTitle.test(record.first_user_message)) ||
+        record.name || record.is_pinned || (record.originator && record.originator !== 'codex-feishu-bridge')) return '';
     for (const chat of Object.values(sessions?.chats || {})) {
       for (const session of chat.sessions || []) {
         const refs = nativeRefs(session, 'codex');
@@ -639,32 +645,58 @@ export function createCodexSidebarSync(deps = {}) {
     return '';
   }
 
+  function protectedReferences(replacing) {
+    return protectedCodexReferences({ config: CONFIG, registry: registeredCodexHomeRegistry(), sessions,
+      activeJobs: activeCodexJobs, replacing });
+  }
+
+  function isPinned(id) {
+    const state = fs.existsSync(codexGlobalStatePath) ? readJsonFile(codexGlobalStatePath, null) : {};
+    if (!state || typeof state !== 'object' || Array.isArray(state)) return true;
+    return threadKeys(state, ['pinned-thread-ids', 'unified-sidebar-pinned-order-v1'])
+      .some((key) => JSON.stringify(state[key]).includes(id)) || desktopThreadPinned(CONFIG.codexHome, id);
+  }
+
   // Only archive a just-replaced Bridge thread after the destination's first
   // successful turn. Never sweep old data at startup or edit archived flags by hand.
   async function archiveAfterHandoff(client, session, handoff) {
     const oldId = handoff?.sourceNativeId;
     const newId = session.codexThreadId;
-    if (!oldId || !newId || oldId === newId || !CONFIG.syncSidebar || shouldMirrorDesktopCodexHome ||
+    if (!oldId || !newId || oldId === newId || CONFIG.autoArchiveHandoff === false || shouldMirrorDesktopCodexHome ||
+        !handoff.createdAt || session.pendingProviderHandoff || session.codexThreadTransition || session.codexRenamedThreadId === oldId ||
         !session.codexThreadLineage?.some((entry) => entry.threadId === oldId)) return false;
+    return withCodexSidebarLock(() => archiveReplacedThread(client, session, handoff, oldId, newId));
+  }
+
+  async function archiveReplacedThread(client, session, handoff, oldId, newId) {
     const source = await loadCodexThreadRecord(oldId);
     const destination = await loadCodexThreadRecord(newId);
     if (!source || source.archived || source.is_pinned || source.name || !destination || destination.archived ||
+        source.attached_thread_parent_id || source.thread_section_id ||
+        [source, destination].some((r) => r.originator && r.originator !== 'codex-feishu-bridge') ||
         !codexThreadBelongsToThisBridge(source) || !codexThreadBelongsToThisBridge(destination) ||
-        !destination.rollout_path || !fs.existsSync(destination.rollout_path)) return false;
-    if (handoff.createdAt && codexThreadTime(source, 'updated') > handoff.createdAt) return false;
-    if (latestTurnBusy(codexHomeResourcePaths(CONFIG.codexHome).historyDbPath, oldId)) return false;
-    const localState = fs.existsSync(codexGlobalStatePath) ? readJsonFile(codexGlobalStatePath) : {};
-    if (!localState || threadKeys(localState, ["pinned-thread-ids"]).some((key) => localState[key]?.includes(oldId))) return false;
+        !destination.rollout_path || !fs.existsSync(resolveSafeCodexRolloutPath(destination.rollout_path, newId))) return false;
+    if (codexThreadTime(source, 'updated') > handoff.createdAt || isPinned(oldId)) return false;
+    const paths = codexHomeResourcePaths(CONFIG.codexHome);
+    if (latestTurnBusy(paths.historyDbPath, oldId) || isCodexThreadDeletedForBridge(oldId) || isCodexThreadDeletedForBridge(newId)) return false;
+    for (const name of ['queue_1.sqlite', 'goals_1.sqlite']) threadRelatedRows(path.join(paths.codexHome, name), oldId);
+    if (querySqliteTableSet(codexStateDbPath).has('thread_spawn_edges') &&
+        sqliteQueryAll(codexStateDbPath, 'SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=? OR child_thread_id=? LIMIT 1', [oldId, oldId]).length) return false;
     const indexedTitle = readCodexSessionIndexTitle(oldId);
-    if (indexedTitle && !handoffTitle.test(indexedTitle) && indexedTitle !== cleanCodexThreadTitle(source.title)) return false;
-    const dirs = stateDirsForCodexHome(registeredCodexHomeRegistry(), CONFIG.codexHome);
-    if (loadRegisteredBridgeBindings(dirs).some((binding) => binding.threadId === oldId ||
-        (binding.threadId !== newId && nativeRefs(binding.session, 'codex').some((ref) => ref.nativeId === oldId)))) return false;
-    if ([...activeCodexJobs.values()].some((job) => job.threadId === oldId)) return false;
-    if (session.codexThreadId !== newId || !fs.existsSync(resolveSafeCodexRolloutPath(source.rollout_path, oldId))) return false;
+    const allowed = (label) => !label || handoffTitle.test(label) || cleanCodexThreadTitle(label) === cleanCodexThreadTitle(source.title);
+    if (!allowed(indexedTitle) || protectedReferences(session).has(oldId)) return false;
+    if (session.codexThreadId !== newId || session.pendingProviderHandoff || session.codexThreadTransition || session.codexRenamedThreadId === oldId ||
+        !source.rollout_path || !fs.existsSync(resolveSafeCodexRolloutPath(source.rollout_path, oldId))) return false;
+    const expected = archiveCatalogSnapshot(paths.codexHome, oldId, allowed);
     await client.request('thread/archive', { threadId: oldId }, 3000);
     const archived = await loadCodexThreadRecord(oldId);
-    return Boolean(archived?.archived && archived.rollout_path && fs.existsSync(archived.rollout_path));
+    if (!archived?.archived || !archived.rollout_path ||
+        !fs.existsSync(resolveSafeCodexRolloutPath(archived.rollout_path, oldId))) return false;
+    // Native archive may already have removed the entry. A newer or renamed
+    // row belongs to the desktop and must not be overwritten.
+    if (expected && desktopCatalogSnapshot(paths.codexHome, oldId)) removeDesktopEntry(paths.codexHome, oldId, expected);
+    log('INFO', 'previous provider thread archived', { threadId: oldId, replacement: newId });
+    return true;
   }
 
   async function ensureCodexDesktopSidebarIndexed(threadId, reason = "app-server") {
@@ -683,17 +715,33 @@ export function createCodexSidebarSync(deps = {}) {
     try {
       const changed = await withCodexSidebarLock(async () => {
         const generated = handoffSidebarTitle(record);
-        const existing = generated && readCodexSessionIndexTitle(id);
-        if (generated && (!existing || handoffTitle.test(existing) || existing === generated)) {
-          // Compare-and-set avoids overriding an intervening native rename.
-          await sqliteExecChecked(codexStateDbPath, [{
-            sql: "UPDATE threads SET title = ? WHERE id = ? AND title = ? AND archived = 0",
-            params: [generated, id, record.title],
-          }]);
-          record.title = (await loadCodexThreadRecord(id))?.title || generated;
+        const existing = (generated || handoffTitle.test(record.title) || handoffTitle.test(record.preview)) && readCodexSessionIndexTitle(id);
+        if (generated && !isPinned(id)) {
+          // Never replace user-provided names or first_user_message. Newer
+          // desktop versions use preview when rebuilding their local catalog.
+          const title = existing && !handoffTitle.test(existing) ? existing :
+            record.title && !handoffTitle.test(record.title) ? record.title : generated;
+          const fields = ['title', 'preview'].filter((key) => handoffTitle.test(record[key]));
+          if (fields.length) {
+            const checks = ['title', 'preview', 'name', 'is_pinned'].filter((key) => Object.hasOwn(record, key));
+            await sqliteExecChecked(codexStateDbPath, [{
+              sql: `UPDATE threads SET ${fields.map((k) => k + ' = ?').join(', ')} WHERE id = ? AND archived = 0 AND ${checks.map((k) => k + ' IS ?').join(' AND ')}`,
+              params: [...fields.map(() => title), id, ...checks.map((k) => record[k])],
+            }]);
+            const latest = await loadCodexThreadRecord(id);
+            if (!latest || latest.archived || latest.name || latest.is_pinned || fields.some((k) => latest[k] !== title)) {
+              return { sessionIndexChanged: false, globalStateChanged: false };
+            }
+            Object.assign(record, latest);
+          }
+          try {
+            normalizeDesktopTitle(CONFIG.codexHome, id, handoffTitle, title);
+          } catch (error) {
+            log('WARN', 'desktop handoff label deferred', { threadId: id, code: error?.code || 'unavailable' });
+          }
         }
         const sessionIndexChanged = syncCodexSessionIndex(record, codexSessionIndexPath, {
-          threadName: existing && !handoffTitle.test(existing) ? existing : "",
+          threadName: record.name || (existing && !handoffTitle.test(existing) ? existing : ""),
         });
         const globalStateChanged = syncCodexGlobalState(record);
         return { sessionIndexChanged, globalStateChanged };
@@ -933,24 +981,23 @@ export function createCodexSidebarSync(deps = {}) {
     const pieces = path.relative(home, resolved).split(path.sep);
     const name = pieces.at(-1);
     if (!["sessions", "archived_sessions"].includes(pieces[0]) || pieces.length < 2 ||
-        !name.startsWith("rollout-") || !name.endsWith(`-${threadId}.jsonl`)) {
+        !threadId || codexRolloutId(name) !== threadId) {
       throw new Error("会话文件与线程 ID 或受管目录不匹配，已拒绝删除。");
     }
+    if (fs.lstatSync(home, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("会话根目录异常，已拒绝删除。");
     let cursor = home;
     for (const part of pieces) {
       cursor = path.join(cursor, part);
       const st = fs.lstatSync(cursor, { throwIfNoEntry: false });
       if (!st) break;
-      if (st.isSymbolicLink() || (cursor === resolved ? !st.isFile() : !st.isDirectory())) {
+      if (st.isSymbolicLink() || (cursor === resolved ? (!st.isFile() || st.nlink !== 1) : !st.isDirectory())) {
         throw new Error("会话文件路径包含链接或类型异常，已拒绝删除。");
       }
     }
     return resolved;
   }
 
-  function findRolloutFilesForThread(threadId, codexHome = CONFIG.codexHome) {
-    const id = String(threadId || "").trim();
-    if (!id) return [];
+  function scanRollouts(codexHome, ids) {
     const files = [];
     for (const folder of ["sessions", "archived_sessions"]) {
       const root = path.join(codexHome, folder);
@@ -963,8 +1010,9 @@ export function createCodexSidebarSync(deps = {}) {
         for (const file of fs.readdirSync(dir, { withFileTypes: true })) {
           const target = path.join(dir, file.name);
           if (file.isDirectory() && !file.isSymbolicLink()) stack.push(target);
-          else if (file.name.startsWith("rollout-") && file.name.endsWith(`-${id}.jsonl`)) {
-            files.push(resolveSafeCodexRolloutPath(target, id, codexHome));
+          else {
+            const id = codexRolloutId(file.name);
+            if (id && ids.has(id)) files.push(resolveSafeCodexRolloutPath(target, id, codexHome));
           }
         }
       }
@@ -972,24 +1020,32 @@ export function createCodexSidebarSync(deps = {}) {
     return files;
   }
 
-  async function threadFilesInHome(id, home) {
+  function findRolloutFilesForThread(threadId, codexHome = CONFIG.codexHome) {
+    const id = String(threadId || "").trim();
+    return id ? scanRollouts(codexHome, new Set([id])) : [];
+  }
+
+  async function threadFilesInHome(id, home, found) {
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) throw new Error("Codex 线程 ID 无效。");
     const paths = codexHomeResourcePaths(home);
     const databases = [paths.stateDbPath, paths.historyDbPath, ...auxiliaryStores.map((name) => path.join(home, name))];
     for (const file of [paths.sessionIndexPath, paths.globalStatePath, paths.deletedThreadsPath,
       ...databases.flatMap((db) => [db, db + "-wal", db + "-shm", db + "-journal"])]) {
       const st = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (st && (!st.isFile() || st.isSymbolicLink())) throw new Error("Codex 索引路径异常，已拒绝删除。");
+      if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1)) throw new Error("Codex 索引路径异常，已拒绝删除。");
     }
-    const row = sqliteQueryAll(paths.stateDbPath, "select rollout_path from threads where id = ? limit 1", [id])[0];
-    const files = new Set(findRolloutFilesForThread(id, home));
+    const row = sqliteQueryAll(paths.stateDbPath, "select * from threads where id = ? limit 1", [id])[0];
+    const files = new Set(found ?? findRolloutFilesForThread(id, home));
     if (row?.rollout_path) files.add(resolveSafeCodexRolloutPath(row.rollout_path, id, home));
     if (fs.existsSync(paths.deletedThreadsPath)) {
       const state = JSON.parse(fs.readFileSync(paths.deletedThreadsPath, "utf8").replace(/^\uFEFF/, ""));
       if (!state?.threads || typeof state.threads !== "object" || Array.isArray(state.threads)) throw new Error("删除记录损坏，已拒绝删除。");
     }
-    if ((row || files.size) && latestTurnBusy(paths.historyDbPath, id)) throw new Error("Codex 原生线程在运行中，已停止删除。");
+    if (latestTurnBusy(paths.historyDbPath, id)) throw new Error("Codex 原生线程在运行中，已停止删除。");
     return { home, id, row: Boolean(row),
+      revision: row ? createHash('sha256').update(JSON.stringify(row)).digest('hex') : null,
+      desktop: desktopCatalogSnapshot(home, id),
+      desktopHints: desktopHints(home, id),
       history: threadRelatedRows(paths.historyDbPath, id, { history: true }),
       related: threadRelatedRows(paths.stateDbPath, id),
       auxiliary: auxiliaryStores.map((name) => threadRelatedRows(path.join(home, name), id)),
@@ -1014,25 +1070,31 @@ export function createCodexSidebarSync(deps = {}) {
     const rows = [];
     const paths = codexHomeResourcePaths(CONFIG.codexHome);
     const collect = async () => {
-      const bindings = loadRegisteredBridgeBindings(stateDirsForCodexHome(registeredCodexHomeRegistry(), CONFIG.codexHome));
-      const all = [...bindings.map((binding) => binding.session), ...Object.values(sessions?.chats || {}).flatMap((chat) => chat.sessions || [])];
-      const protectedIds = new Set(all.flatMap((session) => nativeRefs(session, 'codex').map((ref) => ref.nativeId)));
-      for (const job of activeCodexJobs.values()) protectedIds.add(job.threadId);
+      const protectedIds = protectedReferences();
       const tombstones = loadDeletedThreadIds(CONFIG.codexHome);
+      if (!tombstones.size) {
+        if (approved) requireSamePlan(approved, rows);
+        return rows;
+      }
+      // One walk for all tombstones. Re-check each target immediately before
+      // mutation. Any compressed or archived original is out of scope.
+      const originals = new Set(scanRollouts(paths.codexHome, tombstones).map(codexRolloutId));
       for (const id of [...tombstones].sort()) {
         if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) continue;
-        if (protectedIds.has(id)) continue;
-        const state = await threadFilesInHome(id, paths.codexHome);
+        if (protectedIds.has(id) || originals.has(id)) continue;
+        const state = await threadFilesInHome(id, paths.codexHome, []);
         // No inferred IDs, no live rows, no rollout files, no archived data.
-        if (state.row || state.files.length || !(state.history || state.related || state.auxiliary.some(Boolean) || state.indexed || state.hints)) continue;
+        if (state.row || state.files.length || !(state.desktop || state.desktopHints || state.history || state.related || state.auxiliary.some(Boolean) || state.indexed || state.hints)) continue;
         rows.push(state);
       }
       if (!approved) return rows;
       requireSamePlan(approved, rows);
       for (const entry of rows) {
         const { id } = entry;
-        if (!loadDeletedThreadIds(CONFIG.codexHome).has(id)) throw new Error('删除状态已改变，请重新预览。');
+        if (!loadDeletedThreadIds(CONFIG.codexHome).has(id) || protectedReferences().has(id)) throw new Error('删除状态已改变，请重新预览。');
         requireSamePlan(entry, await threadFilesInHome(id, paths.codexHome));
+        removeDesktopEntry(paths.codexHome, id, entry.desktop);
+        if (entry.desktopHints) desktopHints(paths.codexHome, id, entry.desktopHints);
         clearProjections(entry);
         if (entry.related) threadRelatedRows(paths.stateDbPath, id, { remove: true });
         if (entry.indexed) removeCodexSessionIndexEntry(id, paths.sessionIndexPath);
@@ -1073,6 +1135,8 @@ export function createCodexSidebarSync(deps = {}) {
     await withCodexSidebarLock(async () => {
       const snapshot = await threadFilesInHome(id, paths.codexHome);
       if (approved) requireSamePlan(approved, snapshot);
+      result.desktopCatalogChanged = removeDesktopEntry(paths.codexHome, id, snapshot.desktop);
+      if (snapshot.desktopHints) desktopHints(paths.codexHome, id, snapshot.desktopHints);
       clearProjections(snapshot);
       if (!snapshot.row && snapshot.related) threadRelatedRows(paths.stateDbPath, id, { remove: true });
       let record = null;
@@ -1087,9 +1151,11 @@ export function createCodexSidebarSync(deps = {}) {
         }
       }
 
-      for (const [candidate] of snapshot.files) {
+      for (const [candidate, identity] of snapshot.files) {
         const safePath = resolveSafeCodexRolloutPath(candidate, id, paths.codexHome);
-        if (!fs.existsSync(safePath)) continue;
+        const st = fs.lstatSync(safePath, { throwIfNoEntry: false, bigint: true });
+        if (!st) continue;
+        if (identity !== `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`) throw new Error('会话原件已改变，请重新预览。');
         fs.rmSync(safePath, { force: true });
         if (fs.existsSync(safePath)) throw new Error(`Rollout still exists after delete: ${safePath}`);
         result.rolloutDeleted = true;
@@ -1126,6 +1192,7 @@ export function createCodexSidebarSync(deps = {}) {
       db: Boolean(dbRecord) || threadRelatedRows(paths.historyDbPath, id, { history: true }) > 0 ||
         threadRelatedRows(paths.stateDbPath, id) > 0 || auxiliaryStores.some((name) => threadRelatedRows(path.join(paths.codexHome, name), id) > 0),
       rolloutPaths,
+      desktop: Boolean(desktopCatalogSnapshot(paths.codexHome, id) || desktopHints(paths.codexHome, id)),
       sessionIndex: hasCodexSessionIndexEntry(id, paths.sessionIndexPath),
       globalState: hasThreadHint(id, paths.globalStatePath),
     };
@@ -1134,6 +1201,7 @@ export function createCodexSidebarSync(deps = {}) {
   function codexThreadResidueExists(residue) {
     return Boolean(
       residue?.db
+      || residue?.desktop
       || residue?.rolloutPaths?.length
       || residue?.sessionIndex
       || residue?.globalState
@@ -1187,6 +1255,7 @@ export function createCodexSidebarSync(deps = {}) {
       rolloutMissing: false,
       rolloutError: "",
       sidebarIndexChanged: homeResults.some((item) => item.sessionIndexChanged),
+      desktopCatalogChanged: homeResults.some((item) => item.desktopCatalogChanged),
       globalStateChanged: homeResults.some((item) => item.globalStateChanged),
       sidebarIndexError: "",
       desktopMirror: desktopResult
@@ -1231,7 +1300,7 @@ export function createCodexSidebarSync(deps = {}) {
       [String(threadId)],
     );
     const rolloutPath = rows[0]?.rollout_path;
-    if (!rolloutPath || !fs.existsSync(rolloutPath)) return false;
+    if (!rolloutPath || /\.zst$/i.test(rolloutPath) || !fs.existsSync(rolloutPath)) return false;
 
     const original = fs.readFileSync(rolloutPath, "utf8");
     const hasTrailingNewline = original.endsWith("\n");

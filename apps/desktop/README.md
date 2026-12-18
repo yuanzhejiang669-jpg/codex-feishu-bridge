@@ -4,13 +4,15 @@ The integrated three-engine desktop console manages **Codex CLI**, **Claude Code
 
 See the [dual-engine guide](docs/dual-engine.md) and the [tiered audit & upgrade checklist](../../docs/audit-and-upgrade-checklist.md).
 
+The **[v0.10.72 release notes](docs/release-0.10.72.md)** cover native archive after a successful provider change, local desktop catalog verification, compressed transcripts, and optional checks for empty managed caches.
+
 The **[v0.10.71 release notes](docs/release-0.10.71.md)** cover safe file replacement, reload queues, and ambiguous session IDs.
 
 The **[v0.10.70 release notes](docs/release-0.10.70.md)** cover deletion across provider changes, cleanup of previously deleted records, and Codex sidebar titles.
 
 See also the release notes for [v0.10.68](docs/release-0.10.68.md), [v0.10.67](docs/release-0.10.67.md), [v0.10.66](docs/release-0.10.66.md), [v0.10.65](docs/release-0.10.65.md), [v0.10.64](docs/release-0.10.64.md), [v0.10.63](docs/release-0.10.63.md), [v0.10.62](docs/release-0.10.62.md), [v0.10.61](docs/release-0.10.61.md), [v0.10.60](docs/release-0.10.60.md), [v0.10.59](docs/release-0.10.59.md), and [v0.10.50–v0.10.58](docs/release-0.10.58.md).
 
-The v0.10.71 release includes Windows and Ubuntu x64 installers. There is no macOS installer for this release. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
+The v0.10.72 release includes Windows and Ubuntu x64 installers. There is no macOS installer for this release. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
 
 ## User workflow
 

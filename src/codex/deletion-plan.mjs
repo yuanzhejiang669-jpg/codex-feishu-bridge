@@ -17,6 +17,30 @@ function readState(dir, name, field) {
   }
 }
 
+// Include pending handoffs without a current thread as well as active runs.
+// Read both memory and disk so an in-flight transition can only add protection.
+export function protectedCodexReferences({ config, registry, sessions, activeJobs, replacing }) {
+  const ids = new Set();
+  const collect = (chats, local) => {
+    for (const chat of Object.values(chats)) {
+      for (const item of chat.sessions || []) {
+        if (item.engine && item.engine !== 'codex') continue;
+        if (local && replacing && item.id === replacing.id && item.codexThreadId === replacing.codexThreadId &&
+            !item.codexThreadTransition && !item.pendingProviderHandoff) continue;
+        for (const ref of nativeRefs(item, 'codex')) ids.add(ref.nativeId);
+      }
+    }
+  };
+  collect(sessions?.chats || {}, true);
+  for (const job of activeJobs.values()) if (job.threadId) ids.add(job.threadId);
+  const dirs = new Set([config.stateDir, ...stateDirsForCodexHome(registry, config.codexHome)].filter(Boolean));
+  for (const dir of dirs) {
+    collect(readState(dir, 'sessions.json', 'chats'), Boolean(config.stateDir && !path.relative(dir, config.stateDir)));
+    for (const run of Object.values(readState(dir, 'active-runs.json', 'runs'))) if (run?.threadId) ids.add(run.threadId);
+  }
+  return ids;
+}
+
 // Resolve from the live registry, not just the collapsed /list row. A history
 // entry can be another Bot's current thread. Never silently expand through it.
 export function planCodexDeletion({ items, chatId, sessions, config, registry, activeJobs, ownerDm }) {

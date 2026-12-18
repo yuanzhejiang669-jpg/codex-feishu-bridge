@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
+import { requireSamePlan } from '../sessions/delete-plan.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -71,7 +73,7 @@ export function listAntigravityNativeConversations({ geminiDir, appDataDir = 'an
     `).all(Math.max(1, Math.min(500, Number(limit) || 100)));
     return rows
       .filter((row) => row && typeof row.conversation_id === 'string' && row.conversation_id.trim())
-      .filter((row) => !hasConversationsDir || hasConversationStoreFile(baseDir, row.conversation_id.trim()))
+      .filter((row) => (appDataDir === 'antigravity' && !hasConversationsDir) || hasConversationStoreFile(baseDir, row.conversation_id.trim()))
       .filter((row) => !(
         Number(row.step_count || 0) === 0
         && !String(row.title || '').trim()
@@ -383,9 +385,10 @@ function checkedStore(geminiDir, appDataDir) {
     throw new Error('Antigravity 会话目录无效，已拒绝删除。');
   }
   const base = path.join(geminiDir, appDataDir);
-  for (const entry of [base, ...['conversation_summaries.db', 'conversation_summaries.db-wal',
+  for (const entry of [geminiDir, base, ...['conversation_summaries.db', 'conversation_summaries.db-wal',
     'conversation_summaries.db-shm', 'conversation_summaries.db-journal'].map((f) => path.join(base, f))]) {
-    if (fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    const st = fs.lstatSync(entry, { throwIfNoEntry: false });
+    if (st && (st.isSymbolicLink() || ([geminiDir, base].includes(entry) ? !st.isDirectory() : !st.isFile() || st.nlink !== 1))) {
       throw new Error('Antigravity 会话目录或索引包含链接，已拒绝删除。');
     }
   }
@@ -443,7 +446,79 @@ export function antigravityNativeArtifacts({ geminiDir, appDataDir = 'antigravit
   return found;
 }
 
-export function deleteAntigravityNativeConversation({ geminiDir, appDataDir = 'antigravity', conversationId } = {}) {
+function indexSnapshot(db, id) {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name));
+  const summary = db.prepare('SELECT * FROM conversation_summaries WHERE conversation_id=?').all(id);
+  const parents = tables.has('conversation_parents')
+    ? db.prepare('SELECT * FROM conversation_parents WHERE conversation_id=? OR parent_id=?').all(id, id) : [];
+  const search = tables.has('conversations_fts') ? db.prepare('SELECT * FROM conversations_fts WHERE conversation_id=?').all(id) : [];
+  return (summary.length || parents.length || search.length)
+    ? createHash('sha256').update(JSON.stringify([summary, parents, search])).digest('hex') : null;
+}
+
+export function antigravityIndexRevision({ geminiDir, appDataDir = 'antigravity', conversationId }) {
+  const index = path.join(checkedStore(geminiDir, appDataDir), 'conversation_summaries.db');
+  if (!fs.existsSync(index)) return null;
+  const db = new DatabaseSync(index, { readOnly: true });
+  try { return indexSnapshot(db, conversationId); } finally { db.close(); }
+}
+
+// Only empty, never-started CLI metadata in the managed Home. No inference
+// from missing transcripts alone. Leave the Desktop and binary caches alone.
+export function emptyCliSummaries({ geminiDir, workspaces, protectedIds, approved }) {
+  const appDataDir = 'antigravity-cli';
+  const index = path.join(checkedStore(geminiDir, appDataDir), 'conversation_summaries.db');
+  if (!fs.existsSync(index)) {
+    if (approved) requireSamePlan(approved, []);
+    return [];
+  }
+  const db = new DatabaseSync(index, { readOnly: !approved });
+  try {
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=600;');
+    db.exec(approved ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='conversation_summaries'").get()) {
+      throw new Error('无法安全核对本机摘要库，已保留原记录。');
+    }
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map((r) => r.name));
+    const entries = db.prepare(`SELECT * FROM conversation_summaries s
+      WHERE app_data_dir='antigravity-cli' AND status IN ('CASCADE_RUN_STATUS_IDLE','IDLE','idle')
+        AND step_count=0 AND not_fully_idle=0 AND killed=0 AND title='' AND preview=''
+        AND last_user_input_step_index=-1 AND last_user_input_time LIKE '0001-01-01%'
+        AND last_modified_time LIKE '0001-01-01%' AND nesting_depth=0 AND coalesce(parent_conversation_id,'')=''
+        AND coalesce(battle_id,'')='' AND coalesce(winning_conversation_id,'')='' AND coalesce(group_id,'')=''
+        AND NOT EXISTS(SELECT 1 FROM conversation_summaries c WHERE c.parent_conversation_id=s.conversation_id OR c.winning_conversation_id=s.conversation_id)
+      ORDER BY conversation_id`).all();
+    const rows = [];
+    const files = (id) => antigravityNativeArtifacts({ geminiDir, appDataDir, conversationId: id });
+    for (const row of entries) {
+      const id = row.conversation_id;
+      if (!UUID_RE.test(id) || protectedIds.has(id.toLowerCase())) continue;
+      if (tables.has('conversation_parents') && db.prepare('SELECT 1 FROM conversation_parents WHERE conversation_id=? OR parent_id=?').get(id, id)) continue;
+      if (tables.has('conversations_fts') && db.prepare('SELECT 1 FROM conversations_fts WHERE conversation_id=?').get(id)) continue;
+      const list = JSON.parse(row.workspace_uris);
+      if (!Array.isArray(list) || !list.length) continue;
+      const paths = list.map((v) => decodeWorkspaceUri(JSON.stringify([v])));
+      if (!paths[0] || !workspaces.some((w) => !path.relative(w, paths[0])) ||
+          paths.slice(1).some((v) => !v || path.relative(path.join(path.dirname(geminiDir), 'antigravity-tools'), v))) continue;
+      if (files(id).length) continue;
+      rows.push({ id, digest: createHash('sha256').update(JSON.stringify([geminiDir, row])).digest('hex') });
+    }
+    if (approved) {
+      requireSamePlan(approved, rows);
+      for (const { id } of rows) {
+        if (files(id).length || db.prepare('DELETE FROM conversation_summaries WHERE conversation_id=?').run(id).changes !== 1 ||
+            indexSnapshot(db, id)) throw new Error('空摘要状态已变化，请重新预览。');
+      }
+    }
+    db.exec('COMMIT');
+    return rows;
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
+  } finally { db.close(); }
+}
+
+export function deleteAntigravityNativeConversation({ geminiDir, appDataDir = 'antigravity', conversationId, indexRevision } = {}) {
   const id = String(conversationId || '').trim();
   if (!geminiDir || !id || !UUID_RE.test(id)) {
     throw new Error(`Antigravity 原生会话 ID 无效，已拒绝删除：${id}`);
@@ -454,6 +529,7 @@ export function deleteAntigravityNativeConversation({ geminiDir, appDataDir = 'a
   }
   const dbPath = path.join(baseDir, 'conversation_summaries.db');
   const artifacts = antigravityNativeArtifacts({ geminiDir, appDataDir, conversationId: id });
+  if (indexRevision && !fs.existsSync(dbPath)) throw new Error('摘要库已变化，请重新预览。');
   const removedPaths = [];
   let db;
   try {
@@ -461,12 +537,14 @@ export function deleteAntigravityNativeConversation({ geminiDir, appDataDir = 'a
       db = new DatabaseSync(dbPath);
       db.exec('PRAGMA busy_timeout = 3000; BEGIN IMMEDIATE;');
       assertStoreIdle(db, id);
+      if (indexRevision !== undefined && indexSnapshot(db, id) !== indexRevision) throw new Error('摘要已变化，请重新预览。');
       const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
       db.prepare('DELETE FROM conversation_summaries WHERE conversation_id = ?').run(id);
       if (tables.has('conversations_fts')) db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(id);
       if (tables.has('conversation_parents')) {
         db.prepare('DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?').run(id, id);
       }
+      if (indexSnapshot(db, id)) throw new Error('原生摘要或搜索索引仍有残留。');
     }
     for (const target of artifacts) {
       fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -480,5 +558,7 @@ export function deleteAntigravityNativeConversation({ geminiDir, appDataDir = 'a
   } finally {
     try { db?.close(); } catch {}
   }
+  const target = { geminiDir, appDataDir, conversationId: id };
+  if (antigravityIndexRevision(target) || antigravityNativeArtifacts(target).length) throw new Error('原生记录清理未完成，请重新预览。');
   return { deleted: true, conversationId: id, removedPaths };
 }

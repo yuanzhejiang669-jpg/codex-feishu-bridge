@@ -45,6 +45,7 @@ export function claudeHelpMarkdown({ shared = false } = {}) {
     '`/rename 新标题` / `/rename <序号> 新标题` — 修改当前或指定会话名称',
     '`/delete 序号或ID` — 预览当前和历史记录，支持 `1 2 3`、`1-18`、`3-7 8-12`',
     ...(shared ? ['`/delete residue` — 主用户私聊核对已删除会话的缓存副本'] : []),
+    ...(shared ? ['`/delete empty-cache` — 主用户私聊预览受管 Claude 的空目录，另行确认清理'] : []),
     shared ? '`/confirm delete <序号或区间>` — 从所有 Claude Bot 的共享会话库删除；保留工作区文件' : '`/confirm delete <序号或区间>` — 确认删除当前 Bot 的本地会话记录；保留工作区文件',
     '`/reset` — 清空当前会话上下文，保留模型与渠道设置',
     '`/provider` / `/provider list` — 查看当前渠道或全部 Claude 渠道',
