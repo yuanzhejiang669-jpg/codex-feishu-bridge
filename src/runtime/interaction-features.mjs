@@ -251,6 +251,7 @@ export function createInteractionFeatures(runtime) {
   const tasks = createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, sendQuickActionsPanel });
   const handleCardAction = createCardActionHandler({
     handleTaskAction: tasks.handleCard,
+    canRepeatTaskAction: tasks.canRepeatTaskAction,
     getRunGuard: tasks.getRunGuard,
     isOwner,
     isRunActive: (runMessageId, chatId = "") => {

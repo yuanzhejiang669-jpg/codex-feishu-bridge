@@ -6,7 +6,7 @@ import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { createAttachmentManager } from "../src/feishu/attachments.mjs";
 import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
 import { createAttachmentIntake, isAttachmentOnlyEvent } from "../src/attachments/intake.mjs";
-import { parseRunButtonAction } from "../src/feishu/card-actions.mjs";
+import { createCardActionHandler, parseRunButtonAction } from "../src/feishu/card-actions.mjs";
 import { createClaudeBridge } from "../src/claude/bridge-runner.mjs";
 import { createAntigravityBridge } from "../src/antigravity/bridge-runner.mjs";
 import { createCommandRouter } from "../src/commands/router.mjs";
@@ -21,6 +21,22 @@ const post = (ids = years, title = "") => ({ title, content: ids.map(y => [
 const controls = ({ card }, action) => card.body.elements.flatMap(x => x.columns || [])
   .flatMap(x => x.elements).map(x => x.behaviors?.[0]?.value).filter(x => x?.action === action);
 const manager = createAttachmentManager({ CONFIG: {} });
+function throughCardHandler(f) {
+  let seq = 0;
+  const handle = createCardActionHandler({
+    now: () => 101, isOwner: async ({ openId }) => openId === owner.sender_id,
+    handleTaskAction: f.tasks.handleCard, canRepeatTaskAction: f.tasks.canRepeatTaskAction,
+  });
+  const click = (view, action, extra) => handle({
+    action_tag: "button", chat_id: owner.chat_id, operator_id: owner.sender_id, operator_union_id: owner.sender_union_id,
+    event_id: "evt_click_" + ++seq, message_id: view.id, action_value: controls(view, action)[0], ...extra,
+  });
+  const submit = (view, event_id) => click(view, "", {
+    event_id, action_name: view.card.body.elements.find(e => e.tag === "form").elements.find(e => e.tag === "button").name,
+    form_value: { text: "请生成计划" },
+  });
+  return { click, submit };
+}
 function pause() {
   let done;
   const wait = new Promise(resolve => { done = resolve; });
@@ -74,7 +90,10 @@ function fixture(t, engine = "codex", ttl = 1800000) {
     formatAttachmentFailureNotice: failures => failures.length ? "有下载失败" : "",
     onPendingReceipt: e => f.tasks.pendingFiles.present(e),
   });
-  const tasks = f.tasks = createTaskInteractions(runtime, { enqueueSynthetic: item => f.synthetic.push(item) });
+  const tasks = f.tasks = createTaskInteractions(runtime, {
+    sendAnchor: async () => ({ messageId: "om_anchor_" + ++seq, chatId: owner.chat_id }),
+    enqueueSynthetic: item => f.synthetic.push(item),
+  });
   f.event = (type, body) => ({ ...owner, message_type: type, content: JSON.stringify(body),
     message_id: "om_event_" + ++seq, event_id: "event_" + seq, enqueueSeq: seq });
   f.click = (action, arg, extra) => tasks.handleCard({ action, arg, chatId: owner.chat_id, chatType: "p2p",
@@ -105,6 +124,62 @@ function fixture(t, engine = "codex", ttl = 1800000) {
   t.after(() => { f.hold?.done(); f.slow?.done(); tasks.dispose(); runtime.attachmentIntake.dispose(); });
   return f;
 }
+
+test("H80-01 retry immediately through the actual handler, while the old submission and double submit stay blocked", async t => {
+  const f = fixture(t);
+  const { click, submit } = throughCardHandler(f);
+  await f.click("ask_plan");
+  const form = f.cards.at(-1);
+  f.missing.add("2019年.pdf");
+  await f.upload();
+  await submit(form, "evt_first");
+  assert.match(f.sent.at(-1), /清单保留/);
+  const list = f.list();
+  await click(list, "file_drop", { action_value: controls(list, "file_drop")[3] });
+  await submit(form, "evt_first");
+  assert.equal(f.calls.length, 0);
+  await Promise.all([submit(form, "evt_retry"), submit(form, "evt_double")]);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.calls[0].attachments.map(f => f.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+  const plan = f.cards.findLast(row => controls(row, "plan_ok").length);
+  await Promise.all([click(plan, "plan_ok"), click(plan, "plan_ok")]);
+  assert.equal(f.synthetic.length, 1);
+});
+
+test("H80-02 navigation back and forth can repeat with a new event, not with a redelivered one", async t => {
+  const f = fixture(t);
+  const { click } = throughCardHandler(f);
+  await f.upload(post([1, 2, 3, 4, 5]));
+  const first = f.list();
+  const page = () => controls(f.list(), "file_drop").length;
+  await click(first, "file_page", { event_id: "evt_next" });
+  assert.equal(page(), 1);
+  await click(f.list(), "file_page");
+  assert.equal(page(), 4);
+  await click(first, "file_page", { event_id: "evt_next" });
+  assert.equal(page(), 4);
+  await click(first, "file_page");
+  assert.equal(page(), 1);
+  assert.equal(f.items().length, 5);
+});
+
+test("H80-02 reopen immediately after cancelling, ignore a replay or a second click on a live form", async t => {
+  const f = fixture(t);
+  const { click } = throughCardHandler(f);
+  const opener = { id: "om_controls", card: { body: { elements: [] } } };
+  const action_value = { bridge: "codex_bridge_run", v: 1, action: "ask_btw", run_message_id: owner.chat_id,
+    chat_id: owner.chat_id, chat_type: "p2p" };
+  const open = event_id => click(opener, "", { action_value, event_id });
+  await open("evt_open");
+  await open("evt_double");
+  const original = f.cards.at(-1);
+  await click(original, "input_cancel");
+  await open("evt_open");
+  assert.equal(f.cards.filter(c => c.title.includes("等待输入")).length, 1);
+  await open("evt_reopen");
+  assert.equal(f.cards.filter(c => c.title.includes("等待输入")).length, 2);
+  assert.equal(f.calls.length, 0);
+});
 
 test("H79-01 localized rich posts distinguish file labels from instructions and never double-count v2", () => {
   const { content } = post();

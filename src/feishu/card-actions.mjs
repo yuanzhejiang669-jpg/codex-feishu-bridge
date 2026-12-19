@@ -206,6 +206,7 @@ export function createCardActionHandler({
   notify,
   sendQuickActionsPanel = null,
   handleTaskAction = null,
+  canRepeatTaskAction = null,
   sendResetConfirmCard = null,
   getRunPrompt = null,
   getRetryInput = null,
@@ -279,7 +280,12 @@ export function createCardActionHandler({
     if (TASK_ACTIONS.has(parsed.action) || parsed.action === "task_input") {
       const key = `task:${parsed.chatId}:${parsed.cardMessageId}:${parsed.action}:${parsed.arg || ""}`;
       if (parsed.eventId && seenRecently("event:" + parsed.eventId, dedupeWindowMs)) return;
-      if (seenRecently(key, shortDebounceMs)) return;
+      if (seenRecently(key, shortDebounceMs)) {
+        // A fresh click after a rejected input or on a new page can have
+        // the same action and token. The upstream event id is still single-use.
+        if (!parsed.eventId || !canRepeatTaskAction?.(parsed)) return;
+        recent.set(key, { at: now(), windowMs: shortDebounceMs });
+      }
       await handleTaskAction?.({ ...parsed, receivedAt });
       return;
     }

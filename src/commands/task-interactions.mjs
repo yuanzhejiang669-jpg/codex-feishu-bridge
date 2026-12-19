@@ -638,6 +638,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       return reply(event, EXPIRED);
     }
     if (form.submitting) return reply(event, "正在核对附件，请勿重复提交。");
+    form.retryable = false;
     if (!text?.trim()) return reply(event, "请填写文字后再提交，已选附件保留。");
     // Keep the input and its original deadline until admission succeeds.
     // A slow download can race cancellation, a new turn or a second request.
@@ -655,6 +656,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     }
     const problem = conflict(event.chat_id, form.kind) || materials.problem(form);
     if (problem) {
+      form.retryable = true;
       form.receipt?.refresh();
       return reply(event, problem + "本次未提交，输入卡和清单保留，请处理后重新提交文字。");
     }
@@ -684,6 +686,21 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (form.kind === "plan") return side(event, session, "plan", { request: text }, { form });
     if (form.kind === "btw" || form.kind === "follow") return askBtw(event, session, text, form);
     return reply(event, EXPIRED);
+  }
+
+  function canRepeatTaskAction(parsed) {
+    const { action, chatId, cardMessageId, operatorOpenId, arg } = parsed;
+    // Navigation rechecks the current receipt before selecting a page.
+    if (action === "file_page") return true;
+    const slot = pending.get(chatId);
+    if (action === "task_input") {
+      const form = forms.get(arg);
+      return Boolean(form?.retryable && !form.submitting && slot?.token === arg && !slot.claimed &&
+        form.sender === operatorOpenId && form.chat === chatId && form.messageId === cardMessageId);
+    }
+    // Opening an input never submits it. Its ordinary busy/run checks still
+    // apply after the previous input closed or an opener was refused.
+    return !slot && ["ask_steer", "ask_btw", "ask_plan", "ask_goal", "plan_edit", "follow_btw"].includes(action);
   }
 
   async function handleCard(parsed) {
@@ -866,7 +883,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     inbox.dispose();
     for (const map of [drafts, sideAnswers, approvedFiles, forms, pending, tickets, failures, changes, allowances, latest]) map.clear();
   }
-  return { handleCard, handleCommand, prepareRun, finishRun, endSteerInput, dispose, watchCommand, takeChatInput: inbox.take, pendingFiles, queue, getRunGuard, takePlanFiles, attachmentRecalled,
+  return { handleCard, canRepeatTaskAction, handleCommand, prepareRun, finishRun, endSteerInput, dispose, watchCommand, takeChatInput: inbox.take, pendingFiles, queue, getRunGuard, takePlanFiles, attachmentRecalled,
     matches: (event, session) => allowed(event) && event.sessionGuard === stamp(session),
     hasChanges: (chat, session) => Boolean(session && findChanges(chat, session)?.files.length) };
 }
