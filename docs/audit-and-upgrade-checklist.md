@@ -1,5 +1,23 @@
 # Codex Feishu Bridge 分层全量检查与升级核对规范（L0–L5 终极版）
 
+<a name="core-principles"></a>
+
+## 核心原则
+
+**原生、完整、极速、稳定。** 飞桥优先调用各引擎的原生能力，负责把用户的请求准确送达，并把进度和结果尽快呈现在飞书里。**安全、数据完整性和用户授权是前提，任何一项不满足都按 L0 拦截。**
+
+1. **原生能力优先**　用相同的版本、模型、账号、渠道与权限对照同一操作。优先调用原生接口。需要适配时，写清飞桥做了什么、与原生有什么差别。不得擅自缩减能力或扩大权限。
+2. **功能完整性**　核对文字、图片、文件、上下文和结果是否完整，是否交给了正确的 Bot、会话和任务。重试不得漏件、串话或重复执行。
+3. **极致响应速度**　从点击到反馈，从引擎输出到屏幕可见，从任务结束到结果交付，逐段测量。只减少多余等待，保留必要的校验、回执和恢复能力。
+4. **稳定性与可靠性**　断网、重连、取消和重启后核对任务是否真正受理。状态不明时先查证，避免重复提交。升级时保护在途任务，保持已停用的 Bot 处于停用状态。
+5. **原生兼容性**　分别验证三种引擎。CLI 升级后复查协议、权限、会话续接和工具行为。原生接口新增所需能力时，先做对照测试，通过后再替换旧适配。
+6. **交互体验**　用户应能看懂操作针对哪个会话、哪些文件已选、任务到了哪一步、下一步能做什么。只展示有依据的进度，失败时说明影响与重试方式。
+7. **可维护性与可验证性**　把官方依据、接入代码、实际操作和回归用例对应起来。区分本地模拟、真实引擎和飞书真机结果，缺少证据就标「未验证」，同步更新相关文档。
+
+判断某个按钮能做什么，先看[能力来源与接入边界](architecture.md#native-integration)。排查慢响应时，按[用户实际等待的八个环节](#latency-checks)定位，再对照基线。
+
+## 适用范围与执行红线
+
 > **定位**：本项目在 GitHub 上的永久性、系统级质量体检与版本发版总纲（面向人类维护者与所有 AI Agent：Antigravity / Codex / Claude Code）。  
 > **使用时机**：每当需要对客户端执行「全局 Bug 排查」「速度/内存体检」「外部 CLI 升级兼容评估」「新特性升级」或「发版前验收」时，**必须按 `L0 → L1 → L2 → L3 → L4 → L5` 逐层核对，禁止跳层、禁止口头拍胸脯**。  
 > **执行红线**：
@@ -152,7 +170,26 @@
   - 跨渠道正确执行上下文承接或无损回切；切模型未指定强度时通过 `pickCompatibleEffort` 适配最高兼容档；
   - **历史教训（`codexes.uk` 2026-12-14 事故）**：第三方代理的远程 `/v1/models` 可能对新模型（如 `gpt-6.3-astra`）误返回 `supported_reasoning_levels: ["none"]`，导致 Codex CLI 静默将用户选中的 `max`/`ultra` 截断为无思考 `none`。排查与发版时必须核查 `config.toml` 的 `model_catalog_url` / `api_key_model_discovery` 及实际 rollout `turn_context.effort`，严防静默降智。
 
+<a name="latency-checks"></a>
+
 ### L1.5 端到端速度、整棵进程树内存基线与慢响应归因
+
+#### 用户实际等待的八个环节
+
+**单独测量从飞桥收到引擎首段正文，到用户在飞书看到这段正文的时间。** 等待卡先出现、飞书接口已回执和屏幕已显示正文是三个不同的观察点。先按同一条消息或同一次点击对齐事件，再区分上游等待、飞桥处理、平台传输和客户端显示。
+
+| 环节 | 测量起止与核对内容 |
+| --- | --- |
+| 1. 飞书消息接收 | 从用户发送到飞桥收到事件。区分平台投递、断线重连和本地排队。 |
+| 2. 按钮反馈 | 从点击到首次可见反馈，再到表单可用或操作生效。`buttonFormAckMs` 只覆盖飞桥处理按钮到输入卡回执。 |
+| 3. 引擎启动 | 从请求启动到引擎可接收任务。冷启动与复用热进程分开统计。 |
+| 4. 会话加载与切换 | 从选择会话到可在目标会话续接。验证后续消息使用正确的历史与工作区。 |
+| 5. 图片与文件传输 | 分别记录接收、下载、校验、清单可见和实际交给引擎的时间。`receiptAckMs` 只计清单请求至回执，另验引擎能否读取所选内容。 |
+| 6. 模型首段正文传递 | Codex 的 `firstAgentTextMs` 记录等待首段助手文字的时间。`firstBodyAckMs` 记录飞桥首次观察到正文至卡片更新成功回执的耗时。另测同一段正文在屏幕上出现的时刻。 |
+| 7. 飞书卡片实时刷新 | 对照每次有意义的进度或正文变化与屏幕刷新。检查长静默、工具执行、合并更新和慢回执，旧进度不得覆盖新结果。 |
+| 8. 最终结果展示 | 从引擎返回结果到用户看到完整答复并能打开交付物。主任务、计划和插问分别取样，单独记录替代卡与失败重试。 |
+
+用同一时间基准核对日志和客户端录屏，注明设备、引擎、渠道、冷热状态、样本数、P50 和 P95。**卡片可能先显示，发送方稍后才拿到回执。** 各环节可能并行，应先按每次操作的实际起止时间算出端到端耗时，再统计分位数。缺少终端观测时，只报告已测区间，屏幕可见耗时标「未验证」。提速前后用相同输入复测功能、稳定性和兼容性。
 
 #### 1) 关键链路与整棵进程树量化基线
 
@@ -169,9 +206,17 @@
 | 冷启动首次唤醒（空闲超 30 分钟后） | `3–8 s`（含鉴权 + MCP 预载） | `> 15 s` | `antigravity-acp.log.*` / `codex-feishu-bridge.log` |
 | 首包刷卡等待（Leading-Edge） | `0 ms`（首包直发，后续节流 `400 ms`） | 首包出现 `400 ms+` 空等 | `managed-card.mjs`（`card.lastFlushAt = 0`） |
 | 进度更新后收到首段正文 | 首段非空正文跳过节流一次，有在途投递时只等它结束 | 无在途请求仍等完整节流周期，或出现并发 PUT、旧状态覆盖终态 | `firstBodyWaitMs`、`firstBodyPutMs`、`firstBodyAckMs` 分别记录首段等待、更新请求与总耗时。按钮到输入卡回执用 `buttonFormAckMs`。分别列 P50、P95 和样本数，缺样本标未验证，手机显示耗时另测 |
-| 单在线 Bot 常驻 `lark-cli.exe` 数量 | **`≤ 3` 个 / Bot**（消息 + 卡片 + bus daemon） | `> 3` 个 / Bot（存在泄漏或孤儿守护进程） | `L4 第 1.5 步` 进程树统计 |
-| 整棵常驻进程树总内存（桌面端 + 全部在线 Bridge + 全部 `lark-cli` + `conhost`） | **`< 1.4 GB`**（20 Bot 实测基线约 `1.0–1.2 GB`） | 空闲常驻持续 `> 2.2 GB`（内存或子进程泄漏） | `L4 第 1.5 步` 整棵进程树统计 |
-| 活跃引擎子进程内存（`codex.exe` / `claude.exe` / `agy.exe`） | 按活跃会话单列统计（空闲 30 分钟后回落至 `0`） | 超过 30 分钟无对话仍长期驻留不回收 | `L4 第 1.5 步` 引擎子进程分项 |
+| 单在线 Bot 常驻 `lark-cli.exe` 数量 | 消息和卡片双监听时每个 Bot **`≤ 3` 个**，含事件总线 | 单个 Bot 持续超过 3 个时检查重复监听和未退出的进程，先排除临时命令 | 同时看 `larkCliMaxPerBot`、`larkCliPerOnlineBot` 和 `reusedLarkBuses` |
+| 20 个 Bot 的常驻工作集合计（桌面端、Bridge、飞书 CLI 及配套控制台） | 目标 **`< 1.4 GB`**，历史参考 `1.0–1.2 GB` | 同负载下空闲持续 `> 2.2 GB` 触发排查。单次超标不足以认定泄漏 | [L4 只读采样](#memory-sampling) 的 `residentWorkingSetGB` |
+| 活跃或保温中的引擎与工具子进程 | 按会话单列，默认空闲回收期 30 分钟 | 超过保活期仍长期驻留时核对在途任务、预热与清理记录 | `processTreeMemoryMb.activeEnginesMb` 和 `privateWorkingSetMiB.activeEngines` |
+
+<a name="memory-baseline"></a>
+
+#### 如何判断内存是否偏高
+
+- **先统一口径**　工作集包括共享页，按进程相加可能重复。按上述目标比较常驻工作集，同时用 `privateWorkingSetMiB.residentTotal` 看独占的驻留内存。两者不能相加。系统提交量、活跃引擎及 MCP 另列，不能套用常驻门槛。
+- **再对齐负载**　分别记录在线 Bot 数、引擎分布、在途任务、启动时长、热会话、桌面窗口是否可见和是否已释放。区分刚启动、正常工作和完全空闲。对照相同空闲阶段的多次采样，按 S41 复核长期趋势。
+- **最后验证优化**　同一负载下对比改动前后的专用工作集、进程数、句柄、冷启动、按钮反馈和首段正文可见延迟。验证消息与卡片均可接收，断线重连不丢失或重复，账号和会话不串用。不得靠强制清空工作集、关监听或改变热会话策略来压低读数。
 
 #### 2) 热路径防变慢 7 条红线
 - [ ] `direct-api.mjs`、`managed-card.mjs`、`card-actions.mjs`、`event-dispatcher.mjs` 绝不引入 `execFileSync` / `execSync` / `spawnSync`；
@@ -238,12 +283,16 @@ node --test test/interrupted-upgrade.test.mjs apps/desktop/test/restart-selectio
   - 根目录 `watch-codex-feishu-bridge.ps1`、`install-*-watchdog.ps1`、`start-*.ps1`、`stop-*.ps1`（独立 CLI/守护脚本）：保持 PowerShell 5.1 AST 语法通过，与桌面端受管 Bot 互斥不冲突。
 
 ### L2.7 外部 CLI 升级兼容矩阵
+
+- [ ] 按[接入边界](architecture.md#native-integration)**核对能力来源**，逐项区分原生接口、飞桥适配、飞桥本地操作和当前入口不支持的功能。用同一输入对照引擎和飞书，核查目标会话、附件、工具权限、取消与结果。若需回退，注明触发条件、行为差异和用户可见提示。
+- [ ] 用[Claude 临时插问](claude-command-parity.md#claude-side-questions)对照原生 `/btw`。先让主会话取得一段测试失败输出，再分别插问「上次测试为什么失败」和「请重新运行测试」。前者应能引用已有输出，后者应说明无法执行。两次插问都不得调用工具或写入主对话。
+
 v0.10.82 的本机协议测试组合为 Codex 0.179.0、Claude Code 2.1.352、Antigravity 1.6.1、Lark CLI 1.0.101。表中的历史版本仅供回归。升级后须以实际进程握手为准。使用独立 Home 和仅本机的模拟上游验证临时请求与分支，另列真实渠道验收情况。禁止用本地模拟代替飞书实发实收。
 
 Codex 审查需用真实 CLI 和回环响应分别验证 `review/start` 的 `custom` 目标、临时只读策略、同轮 `exitedReviewMode` 和最终成功状态。普通消息不能冒充审查完成。方法未支持时只允许明确的受理前回退。异常断流、取消、账号错误和错误线程不得重发。核对入口参数与 CLI 输出时，先查与安装版匹配的[档位转换源码](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/openai_models/reasoning_effort.rs)。0.179.0 将本地 `persistent` 编为 `disabled`，并按模型目录解析 `ultra`。在同版本、同模型和同配置下对照原生直连结果，禁止按字面擅改档位。
 外部 CLI 升级极易引发协议或本地存储格式破坏，每次升级任一外部 CLI 时必须核对下表关键适配文件并重跑对应 `smoke:*` 套件：
 
-| 外部 CLI | 当前已验证版本基线（2026-12-14） | 协议/存储高风险适配文件 | 必跑兼容验收 |
+| 外部 CLI | 历史回归样本（2026-12-14） | 协议/存储高风险适配文件 | 必跑兼容验收 |
 | --- | --- | --- | --- |
 | **Codex CLI (`codex.exe`)** | `codex-cli 0.177.3` | `app-server-protocol.mjs`、`app-server-client.mjs`、`sqlite-store.mjs`、`sidebar-sync.mjs`、`thread-continuity.mjs` | `npm run smoke:app-server`、`npm run smoke:app-server-pool`、检查 `turn_context.effort` |
 | **Claude Code (`claude`)** | `2.1.346 (Claude Code)` | `src/claude/cli-client.mjs`、`bridge-runner.mjs`、`native-sessions.mjs`、`claude-capabilities.cjs` | 实时模型探测 + 流式对话 + 图片 base64 直传 |
@@ -262,6 +311,8 @@ Codex 审查需用真实 CLI 和回环响应分别验证 `review/start` 的 `cus
 ---
 
 ## L3 — 前端交互、跨平台（Windows / Linux / macOS）与文档同步层
+
+- [ ] 入口、权限或反馈发生变化时，**核对文档与实际行为**，同步检查首页、桌面说明、架构、权限说明和对应引擎的命令表。只改文档时核查链接、示例和检查清单中的可执行片段。同步远端后按提交逐份比对内容，分别记录文档提交和客户端版本。
 
 - [ ] **轮询/刷新保状态**：全局 10 秒轮询跳过编辑态；Bot 抽屉实时日志 3 秒刷新保留 `#log-filter-input` 输入值、光标与筛选结果（`v0.10.63 P3-1`）。
 - [ ] **确认弹窗零误导 & 零无关 CSS 改动**：无实质变更不瞎弹确认；阻断项展示 `warning` 并禁用危险按钮；改动 UI 须无头截图核验零溢出、零截断。
@@ -546,6 +597,8 @@ if (syntaxErrors || missingAwait || ipcIssues.length || secretLeaks.length || un
 if ($LASTEXITCODE -ne 0) { throw 'Static audit failed. Check the reported findings.' }
 ```
 
+<a name="memory-sampling"></a>
+
 ### 第 1.5 步：本机进程树、待重载、直连配置、附件体积与近 24 小时测速（只读）
 
 在 Windows PowerShell 5.1 中运行（零硬编码用户名、零写死 Bot 数量、纯只读零副作用）：
@@ -578,7 +631,9 @@ $installedVer = if (Test-Path -LiteralPath $installedExe) { (Get-Item -LiteralPa
 # 1) 整棵进程树内存统计（桌面端 + Bridge Node + 全部 lark-cli + 配套 conhost + 递归引擎/MCP 子进程）
 $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
 $childrenByParent = @{}
+$processByPid = @{}
 foreach ($p in $allProcs) {
+  $processByPid[[int]$p.ProcessId] = $p
   $ppid = [int]$p.ParentProcessId
   if (-not $childrenByParent.ContainsKey($ppid)) { $childrenByParent[$ppid] = [System.Collections.Generic.List[object]]::new() }
   $childrenByParent[$ppid].Add($p)
@@ -587,17 +642,53 @@ $deskProcs = @($allProcs | Where-Object { $_.Name -eq 'Codex Feishu Bridge.exe' 
 $botProcs  = @($allProcs | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*codex-feishu-bridge.mjs*' })
 $botPids   = [System.Collections.Generic.HashSet[int]]::new()
 foreach ($bp in $botProcs) { [void]$botPids.Add([int]$bp.ProcessId) }
-$larkProcs = @($allProcs | Where-Object { $_.Name -eq 'lark-cli.exe' -and $botPids.Contains([int]$_.ParentProcessId) })
-$larkPids  = [System.Collections.Generic.HashSet[int]]::new()
-foreach ($lp in $larkProcs) { [void]$larkPids.Add([int]$lp.ProcessId) }
-# 1.0.100/101 的 event _bus 由消费进程拉起，父 PID 不是 Bridge。仅计入已知消费进程的子进程。
-$busProcs = @($allProcs | Where-Object {
-  $_.Name -eq 'lark-cli.exe' -and $larkPids.Contains([int]$_.ParentProcessId) -and
-    $_.CommandLine -match '\bevent\s+_bus\b'
+$larkProcs = @($allProcs | Where-Object {
+  $_.Name -eq 'lark-cli.exe' -and $botPids.Contains([int]$_.ParentProcessId) -and
+    $_.CreationDate -ge $processByPid[[int]$_.ParentProcessId].CreationDate
 })
-foreach ($lp in $busProcs) { [void]$larkPids.Add([int]$lp.ProcessId) }
+# Bot 重启后可能继续使用原有 event _bus。只用运行中消费者的完整标识匹配，禁止按同名进程兜底。
+function Get-LarkProfileKey($proc) {
+  if (-not $proc.ExecutablePath -or $null -eq $proc.SessionId) { return }
+  $m = [regex]::Match([string]$proc.CommandLine, '(?:^|\s)--profile(?:=|\s+)(?:"([^"]+)"|([^\s"]+))(?=\s|$)')
+  if ($m.Success) {
+    return $proc.ExecutablePath.ToLowerInvariant() + '|' + $proc.SessionId + '|' + $m.Groups[1].Value + $m.Groups[2].Value
+  }
+}
+$larkOwner = @{}
+$profileOwner = [System.Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+foreach ($lp in $larkProcs) {
+  $owner = [int]$lp.ParentProcessId
+  $larkOwner[[int]$lp.ProcessId] = $owner
+  if ($lp.CommandLine -notmatch '\bevent\s+consume\b') { continue }
+  $key = Get-LarkProfileKey $lp
+  if (-not $key) { continue }
+  if ($profileOwner.ContainsKey($key) -and $profileOwner[$key] -ne $owner) { $owner = 0 }
+  $profileOwner[$key] = $owner
+}
+$reusedBusCount = 0
+$busProcs = @(foreach ($bus in $allProcs) {
+  if ($bus.Name -ne 'lark-cli.exe' -or $bus.CommandLine -notmatch '\bevent\s+_bus\b') { continue }
+  $busId = [int]$bus.ProcessId
+  if ($larkOwner.ContainsKey($busId)) { continue }
+  $parentId = [int]$bus.ParentProcessId
+  $parent = $processByPid[$parentId]
+  if ($parent -and $parent.CreationDate -le $bus.CreationDate) {
+    if (-not $larkOwner.ContainsKey($parentId) -or $parent.CommandLine -notmatch '\bevent\s+consume\b') { continue }
+    $larkOwner[$busId] = $larkOwner[$parentId]
+  } else {
+    $key = Get-LarkProfileKey $bus
+    if (-not $key -or -not $profileOwner.ContainsKey($key) -or -not $profileOwner[$key]) { continue }
+    $larkOwner[$busId] = $profileOwner[$key]
+    $reusedBusCount++
+  }
+  $bus
+})
 $larkProcs += $busProcs
-$conProcs  = @($allProcs | Where-Object { $_.Name -eq 'conhost.exe' -and ($botPids.Contains([int]$_.ParentProcessId) -or $larkPids.Contains([int]$_.ParentProcessId)) })
+$larkMaxPerBot = ($larkOwner.Values | Group-Object | Measure-Object Count -Maximum).Maximum
+$conProcs = @($allProcs | Where-Object {
+  $_.Name -eq 'conhost.exe' -and ($botPids.Contains([int]$_.ParentProcessId) -or $larkOwner.ContainsKey([int]$_.ParentProcessId)) -and
+    $_.CreationDate -ge $processByPid[[int]$_.ParentProcessId].CreationDate
+})
 $knownPids = [System.Collections.Generic.HashSet[int]]::new()
 foreach ($p in ($deskProcs + $botProcs + $larkProcs + $conProcs)) { [void]$knownPids.Add([int]$p.ProcessId) }
 $engProcs  = [System.Collections.Generic.List[object]]::new()
@@ -608,6 +699,8 @@ while ($queue.Count -gt 0) {
   if ($childrenByParent.ContainsKey($cur)) {
     foreach ($ch in $childrenByParent[$cur]) {
       $cpid = [int]$ch.ProcessId
+      # 采样器可能由当前 Agent 启动。排除自身及其子树，跳过复用父 PID 的旧进程。
+      if ($cpid -eq $PID -or $ch.CreationDate -lt $processByPid[$cur].CreationDate) { continue }
       if (-not $knownPids.Contains($cpid)) {
         [void]$knownPids.Add($cpid)
         $engProcs.Add($ch)
@@ -615,6 +708,16 @@ while ($queue.Count -gt 0) {
       }
     }
   }
+}
+
+function Get-PrivateWorkingSetMiB($items) {
+  $bytes = 0L
+  foreach ($item in $items) {
+    $value = $privateByPid[[int]$item.ProcessId]
+    if ($null -eq $value) { return $null }
+    $bytes += $value
+  }
+  return [math]::Round($bytes / 1MB, 1)
 }
 
 function Read-SharedLines([string]$Path) {
@@ -633,7 +736,16 @@ function Read-SharedLines([string]$Path) {
 
 $mb = { param($arr) [math]::Round((($arr | Measure-Object WorkingSetSize -Sum).Sum / 1MB), 1) }
 $deskMb = & $mb $deskProcs; $botMb = & $mb $botProcs; $larkMb = & $mb $larkProcs; $conMb = & $mb $conProcs; $engMb = & $mb $engProcs
+$residentProcs = $deskProcs + $botProcs + $larkProcs + $conProcs
+$residentBytes = ($residentProcs | Measure-Object WorkingSetSize -Sum).Sum
 $residentMb = [math]::Round($deskMb + $botMb + $larkMb + $conMb, 1)
+$privateByPid = @{}
+try {
+  $counters = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Property IDProcess,WorkingSetPrivate -ErrorAction Stop
+  foreach ($counter in $counters) { $privateByPid[[int]$counter.IDProcess] = $counter.WorkingSetPrivate }
+} catch {
+  Write-Warning 'Private working set counters unavailable. Keep affected measurements unverified.'
+}
 
 # 2) 在线与直连配置、24 小时内的日志样本和附件目录体积
 $autoStartBots = 0; $onlineBots = 0; $onlineWithSecret = 0; $missingSecretBots = @()
@@ -668,7 +780,7 @@ if (Test-Path -LiteralPath $managedRoot) {
     $isOnline = $false
     if (Test-Path -LiteralPath $pidPath) {
       $pText = ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($pidPath))).Trim()
-      if ($pText -match '^\d+$' -and (Get-Process -Id ([int]$pText) -ErrorAction SilentlyContinue)) { $isOnline = $true }
+      if ($pText -match '^\d+$' -and $botPids.Contains([int]$pText)) { $isOnline = $true }
     }
     if ($isOnline) {
       $onlineBots++
@@ -746,6 +858,18 @@ $larkPerBot = if ($onlineBots -gt 0) { [math]::Round(($larkProcs.Count / [double
   directApiSecrets    = "$onlineWithSecret/$onlineBots"
   missingSecretBots   = $missingSecretBots
   larkCliPerOnlineBot = $larkPerBot
+  larkCliMaxPerBot    = $larkMaxPerBot
+  reusedLarkBuses     = $reusedBusCount
+  residentWorkingSetGB = [math]::Round($residentBytes / 1e9, 4)
+  privateWorkingSetMiB = [pscustomobject]@{
+    desktop = Get-PrivateWorkingSetMiB $deskProcs
+    bridgeNode = Get-PrivateWorkingSetMiB $botProcs
+    larkCli = Get-PrivateWorkingSetMiB $larkProcs
+    conhost = Get-PrivateWorkingSetMiB $conProcs
+    residentTotal = Get-PrivateWorkingSetMiB $residentProcs
+    activeEngines = Get-PrivateWorkingSetMiB $engProcs
+    grandTotal = Get-PrivateWorkingSetMiB ($residentProcs + $engProcs.ToArray())
+  }
   handleCount         = ($deskProcs + $botProcs + $larkProcs + $conProcs + @($engProcs.ToArray()) | Measure-Object HandleCount -Sum).Sum
   processTreeMemoryMb = [pscustomobject]@{
     desktop          = "$deskMb ($($deskProcs.Count) procs)"
@@ -788,7 +912,11 @@ $larkPerBot = if ($onlineBots -gt 0) { [math]::Round(($larkProcs.Count / [double
 } | ConvertTo-Json -Depth 4
 ```
 
-> **读数限制**。`pendingReloads` 是三引擎待处理条目之和。按各引擎的读队列约定，队列文件尚未创建时计空，文件损坏时停止统计。`directApiSecrets` 只统计配置文件存在性。进程快照和 CLI 均值用于趋势对比，混有独立 Bot 时按进程树另核对。升级决策用第 4 步的身份与任务预检。日志按行时间截取，错误数按匹配行计，同一请求可能多处留痕。样本为零、日志已过期或解析有错时，相关指标标为未验证，补齐证据后再比较。
+> **内存与进程归属**　`residentWorkingSetGB` 用十进制 GB，兼容字段 `processTreeMemoryMb` 仍按 PowerShell `1MB` 计算（即 MiB）。`privateWorkingSetMiB` 来自 Windows 专用工作集计数器。某进程缺少读数时，相关汇总返回 `null`，应标「未验证」并重采。没有进程的分组为 0。
+>
+> 先查父子关系。原消费者已经退出或其 PID 被复用时，只补计与当前消费者的程序路径、Windows 会话和 Profile 唯一匹配的 `event _bus`。`reusedLarkBuses` 已计入总数。重启途中或有独立 Bot 时，待进程稳定后复核。统计排除本次采样器及其子进程。
+>
+> **读数限制**　`pendingReloads` 是三引擎待处理条目之和。按各引擎的读队列约定，队列文件尚未创建时计空，文件损坏时停止统计。`directApiSecrets` 只统计配置文件存在性。升级决策用第 4 步的身份与任务预检。日志按行时间截取，错误数按匹配行计，同一请求可能多处留痕。样本为零、日志已过期或解析有错时，相关指标标为未验证，补齐证据后再比较。
 >
 > **Linux 运行态核查**。用 `ps -eo pid,ppid,rss,comm` 按父子进程核对内存，用 `du -sh ~/Documents/Codex/workspaces/*/.codex-feishu-attachments` 统计附件占用。
 
@@ -854,7 +982,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
    - 连续两次确认同一批进程空闲，停机前复核。超时、状态损坏、身份无法验证或 Bot 拒绝退出都取消安装。升级后核实原在线 Bot 已换新进程并连续稳定 60 秒。旧版首次使用前允许尚无任务文件，须有匹配的进程及启动记录且没有会话文件。
    - Antigravity 原对话异常中断后，仅当原 Bot 进程已退出、共享租约中的原生会话 ID 匹配（旧租约须与启动时的中断记录相符）、没有原生写入进程且会话未变时，才在重新取得共享租约后恢复这一条会话。禁止按时间批量清理 `RUNNING`。
 3. **升级后验活与回滚门禁**：
-   - 运行 `L4 第 1.5 步` 核对：已安装版本一致、全部自启 Bot 在线、`directApiSecrets` `100%`、`larkCliPerOnlineBot ≤ 3`、整棵常驻进程树内存与 `cardOpenMs` P50 未退化、`pendingReloads = 0`；
+   - 运行 [L4 第 1.5 步](#memory-sampling)，核对已安装版本一致、全部自启 Bot 在线、`directApiSecrets` 为 `100%`、每个 Bot 的常驻飞书进程不超过 3 个、同负载下常驻内存与 `cardOpenMs` P50 未退化、`pendingReloads = 0`。
    - 按 S36–S38、S47 补齐安装回执、版本、在线名单、抽样收发和后续观察。若验活失败，按 **`L2.8` 4 步回滚 SOP** 先核对安全条件和数据兼容性。对其他已接入设备分别记录同步结果或例外。
 
 ---
@@ -901,7 +1029,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 
 ### L5.5 历史故障回归表
 
-初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，`v0.10.72` 新增桌面本机目录和受管空缓存 2 组，`v0.10.73` 新增改名升级和 Codex 空会话保护 2 组，`v0.10.74` 新增任务交互、隔离、变更保护、进程统计与 Windows 文件占用 6 组，v0.10.75 增加一次输入、队列、正文优先、本地取名和旧卡保护 5 组，v0.10.76 增加原生插问、资料确认、隔离、卡片反馈和协议核验 5 组，v0.10.77 增加附件清单、移除、迟到回执与原生审查 4 组，v0.10.78 增加阶段进度、进度写入竞争、慢操作与首条输入 4 组，v0.10.79 增加普通附件清单、批量选择、补充要求和会话隔离 4 组，v0.10.80 增加有效重试和快速翻页重开 2 组，v0.10.81 增加卡片更新通道 1 组，v0.10.82 增加点击先于回执 1 组，合计 125 组。压缩原件、承接标题、摘要复核和目录快照分别扩展 H70-01、H70-03、H70-06 和 H70-04。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
+初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，`v0.10.72` 新增桌面本机目录和受管空缓存 2 组，`v0.10.73` 新增改名升级和 Codex 空会话保护 2 组，`v0.10.74` 新增任务交互、隔离、变更保护、进程统计与 Windows 文件占用 6 组，v0.10.75 增加一次输入、队列、正文优先、本地取名和旧卡保护 5 组，v0.10.76 增加原生插问、资料确认、隔离、卡片反馈和协议核验 5 组，v0.10.77 增加附件清单、移除、迟到回执与原生审查 4 组，v0.10.78 增加阶段进度、进度写入竞争、慢操作与首条输入 4 组，v0.10.79 增加普通附件清单、批量选择、补充要求和会话隔离 4 组，v0.10.80 增加有效重试和快速翻页重开 2 组，v0.10.81 增加卡片更新通道 1 组，v0.10.82 增加点击先于回执 1 组，v0.10.83 增加持续目标、独立请求诊断、原生回顾、Antigravity 规划只读权限及稳定性 8 组，合计 133 组。压缩原件、承接标题、摘要复核和目录快照分别扩展 H70-01、H70-03、H70-06 和 H70-04。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
 
 | 编号 | 级别 | 复查动作 | 通过标准及证据 |
 | --- | --- | --- | --- |
@@ -1002,7 +1130,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H74-02 | P1 | 同时运行主请求和临时插问，取消独立请求，规划中调整一次再确认 | 插问不进入主队列、不改主记录。仅新方案能执行一次，取消时清理在途标记 |
 | H74-03 | P1 | 分别测只读摘要、计划及按现有授权发起的插问。核查临时请求退出和分支 ID | 摘要、审查与解释仍受限。计划只读。Claude 插问无工具且不持久化。Codex 和反重力仅给主用户的插问复用已有工具，原会话不被续写 |
 | H74-04 | P0 | 原始变更含凭据、受保护文件、超长行、嵌套围栏，跨会话点旧补丁 | 敏感或不完整项不可下载。只导出所选会话可见内容，临时补丁随投递清理 |
-| H74-05 | P2 | 对照真实消息、卡片消费者与其 event _bus 子进程，再加入无关 Lark 进程 | 统计包含受管总线，排除无关进程，子进程不重复计数 |
+| H74-05 | P2 | 对照消息、卡片消费者和事件总线，模拟重启后总线复用、无关进程、采样器子树与专用计数器缺失 | 总线只计一次，能按唯一归属补计并核对各 Bot 中的最大进程数。排除无关进程和采样器，缺测不能记零 |
 | H74-06 | P2 | Windows 短暂占用 Firecrawl 的状态文件，另测持续拒绝替换与 JSON 序列化失败 | 短暂占用可恢复，持续占用时有限次重试并报错。旧状态不变，临时文件清理 |
 | H75-01 | P0 | 输入卡与聊天框交替提交，含计划追问、调整、目标确认和主任务切换 | 只消费一次，取消或失效不自动执行，补充不误投，普通聊天可恢复 |
 | H75-02 | P0 | 10 条等待消息翻页、列表变动、单条移除、批量确认后有新消息 | 只移除指定聊天及入队序号，预览变化时拒绝清空或停止，运行中消息不能被单条移除 |
@@ -1030,6 +1158,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H80-02 | P1 | 原卡取消后立即重开，第一页到第二页往返两次，期间重放旧事件 | 新点击立即生效，同一事件只处理一次。翻页和重开都不调用模型 |
 | H81-01 | P1 | 对同一已发送卡片连续更新进度、附件和结果，模拟无密钥、身份切换、认证过期、429 和写出后断线 | 飞书和 Lark 的 Bot 支持直连 PATCH，结构与原消息 ID 正确。未配置时保留 CLI。用户身份、预演和其他路径不走此直连分支。写出后结果不明不经 CLI 重放同一更新 |
 | H82-01 | P0 | 模拟清单显示早于回执，移除后立即提交，另验超时重试、更新失败重发、旧卡、换会话和答案刚出现就继续插问 | 仅等待相关投递。核验消息编号后按原文件处理，并发表单核验失败不提交。超时可重试，重复事件不执行，未选文件不进入引擎，其他聊天可继续 |
+| H83-01 | P1 | 启动 Codex `/goal` 并注入旧恢复快照（清除/暂停）与他线程干扰，另测建卡或租约失败 | 旧快照不中断活跃目标，`active-runs.json` 持续保持直至确认终态，异常启动时释放运行记录 |
+| H83-02 | P1 | 用真实卡片渲染器运行多轮 `/goal`，覆盖计划进度、长命令静默 8s 心跳、跨轮切题与超长正文 | 阶段、工具状态和累计耗时持续刷新，单卡不超 28 KB，最后收尾后才关闭流式模式 |
+| H83-03 | P1 | 三引擎模拟鉴权、权限拒绝、额度、超时、网络断开与空回复等独立请求失败 | 卡片按真实原因分类并附带最后阶段与诊断编号，不误报笼统的“检查模型/登录/额度”，晚到进度不覆盖错误 |
+| H83-04 | P1 | Codex `/recap` 与 Claude `/recap` 分别走原生对话记录与回退路径，测试格式异常与鉴权失败 | Codex 仅读取近期文字并校验结构化摘要，Claude 在非持久化分支仅分发 `/recap`，失败不重放 |
+| H83-05 | P1 | Antigravity `/plan` 实测跨工作区读取文件，并对照非主人/默认模式/敏感路径/写与执行工具 | 主人私聊 `always-proceed`/`auto` 下允许安全 `read_file`/`search_web`，拦截敏感凭据与变更工具，拒绝或拦截后清晰归因为 `denied` |
+| H83-06 | P2 | 模拟飞书卡片更新连续返回 `300308`，随后恢复并调用终态 `flush()` | 流式 `update()` 按指数退避避免高频重打，成功后清零计数，显式终态 `flush()` 不受流式退避阻塞 |
+| H83-07 | P2 | 模拟主事件消费者输出正常 `[event]` 启动横幅以及重启窗口 `another event bus is already connected` | 正常启动信息记 `INFO` 不污染 `WARN`；远程总线冲突先做有限退避重试，耗尽后才记录 `ERROR` 并退出 |
+| H83-08 | P3 | 触发 `/delete residue` 或 `/confirm` 正常业务校验提示 | 日志记 `WARN` 且不刷完整异常堆栈，用户仍收到明确提示 |
 
 #### 复查依据与已有自动化入口
 
@@ -1060,6 +1196,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [0.10.80](../apps/desktop/docs/release-0.10.80.md) | 2 | `v01079-attachment-interactions.test.mjs` | 真实回调入口快速重试、重新打开和往返翻页 |
 | [0.10.81](../apps/desktop/docs/release-0.10.81.md) | 1 | `v01081-direct-card-update.test.mjs` | 直连更新、身份与失败降级 |
 | [0.10.82](../apps/desktop/docs/release-0.10.82.md) | 1 | `v01079-attachment-interactions.test.mjs` | 点击早于回执、核对中提交与后续输入 |
+| [0.10.83](../apps/desktop/docs/release-0.10.83.md) | 8 | `v01083-goal.test.mjs`、`v01083-recap.test.mjs`、`v01083-antigravity-and-stability.test.mjs`、`v01078-request-progress.test.mjs` | 持续目标实时卡片、独立请求归因、原生回顾、Antigravity `/plan` 只读权限及卡片/总线稳定性 |
 
 在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 
@@ -1080,7 +1217,8 @@ $historyTests = @(
   'test/v01074-interactions.test.mjs', 'test/v01075-chat-controls.test.mjs',
   'test/v01076-native-interactions.test.mjs', 'test/v01077-native-review.test.mjs',
   'test/v01078-request-progress.test.mjs', 'test/v01079-attachment-interactions.test.mjs',
-  'test/v01081-direct-card-update.test.mjs'
+  'test/v01081-direct-card-update.test.mjs',
+  'test/v01083-goal.test.mjs', 'test/v01083-recap.test.mjs', 'test/v01083-antigravity-and-stability.test.mjs'
 )
 & node --test --test-concurrency=1 @historyTests
 if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }

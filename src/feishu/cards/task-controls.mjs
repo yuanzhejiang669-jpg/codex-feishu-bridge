@@ -198,6 +198,12 @@ export function resultCard(label, text, event = null, id = "", searched = false)
     ? [buttonRow([buttons(event)("继续插问", "follow_btw", id)])] : [])]);
 }
 
+export function sideFailureCard(title, text) {
+  const view = card(title, [markdown(text)]);
+  view.header.template = "red";
+  return view;
+}
+
 export function planCard(event, plan) {
   const btn = buttons(event);
   return card("计划待确认", [

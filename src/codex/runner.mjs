@@ -848,19 +848,15 @@ export function createCodexRunner(deps = {}) {
     setRunGoalState(state, previewGoalFromPatch(session, goalPatch));
 
     let card = null;
-    let activeRunRecorded = false;
+    // A goal owns a run even while a card is opening or in text-only mode.
+    const activeRecord = { chatId, messageId, sessionId: session.id, startedAt: state.startedAt };
+    let activeRunRecorded = recordActiveRunSafely(activeRecord, "goal-start");
     let finalCardFlushOk = true;
     try {
       card = await openGoalRunCard(chatId, messageId, state);
       if (card) {
-        activeRunRecorded = recordActiveRunSafely({
-          chatId,
-          messageId,
-          sessionId: session.id,
-          cardId: card.cardId,
-          cardMessageId: card.messageId,
-          startedAt: state.startedAt,
-        }, "goal-card-open");
+        activeRunRecorded = recordActiveRunSafely({ ...activeRecord, cardId: card.cardId,
+          cardMessageId: card.messageId }, "goal-card-open") || activeRunRecorded;
       }
     } catch (error) {
       log("WARN", "goal card open failed; falling back to markdown", {
@@ -870,12 +866,12 @@ export function createCodexRunner(deps = {}) {
     }
 
     if (!card) {
-      await sendMarkdown(
-        chatId,
-        goalMarkdown(session, state.goal, "Codex goal 正在启动"),
-        "goal-start",
-        messageId,
-      );
+      try {
+        await sendMarkdown(chatId, goalMarkdown(session, state.goal, "Codex goal 正在启动"), "goal-start", messageId);
+      } catch (error) {
+        if (activeRunRecorded) clearActiveRunSafely(messageId, "goal-open-failed");
+        throw error;
+      }
     }
 
     const run = {
@@ -908,10 +904,12 @@ export function createCodexRunner(deps = {}) {
       run.readyResolve = resolve;
       run.readyReject = reject;
     });
+    let lastRenderAt = Date.now();
     run.updateCard = async () => {
-      if (!run.card) return;
-      observeRunText(run.state, run.card);
       if (run.activeRunRecorded && run.state.terminal === "running") touchActiveRunSafely(run.messageId);
+      if (!run.card || run.card.closed) return;
+      lastRenderAt = Date.now();
+      observeRunText(run.state, run.card);
       const rendered = renderRunCard(run.state);
       if (run.state.terminal === "running") {
         run.card.update(rendered);
@@ -923,12 +921,32 @@ export function createCodexRunner(deps = {}) {
     };
 
     activeGoalRuns.set(chatId, run);
-    run.promise = runGoalLoop(run, goalPatch).catch((error) => {
+    // Use the normal card cadence, without manufacturing model progress or
+    // resetting the engine's idle watchdog. ManagedCard serializes the PUTs.
+    const heartbeatMs = Number(CONFIG.cardHeartbeatMs || 0);
+    const heartbeat = heartbeatMs > 0 && card ? setInterval(() => {
+      if (run.done || card.closed || state.terminal !== "running" || activeGoalRuns.get(chatId) !== run) return;
+      if (Date.now() - lastRenderAt < heartbeatMs - 500) return;
+      void run.updateCard().catch(() => log("WARN", "goal card heartbeat failed"));
+    }, Math.min(4000, Math.max(1000, Math.floor(heartbeatMs / 2)))) : null;
+    heartbeat?.unref?.();
+    run.promise = runGoalLoop(run, goalPatch).catch(async (error) => {
+      if (!run.readySettled) {
+        // Snapshot/lease failures happen before the loop can signal readiness.
+        settleGoalRunReady(run, error);
+        markRunError(state, error);
+        await run.updateCard?.();
+      }
       log("ERROR", "goal runner failed unexpectedly", {
         chatId,
         messageId,
-        error: String(error.stack || error).slice(0, 2000),
+        kind: classifyCodexFailure(error).kind,
       });
+    }).finally(() => {
+      clearInterval(heartbeat);
+      run.done = true;
+      if (activeGoalRuns.get(chatId) === run) activeGoalRuns.delete(chatId);
+      if (run.activeRunRecorded) clearActiveRunSafely(messageId, "goal-finally");
     });
 
     await run.ready;
@@ -1205,20 +1223,34 @@ export function createCodexRunner(deps = {}) {
           continue;
         }
 
-        watchdog.touch();
         const params = message.params || {};
+        const goalEvent = message.method === "thread/goal/updated" || message.method === "thread/goal/cleared";
+        const checkTurn = goalEvent || message.method === "turn/started" ? "" : run.currentTurnId;
+        if (!appServerNotificationMatchesRun(message, threadId, checkTurn) ||
+            (params.goal?.threadId && params.goal.threadId !== threadId)) continue;
+        watchdog.touch();
         if (message.method === "turn/started") {
-          run.currentTurnId = params.turn?.id || params.turnId || run.currentTurnId;
+          const startedId = params.turn?.id || params.turnId || run.currentTurnId;
+          if (startedId && state.goalTurnId !== startedId) {
+            state.goalTurnId = startedId;
+            state.goalTurnCount = (state.goalTurnCount || 0) + 1;
+            state.goalPlan = null;
+          }
+          run.currentTurnId = startedId;
           run.turnActive = Boolean(run.currentTurnId);
           activeJob.turnId = run.currentTurnId;
         }
 
         let stateChanged = false;
-        if (message.method === "thread/goal/updated") {
-          applyGoalRunNativeState(run, params.goal || null);
-          stateChanged = true;
-        } else if (message.method === "thread/goal/cleared") {
-          applyGoalRunNativeState(run, null);
+        if (goalEvent) {
+          // On resume, Codex can queue the old cleared/paused snapshot before
+          // goal/set returns active. Verify terminal notices BEFORE releasing
+          // the writer or publishing the old snapshot to the card/session.
+          if (message.method === "thread/goal/cleared" || !goalStatusIsActive(params.goal?.status)) {
+            await getGoalRunNativeState(run);
+          } else {
+            applyGoalRunNativeState(run, params.goal);
+          }
           stateChanged = true;
         } else if (message.method === "turn/completed") {
           const completedTurnId = params.turn?.id || params.turnId || "";
@@ -1232,14 +1264,17 @@ export function createCodexRunner(deps = {}) {
             classifyCodexFailure(params, "codex app-server goal error"),
             params.willRetry,
           );
-          if (shouldWaitForNativeRetry(failure, params.willRetry)) continue;
+          if (shouldWaitForNativeRetry(failure, params.willRetry)) {
+            if (reduceAppServerEvent(state, message)) await run.updateCard?.();
+            continue;
+          }
           throw errorFromFailure(failure);
         }
 
         if (message.method === "turn/diff/updated" && params.threadId === threadId) {
           state.captureChange?.(params.diff, params.turnId || run.currentTurnId);
         }
-        if (reduceAppServerEvent(state, message)) stateChanged = true;
+        if (!goalEvent && reduceAppServerEvent(state, message)) stateChanged = true;
         if (stateChanged) await run.updateCard?.();
 
         await flushGoalSteers(run);
@@ -1254,8 +1289,6 @@ export function createCodexRunner(deps = {}) {
         throw new Error("codex job stopped by user");
       }
 
-      if (!client.closed) await getGoalRunNativeState(run);
-
       const finalText = resultTextFromState(state) || goalRunFinalText(run);
       ensureRunDone(state, finalText);
       deps.interactionFeatures?.tasks?.finishRun(state);
@@ -1263,6 +1296,8 @@ export function createCodexRunner(deps = {}) {
       await run.updateCard?.();
       if (!run.card || !run.finalCardFlushOk) {
         await sendMarkdown(chatId, goalRunResultMarkdown(run), "goal-done", messageId);
+      } else if (state.cardOverflowText) {
+        await sendMarkdown(chatId, state.cardOverflowText, "goal-overflow", messageId);
       }
       appendHistory(session, "assistant", finalText);
       stats.answered += 1;
@@ -1301,14 +1336,14 @@ export function createCodexRunner(deps = {}) {
       run.done = true;
       const job = activeCodexJobs.get(chatId);
       if (job?.pid === client.child?.pid) activeCodexJobs.delete(chatId);
-      const currentRun = activeGoalRuns.get(chatId);
-      if (currentRun === run) activeGoalRuns.delete(chatId);
-      if (run.activeRunRecorded) clearActiveRunSafely(messageId, "goal-finally");
-      await lease.release({
-        discard: discardClient || client.closed || run.detached,
-        reason: discardClient ? "goal-failed" : "goal-completed",
-      });
-      finishJob();
+      try {
+        await lease.release({
+          discard: discardClient || client.closed || run.detached,
+          reason: discardClient ? "goal-failed" : "goal-completed",
+        });
+      } finally {
+        finishJob();
+      }
     }
   }
 
@@ -1450,7 +1485,9 @@ export function createCodexRunner(deps = {}) {
     const native = request.kind === "btw" || request.kind === "plan";
     const cwd = native ? session.codexWorkspace || CONFIG.workspace : path.join(CONFIG.stateDir, "side-requests");
     if (!native) fs.mkdirSync(cwd, { recursive: true });
-    const sourceId = native && !session.pendingProviderHandoff && session.codexThreadId &&
+    const recap = request.kind === "recap";
+    const sourceId = (native || (recap && session.codexThreadProvider === snapshot.provider)) &&
+      !session.pendingProviderHandoff && session.codexThreadId &&
       (!session.codexThreadProvider || session.codexThreadProvider === snapshot.provider) &&
       (session.codexThreadAccount || "") === (snapshot.accountAlias || "") ? session.codexThreadId : "";
     request.signal.throwIfAborted();

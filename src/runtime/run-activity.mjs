@@ -9,6 +9,7 @@ const PHASE_LABELS = Object.freeze({
   recovering: "自动恢复中",
   reconnecting: "上游 API 重试中",
   finalizing: "正在生成最终结果",
+  goal_waiting: "本轮已结束，等待目标继续推进",
   done: "已完成",
   error: "已失败",
   interrupted: "已停止",
@@ -275,6 +276,7 @@ function upstreamLabel(phase, activity) {
   if (phase === "reconnecting") return `自动重试中${activity.retryAttempt ? `（第 ${activity.retryAttempt} 次）` : ""}`;
   if (phase === "recovering") return `等待断点续跑${activity.retryAttempt ? `（第 ${activity.retryAttempt} 次）` : ""}`;
   if (phase === "finalizing") return "本轮响应已完成";
+  if (phase === "goal_waiting") return "等待下一轮开始";
   return "等待模型响应";
 }
 

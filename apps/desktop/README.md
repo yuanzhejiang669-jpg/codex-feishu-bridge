@@ -1,5 +1,11 @@
 # 飞桥 FeiBridge Desktop
 
+**Prefer the engine’s native behavior.** The desktop client manages local Bots and credentials. Bridge routes each request to the selected session and shows progress and results in Feishu. The [integration guide](../../docs/architecture.md#native-integration) explains which actions use a native interface, which need an adapter, and which run locally in Bridge.
+
+Follow the [seven maintenance principles](../../docs/audit-and-upgrade-checklist.md#core-principles) when changing a control. Check the target session, permissions and attachments before comparing speed. [Measure delivery](../../docs/audit-and-upgrade-checklist.md#latency-checks) through the moment text appears on the device. An API acknowledgement alone cannot establish that time.
+
+The **[v0.10.83 release notes](docs/release-0.10.83.md)** cover continuous `/goal` live progress cards, structured failure diagnostics and native `/recap`, Antigravity `/plan` read-only permission fixes, and card/event-bus resilience improvements.
+
 The **[v0.10.82 release notes](docs/release-0.10.82.md)** cover early clicks on attachment lists and follow-ups. When a card is visible before its delivery acknowledgement returns, the client briefly waits for the matching receipt. A failed or stale selection cannot authorize a concurrent form submission.
 
 The **[v0.10.81 release notes](docs/release-0.10.81.md)** cover faster updates to files, progress and results in Feishu. The client can update its own cards through the existing bot connection. Profiles without direct delivery continue to use Lark CLI. Forms retain partial upload failures after the ordinary receipt arrives and identify grouped messages while files are still loading.
@@ -30,7 +36,7 @@ The **[v0.10.70 release notes](docs/release-0.10.70.md)** cover deletion across 
 
 See also the release notes for [v0.10.68](docs/release-0.10.68.md), [v0.10.67](docs/release-0.10.67.md), [v0.10.66](docs/release-0.10.66.md), [v0.10.65](docs/release-0.10.65.md), [v0.10.64](docs/release-0.10.64.md), [v0.10.63](docs/release-0.10.63.md), [v0.10.62](docs/release-0.10.62.md), [v0.10.61](docs/release-0.10.61.md), [v0.10.60](docs/release-0.10.60.md), [v0.10.59](docs/release-0.10.59.md), and [v0.10.50–v0.10.58](docs/release-0.10.58.md).
 
-The v0.10.82 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
+The v0.10.83 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
 
 ## User workflow
 

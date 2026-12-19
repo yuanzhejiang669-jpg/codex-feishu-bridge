@@ -2,7 +2,9 @@
 
 **飞桥** 是 Codex Feishu Bridge 的新名称。原有 Bot、账号、会话和工作区沿用原配置，Windows 旧版可直接升级。
 
-将飞书 Bot 统一接入本机 **Codex CLI**、**Claude Code CLI** 与 **Antigravity CLI（ACP）** 的桌面控制台与执行桥接器。桌面客户端负责运行环境检测、三引擎多 Bot 创建与接管、账号与渠道凭据加密管理、跨引擎 MCP / Skills 工具库与应用内更新；Bridge 引擎负责将飞书消息、图片与文件附件交给对应本机 Agent，并把实时进度卡片、工具调用、数学公式与最终交付物回写飞书。
+飞桥把飞书 Bot 接到本机的 **Codex CLI、Claude Code CLI 和 Antigravity CLI**。桌面客户端管理运行环境、Bot、账号与渠道凭据、MCP、Skills 和应用更新。飞桥把消息、图片与文件送到你选的引擎和会话，把进度、工具调用、公式与最终交付物发回飞书。
+
+**原生能力优先。** 同一个按钮在不同引擎上能做什么，取决于该引擎的原生接口和当前授权。比如 Claude 的「临时插问」能解释已有测试输出，重新跑测试请用主会话。详见[能力来源与接入边界](docs/architecture.md#native-integration)和[七项维护原则](docs/audit-and-upgrade-checklist.md#core-principles)。
 
 > 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
 >
@@ -18,7 +20,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.82 仅面向 Windows 与 Linux，未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.83 仅面向 Windows 与 Linux，未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -70,7 +72,7 @@
   - **Claude Code**：支持官方登录 / OAuth 账号与兼容 Anthropic Messages API 的第三方渠道，并支持 `/model list`、`/model test` 与无感更换密钥（空闲自动滚动生效）。
   - **Antigravity**：支持共享本机官方登录（Windows 支持加密官方账号快照手动切换）与原生 Gemini API 渠道。
   - 所有第三方密钥均由操作系统安全存储加密（Windows DPAPI / macOS Keychain / Linux Secret Service，拒绝明文回退）。
-- **全链路低延迟与飞书直连加速（15–50× 提速）**：支持合规的飞书开放平台 HTTPS Keep-Alive 直连模式（Bot `App Secret` 经系统安全存储加密保存为 `lark-secret.bin`，启动注入内存后立即从子进程 `process.env` 清除，无密钥时自动回退 `lark-cli`），配合卡片首包直发、按钮直派、冗余 `mget` 跳过与模型目录缓存，将按钮/模型面板弹出压至 ~0.15 秒、首卡弹出压至 ~0.2–0.3 秒；三引擎统一保持 **30 分钟热会话保活**（每 Bot 最多 1 个热会话），半小时内续聊零冷启动。
+- **响应与展示速度**。飞桥通过首卡直发、按钮直派、跳过冗余 `mget`、缓存模型目录和复用 HTTPS 连接减少等待。Bot 的 `App Secret` 由系统安全存储加密保存到 `lark-secret.bin`，启动注入后从子进程环境清除。无直连密钥时使用 `lark-cli`。三种引擎均支持每个 Bot 保留一个热会话，空闲保活 30 分钟。实际体验按[八个环节](docs/audit-and-upgrade-checklist.md#latency-checks)分别测量，包括模型输出后到手机显示正文的时间。
 - **三引擎统一交互控制卡片与干净终态排版**：Codex / Claude / Antigravity 的 `/model`、`/provider` 统一输出 Card 2.0 交互表单（含 5 行精简状态、可折叠模型目录、手机防截断 `2+2`/`3+2` 思考强度快捷按钮、底部一键「存为全局 / 恢复默认 / 刷新列表」）；任务完成后的回复卡片自动收起为单条蓝色折叠条（保留最近 20 步明细，完整日志留存本机），不再在底部刷屏展开红色报错框。
 - **跨引擎工具链治理、桌面 T0 与 Android 无线控制**：内置跨引擎 MCP 统一健康矩阵与无副作用探针；包含 MIT 自研 `codex_android_control`（16 个 T0 工具、严格支付/密码护栏、无线 ADB 配对与持久 `5555`/Tailscale 自动重连）及 T0 级 `codex_desktop_control`（UIA + OCR + SoM 融合）；为每个受管 Bot 自动隔离 `cloakbrowser` 的 `PLAYWRIGHT_MCP_USER_DATA_DIR`；已登录浏览器通过 `codex_browser_control`（Edge 扩展桥 `:18795`）协同；Windows 端内置 Windows Store `OpenAI.Codex` 的 `node_repl` 启动自愈。
 - **长任务超时与可靠待重载闭环**：单轮任务总时长不设硬上限，三引擎统一通过 **空闲无进展自动中止**（默认 60 分钟，可调至 120 / 240 分钟或关闭）保护真正卡死的进程；Claude Code 在上游连续 3 分钟无新流式事件时仅在飞书卡片展示静默等待提醒；桌面端待重载队列覆盖配置与直连密钥变更，自动区分忙碌等待、后台待应用与失败重试，并在手动启停/重启/删除后自动销账。
@@ -82,10 +84,10 @@
 飞书用户（私聊 / 群聊 / 卡片按钮 / 图片与文件附件）
   -> 飞书开放平台 Bot（lark-cli 长连接事件监听 + 可选 HTTPS Keep-Alive 直连发卡/回写）
   -> Codex Feishu Bridge 引擎（队列 / 租约 / Card 2.0 交互卡片 / 审批 / 定时任务 / feishu_bridge MCP）
-  -> 执行引擎进程（三引擎统一 30 分钟空闲热会话保活）：
+  -> 本机 CLI 进程（仅列关键参数）
        ├─ Codex CLI        : codex app-server --listen stdio://
-       ├─ Claude Code CLI  : claude --output-format stream-json --resume
-       └─ Antigravity CLI  : agy acp
+       ├─ Claude Code CLI  : claude -p --input-format stream-json --output-format stream-json --verbose
+       └─ Antigravity CLI  : agy acp --process-per-session
   -> 本机工作空间 / 会话库 / 共享 MCP 与 Skills
   -> Bridge 实时回写飞书进度卡片、文本与授权文件附件
 ```
@@ -93,6 +95,8 @@
 每个受管 Bot 以独立进程运行，由桌面客户端的 `supervisor` 统一采用无黑窗直接拉起并管理全生命周期：冷启动时以受控并发快速恢复已开启自启的 Bot；点击窗口关闭最小化到托盘；右键托盘选择 **退出客户端** 会检测活动任务并保护确认后再干净退出全部受管 Bot（同时保留 **仅退出界面** 选项供按需后台常驻），并支持登录自启、限频崩溃恢复与应用内更新保护。
 
 ## 飞书侧常用命令
+
+**[v0.10.83 持续目标实时进度、独立请求诊断与 Antigravity 规划修复](apps/desktop/docs/release-0.10.83.md)**。Codex `/goal` 接入持续实时刷卡与心跳更新，不再因旧快照提前脱离；独立请求失败给出明确分类与诊断编号，Codex 与 Claude `/recap` 对齐原生；Antigravity `/plan` 放行安全只读查阅并修复误杀；同时增加长任务卡片 `300308` 指数退避与主事件消费者远程总线冲突重试。
 
 **[v0.10.82 清单刚出现就能操作](apps/desktop/docs/release-0.10.82.md)**。如果你点「移除」时飞桥还在等清单的发送回执，飞桥会短暂等待，核对原卡后再处理。收到未移除提示时先核对清单再发文字。插问刚返回就点「继续插问」，也会给上一次回复留出确认时间。
 
@@ -209,6 +213,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.83 更新说明（持续目标实时进度、独立请求诊断与 Antigravity 规划修复）](apps/desktop/docs/release-0.10.83.md)**
 - **[v0.10.82 更新说明（移除附件与继续插问的快速点击）](apps/desktop/docs/release-0.10.82.md)**
 - **[v0.10.81 更新说明（加快附件、进度和结果卡片更新）](apps/desktop/docs/release-0.10.81.md)**
 - **[v0.10.80 更新说明（修正附件后快速重试与翻页）](apps/desktop/docs/release-0.10.80.md)**

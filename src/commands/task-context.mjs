@@ -8,6 +8,12 @@ const sideHelp = {
   antigravity: "反重力每次独立插问，优先继承受管会话和已有工具权限。客户端会话只带近期文字。需要额外授权的操作会被拒绝。",
 };
 
+const recapHelp = {
+  codex: "优先读取 Codex 近期原生对话，交给临时会话生成摘要和下一步。",
+  claude: "同渠道且有原生记录时，在临时分支调用 Claude Code /recap。",
+  antigravity: "由 Antigravity 根据飞桥近期文字生成。",
+};
+
 export function taskHelp(engine) {
   return [
     "飞桥快捷操作（主人私聊）",
@@ -16,6 +22,7 @@ export function taskHelp(engine) {
     "单独发附件可先核对。图文一起发会直接提交。发 `/queue files` 重看普通聊天的暂存附件，可逐份或整批移除。移除保留原消息和文件。",
     "有消息等待时，点「查看队列」或发 /queue 可逐条移除。新会话自动取名，/rename 可固定标题。",
     "`/actions` 更多操作 · `/usage` 用量与可读取的额度 · `/recap` 回顾最近进度",
+    "回顾进度会标明来源。" + (recapHelp[engine] || ""),
     "`/plan 目标` 只规划一次 · `/plan adjust 修改意见` 调整 · `/plan cancel` 取消 · 按卡片确认后才执行。纯文字时按提示使用 `/plan answer` 或 `/plan confirm`。",
     "`/btw 问题` 或 `/side 问题` 独立回答，可能消耗额度。`/btw cancel` 停止插问。`/steer 要求` 改变正在执行的主任务。",
     "插问、计划、回顾、审查和解释各有进度及用时。取消只停止这次独立请求。要给主任务补文件，可点「补充要求」，在聊天框发文件，核对后点「追加要求」。",

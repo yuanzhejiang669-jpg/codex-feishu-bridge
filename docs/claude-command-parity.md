@@ -17,6 +17,7 @@ workspace. See [shared sessions](claude-shared-sessions.md).
 | Effort alias | `/effort <level>` | `low`, `medium`, `high`, `xhigh`, `max`; native values, no Codex-effort remapping |
 | Manual compact | `/compact [focus]` | Native CLI command; success requires `compact_boundary`, not merely a successful result |
 | Running input | `/steer <text>` | Same native process/session, streaming input with `priority: next`; wait for all answered input UUIDs before closing |
+| Side questions | `/btw <question>`, `/side <question>` | [Separate request without tool access](#claude-side-questions). The main task continues. |
 | Approval | `/approve`, `/deny` | Native CLI permission requests; bound to chat and sender |
 | Native skills | `/<skill-name> [arguments]` | Normal queue; explicit command dispatch, not verbatim text |
 
@@ -33,12 +34,25 @@ from the model's unreported context capacity.
 Since v0.10.74, Claude Code handles `/goal` in its stream-json session. Send `/stop`
 to interrupt a running turn and `/goal clear` to clear the native goal. The
 Codex-specific `/fast` service tier remains unavailable through this adapter.
-In [v0.10.76](../apps/desktop/docs/release-0.10.76.md), Claude side questions use a non-persistent fork when history is available. Stream-json does not expose the terminal overlay. Following [Claude Code’s `/btw` rules](https://code.claude.com/docs/en/interactive-mode#side-questions-with-btw), the question can use prior context, images and supplied text, with no tools. The latest 20 question and answer pairs can be reused for up to 30 minutes. `/btw clear` forgets them in Bridge. Planning uses a separate read-only tool set. Starting the approved task preserves the previous permission mode.
 
 The [task controls](../apps/desktop/docs/release-0.10.74.md) include `/plan`,
 `/btw`, `/diff` and `/usage`. The first prompt in a new Claude branch uses
 `--resume <source> --fork-session --session-id <new>`. Retain the original until
 that first turn succeeds. Changes to files in the shared workspace affect both.
+
+<a name="claude-side-questions"></a>
+
+## Claude side questions
+
+**Native behavior.** [Claude Code’s `/btw`](https://code.claude.com/docs/en/interactive-mode#side-questions-with-btw) can use context already available to the conversation, including prior tool results. It cannot call tools, even when the main task has full access. Ask “Why did the last test fail?” if the output is already in context. To run the test again, use the main conversation.
+
+**Feishu integration.** The current `stream-json` interface does not expose the interactive terminal overlay. The [Claude runner](../src/claude/bridge-runner.mjs) starts a separate request with the selected model and provider. When a compatible native record is available, the [CLI client](../src/claude/cli-client.mjs) uses [`--resume <source> --fork-session --no-session-persistence`](https://code.claude.com/docs/en/cli-reference). Otherwise, Bridge can supply recent conversation text. It passes `--tools ""` and an empty, strict MCP configuration to preserve the tool boundary.
+
+**Follow-ups.** Bridge can supply images and text with the question and reuse up to 20 recent question and answer pairs for up to 30 minutes. `/btw clear` clears this session’s Bridge memory for side questions. The main conversation stays selected. See the [three-engine comparison](../apps/desktop/docs/release-0.10.76.md) for attachment and follow-up differences.
+
+**Planning.** `/plan` has a separate tool list (`Read`, `Glob`, `Grep` and `WebSearch`). Confirming the plan sends it to the main task under the existing permission mode.
+
+## Verification
 
 Native protocol verification uses an isolated Home and local mock Anthropic SSE
 gateway. It checks a real shell tool plus steering and a manual compact boundary;

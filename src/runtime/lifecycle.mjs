@@ -164,11 +164,16 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
     }
   }
 
+  const BENIGN_EVENT_CONSUMER_LINE_RE = /^\[event\]\s+(?:consuming as\b|listening for events\b|to stop gracefully:|local bus not found\b|remote connection check:\s*online_instance_cnt=0\b|started bus daemon\b|attached to\b|connected to\b|reusing\b)/i;
+  const REMOTE_BUS_CONFLICT_RE = /another event bus is already connected|remote event connection\(s\) detected/i;
+
   function startEventConsumer(eventKey, attempt = 0) {
     if (shuttingDown) return;
     const spawnImpl = options.spawnProcess || spawn;
     const backoffBaseMs = Math.max(50, Number(options.optionalConsumerBackoffBaseMs ?? 2000));
     const healthyResetMs = Math.max(100, Number(options.optionalConsumerHealthyMs ?? 60_000));
+    const primaryConflictBaseMs = Math.max(50, Number(options.primaryBusConflictBackoffBaseMs ?? 5000));
+    const primaryConflictMaxRetries = Math.max(0, Number(options.primaryBusConflictMaxRetries ?? 3));
     const eventArgs = [...CONFIG.larkCli.argsPrefix, "event", "consume", eventKey, "--as", "bot"];
     const child = spawnImpl(CONFIG.larkCli.command, eventArgs, {
       cwd: CONFIG.workspace,
@@ -237,14 +242,18 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
       }
     });
 
+    let sawRemoteBusConflict = false;
     const stderrRl = readline.createInterface({ input: child.stderr });
     stderrRl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
+      if (REMOTE_BUS_CONFLICT_RE.test(trimmed)) sawRemoteBusConflict = true;
       if (trimmed.includes("[event] ready")) {
         log("INFO", "event consumer ready", { eventKey, line: trimmed });
       } else if (trimmed.includes("[event] exited")) {
         log("INFO", "event consumer exited", { eventKey, line: trimmed });
+      } else if (BENIGN_EVENT_CONSUMER_LINE_RE.test(trimmed)) {
+        log("INFO", "event consumer info", { eventKey, line: trimmed });
       } else {
         log("WARN", "event consumer stderr", { eventKey, line: trimmed });
       }
@@ -252,11 +261,10 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
 
     const isPrimaryEventKey = eventKey === "im.message.receive_v1" || (Array.isArray(CONFIG.eventKeys) && CONFIG.eventKeys.length <= 1);
     let restartScheduled = false;
-    const scheduleOptionalRestart = () => {
+    const scheduleConsumerRestart = (baseMs, nextAttempt) => {
       if (shuttingDown || restartScheduled) return;
       restartScheduled = true;
-      const nextAttempt = (Date.now() - startedAt) >= healthyResetMs ? 0 : attempt;
-      const delayMs = Math.min(60_000, backoffBaseMs * (2 ** Math.min(nextAttempt, 5)));
+      const delayMs = Math.min(60_000, baseMs * (2 ** Math.min(nextAttempt, 5)));
       let timer = null;
       const cancelTimer = () => {
         if (timer) clearTimeout(timer);
@@ -269,6 +277,11 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
         if (!shuttingDown) startEventConsumer(eventKey, nextAttempt + 1);
       }, delayMs);
       timer.unref?.();
+      return delayMs;
+    };
+    const scheduleOptionalRestart = () => {
+      const nextAttempt = (Date.now() - startedAt) >= healthyResetMs ? 0 : attempt;
+      scheduleConsumerRestart(backoffBaseMs, nextAttempt);
     };
 
     child.on("error", (error) => {
@@ -288,6 +301,18 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
       shutdownCallbacks.delete(stopChild);
       if (!shuttingDown) {
         if (isPrimaryEventKey) {
+          const nextAttempt = (Date.now() - startedAt) >= healthyResetMs ? 0 : attempt;
+          if (sawRemoteBusConflict && nextAttempt < primaryConflictMaxRetries) {
+            const delayMs = scheduleConsumerRestart(primaryConflictBaseMs, nextAttempt);
+            log("WARN", "primary event consumer hit remote bus conflict; retrying", {
+              eventKey,
+              code,
+              attempt: nextAttempt + 1,
+              maxRetries: primaryConflictMaxRetries,
+              delayMs,
+            });
+            return;
+          }
           log("ERROR", "event consumer stopped unexpectedly", { eventKey, code });
           shutdown(code || 1);
         } else {

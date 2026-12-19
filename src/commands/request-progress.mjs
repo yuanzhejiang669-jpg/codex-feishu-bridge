@@ -112,5 +112,5 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
     });
   }
   schedule(delay || heartbeat());
-  return { describe, update, stop, drain: () => pending };
+  return { describe, update, stop, drain: () => pending, get phase() { return phase; } };
 }

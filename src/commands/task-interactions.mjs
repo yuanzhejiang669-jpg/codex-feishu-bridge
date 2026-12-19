@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { callFeishuTool } from "../claude/feishu-tools.mjs";
 import { sendInteractiveCard } from "../feishu/cards/action-cards.mjs";
-import { attachmentList, changeCard, choiceCard, confirmGoalCard, planCard, taskForm, waitingCard, resultCard } from "../feishu/cards/task-controls.mjs";
+import { attachmentList, changeCard, choiceCard, confirmGoalCard, planCard, taskForm, waitingCard, resultCard, sideFailureCard } from "../feishu/cards/task-controls.mjs";
+import { sideFailure, sideNotice } from "./side-failure.mjs";
 import { createAttachmentReceipt, waitForDelivery } from "./attachment-receipt.mjs";
 import { createPendingFiles } from "./pending-files.mjs";
 import { createRequestProgress, slowCommand } from "./request-progress.mjs";
@@ -355,12 +356,13 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       let publish;
       const ready = new Promise(resolve => { publish = resolve; });
       const closed = Promise.resolve(service.askSide(session, { kind: job.kind, prompt: sidePrompt(job.kind, data, session, options),
-        ownerEvent: job.kind === "btw" ? event : undefined,
+        ownerEvent: ["btw", "plan"].includes(job.kind) ? event : undefined,
         inheritedPrompt: sidePrompt(job.kind, data, session, { ...options, inherited: true }),
         attachments: job.files, onFallback: () => { job.fallback = true; },
         onProgress: job.progress.update,
         onResult: publish, onSearch: () => { job.searched = true; },
         onReview: native => { job.nativeReview = native; },
+        ...(job.kind === "recap" && { hasRecentText: Boolean(recentText(session)), onRecap: route => { job.recap = route; } }),
         signal: job.abort.signal, onQuestion: questions => askQuestions(event, session, job, questions) }));
       job.clients.push(closed);
       return Promise.race([ready, closed]);
@@ -386,7 +388,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (reason) return reply(event, reason + "本次没有提交。");
     const guard = stamp(session, kind === "plan");
     const job = { id: id(), kind, abort: new AbortController(), previous, files: [], notes: [], clients: [],
-      matches: kind === "btw" ? liveSessionCheck(runtime, chat, session, stamp) : s => guard === stamp(s, kind === "plan") };
+      matches: kind === "btw" || kind === "recap" ? liveSessionCheck(runtime, chat, session, stamp) : s => guard === stamp(s, kind === "plan") };
     running.set(chat, job);
     if (kind === "plan") retirePlan(chat, "正在重新规划 · 旧方案已失效");
     const timeout = kind === "btw" && engine !== "claude" ? null
@@ -436,6 +438,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       if (!job.matches(current(event))) return reply(event, EXPIRED);
       let text = String(result || "").trim();
       if (!text) throw new Error("empty reply");
+      if (kind === "recap") text += "\n\n" + (job.recap === "claude" ? "来自 Claude Code 原生 /recap。"
+        : job.recap === "codex" ? "依据 Codex 近期原生对话，由临时会话生成。" : "依据飞桥保存的近期文字生成。");
       if (job.fallback) text += "\n\n原生历史暂不可用，本次参考了飞桥近期文字。";
       if (kind !== "plan") {
         const name = { btw: "临时插问", recap: "进度回顾", review: job.nativeReview ? "Codex 原生审查" : "代码审查", explain: "变化说明" }[kind];
@@ -471,10 +475,24 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         await answer(event, planPreview(plan), "plan-" + plan.id);
       }
     } catch (error) {
-      progress.stop();
-      if (!job.abort.signal.aborted && error?.code === "SIDE_INPUT") return reply(event, error.message, "side-input");
+      const patchBusy = progress.stop();
+      clearTimeout(timeout);
+      job.finishing = true;
       if (!job.abort.signal.aborted || job.expired) {
-        await reply(event, job.expired ? "这次独立请求已超时，主任务未受影响。" : "当前引擎未完成独立请求，未改动主会话。请检查模型、登录和额度后重试。", key + "-failed");
+        const reason = sideFailure(error, job);
+        const ref = job.id.slice(0, 8);
+        const title = { btw: "临时插问", plan: "生成计划", recap: "进度回顾", review: "代码审查", explain: "变化说明" }[kind] + "未完成";
+        const notice = sideNotice(reason, progress.describe().field, ref);
+        log("WARN", "side request failed", { engine, kind, ref, reason, phase: progress.phase, elapsedMs: now() - openedAt });
+        job.failureTitle = title;
+        if (error?.code === "SIDE_INPUT") {
+          job.failureTitle = title.replace(/未完成$/, "未提交");
+          await reply(event, "附件已撤回、失效或读取不完整。本次未提交，请重新发送附件和要求。", "side-input");
+          return;
+        }
+        // A late status PATCH cannot be allowed to overwrite the error.
+        settled = !opening && !patchBusy && await replace(job.messageId, sideFailureCard(title, notice));
+        if (!settled) await reply(event, title + "\n" + notice, key + "-failed");
       }
     } finally {
       progress.stop();
@@ -486,10 +504,11 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       await progress.drain();
       if (!settled && job.messageId) {
         const notice = job.expired ? "本次请求已超时。" : job.abort.signal.aborted ? "本次请求已停止。" : "请求已结束，请查看本次回复。";
-        await replace(job.messageId, resultCard("独立请求", notice));
+        await replace(job.messageId, job.failureTitle
+          ? sideFailureCard(job.failureTitle, "请查看本次失败说明。") : resultCard("独立请求", notice));
       }
       const ends = await Promise.allSettled(job.clients);
-      if (settled && ends.some(end => end.status === "rejected")) log("WARN", "side client closed with an error", { engine, kind });
+      if (settled && !job.failureTitle && ends.some(end => end.status === "rejected")) log("WARN", "side client closed with an error", { engine, kind });
       if (recorded) runtime.clearActiveRunSafely?.(key, "independent-finished");
     }
   }
@@ -678,7 +697,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       form.receipt?.refresh();
       return reply(event, problem + "本次未提交，输入卡和清单保留，请处理后重新提交文字。");
     }
-    inbox.finish(event.chat_id, token, "已收到本次输入，下一条为普通消息。");
+    const inputName = { btw: "临时插问", follow: "继续插问", plan: "计划", adjust: "计划调整", steer: "补充要求", goal: "目标" }[form.kind];
+    inbox.finish(event.chat_id, token, `已收到${inputName || "本次"}输入，处理结果请看后续消息。下一条为普通消息。`);
     if (form.kind === "steer") {
       let steerAttachments;
       try { steerAttachments = await withNotice(event, "materials", () => materials.collect(event, form, [], session.id, form.guard)); }
@@ -841,7 +861,9 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   }
 
   function recap(event, session) {
-    if (!recentText(session)) return reply(event, "这条会话暂时没有可回顾的文字。");
+    const nativeHistory = engine === "codex" ? session.codexThreadId :
+      engine === "claude" && (session.claudeSessionId || session.claudeForkFrom);
+    if (!nativeHistory && !recentText(session)) return reply(event, "这条会话暂时没有可回顾的文字。");
     return side(event, session, "recap", "");
   }
 

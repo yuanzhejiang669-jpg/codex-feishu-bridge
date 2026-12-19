@@ -380,27 +380,51 @@ test("malformed task action payloads cannot be smuggled into message execution",
   }
 });
 
-test("H74-05 Windows process count includes the event bus, excludes other apps and avoids double counting",
+test("H74-05 Windows accounts for reused event buses, private memory and the sampler without double counting",
   { skip: process.platform !== "win32" }, async () => {
     const { spawnSync } = await import("node:child_process");
     const doc = fs.readFileSync(new URL("../docs/audit-and-upgrade-checklist.md", import.meta.url), "utf8");
     const part = doc.slice(doc.indexOf("$childrenByParent = @{}"), doc.indexOf("function Read-SharedLines("));
     assert.ok(part.includes("$busProcs") && !/Start-Process|Remove-Item|Stop-Process/i.test(part));
     const script = `$ErrorActionPreference='Stop'
-function Make-ProcessRow($name,$num,$parent,$line) {
-  [pscustomobject]@{Name=$name;ProcessId=$num;ParentProcessId=$parent;CommandLine=$line}
+function Make-ProcessRow($name,$num,$parent,$line,$exe='local',$born=1,$sessionId=2) {
+  [pscustomobject]@{Name=$name;ProcessId=$num;ParentProcessId=$parent;CommandLine=$line;ExecutablePath=$exe;CreationDate=$born;SessionId=$sessionId}
 }
 $allProcs = @(
   Make-ProcessRow 'node.exe' 1 0 'node codex-feishu-bridge.mjs'
-  Make-ProcessRow 'lark-cli.exe' 2 1 'event consume im.message.receive_v1'
-  Make-ProcessRow 'lark-cli.exe' 3 1 'event consume card.action.trigger'
+  Make-ProcessRow 'lark-cli.exe' 2 1 '--profile mock event consume im.message.receive_v1'
+  Make-ProcessRow 'lark-cli.exe' 3 1 '--profile mock event consume card.action.trigger'
   Make-ProcessRow 'lark-cli.exe' 4 2 'event _bus --profile mock'
   Make-ProcessRow 'lark-cli.exe' 5 111 'event _bus --profile unrelated'
   Make-ProcessRow 'conhost.exe' 6 4 'console'
   Make-ProcessRow 'codex.exe' 7 1 'app-server'
+  Make-ProcessRow 'node.exe' 8 0 'node codex-feishu-bridge.mjs'
+  Make-ProcessRow 'lark-cli.exe' 9 8 '--profile "second bot" event consume im.message.receive_v1'
+  Make-ProcessRow 'lark-cli.exe' 10 8 '--profile="second bot" event consume card.action.trigger'
+  Make-ProcessRow 'lark-cli.exe' 11 111 'event _bus --profile "second bot" --domain example' 'LOCAL'
+  Make-ProcessRow 'conhost.exe' 12 11 'console'
+  Make-ProcessRow 'lark-cli.exe' 13 111 'event _bus --profile "second bot"' 'other'
+  Make-ProcessRow 'lark-cli.exe' 14 111 'event _bus --profile mock-more'
+  Make-ProcessRow 'lark-cli.exe' 15 111 'event _bus'
+  Make-ProcessRow 'powershell.exe' $PID 7 'measure'
+  Make-ProcessRow 'conhost.exe' 16 $PID 'sampler child'
+  Make-ProcessRow 'lark-cli.exe' 17 111 'event _bus --profile mock' 'local' 1 3
+  Make-ProcessRow 'other.exe' 18 0 'unrelated'
+  Make-ProcessRow 'lark-cli.exe' 19 18 'event _bus --profile mock'
+  Make-ProcessRow 'other.exe' 111 0 'PID reused after the bus started' 'other' 2
+  Make-ProcessRow 'node.exe' 20 0 'node codex-feishu-bridge.mjs'
+  Make-ProcessRow 'lark-cli.exe' 21 20 '--profile shared event consume primary'
+  Make-ProcessRow 'node.exe' 22 0 'node codex-feishu-bridge.mjs'
+  Make-ProcessRow 'lark-cli.exe' 23 22 '--profile shared event consume primary'
+  Make-ProcessRow 'lark-cli.exe' 24 222 'event _bus --profile shared'
 )
 ${part}
-if (($larkProcs.ProcessId -join ',') -ne '2,3,4' -or ($conProcs.ProcessId -join ',') -ne '6' -or ($engProcs.ProcessId -join ',') -ne '7') {throw 'process-count mismatch'}`;
+if (($larkProcs.ProcessId -join ',') -ne '2,3,9,10,21,23,4,11' -or ($conProcs.ProcessId -join ',') -ne '6,12' -or ($engProcs.ProcessId -join ',') -ne '7') {throw 'process-count mismatch'}
+if ($reusedBusCount -ne 1 -or $larkMaxPerBot -ne 3) {throw 'wrong process attribution'}
+$privateByPid = @{ 2 = 1MB; 3 = 512KB }
+if ((Get-PrivateWorkingSetMiB @($larkProcs[0],$larkProcs[1])) -ne 1.5) {throw 'private working set unit mismatch'}
+if ($null -ne (Get-PrivateWorkingSetMiB $larkProcs)) {throw 'missing counters counted as zero'}
+if ((Get-PrivateWorkingSetMiB @()) -ne 0) {throw 'empty group mismatch'}`;
     const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script,"utf16le").toString("base64")],
       { windowsHide: true, timeout: 15000, encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);

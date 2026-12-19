@@ -1,5 +1,26 @@
 # 架构说明
 
+<a name="native-integration"></a>
+
+## 能力来源与接入边界
+
+**原生能力优先。** 飞桥把用户选定的会话、文字和附件交给本机引擎，再把引擎返回的事件转换成飞书卡片。三个引擎都通过本机命令行程序（CLI）启动。App Server、流式 JSON 和 ACP 描述的是飞桥与这些程序通信的方式。
+
+| 本机程序 | 接入方式 | 任务运行时点击「补充要求」 |
+| --- | --- | --- |
+| Codex CLI | [App Server](https://developers.openai.com/codex/app-server/) 通过标准输入输出接收请求 | [向指定线程的当前轮次发送 `turn/steer`](../src/commands/router.mjs) |
+| Claude Code CLI | [流式 JSON](https://code.claude.com/docs/en/cli-reference) 双向传递消息和事件 | [向正在运行的同一进程追加输入](../src/claude/cli-client.mjs)，沿用当前会话 |
+| Antigravity CLI | [Agent Client Protocol（ACP）](https://antigravity.google/docs/cli/acp/) 管理会话和请求 | [向活动会话再次发送 `session/prompt`](../src/antigravity/acp-client.mjs)，跟踪后续响应 |
+
+### 判断按钮实际做了什么
+
+- **原生接口**　Codex 的「补充要求」和 `/steer` 最终调用同一个原生接口。飞桥在提交前核对在途任务和所选附件，任务结束后不能把补充内容交给下一轮。
+- **飞桥适配**　[Claude 临时插问](claude-command-parity.md#claude-side-questions)沿用原生 `/btw` 的无工具规则。当前流式接口没有终端浮层，飞桥单独发送请求，有可用历史时从原会话派生临时分支。该分支不保存为可续接的 Claude 会话。飞桥负责更新进度卡、暂存近期问答供追问使用。
+- **飞桥本地操作**　[移除暂存附件](../src/commands/pending-files.mjs)只改变本次要提交的文件清单，保留源文件和飞书原消息，不调用模型。
+- **当前入口不支持**　Claude 插问无法按新路径打开文件。可随问题提供相关文字或图片，或回到主会话请求读取。主会话的完全访问权限不会给插问增加工具。
+
+`/help` 说明当前 Bot 在飞书里提供的操作。核对某项能力时按[维护原则](audit-and-upgrade-checklist.md#core-principles)对照同一引擎、同一种操作，并单独核实[权限与数据范围](configuration-and-security.md#side-permissions)。排查显示延迟时区分引擎事件、飞书接口回执和[终端实际可见时间](audit-and-upgrade-checklist.md#latency-checks)。
+
 ## 点击早于回执（v0.10.82）
 
 有些卡片在客户端可见时，发送方还没有拿到消息编号。`attachment-receipt.mjs` 记录本次发送完成信号。只在编号尚待核对时短暂等待。普通清单在当前聊天的附件锁内维持移除和取用顺序。表单对正在核对的移除请求逐一确认，任一项未通过时阻止同时提交。回执已到的正常点击沿用原路径。
@@ -76,9 +97,10 @@ Codex Feishu Bridge Desktop (Electron)
   -> 飞书开放平台 Bot
   -> lark-cli 长连接事件监听 + 可选 HTTPS Keep-Alive 直连发卡/回写（lark-secret.bin）
   -> codex-feishu-bridge.mjs（单 Bot 独立进程；启动后立即清除子进程环境中的 FEISHU_APP_SECRET）
-       ├── Codex 引擎        -> codex app-server --listen stdio://（30 分钟热池复用）
-       ├── Claude Code 引擎  -> claude --output-format stream-json --resume（30 分钟热会话复用）
-       └── Antigravity 引擎  -> agy acp（原生 ACP 协议，30 分钟热会话复用）
+  -> 本机 CLI 进程（仅列关键参数，三种引擎均支持 30 分钟空闲保活）
+       ├── Codex CLI        -> codex app-server --listen stdio://
+       ├── Claude Code CLI  -> claude -p --input-format stream-json --output-format stream-json --verbose
+       └── Antigravity CLI  -> agy acp --process-per-session
   -> 本机工作空间 / 引擎会话库 / 共享工具库 / 内置 feishu_bridge MCP
   -> Bridge 实时回写飞书进度卡片、交互控制卡片、公式与授权文件附件
 ```

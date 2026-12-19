@@ -1,10 +1,14 @@
+import { recapInput, recapSchema, recapText } from "./recap.mjs";
+
 // Fork the persisted transcript without ever resuming the parent's writer.
 // A native side request has its own client, so it cannot steal turn notifications.
 export async function askCodexSide(client, { provider, model, reasoning, cwd, kind, prompt, onQuestion,
   native = false, sourceId = "", inheritedPrompt, webSearch, protocol, attachments = [], signal, onFallback,
-  inheritTools = false, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress }) {
+  inheritTools = false, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress, onRecap, hasRecentText }) {
   const planning = kind === "plan";
   const review = kind === "review";
+  const recap = kind === "recap";
+  signal?.throwIfAborted();
   const research = native && (planning || kind === "btw");
   const side = native && kind === "btw" && inheritTools;
   client.denyServerRequests = !side;
@@ -18,7 +22,8 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
     ...(!review && { isolatedDynamicTools: true }),
     baseInstructions: "You are a temporary read-only assistant for a Feishu user. Answer the current question only. Never execute tasks, use external services or request secrets.",
     config: { mcp_servers: {}, features: { shell_tool: false,
-      ...(review && { view_image: false, image_generation: false, goals: false, multi_agent: false }) },
+      ...((review || recap) && { view_image: false, image_generation: false, goals: false, multi_agent: false }),
+      ...(recap && { hooks: false, memories: false, plugins: false, apps: false }) },
       web_search: "disabled", ...(review && model && { review_model: model }),
       ...(review && reasoning && { model_reasoning_effort: reasoning }) },
     ...(review && threadTier && { serviceTier: threadTier }),
@@ -37,6 +42,7 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
         : "Plan only. Never change files, run project code, or contact people."),
   } : restricted;
   let started, forked = false;
+  if (recap) prompt = await recapInput(client, { sourceId, signal, prompt, inheritedPrompt, hasRecentText, onProgress, onRecap });
   if (research && sourceId) {
     onProgress?.("restoring");
     try {
@@ -57,7 +63,7 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
   if (!started?.thread?.id || started.thread.id === sourceId || (model && started.model !== model) || started.modelProvider !== provider) {
     throw new Error("独立请求的模型或渠道与当前选择不一致");
   }
-  if ((research || review) && (started.thread.ephemeral !== true || started.sandbox?.type !== (side ? "dangerFullAccess" : "readOnly") ||
+  if ((research || review || recap) && (started.thread.ephemeral !== true || started.sandbox?.type !== (side ? "dangerFullAccess" : "readOnly") ||
       started.approvalPolicy !== "never" || (forked && started.thread.forkedFromId && started.thread.forkedFromId !== sourceId))) {
     throw new Error("独立请求的环境或来源与期望不一致");
   }
@@ -83,6 +89,7 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
   }
   if (!nativeReview) turn = await client.request("turn/start", {
     threadId: started.thread.id, model: started.model, ...(reasoning && { effort: reasoning }),
+    ...(recap && { outputSchema: recapSchema }),
     ...(research && turnTier && { serviceTier: turnTier }),
     ...(research && { approvalPolicy: "never", sandboxPolicy: side ? { type: "dangerFullAccess" } : { type: "readOnly", networkAccess: false } }),
     ...(planning && { collaborationMode: { mode: "plan", settings: {
@@ -93,12 +100,18 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
   }, 30000);
   onProgress?.("waiting");
   let text = "", plan = "", findings = "";
+  let failure;
   while (!client.closed) {
     signal?.throwIfAborted();
     const message = await client.nextNotification(1000);
     if (!message || message.params?.threadId !== started.thread.id) continue;
     const { item, turnId } = message.params;
     if (turnId && turnId !== turn.turn.id) continue;
+    if (message.method === "error") {
+      if (message.params.willRetry === true) onProgress?.("retry");
+      else failure = message.params.error;
+      continue;
+    }
     if (item && !side && (/toolcall|filechange|collab|imageGeneration/i.test(item.type || "") ||
         (!research && /commandexecution|websearch/i.test(item.type || "")))) {
       throw new Error("独立请求尝试调用工具，已停止");
@@ -107,13 +120,14 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
       const phase = codexProgress(message.method, item);
       if (phase) onProgress(phase);
     }
-    if (message.method === "item/completed" && item?.type === "agentMessage") text += item.text || "";
+    if (message.method === "item/completed" && item?.type === "agentMessage" && (!recap || item.phase !== "commentary")) text += item.text || "";
     if (nativeReview && turnId === turn.turn.id && message.method === "item/completed"
         && item?.type === "exitedReviewMode" && typeof item.review === "string") findings = item.review.trim();
     if (message.method === "item/completed" && item?.type === "webSearch" && item.status !== "failed") onSearch?.();
     if (message.method === "item/completed" && item?.type === "plan") plan = item.text || "";
     if (message.method === "turn/completed" && message.params.turn?.id === turn.turn.id) {
-      if (message.params.turn.status !== "completed") throw new Error("独立请求未完成");
+      if (message.params.turn.status !== "completed") throw new Error("独立请求未完成", { cause: message.params.turn.error || failure });
+      if (recap) return recapText(text);
       if (nativeReview) {
         if (!findings) throw new Error("原生审查未返回最终结论");
         return findings;
@@ -121,7 +135,7 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
       return (plan || text).trim();
     }
   }
-  throw new Error("独立请求已断开");
+  throw new Error("独立请求已断开", { cause: failure });
 }
 
 function codexProgress(method, item) {

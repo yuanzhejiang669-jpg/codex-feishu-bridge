@@ -12,6 +12,7 @@ import {
   wrapCodeBlock,
 } from "./primitives.mjs";
 import { runCardButtonElements } from "./run-card-buttons.mjs";
+import { safeSummary } from "../../commands/changes.mjs";
 import {
   appServerToolStatus,
   createRunActivity,
@@ -375,6 +376,17 @@ export function createRunCardRenderer(deps = {}) {
       return appendToolOutputDelta(state, params.itemId || params.processId, params.delta || "");
     }
 
+    if (state.goalMode && method === "turn/plan/updated" && Array.isArray(params.plan)) {
+      const current = params.plan.find(step => step?.status === "inProgress");
+      state.goalPlan = {
+        count: params.plan.length,
+        completed: params.plan.filter(step => step?.status === "completed").length,
+        current: truncateCardText(safeSummary(current?.step).replace(/\s+/g, " "), 120),
+      };
+      markModelEvent(state, "model_thinking");
+      return true;
+    }
+
     if (method === "item/plan/delta") {
       return appendToolOutputDelta(state, params.itemId, params.delta || "");
     }
@@ -408,6 +420,11 @@ export function createRunCardRenderer(deps = {}) {
 
     if (method === "turn/completed") {
       closeStreamingBlocks(state);
+      if (state.goalMode && state.goal?.status === "active") {
+        state.footer = "thinking";
+        markModelEvent(state, "goal_waiting");
+        return true;
+      }
       state.footer = "streaming";
       state.meta.durationMs = params.turn?.durationMs ?? Date.now() - state.startedAt;
       markModelEvent(state, "finalizing");
@@ -575,7 +592,10 @@ export function createRunCardRenderer(deps = {}) {
       ? [markdown(renderRunActivityMarkdown(state, Date.now(), displayToolName))]
       : [];
     const finalized = state.terminal !== "running";
-    elements.push(...renderRunBlocks(state.blocks, finalized, liveStatusElements));
+    // A long goal may fill the card with output. Keep live status above it so
+    // the card byte limit removes older detail before the current phase.
+    if (state.goalMode && !finalized) elements.unshift(...liveStatusElements);
+    elements.push(...renderRunBlocks(state.blocks, finalized, state.goalMode ? [] : liveStatusElements));
     if (finalized && state.formulaSources?.length) {
       elements.push(formulaSourcePanel(state.formulaSources));
     }
@@ -742,12 +762,16 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function goalRunHeaderMarkdown(state, goal, elapsed) {
-    const parts = [`状态：${goalStatusLabel(goal.status)}`, `运行：${elapsed}`];
+    const parts = [`运行：${elapsed}`];
+    if (state.goalTurnCount) parts.push(`本次第 ${state.goalTurnCount} 轮`);
     if (goal.tokensUsed) parts.push(`已用 ${formatNumber(goal.tokensUsed)} tokens`);
     if (goal.tokenBudget) parts.push(`预算 ${formatNumber(goal.tokenBudget)} tokens`);
     if (state.goalSteerCount) parts.push(`补充指令 ${formatNumber(state.goalSteerCount)} 条`);
+    const plan = state.terminal === "running" && state.goalPlan;
     return [
-      `**Codex goal：${goalStatusLabel(goal.status)}**`,
+      `**持续执行 · ${goalStatusLabel(goal.status)}**`,
+      ...(plan?.count ? [`计划进度 ${plan.completed}/${plan.count}` +
+        (plan.current ? ` · 正在做 ${escapeInlineMarkdown(plan.current)}` : "")] : []),
       "",
       truncateCardText(goal.objective, 800),
       "",
@@ -1507,13 +1531,14 @@ export function createRunCardRenderer(deps = {}) {
   function nativeGoalCardTitle(state) {
     const goal = normalizeGoal(state.goal || state.session.lastGoal);
     if (state.terminal === "error") return "Codex goal 失败";
+    if (state.terminal === "interrupted") return "Codex goal 已停止";
+    if (state.terminal === "running" && goal?.status === "complete") return "Codex goal 正在收尾";
     if (goal?.status === "complete") return "Codex goal 已完成";
     if (goal?.status === "paused") return "Codex goal 已暂停";
     if (goal?.status === "blocked") return "Codex goal 受阻";
     if (goal?.status === "usageLimited") return "Codex goal 使用量受限";
     if (goal?.status === "budgetLimited") return "Codex goal 预算受限";
     if (goal?.status === "active") return "Codex goal 进行中";
-    if (state.terminal === "interrupted") return "Codex goal 已停止";
     if (state.terminal === "done") return "Codex goal 已结束";
     return "Codex goal 进行中";
   }

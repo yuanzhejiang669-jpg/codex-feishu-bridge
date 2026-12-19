@@ -183,13 +183,14 @@ export function createCommandRouter(deps = {}) {
       return false;
     }
     const reply = (text) => sendMarkdown(event.chat_id, text, "delete-residue", event.message_id || event.id);
-    if (!isOwnerDmContext(ctx) || event.synthetic) throw new Error("仅支持主用户在私聊中手动核对历史残留。");
+    const userError = (message) => Object.assign(new Error(message), { userFacing: true });
+    if (!isOwnerDmContext(ctx) || event.synthetic) throw userError("仅支持主用户在私聊中手动核对历史残留。");
     const codex = CONFIG.engine === "codex";
     for (const [id, view] of residueViews) if (view.expiresAt <= Date.now()) residueViews.delete(id);
     const prior = residueViews.get(key);
     residueViews.delete(key);
-    if (confirm && (!prior || target !== prior.confirmText)) throw new Error(`确认不存在、已过期或不匹配，请重新 /delete ${mode} 预览。`);
-    if (activeCodexJobs.has(event.chat_id)) throw new Error("当前对话有任务运行，请稍后再核对。");
+    if (confirm && (!prior || target !== prior.confirmText)) throw userError(`确认不存在、已过期或不匹配，请重新 /delete ${mode} 预览。`);
+    if (activeCodexJobs.has(event.chat_id)) throw userError("当前对话有任务运行，请稍后再核对。");
     const approved = confirm ? prior.rows : null;
     let rows;
     try {
@@ -200,7 +201,7 @@ export function createCommandRouter(deps = {}) {
       } else {
         const shared = deps.sessionStore?.shared;
         const inspect = empty ? shared?.emptyNativeCache : shared?.deletedCacheResidue;
-        if (!inspect) throw new Error("此实例未启用受管会话库。");
+        if (!inspect) throw userError("此实例未启用受管会话库。");
         rows = inspect(ctx, approved);
       }
     } catch (error) {
@@ -391,11 +392,12 @@ export function createCommandRouter(deps = {}) {
         await sendMarkdown(chatId, `未知命令：\`${command.name}\`\n\n发送 \`/help\` 查看可用命令。`, "unknown-command", messageId);
       }
     } catch (error) {
-      log("ERROR", "command handling failed", {
+      const expected = Boolean(error?.userFacing || error?.code === "DELETE_PLAN_CHANGED");
+      log(expected ? "WARN" : "ERROR", expected ? "command validation rejected" : "command handling failed", {
         messageId,
         chatId,
         command: command?.name || "",
-        error: String(error?.stack || error),
+        error: expected ? errorText(error) : String(error?.stack || error),
       });
       const detail = truncateCardText(errorText(error), 1200);
       const replyMd = `**${ENGINE_LABEL} 指令失败（\`${command?.name || "/command"}\`）**\n\n${detail}`;

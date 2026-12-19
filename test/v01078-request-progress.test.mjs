@@ -49,6 +49,65 @@ function setup(t, engine = "codex") {
   return { tick, session, calls, logs, runs, result, notices, requests, runtime, tasks, run };
 }
 
+for (const [engine, cause, hint] of [
+  ["codex", { codexErrorInfo: "contextWindowExceeded" }, /上下文/],
+  ["claude", { message: "HTTP 401" }, /身份验证/],
+  ["antigravity", { message: "429" }, /过于频繁/],
+  ["codex", { message: "unsupported image format" }, /附件/],
+  ["codex", { message: "unusual response" }, /未收到可识别/],
+]) test("H83-03 " + engine + " safe single failure card " + hint, async t => {
+  const f = setup(t, engine);
+  const work = f.run();
+  await turn();
+  f.requests[0].onProgress("PRIVATE_STAGE");
+  f.result.reject(new Error("PRIVATE_ERROR", { cause: { ...cause, additionalDetails: "PRIVATE_TOKEN" } }));
+  await work;
+  const final = f.calls.at(-1);
+  assert.equal(final.id, f.calls[0].id);
+  assert.equal(final.card.header.template, "red");
+  assert.match(final.title, /临时插问未完成/);
+  assert.match(final.body, hint);
+  assert.match(final.body, /等待模型响应/);
+  const failed = f.logs.filter(x => x.name === "side request failed");
+  assert.equal(failed.length, 1);
+  assert.ok(final.body.includes(failed[0].data.ref));
+  assert.doesNotMatch(JSON.stringify([f.calls, f.logs, f.notices]), /PRIVATE_|请查看本次回复/);
+  assert.equal(f.notices.length + f.runs.size, 0);
+  assert.equal(f.requests.length, 1);
+});
+
+test("H83-03 delayed status write cannot overwrite a failure or hold the explanation", async t => {
+  const f = setup(t), slow = deferred(), send = f.runtime.larkJsonWithData;
+  f.runtime.larkJsonWithData = async (args, data) => {
+    if (args[1] === "PATCH" && data.content.includes("cancel_side")) await slow.promise;
+    return send(args, data);
+  };
+  const work = f.run("/plan");
+  await turn();
+  await f.tick(1500);
+  f.result.reject(new Error("ECONNRESET"));
+  await turn();
+  assert.match(f.notices[0], /连接中断/);
+  slow.resolve();
+  await work;
+  assert.match(f.calls.at(-1).title, /生成计划未完成/);
+  assert.doesNotMatch(f.calls.at(-1).body, /cancel_side|请查看本次回复/);
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.runs.size, 0);
+});
+
+test("H83-03 recap and timeout each finish once and never auto-replay", async t => {
+  const f = setup(t);
+  const work = f.run("/recap");
+  await turn();
+  await f.tick(181000);
+  await work;
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.runs.size, 0);
+  assert.match(JSON.stringify([f.calls, f.notices]), /超时/);
+  assert.doesNotMatch(JSON.stringify([f.calls, f.notices]), /请查看本次回复/);
+});
+
 for (const engine of ["codex", "claude", "antigravity"]) {
   test(engine + " H78-01 private question reports real phases, coalesces and never copies model output", async t => {
     const f = setup(t, engine);

@@ -26,6 +26,11 @@ export function createManagedCardClass({
     return text.includes("300317") || /sequence\s+number\s+compare\s+failed/i.test(text);
   }
 
+  function isTransientCardError(error) {
+    const text = String(error?.message || error || "");
+    return /\b300308\b|Server Internal Error|\b429\b|\b50[0234]\b|Feishu write outcome unknown|ETIMEDOUT|ECONNRESET|timed? out/i.test(text);
+  }
+
   return class ManagedCard {
     constructor(cardId, messageId) {
       this.cardId = cardId;
@@ -36,6 +41,8 @@ export function createManagedCardClass({
       this.inFlight = null;
       this.closed = false;
       this.lastFlushOk = true;
+      this.consecutiveFailures = 0;
+      this.backoffUntil = 0;
     }
 
     nextSequence(minimum = sequenceFloor()) {
@@ -120,10 +127,14 @@ export function createManagedCardClass({
       if (this.closed) return;
       this.pendingCard = card;
       if (this.inFlight) return;
-      // Bypass the throttle once, without a concurrent PUT or a stale timer.
-      if (this.firstBodyAt && !this.firstBodyAttempted) return void this.flush();
+      const nowMs = Date.now();
+      const backoffWait = this.backoffUntil > nowMs ? this.backoffUntil - nowMs : 0;
+      // Bypass the throttle once, without a concurrent PUT or a stale timer,
+      // unless transient server errors (e.g. Feishu 300308) requested backoff.
+      if (this.firstBodyAt && !this.firstBodyAttempted && backoffWait === 0) return void this.flush();
       if (this.pendingTimer) return;
-      const wait = this.lastFlushAt ? Math.max(0, cardThrottleMs - (Date.now() - this.lastFlushAt)) : 0;
+      const throttleWait = this.lastFlushAt ? Math.max(0, cardThrottleMs - (nowMs - this.lastFlushAt)) : 0;
+      const wait = Math.max(throttleWait, backoffWait);
       if (wait === 0) return void this.flush();
       this.pendingTimer = setTimeout(() => {
         this.pendingTimer = null;
@@ -157,6 +168,8 @@ export function createManagedCardClass({
         if (bodyAt) this.firstBodyAttempted = true;
         const delivered = () => {
           this.lastFlushOk = true;
+          this.consecutiveFailures = 0;
+          this.backoffUntil = 0;
           if (bodyAt) {
             this.firstBodyDelivered = true;
             log("INFO", "first answer card accepted", {
@@ -189,9 +202,16 @@ export function createManagedCardClass({
             }
           }
           this.lastFlushOk = false;
+          this.consecutiveFailures += 1;
+          const transient = isTransientCardError(finalError);
+          const backoffMs = transient
+            ? Math.min(30_000, Math.max(cardThrottleMs, 1000) * (2 ** Math.min(this.consecutiveFailures - 1, 5)))
+            : 0;
+          if (backoffMs > 0) this.backoffUntil = Date.now() + backoffMs;
           log("WARN", "card update failed", {
             cardId: this.cardId,
             sequence,
+            ...(backoffMs > 0 ? { backoffMs, consecutiveFailures: this.consecutiveFailures } : {}),
             error: String(finalError.message || finalError).slice(0, 1000),
           });
           return false;

@@ -842,14 +842,20 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch }) {
+  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText }) {
     const selected = settings(session);
     const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
-    const native = kind === 'btw' || kind === 'plan';
+    const recap = kind === 'recap';
+    const native = kind === 'btw' || kind === 'plan' ||
+      (recap && (session.claudeSessionId ? session.claudeSessionProvider : session.claudeForkProvider) === selected.provider);
     const source = native && !session.pendingProviderHandoff &&
       (!session.claudeSessionProvider || session.claudeSessionProvider === selected.provider)
       ? session.claudeSessionId || (session.claudeForkProvider === selected.provider && session.claudeForkFrom) || '' : '';
-    if (native && (session.claudeSessionId || session.claudeForkFrom) && !source) onFallback?.();
+    const nativeRecap = recap && Boolean(source);
+    if (recap) {
+      if (!source && hasRecentText === false) throw new Error('RECAP_EMPTY');
+      onRecap?.(nativeRecap ? 'claude' : 'recent');
+    } else if (native && (session.claudeSessionId || session.claudeForkFrom) && !source) onFallback?.();
     // Interactive /btw isn't available in stream-json. Resume a non-persistent
     // fork to include prior tool results without granting the question any tools.
     const client = createClient({
@@ -884,9 +890,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     signal.addEventListener('abort', stop, { once: true });
     try {
       signal.throwIfAborted();
-      const content = claudeContent(source && inheritedPrompt ? inheritedPrompt : prompt, attachments);
+      const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
+        : claudeContent(source && inheritedPrompt ? inheritedPrompt : prompt, attachments);
       onProgress?.(source ? 'restoring' : 'connecting');
-      const { result } = await (client.runTurn ? client.runTurn(content) : client.run(content));
+      const { result } = await (nativeRecap ? client.runTurn(content, { dispatchCommand: true })
+        : client.runTurn ? client.runTurn(content) : client.run(content));
+      if (nativeRecap && /unknown (?:slash )?command|not available in (?:print|non-interactive) mode/i.test(result)) {
+        throw new Error('RECAP_UNSUPPORTED');
+      }
       onResult?.(result);
       return result;
     } finally {
