@@ -83,6 +83,12 @@ export function createAttachmentIntake(deps = {}) {
   const limitersByChat = new Map();
   const ackStateByChat = new Map();
   const receiving = new Map();
+  // Delivery of the ordinary receipt consumes the acknowledgement, not the
+  // selection. Keep each partial batch tied only to its surviving file objects.
+  const partialBatches = new WeakMap();
+  function failuresForSelection(files) {
+    return [...new Set(files.map(file => partialBatches.get(file)).filter(Boolean))].flat();
+  }
 
   function effectiveAckDebounceMs() {
     const raw = ackDebounceMs ?? CONFIG?.attachmentAckDebounceMs ?? DEFAULT_ACK_DEBOUNCE_MS;
@@ -327,6 +333,7 @@ export function createAttachmentIntake(deps = {}) {
           const tagged = downloaded.map((item) => (
             enqueueSeq > 0 && !item.enqueueSeq ? { ...item, enqueueSeq } : item
           ));
+          if (failures.length) for (const file of tagged) partialBatches.set(file, failures);
           droppedCount = await pendingAttachmentStore.withAttachmentLock(chatId, () => {
             const added = pendingAttachmentStore.add(chatId, tagged, chatId === initialChatId ? sessionId : undefined);
             pendingAttachmentStore.cleanup(chatId);
@@ -378,6 +385,7 @@ export function createAttachmentIntake(deps = {}) {
   return {
     cancelPendingAck,
     consumePendingAck,
+    failuresForSelection,
     dispose,
     formatPendingAckMessage,
     sendPendingAck,

@@ -112,14 +112,16 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
     : rows.length ? "可继续发文件。移除只影响本次输入，原文件保留。" : "可以重新发文件，也可以直接提交文字。";
   return card(title, [
     ...(pages > 1 ? [noteMd(`第 ${page + 1} / ${pages} 页`)] : []),
-    ...rows.slice(offset, offset + ATTACHMENTS_PER_PAGE).map(({ id, file, state, inherited }, position) => {
+    ...rows.slice(offset, offset + ATTACHMENTS_PER_PAGE).map(({ id, file, state, inherited, messageCount }, position) => {
       const i = offset + position;
-      const label = state === "pending" ? "接收中（整条消息）" : state === "failed" ? "接收失败" + (file?.fileName ? " · " + attachmentName(file, i) : "")
+      const batch = messageCount > 1;
+      const receiving = batch ? `接收中（前 ${messageCount} 条消息，完成后可逐份移除）` : "接收中（整条消息）";
+      const label = state === "pending" ? receiving : state === "failed" ? "接收失败" + (file?.fileName ? " · " + attachmentName(file, i) : "")
         : state === "recalled" ? "已撤回" : state === "expired" ? "已过期"
         : attachmentName(file, i) + (inherited ? "（沿用）" : "");
       return { tag: "column_set", flex_mode: "none", horizontal_spacing: "small", columns: [
         { tag: "column", width: "weighted", weight: 3, elements: [{ tag: "div", text: plain(`${i + 1}. ${label}`) }] },
-        ...buttonRow([btn("移除", "file_drop", token + "." + id)]).columns,
+        ...buttonRow([btn(batch ? "移除整批" : "移除", "file_drop", token + "." + id)]).columns,
       ] };
     }),
     ...(nav.length ? [buttonRow(nav)] : []),

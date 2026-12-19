@@ -43,7 +43,7 @@ function pause() {
   return { wait, done };
 }
 
-function fixture(t, engine = "codex", ttl = 1800000) {
+function fixture(t, engine = "codex", ttl = 1800000, ackDebounceMs = 0) {
   let seq = 0;
   const session = { id: "c22aa003", engine, messages: [] };
   const store = createPendingAttachmentStore({ pendingTtlMs: ttl, sessionForChat: () => session.id });
@@ -84,7 +84,7 @@ function fixture(t, engine = "codex", ttl = 1800000) {
       });
     },
   };
-  runtime.attachmentIntake = createAttachmentIntake({ ...runtime, ackDebounceMs: 0,
+  runtime.attachmentIntake = createAttachmentIntake({ ...runtime, ackDebounceMs,
     watchUploads: e => f.tasks.watchCommand(e, "receiving"),
     enrichEvent: async e => e, formatAttachmentCounts: items => items.length + " 份文件",
     formatAttachmentFailureNotice: failures => failures.length ? "有下载失败" : "",
@@ -240,13 +240,17 @@ for (const engine of ["codex", "claude", "antigravity"]) {
     assert.equal(f.synthetic.length, 0);
   });
 
-  test(engine + " H79-03 preuploads and in-form steer share the visible selection", async t => {
+  test(engine + " H79-03 preuploads and in-form steer share the visible selection", { timeout: 3000 }, async t => {
     const f = fixture(t, engine);
     f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_active" });
     await f.upload(post([2018, 2019]));
+    const ready = pause();
+    f.onCard = view => { if (view.title === "补充要求 · 已接收 3 份附件") ready.done(view); };
     await f.click("ask_steer");
     await f.upload(post([2020]));
-    await f.press(f.list(), "file_drop", 1);
+    const list = await ready.wait;
+    assert.match(JSON.stringify(list.card), /2\. 2019年\.pdf/);
+    await f.press(list, "file_drop", 1);
     await f.text("/steer 继续");
     assert.equal(f.synthetic.length, 1);
     assert.equal(f.synthetic[0].targetRunMessageId, "om_active");
@@ -255,6 +259,66 @@ for (const engine of ["codex", "claude", "antigravity"]) {
     assert.equal(f.calls.length, 0);
   });
 }
+
+test("H79-03 late preuploads cannot redirect an earlier, named removal when the list expands", { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_active" });
+  await f.upload(post([2018]));
+  await f.upload(post([2019]));
+  const gate = pause(), ready = pause();
+  const original = f.store.waitForDownloads;
+  f.store.waitForDownloads = async (...args) => { await gate.wait; return original(...args); };
+  f.onCard = view => { if (view.title === "补充要求 · 已接收 3 份附件") ready.done(view); };
+  await f.click("ask_steer");
+  await f.upload(post([2020]));
+  const pending = f.list();
+  assert.match(JSON.stringify(pending.card), /2\. 2020年\.pdf/);
+  assert.match(JSON.stringify(pending.card), /前 2 条消息/);
+  assert.match(JSON.stringify(pending.card), /移除整批/);
+  gate.done();
+  const complete = await ready.wait;
+  assert.match(JSON.stringify(complete.card), /3\. 2020年\.pdf/);
+  await f.press(pending, "file_drop", 0);
+  assert.match(f.sent.at(-1), /失效/);
+  await f.press(pending, "file_drop", 1);
+  await f.text("/steer 只用之前发的两份");
+  assert.deepEqual(f.synthetic[0].steerAttachments.map(x => x.fileName), ["2018年.pdf", "2019年.pdf"]);
+});
+
+test("H79-02 a partial preupload stays incomplete after the ordinary receipt has been delivered", { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  f.missing.add("2019年.pdf");
+  await f.upload();
+  assert.match(f.sent.at(-1), /下载失败/);
+  await f.click("ask_plan");
+  await f.text("请使用全部资料");
+  assert.equal(f.calls.length, 0);
+  const view = f.list();
+  assert.match(JSON.stringify(view.card), /接收失败 · 2019年\.pdf/);
+  assert.equal(controls(view, "file_drop").length, 4);
+  await f.press(view, "file_drop", 3);
+  await f.text("只用这三份");
+  assert.deepEqual(f.calls[0].attachments.map(x => x.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+});
+
+test("H79-02 a pending receipt counts failures once and never leaks into the next input", async t => {
+  const f = fixture(t, "codex", 1800000, 60_000);
+  f.missing.add("2019年.pdf");
+  await f.upload();
+  await f.click("ask_btw");
+  await f.text("对比四份");
+  assert.equal(f.calls.length, 0);
+  const view = f.list();
+  assert.equal(controls(view, "file_drop").length, 4);
+  assert.equal(JSON.stringify(view.card).match(/接收失败/g)?.length, 1);
+  await f.press(view, "input_cancel");
+  f.missing.clear();
+  await f.upload(post([2019]));
+  await f.click("ask_btw");
+  await f.text("只看重发的");
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.calls[0].attachments.map(x => x.fileName), ["2019年.pdf"]);
+});
 
 test("H79-01 different download completion times preserve file order within a post", async t => {
   const f = fixture(t);

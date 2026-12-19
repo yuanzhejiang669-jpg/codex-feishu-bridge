@@ -88,8 +88,8 @@ export function createSideMaterials(runtime, now) {
   }
   // Keep a stable handle per upload (or per file in a multi-file message).
   // Neither a delayed download nor a stale click may retarget a neighbour.
-  function track(form, pending, inherited = false) {
-    const part = { id: key(), state: "pending", inherited };
+  function track(form, pending, inherited = false, messageCount = 1) {
+    const part = { id: key(), state: "pending", inherited, messageCount };
     (form.uploads ||= []).push(part);
     const finished = pending.then(entries => {
       if (!entries?.length) throw fileError();
@@ -107,7 +107,7 @@ export function createSideMaterials(runtime, now) {
       ? part.files.map(({ id, file, failed }) => ({ id, file: file || failed, inherited: part.inherited,
         state: failed ? "failed" : runtime.isMessageRecalled?.(file.messageId) ? "recalled"
           : file.receivedAt && now() - file.receivedAt > maxAge ? "expired" : "ready" }))
-      : [{ id: part.id, state: part.state }]);
+      : [{ id: part.id, state: part.state, messageCount: part.messageCount }]);
   }
   function problem(form) {
     const selected = rows(form);
@@ -143,7 +143,7 @@ export function createSideMaterials(runtime, now) {
     if (selected && (!selected.sessionId || selected.sessionId === form.sessionId)) {
       // Claim before waiting for text. Cancellation must not leave these
       // attachments in the ordinary conversation's next input.
-      if (selected.ids?.length) track(form, takeUploads(event, selected));
+      if (selected.ids?.length) track(form, takeUploads(event, selected), false, selected.ids.length);
       else if (selected.uploads) {
         for (const part of selected.uploads) {
           if (form.prior && part.inherited) continue;
@@ -165,8 +165,11 @@ export function createSideMaterials(runtime, now) {
       return store.dropSelected(event.chat_id, new Set(selected)) ? selected : [];
     });
     const missing = ids.size - new Set(files.map(f => f.messageId)).size;
-    const failures = [...(ack?.failures || [])];
-    while (failures.length < Math.max(missing, ack?.droppedCount || 0)) failures.push({});
+    // The ordinary receipt may have been sent already. Before it fires,
+    // both sources carry the same failure objects. Never count them twice.
+    const partial = runtime.attachmentIntake.failuresForSelection?.(files) || [];
+    const failures = [...new Set([...(ack?.failures || []), ...partial])];
+    while (failures.length < Math.max(missing + partial.length, ack?.droppedCount || 0)) failures.push({});
     return batch(files, failures);
   }
   async function collect(event, form, prior = [], sessionId, guard) {

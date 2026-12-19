@@ -17,6 +17,13 @@ async function directRequest(api, args, options, workspace, bodyOverride = undef
   if (flag("--as") !== "bot") return null;
   const [group, command, route] = args;
   if (group === "api") {
+    // Only the bridge's own card update shape. Do not turn arbitrary CLI
+    // PATCH requests, file arguments or dry runs into direct writes.
+    if (command === "PATCH") {
+      if (args.length !== 5 || args[3] !== "--as" || !/^\/open-apis\/im\/v1\/messages\/om_[\w-]+$/.test(route) ||
+          typeof bodyOverride?.content !== "string" || Object.keys(bodyOverride).length !== 1) return null;
+      return api.request(route, { ...options, method: "PATCH", body: bodyOverride });
+    }
     const endpoint = `${command} ${route}`;
     if (!/^(?:POST \/open-apis\/(?:im\/v1\/messages(?:\/[\w-]+\/reply)?|cardkit\/v1\/cards)|PUT \/open-apis\/cardkit\/v1\/cards\/[\w-]+|DELETE \/open-apis\/im\/v1\/messages\/[\w-]+|GET \/open-apis\/(?:contact\/v3\/users\/ou_\w+|im\/v1\/messages\/mget))$/.test(endpoint)) return null;
     const data = flag("--data");
