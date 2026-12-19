@@ -18,7 +18,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.76 仅面向 Windows 与 Linux，未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.77 仅面向 Windows 与 Linux，未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -93,6 +93,8 @@
 每个受管 Bot 以独立进程运行，由桌面客户端的 `supervisor` 统一采用无黑窗直接拉起并管理全生命周期：冷启动时以受控并发快速恢复已开启自启的 Bot；点击窗口关闭最小化到托盘；右键托盘选择 **退出客户端** 会检测活动任务并保护确认后再干净退出全部受管 Bot（同时保留 **仅退出界面** 选项供按需后台常驻），并支持登录自启、限频崩溃恢复与应用内更新保护。
 
 ## 飞书侧常用命令
+
+**[v0.10.77 附件清单与原生审查](apps/desktop/docs/release-0.10.77.md)**。点「先做计划」，在聊天框发文件，按清单核对并移除不需要的资料。填好原卡片文字再点「生成计划」，或直接在聊天框发一次要求。计划待确认时会列出选中的附件。Codex 代码审查优先使用原生接口。
 
 在主用户私聊点「先做计划」，看到「等待输入」后直接在飞书底部发送“把论文做成六页答辩汇报”。可改方案，核对后再点「确认执行」。同样可以用聊天框提交补充要求、临时插问和持续目标。每次只接收一条文字。卡片短表单继续可用。新会话根据开头的需求在本地取名，使用 `/rename` 可固定标题。
 
@@ -197,7 +199,8 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.76 更新说明（按引擎插问、计划附件与回复速度）](apps/desktop/docs/release-0.10.76.md)**
+- **[v0.10.77 更新说明（附件清单、移除资料与 Codex 原生审查）](apps/desktop/docs/release-0.10.77.md)**
+- [v0.10.76 更新说明（按引擎插问、计划附件与回复速度）](apps/desktop/docs/release-0.10.76.md)
 - **[v0.10.75 更新说明（聊天框输入、逐条移除排队消息、本地取名与首段正文优先）](apps/desktop/docs/release-0.10.75.md)**
 - **[v0.10.74 更新说明（三引擎先规划、临时插问、分支与代码变化）](apps/desktop/docs/release-0.10.74.md)**
 - [v0.10.73 更新说明（飞桥新图标与三引擎空缓存清理）](apps/desktop/docs/release-0.10.73.md)

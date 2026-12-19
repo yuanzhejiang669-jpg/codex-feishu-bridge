@@ -885,6 +885,7 @@ function handleRecallEvent(rawEvent) {
     return;
   }
   rememberRecalledMessage(messageId, { chatId, eventId, reason: "recall_event" });
+  bridgeRuntime.interactionFeatures?.tasks?.attachmentRecalled?.(chatId, messageId);
   const removedEvents = removePendingEventsByMessageId(messageId);
   void dropPendingAttachmentsByMessageId(messageId, chatId, cleanupClearedDownloads)
     .then((removedItems) => {

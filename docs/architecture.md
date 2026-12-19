@@ -1,5 +1,11 @@
 # 架构说明
 
+## 输入附件与代码审查（v0.10.77）
+
+`side-materials.mjs` 在下载前预留位置。每份已接收资料分配独立随机标识，按发送顺序展示。`attachment-receipt.mjs` 单独发送清单，合并正在传输时的后续变化，同一清单串行更新。下载较慢时先显示接收状态。只有经飞桥本身发送并返回的消息 ID 才能用于更新。提交不等待清单的网络回执，实际材料仍须完成下载和校验。原表单在提交前保持不变。
+
+Codex 审查使用新的只读临时线程，向 `review/start` 提交 `custom` 目标。创建线程时匹配当前模型、渠道和推理档位。只接受对应线程、对应轮次已完成的 `exitedReviewMode` 及成功终态，忽略重复的普通消息。接口明确拒绝该方法时才走一次 `turn/start` 并标记文字审查。其他错误不重放。详见 [Codex 协议](https://developers.openai.com/codex/app-server/) 和[同版本接口处理](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/turn_processor.rs#L474-L502)。
+
 ## 临时插问与规划的数据流（v0.10.76）
 
 1. `src/commands/chat-input.mjs` 在普通队列之前认领一次输入。`side-materials.mjs` 只处理同一主用户私聊的本次附件。先上传后发命令时只认领紧邻的上传消息，按消息 ID 取走对应文件和回执。先开卡再上传时先占位，再异步下载。普通消息入口不扫描磁盘，不启动额外模型请求。

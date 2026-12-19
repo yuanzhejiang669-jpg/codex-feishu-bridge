@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { callFeishuTool } from "../claude/feishu-tools.mjs";
 import { sendInteractiveCard } from "../feishu/cards/action-cards.mjs";
-import { changeCard, choiceCard, confirmGoalCard, planCard, taskForm, waitingCard, resultCard } from "../feishu/cards/task-controls.mjs";
+import { attachmentList, changeCard, choiceCard, confirmGoalCard, planCard, taskForm, waitingCard, resultCard } from "../feishu/cards/task-controls.mjs";
+import { createAttachmentReceipt } from "./attachment-receipt.mjs";
 import { createChatInput } from "./chat-input.mjs";
 import { createSideMaterials, sourceNotes } from "./side-materials.mjs";
 import { createQueueControls } from "./queue-controls.mjs";
@@ -178,6 +179,10 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     forms.set(key, { chat: event.chat_id, sender: event.sender_id, kind, sessionId: session.id, ...extra });
     return key;
   }
+  function validForm(form, session) {
+    return form.sessionId === session?.id && (form.matches ? form.matches(session) : form.guard === stamp(session))
+      && (form.kind !== "steer" || runtime.activeCodexJobs?.get(form.chat)?.messageId === form.runId);
+  }
   async function openForm(event, session, kind, extra = {}) {
     if (["plan", "goal", "adjust"].includes(kind) && busy(event.chat_id)) return reply(event, BUSY);
     if (running.get(event.chat_id)?.question) return reply(event, "请先回答或取消当前规划问题。");
@@ -185,9 +190,19 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const token = rememberForm(event, session, kind, { ...extra, guard: stamp(session, !live),
       matches: live ? liveSessionCheck(runtime, event.chat_id, session, stamp) : null });
     const form = forms.get(token);
-    materials.reserve(event, form);
+    const prior = kind === "adjust" ? drafts.get(form.chat)?.files
+      : kind === "follow" ? sideAnswers.get(form.answerId)?.files : undefined;
+    materials.reserve(event, form, prior);
     inbox.start(event.chat_id, token, form);
     const opened = await show(event, taskForm(kind, token, "", event, engine), "input-" + token, msg => { form.messageId = msg; });
+    if (opened && materials.accepts(kind) && forms.get(token) === form) {
+      form.receipt = createAttachmentReceipt({ event, form, token, materials, show, replace, reply, now, log,
+        active: () => forms.get(token) === form && pending.get(form.chat)?.token === token && validForm(form, current(event)) });
+      if (form.uploads?.length) {
+        if (form.uploads.some(part => part.state !== "pending")) form.receipt.refresh();
+        else form.receipt.pending();
+      }
+    }
     if (opened && event.buttonAt != null) log("INFO", "input card sent", { kind, buttonFormAckMs: now() - event.buttonAt });
     if (!opened) {
       if (!forms.get(token)) return;
@@ -261,6 +276,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         inheritedPrompt: sidePrompt(job.kind, data, session, { ...options, inherited: true }),
         attachments: job.files, onFallback: () => { job.fallback = true; },
         onResult: publish, onSearch: () => { job.searched = true; },
+        onReview: native => { job.nativeReview = native; },
         signal: job.abort.signal, onQuestion: questions => askQuestions(event, session, job, questions) }));
       job.clients.push(closed);
       return Promise.race([ready, closed]);
@@ -318,7 +334,11 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       if (!text) throw new Error("empty reply");
       if (job.fallback) text += "\n\n原生历史暂不可用，本次参考了飞桥近期文字。";
       if (kind !== "plan") {
-        const name = { btw: "临时插问", recap: "进度回顾", review: "代码审查", explain: "变化说明" }[kind];
+        const name = { btw: "临时插问", recap: "进度回顾", review: job.nativeReview ? "Codex 原生审查" : "代码审查", explain: "变化说明" }[kind];
+        if (kind === "review") {
+          const scope = input.partial ? "仅审查已显示的部分差异。" : "仅审查本次变更片段。";
+          text += "\n\n" + (job.nativeReview === false ? "当前接口不支持原生审查，已改用文字审查。" : "") + scope;
+        }
         const follow = kind === "btw" && engine !== "antigravity";
         const resultView = resultCard(name, safeSummary(text), follow ? event : null, job.id, job.searched);
         if (follow) {
@@ -342,7 +362,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       if (settled) { plan.messageId = job.messageId; delivered("patch"); }
       else if (await show(event, view, "plan-" + plan.id, msg => { plan.messageId = msg; })) delivered("card");
       else {
-        await answer(event, `**计划待确认**\n\n${plan.text}\n\n确认执行请发 /plan confirm ${plan.id}\n调整请发 /plan adjust 修改意见，取消请发 /plan cancel`, "plan-" + plan.id);
+        await answer(event, planPreview(plan), "plan-" + plan.id);
       }
     } catch (error) {
       if (!job.abort.signal.aborted && error?.code === "SIDE_INPUT") return reply(event, error.message, "side-input");
@@ -382,6 +402,11 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         entry.guard !== stamp(current(event))) return null;
     approvedFiles.delete(event.planInputId);
     try { return await materials.checked(entry.files); } catch { return null; }
+  }
+
+  function planPreview(plan) {
+    const attachments = plan.files.length ? `\n\n含 ${plan.files.length} 份附件\n${wrapCodeBlock(attachmentList(plan.files))}` : "";
+    return `**计划待确认**\n\n${plan.text}${attachments}\n\n确认执行请发 /plan confirm ${plan.id}\n调整请发 /plan adjust 修改意见，取消请发 /plan cancel`;
   }
 
   async function revise(event, session, action, token, extra = "", form) {
@@ -510,8 +535,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       return reply(event, EXPIRED);
     }
     if (form.kind === "answer") return submitAnswer(event, session, token, form.value || text);
-    if (!text || (form.matches ? !form.matches(session) : form.guard !== stamp(session))
-      || (form.kind === "steer" && runtime.activeCodexJobs?.get(event.chat_id)?.messageId !== form.runId)) {
+    if (!text || !validForm(form, session)) {
       inbox.finish(event.chat_id, token, EXPIRED);
       return reply(event, EXPIRED);
     }
@@ -580,6 +604,18 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         }
         case "ask_goal": return await openForm(event, session, "goal");
         case "ask_plan": return await openForm(event, session, "plan");
+        case "file_page":
+        case "file_drop": {
+          const [token, fileId] = arg.split(".");
+          const form = forms.get(token);
+          if (!form || form.chat !== chat || form.sender !== event.sender_id || !validForm(form, session)
+            || !form.receipt?.matches(parsed.cardMessageId)
+            || !(action === "file_page" ? form.receipt.jump(Number(fileId)) : materials.drop(form, fileId))) {
+            return await reply(event, "附件已移除或清单已失效，请查看最新清单。");
+          }
+          if (action === "file_drop") form.receipt.refresh();
+          return;
+        }
         case "input_cancel":
         case "goal_ok": {
           const form = forms.get(arg);
@@ -677,7 +713,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         const plan = drafts.get(chat);
         const arg = /^(confirm|adjust|answer|cancel)(?:\s+([\s\S]*))?$/.exec(rest);
         if (!rest && plan && stamp(session) === plan.guard) {
-          if (!await show(event, planCard(event, plan), "preview")) await answer(event, plan.text + "\n/plan confirm " + plan.id, "preview");
+          if (!await show(event, planCard(event, plan), "preview")) await answer(event, planPreview(plan), "preview");
         } else if (!rest) await openForm(event, session, "plan");
         else if (arg?.[1] === "cancel" && job?.kind === "plan") {
           abortJob(job); await reply(event, "规划已停止，未提交执行。");
@@ -693,12 +729,19 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     return true;
   }
 
+  function attachmentRecalled(chatId, messageId) {
+    const form = forms.get(pending.get(chatId)?.token);
+    if (form?.receipt && materials.rows(form).some(row => row.file?.messageId === messageId)) {
+      form.receipt.refresh();
+    }
+  }
+
   function dispose() {
     for (const job of running.values()) abortJob(job);
     inbox.dispose();
     for (const map of [drafts, sideAnswers, approvedFiles, forms, pending, tickets, failures, changes, allowances, latest]) map.clear();
   }
-  return { handleCard, handleCommand, prepareRun, finishRun, dispose, takeChatInput: inbox.take, queue, getRunGuard, takePlanFiles,
+  return { handleCard, handleCommand, prepareRun, finishRun, dispose, takeChatInput: inbox.take, queue, getRunGuard, takePlanFiles, attachmentRecalled,
     matches: (event, session) => allowed(event) && event.sessionGuard === stamp(session),
     hasChanges: (chat, session) => Boolean(session && findChanges(chat, session)?.files.length) };
 }

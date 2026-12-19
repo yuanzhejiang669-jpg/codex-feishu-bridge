@@ -165,6 +165,257 @@ for (const engine of engines) {
   });
 }
 
+function attachmentHarness(t, engine = "codex") {
+  const f = fixture(t, engine);
+  const delivered = [], byMessage = new Map();
+  f.runtime.larkJsonWithData = async (args, data) => {
+    const method = args[1];
+    const message = method === "POST" ? "om_card_" + (delivered.length + 1) : args[2].split("/").at(-1);
+    const view = JSON.parse(data.content);
+    const row = { method, message, view };
+    delivered.push(row);
+    if (f.block) await f.block(row);
+    assert.ok(Buffer.byteLength(data.content) < 28000);
+    if (f.failed?.(row)) return { code: 400 };
+    byMessage.set(message, view);
+    f.cards.push(view);
+    return { code: 0, data: { message_id: message } };
+  };
+  f.delivered = delivered;
+  f.waitForCard = async predicate => {
+    for (let i = 0; i < 200; i++) {
+      if (f.cards.some(predicate)) return;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail("timed out waiting for the expected attachment state");
+  };
+  f.receipt = () => {
+    const pair = [...byMessage].reverse().find(([, v]) => JSON.stringify(v).includes('"file_drop"'));
+    assert.ok(pair, "active attachment list");
+    const [message, view] = pair;
+    const drops = view.body.elements.flatMap(el => el.columns || []).flatMap(c => c.elements)
+      .map(el => el.behaviors?.[0]?.value).filter(v => v?.action === "file_drop");
+    return { message, view, drops, drop: (i, extra) => f.click(drops[i], { message_id: message, ...extra }) };
+  };
+  f.submit = async (card, text) => {
+    const button = card.body.elements.find(e => e.tag === "form").elements.find(e => e.tag === "button");
+    await f.click(undefined, { action_name: button.name, form_value: { text } });
+  };
+  return f;
+}
+
+for (const engine of engines) {
+  test(engine + " H77-01 receipt preserves draft, removes by id and carries exactly the selected files to execution", async t => {
+    const f = attachmentHarness(t, engine);
+    await f.action("ask_plan");
+    const form = f.latest();
+    const a = f.upload("file"), b = f.upload("file");
+    await f.receive(a);
+    await tick();
+    const first = f.receipt();
+    await f.receive(b);
+    await tick();
+    const list = f.receipt();
+    assert.equal(first.message, list.message);
+    assert.match(JSON.stringify(list.view), /已接收 2 份附件/);
+    assert.doesNotMatch(JSON.stringify(list.drops), /资料\.txt|not_a_callback|\.png|om_\d+"/);
+    assert.equal(f.delivered.filter(x => x.method === "POST").length, 2);
+    assert.ok(!f.delivered.some(x => x.method === "PATCH" && x.message === "om_card_1"));
+    await first.drop(0);
+    await tick();
+    assert.equal(f.receipt().drops[0].arg, list.drops[1].arg);
+    await first.drop(0);
+    assert.match(f.sent.at(-1), /已移除/);
+    await f.submit(form, "请依据这份资料规划汇报");
+    assert.deepEqual(f.requests[0].attachments.map(x => x.messageId), [b.message_id]);
+    assert.ok(fs.existsSync(f.file));
+    const plan = f.latest();
+    assert.match(JSON.stringify(plan), /含 1 份附件/);
+    assert.match(JSON.stringify(plan), /资料\.txt/);
+    await list.drop(1);
+    await f.click(getButton(plan, "确认执行"));
+    assert.equal(f.enqueued.length, 1);
+    assert.deepEqual((await f.tasks.takePlanFiles(buildSyntheticEvent(f.enqueued[0]))).map(x => x.messageId), [b.message_id]);
+  });
+
+  test(engine + " H77-01 pre-upload, adjust and remove inherited files without modifying the original", async t => {
+    const f = attachmentHarness(t, engine);
+    const e = f.upload("file");
+    f.tasks.takeChatInput(e, null);
+    f.runtime.pendingAttachmentStore.add(owner.chat_id, await f.runtime.downloadAllAttachments(e));
+    await f.action("ask_plan");
+    await f.waitForCard(v => JSON.stringify(v).includes("file_drop"));
+    assert.equal(f.receipt().drops.length, 1);
+    await f.text("按附件制定计划");
+    await f.click(getButton(f.latest(), "调整方案"));
+    await f.waitForCard(v => JSON.stringify(v).includes("沿用"));
+    assert.match(JSON.stringify(f.receipt().view), /沿用/);
+    await f.receipt().drop(0);
+    await f.receive(f.upload("image"));
+    await f.text("只按新发的图调整");
+    assert.deepEqual(f.requests.map(r => r.attachments.map(x => x.type)), [["file"], ["image"]]);
+    assert.doesNotMatch(JSON.stringify(f.latest()), /资料\.txt/);
+  });
+
+  test(engine + " H77-02 removal requires the original owner, chat, receipt, active input and channel", async t => {
+    const f = attachmentHarness(t, engine);
+    await f.action("ask_btw");
+    await f.receive(f.upload("file"));
+    await tick();
+    const list = f.receipt();
+    await list.drop(0, { operator_id: "ou_other" });
+    await list.drop(0, { message_id: "om_other" });
+    await f.action("file_drop", list.drops[0].arg, { chatId: "other", cardMessageId: list.message });
+    f.settings.provider = "elsewhere";
+    await list.drop(0);
+    f.settings.provider = "original";
+    await f.text("读附件");
+    assert.equal(f.requests[0].attachments.length, 1);
+    if (engine !== "antigravity") {
+      await f.click(getButton(f.latest(), "继续插问"));
+      await f.receive(f.upload("image"));
+      await tick();
+      await f.receipt().drop(0);
+      await f.text("再看图片");
+      assert.deepEqual(f.requests.at(-1).attachments.map(x => x.type), ["image"]);
+    }
+    await f.action("ask_btw");
+    await f.receive(f.upload("image"));
+    await tick();
+    await list.drop(0);
+    await f.text("只看这次的图");
+    assert.deepEqual(f.requests.at(-1).attachments.map(x => x.type), ["image"]);
+  });
+}
+
+test("H77-02 paging and removal use opaque, stable ids, with no resource key or active markup", async t => {
+  const f = attachmentHarness(t);
+  const initial = f.runtime.downloadAllAttachments;
+  f.runtime.downloadAllAttachments = async e => {
+    const [file] = await initial(e);
+    return Array.from({ length: 12 }, (_, index) => ({ ...file, fileName: [
+      "../private/article.txt", "C:\\private\\\u202etest.doc", "not_a_callback.png", "password=privatesecret",
+      "论".repeat(120) + ".pdf", "x\n<at id=all>hi.txt",
+    ][index] || "摘录" + index + ".md" }));
+  };
+  await f.action("ask_plan");
+  await f.receive(f.upload("file"));
+  await tick();
+  const first = f.receipt();
+  const body = JSON.stringify(first.view);
+  assert.doesNotMatch(body, /private|not_a_callback|202e|\u202e|privatesecret/);
+  assert.equal(first.drops.length, 4);
+  assert.match(body, /第 1 \/ 3 页/);
+  await f.click(getButton(first.view, "下一页"), { message_id: first.message });
+  await tick();
+  const second = f.receipt();
+  assert.match(JSON.stringify(second.view), /第 2 \/ 3 页/);
+  assert.match(JSON.stringify(second.view), /…\.pdf/);
+  const hostile = second.view.body.elements.flatMap(r => r.columns || []).flatMap(c => c.elements)
+    .find(e => e.text?.content?.includes("<at"));
+  assert.equal(hostile.text.tag, "plain_text");
+  await second.drop(0);
+  await f.text("整理提纲");
+  assert.equal(f.requests[0].attachments.length, 11);
+  assert.ok(!f.requests[0].attachments.some(a => a.fileName.endsWith(".pdf")));
+  for (const arg of ["", "file.pdf", "a".repeat(16), "a".repeat(16) + ".1", first.drops[0].arg + ".."]) {
+    assert.equal(parseRunButtonAction({ action_tag: "button", action_value: { ...first.drops[0], arg },
+      chat_id: owner.chat_id, message_id: first.message, operator_id: owner.sender_id }), null);
+  }
+});
+
+test("H77-02 a removed slow upload cannot come back, and a recalled one is not sent", async t => {
+  const f = attachmentHarness(t);
+  const initial = f.runtime.downloadAllAttachments;
+  let finish;
+  const gate = new Promise(resolve => { finish = resolve; });
+  f.runtime.downloadAllAttachments = async e => {
+    if (e.message_type === "image") await gate;
+    return initial(e);
+  };
+  await f.action("ask_plan");
+  const first = f.receive(f.upload("image"));
+  const next = f.upload("file");
+  await f.receive(next);
+  await tick();
+  const list = f.receipt();
+  assert.match(JSON.stringify(list.view), /接收中/);
+  await list.drop(0);
+  finish();
+  await first;
+  await tick();
+  assert.equal(f.receipt().drops.length, 1);
+  f.recalled.add(next.message_id);
+  f.tasks.attachmentRecalled(owner.chat_id, next.message_id);
+  await tick();
+  assert.match(JSON.stringify(f.receipt().view), /已撤回/);
+  await f.text("分析");
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.enqueued.length, 0);
+  assert.match(f.sent.at(-1), /撤回/);
+});
+
+test("H77-03 a failed file can be removed, a broken PATCH gets one fresh card and the stale one cannot remove", async t => {
+  const f = attachmentHarness(t);
+  const initial = f.runtime.downloadAllAttachments;
+  f.runtime.downloadAllAttachments = async e => e.message_type === "image" ? [] : initial(e);
+  await f.action("ask_btw");
+  await f.receive(f.upload("image"));
+  await tick();
+  const old = f.receipt();
+  assert.match(JSON.stringify(old.view), /接收失败/);
+  f.failed = row => row.method === "PATCH" && row.message === old.message;
+  await f.receive(f.upload("file"));
+  await tick();
+  const latest = f.receipt();
+  assert.notEqual(latest.message, old.message);
+  await old.drop(0);
+  assert.match(f.sent.at(-1), /失效/);
+  await latest.drop(0);
+  await f.text("请解释");
+  assert.deepEqual(f.requests.at(-1).attachments.map(x => x.type), ["file"]);
+  assert.equal(f.requests.length, 1);
+});
+
+test("H77-03 a delayed receipt never holds the model, reopens a form or overwrites a result", async t => {
+  const f = attachmentHarness(t);
+  await f.action("ask_plan");
+  const form = f.latest();
+  let finish;
+  const delay = new Promise(resolve => { finish = resolve; });
+  f.block = ({ view }) => view.header.title.content.includes("已接收") ? delay : undefined;
+  await f.receive(f.upload("image"));
+  await f.receive(f.upload("file"));
+  await f.submit(form, "根据资料制定计划");
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].attachments.length, 2);
+  assert.match(JSON.stringify(f.latest()), /计划待确认/);
+  finish();
+  await tick();
+  const firstReceipt = f.delivered.find(({ view }) => view.header.title.content.includes("已接收"));
+  const updates = f.delivered.filter(r => r.message === firstReceipt.message);
+  assert.deepEqual(updates.map(r => r.method), ["POST", "PATCH"]);
+  assert.equal(updates.at(-1).view.header.title.content, "附件清单已关闭");
+  assert.doesNotMatch(JSON.stringify(updates.at(-1)), /file_drop/);
+  assert.ok(f.delivered.filter(r => r.view.header.title.content.includes("计划待确认")).every(r => r.message !== firstReceipt.message));
+});
+
+test("H77-03 plain form does not create a list and attached steer removes only the selected file", async t => {
+  const f = attachmentHarness(t);
+  await f.action("ask_btw");
+  await f.text("解释术语");
+  assert.equal(f.delivered.filter(r => r.view.header.title.content.includes("附件")).length, 0);
+  f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_running" });
+  await f.action("ask_steer");
+  await f.receive(f.upload("file"));
+  await f.receive(f.upload("image"));
+  await tick();
+  await f.receipt().drop(0);
+  await f.text("只按图修改");
+  assert.deepEqual(f.enqueued[0].steerAttachments.map(x => x.type), ["image"]);
+  assert.equal(f.enqueued[0].targetRunMessageId, "om_running");
+});
+
 test("H76-02 slash requests consume only the immediately preceding private uploads", async t => {
   const f = fixture(t);
   const store = f.runtime.pendingAttachmentStore;

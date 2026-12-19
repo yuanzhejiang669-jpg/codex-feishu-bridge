@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { canSkipMessageEnrich } from "../feishu/message-enrich.mjs";
 import { partitionVisionAttachments } from "../attachments/vision-guard.mjs";
@@ -11,6 +12,7 @@ const PLAIN = /\.(?:txt|md|markdown|csv|tsv|log|js|mjs|cjs|tsx?|jsx|css|html?|py
 const fileError = () => Object.assign(new Error("附件已撤回、失效或读取不完整。请重新发送附件和要求。"), { code: "SIDE_INPUT" });
 const accepts = kind => ["plan", "adjust", "btw", "follow", "steer"].includes(kind);
 const reservation = Symbol("owner input uploads");
+const key = () => randomBytes(8).toString("hex");
 const fingerprint = s => [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join("/");
 
 export function createSideMaterials(runtime, now) {
@@ -62,15 +64,61 @@ export function createSideMaterials(runtime, now) {
       ? ["plan", "adjust"].includes(form.kind) : ["btw", "follow"].includes(form.kind));
     if (compatible || ids.length) event[reservation] = compatible ? form : { ids };
   }
-  function reserve(event, form) {
-    if (!accepts(form.kind) || form.kind === "steer") return;
+  // Keep a stable handle per upload (or per file in a multi-file message).
+  // Neither a delayed download nor a stale click may retarget a neighbour.
+  function track(form, pending, inherited = false) {
+    const part = { id: key(), state: "pending", inherited };
+    (form.uploads ||= []).push(part);
+    part.wait = pending.then(files => {
+      if (!files?.length) throw fileError();
+      part.files = files.map(file => ({ id: files.length === 1 ? part.id : key(), file }));
+      part.state = "ready";
+    }).catch(() => { part.state = "failed"; });
+    void part.wait.then(() => {
+      if (form.uploads.includes(part)) form.receipt?.refresh();
+    });
+    return part;
+  }
+  function rows(form) {
+    return (form.uploads || []).flatMap(part => part.files
+      ? part.files.map(({ id, file }) => ({ id, file, inherited: part.inherited,
+        state: runtime.isMessageRecalled?.(file.messageId) ? "recalled" : "ready" }))
+      : [{ id: part.id, state: part.state }]);
+  }
+  function drop(form, id) {
+    const parts = form.uploads || [];
+    for (const part of parts) {
+      if (part.files) {
+        const index = part.files.findIndex(entry => entry.id === id);
+        if (index < 0) continue;
+        part.files.splice(index, 1);
+      } else if (part.id !== id) continue;
+      if (!part.files?.length) parts.splice(parts.indexOf(part), 1);
+      return true;
+    }
+    return false;
+  }
+  function reserve(event, form, prior = []) {
+    if (!accepts(form.kind)) return;
+    if (prior.length) {
+      form.prior = prior;
+      for (const file of prior) track(form, checked([file]), true);
+    }
+    if (form.kind === "steer") return;
     const previous = candidates.get(event.chat_id);
     candidates.delete(event.chat_id);
     const selected = event[reservation] || (previous?.sender === event.sender_id && now() - previous.at <= maxAge ? previous : null);
     if (selected && (!selected.sessionId || selected.sessionId === form.sessionId)) {
       // Claim before waiting for text. Cancellation must not leave these
       // attachments in the ordinary conversation's next input.
-      form.uploads = selected.ids?.length ? [takeUploads(event, selected).then(checked).catch(() => null)] : selected.uploads;
+      if (selected.ids?.length) track(form, takeUploads(event, selected).then(checked));
+      else if (selected.uploads) {
+        for (const part of selected.uploads) {
+          if (form.prior && part.inherited) continue;
+          (form.uploads ||= []).push(part);
+          if (part.state === "pending") void part.wait.then(() => form.receipt?.refresh());
+        }
+      }
     }
   }
   async function takeUploads(event, slot) {
@@ -91,12 +139,14 @@ export function createSideMaterials(runtime, now) {
   async function collect(event, form, prior = [], sessionId, guard) {
     const slot = form || event[reservation];
     if ((slot?.sessionId && slot.sessionId !== sessionId) || (slot?.guard && slot.guard !== guard)) throw fileError();
-    const [uploaded, staged, direct] = await Promise.all([
-      takeUploads(event, slot), Promise.all(slot?.uploads || []),
+    const parts = slot?.uploads || [];
+    const [uploaded, , direct] = await Promise.all([
+      takeUploads(event, slot), Promise.all(parts.map(part => part.wait)),
       !event.synthetic && hasFile(event) ? download(event) : [],
     ]);
-    if (staged.some(row => !row)) throw fileError();
-    const files = await checked([...prior, ...uploaded, ...staged.flat(), ...direct]);
+    if (parts.some(part => part.state !== "ready")) throw fileError();
+    const staged = parts.flatMap(part => part.files.map(entry => entry.file));
+    const files = await checked([...(slot?.prior === prior ? [] : prior), ...uploaded, ...staged, ...direct]);
     if (files.length && partitionVisionAttachments(files).demotedImages.length) {
       throw Object.assign(fileError(), { message: "图片过多、过大或格式不支持。请缩小图片或分批发送，尚未提交。" });
     }
@@ -106,23 +156,22 @@ export function createSideMaterials(runtime, now) {
     if (!accepts(form?.kind) || !runtime.downloadAllAttachments) return;
     if (!runtime.attachmentIntake?.isAttachmentOnlyEvent(event) && !(hasFile(event) && !runtime.userTextFromContent?.(event.content, "post"))) return;
     if (!event._alreadyRemembered && runtime.rememberEvent?.(event.event_id || event.message_id, event.message_id)) return async () => {};
-    form.uploads ||= [];
-    if (form.uploads.length >= LIMIT) {
-      return async () => { await notify("本次已达到附件上限，请先提交或取消输入。"); };
+    if (rows(form).length >= LIMIT) {
+      return async () => { await notify("本次最多 12 份附件。这条没有加入，请移除不需要的附件后再发。"); };
     }
     // Reserve a position synchronously, even if downloads finish out of order.
-    const pending = Promise.resolve().then(async () => {
+    const part = track(form, Promise.resolve().then(async () => {
       const source = await verify();
       if (!source) throw fileError();
+      form.receipt?.pending();
       return download(source);
-    }).catch(() => null);
-    form.uploads.push(pending);
+    }));
     return async () => {
-      const files = await pending;
-      if (!files) await notify("附件没有成功加入，请取消本次输入后重发。");
+      await part.wait;
+      if (!form.receipt && part.state === "failed") await notify("附件没有成功加入，请取消本次输入后重发。");
     };
   }
-  return { accepts, observe, reserve, hasFile, stage, collect, checked, clear: () => candidates.clear() };
+  return { accepts, observe, reserve, hasFile, stage, collect, checked, rows, drop, clear: () => candidates.clear() };
 }
 
 // An uploaded text file can supply context even in Claude's tool-free /btw.

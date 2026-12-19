@@ -1,11 +1,12 @@
 import { buttonRow, RUN_BUTTON_MARKER } from "./run-card-buttons.mjs";
 import { markdown, noteMd, sliceSafeUtf16, wrapCodeBlock } from "./primitives.mjs";
+import { safeSummary } from "../../commands/changes.mjs";
 
 export const TASK_ACTIONS = new Set([
   "ask_steer", "ask_btw", "ask_plan", "ask_goal", "plan_edit", "plan_ok", "plan_cancel",
   "reply_choice", "changes", "explain_changes", "check_changes", "get_patch",
   "branch", "recap", "usage", "cancel_side", "follow_btw",
-  "input_cancel", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel",
+  "input_cancel", "file_drop", "file_page", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel",
   "ask_clear", "ask_chat_clear", "ask_stop_clear", "failure_info",
 ]);
 const TOKEN = /^[a-f0-9]{16}$/;
@@ -22,6 +23,8 @@ export function parseTaskSubmit(event) {
 }
 
 export function taskArg(action, arg) {
+  if (action === "file_drop") return /^[a-f0-9]{16}\.[a-f0-9]{16}$/.test(arg || "") ? arg : null;
+  if (action === "file_page") return /^[a-f0-9]{16}\.\d{1,2}$/.test(arg || "") ? arg : null;
   if (["input_cancel", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel", "failure_info"].includes(action)) {
     return TOKEN.test(arg || "") ? arg : null;
   }
@@ -62,14 +65,63 @@ export function taskForm(kind, id, description = "", event = null, engine = "cod
     noteMd(question ? note + scope : note),
     ...(chatInput ? [noteMd(kind === "answer"
       ? "也可以在聊天框直接回答这次提问，最多 2000 字。"
-      : (materials ? "有附件时，在聊天框先发图片或文件，再发文字。" : "") +
-        "聊天框最多 6000 字，下方表单最多 1000 字。10 分钟内有效，只接收一次文字。")] : []),
+      : (materials ? "有附件？先在飞书底部聊天框发图片或文件，在附件清单里核对、移除。下方小框只填文字。\n" : "") +
+        "填下方表单（最多 1000 字），或直接发到聊天框（最多 6000 字）。10 分钟内有效，只接收一次文字。")] : []),
     { tag: "form", name: "cfb_task_form", direction: "vertical", elements: [
       { tag: "input", name: "text", placeholder: plain(placeholder), required: true, max_length: 1000, width: "fill" },
       { tag: "button", name: "cfb_task_" + id, text: plain(submit), form_action_type: "submit",
         type: "primary_filled", width: "fill", size: "small" },
     ] },
     ...(chatInput ? [buttonRow([buttons(event)(kind === "answer" ? "取消规划" : "取消输入", "input_cancel", id)])] : []),
+  ]);
+}
+
+// Filenames are untrusted. Render plain basenames, never paths or resource keys.
+function attachmentName(file, index) {
+  const name = String(file?.fileName || "").split(/[\\/]/).at(-1)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").trim();
+  if (!name || (file.fileKey && name.includes(file.fileKey)) || /^(?:\d+-)?(?:img|file)_v?\d+_/i.test(name)) {
+    return (file.type === "image" ? "图片 " : "文件 ") + (index + 1);
+  }
+  const clean = safeSummary(name);
+  if (clean.length <= 48) return clean;
+  const suffix = clean.match(/\.[a-z0-9]{1,10}$/i)?.[0] || "";
+  return sliceSafeUtf16(clean, 46 - suffix.length) + "…" + suffix;
+}
+
+export function attachmentList(files) {
+  return (files || []).map((file, i) => `${i + 1}. ${attachmentName(file, i)}`).join("\n");
+}
+
+export const ATTACHMENTS_PER_PAGE = 4;
+export function attachmentCard(event, token, kind, rows, page = 0) {
+  const btn = buttons(event);
+  const offset = page * ATTACHMENTS_PER_PAGE;
+  const pages = Math.ceil(rows.length / ATTACHMENTS_PER_PAGE);
+  const nav = [];
+  if (page > 0) nav.push(btn("上一页", "file_page", token + "." + (page - 1)));
+  if (page + 1 < pages) nav.push(btn("下一页", "file_page", token + "." + (page + 1)));
+  const ready = rows.filter(row => row.state === "ready").length;
+  const failed = rows.some(row => row.state === "failed" || row.state === "recalled");
+  const title = INPUTS[kind][0] + " · " + (rows.length ? `已接收 ${ready} 份附件` : "未选附件");
+  const note = rows.length > 12 ? "超过 12 份，请先移除多余附件。"
+    : failed ? "有附件无法使用，请移除后按需重发。"
+    : ready < rows.length ? "正在接收，完成后自动更新。"
+    : rows.length ? "可继续发文件。移除只影响本次输入，原文件保留。" : "可以重新发文件，也可以直接提交文字。";
+  return card(title, [
+    ...(pages > 1 ? [noteMd(`第 ${page + 1} / ${pages} 页`)] : []),
+    ...rows.slice(offset, offset + ATTACHMENTS_PER_PAGE).map(({ id, file, state, inherited }, position) => {
+      const i = offset + position;
+      const label = state === "pending" ? "接收中…" : state === "failed" ? "接收失败" : state === "recalled" ? "已撤回"
+        : attachmentName(file, i) + (inherited ? "（沿用）" : "");
+      return { tag: "column_set", flex_mode: "none", horizontal_spacing: "small", columns: [
+        { tag: "column", width: "weighted", weight: 3, elements: [{ tag: "div", text: plain(`${i + 1}. ${label}`) }] },
+        ...buttonRow([btn("移除", "file_drop", token + "." + id)]).columns,
+      ] };
+    }),
+    ...(nav.length ? [buttonRow(nav)] : []),
+    noteMd(note + "\n回到上方卡片点「" + INPUTS[kind][2] + "」，或在聊天框发送要求。"),
+    buttonRow([btn("取消输入", "input_cancel", token)]),
   ]);
 }
 
@@ -134,8 +186,10 @@ export function resultCard(label, text, event = null, id = "", searched = false)
 export function planCard(event, plan) {
   const btn = buttons(event);
   return card("计划待确认", [
-    markdown(plan.text), noteMd((plan.files?.length ? `含 ${plan.files.length} 份附件，确认时会再次核对。` : "") +
-      "确认后按当前权限和渠道执行。30 分钟内有效，切换会话或提交新任务后请重新规划。"),
+    markdown(plan.text),
+    ...(plan.files?.length ? [{ tag: "hr" }, noteMd(`含 ${plan.files.length} 份附件，确认时会再次核对。`),
+      { tag: "div", text: plain(attachmentList(plan.files)) }] : []),
+    noteMd("确认后按当前权限和渠道执行。30 分钟内有效，切换会话或提交新任务后请重新规划。"),
     buttonRow([btn("确认执行", "plan_ok", plan.id, "primary_filled"),
       btn("调整方案", "plan_edit", plan.id), btn("取消计划", "plan_cancel", plan.id)]),
   ]);

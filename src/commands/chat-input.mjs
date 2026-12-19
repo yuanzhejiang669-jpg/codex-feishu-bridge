@@ -10,6 +10,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
     expiryTimers.delete(token);
     forms.delete(token);
     if (pending.get(chat)?.token === token) pending.delete(chat);
+    form?.receipt?.close(note);
     if (form?.messageId) void replace(form.messageId, receipt("输入已结束", note));
   }
   function cancel(chat, note = "已恢复普通聊天。") {
@@ -25,6 +26,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
       expiryTimers.delete(token);
       if (pending.get(chat)?.token === token) pending.delete(chat);
       forms.delete(token);
+      form.receipt?.close("本次输入已过期。");
       if (form.messageId) void replace(form.messageId, receipt("输入已过期", "已恢复普通聊天。需要时请重新打开。"));
     }, 10 * 60_000);
     timer.unref?.();
@@ -89,7 +91,10 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
   }
   function dispose() {
     materials?.clear();
-    for (const timer of expiryTimers.values()) clearTimeout(timer);
+    for (const [token, timer] of expiryTimers) {
+      clearTimeout(timer);
+      forms.get(token)?.receipt?.close("本次输入已结束。");
+    }
     expiryTimers.clear();
   }
   return { take, start, finish, cancel, dispose };
