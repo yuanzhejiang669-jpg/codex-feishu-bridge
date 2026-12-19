@@ -4,7 +4,7 @@ import path from "node:path";
 import { callFeishuTool } from "../claude/feishu-tools.mjs";
 import { sendInteractiveCard } from "../feishu/cards/action-cards.mjs";
 import { attachmentList, changeCard, choiceCard, confirmGoalCard, planCard, taskForm, waitingCard, resultCard } from "../feishu/cards/task-controls.mjs";
-import { createAttachmentReceipt } from "./attachment-receipt.mjs";
+import { createAttachmentReceipt, waitForDelivery } from "./attachment-receipt.mjs";
 import { createPendingFiles } from "./pending-files.mjs";
 import { createRequestProgress, slowCommand } from "./request-progress.mjs";
 import { createChatInput } from "./chat-input.mjs";
@@ -241,6 +241,16 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     return "已有" + label + "正在处理，请等待回复或在对应卡片上取消。";
   }
   async function openForm(event, session, kind, extra = {}) {
+    const priorJob = running.get(event.chat_id);
+    if (priorJob?.publishing && kind !== "steer" && kind !== "goal" && !priorJob.abort.signal.aborted) {
+      const guard = stamp(session, false);
+      const slot = pending.get(event.chat_id);
+      await waitForDelivery(priorJob.publishing);
+      session = current(event);
+      if (!allowed(event) || !session || guard !== stamp(session, false) || slot !== pending.get(event.chat_id)
+          || priorJob.abort.signal.aborted || (extra.planId && drafts.get(event.chat_id)?.id !== extra.planId)
+          || (extra.answerId && !sideAnswers.get(extra.answerId))) return reply(event, EXPIRED);
+    }
     const reason = conflict(event.chat_id, kind);
     if (reason) return reply(event, reason + "本次未打开新输入。");
     const previous = forms.get(pending.get(event.chat_id)?.token);
@@ -439,6 +449,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
           sideAnswers.set(job.id, { id: job.id, guard: stamp(current(event), false), chat, sender: event.sender_id, sessionId: session.id, files: job.files,
             history: [...previous, { question: safeSummary(input), answer: sliceSafeUtf16(safeSummary(text), 12000) }].slice(-20) });
         }
+        job.publishing = Promise.withResolvers();
         putAt = now();
         settled = !patchBusy && await replace(job.messageId, resultView);
         if (settled) delivered("patch");
@@ -451,6 +462,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         files: job.files, revision: input.revision || "" };
       drafts.set(chat, plan);
       const view = planCard(event, plan);
+      job.publishing = Promise.withResolvers();
       putAt = now();
       settled = !patchBusy && await replace(job.messageId, view);
       if (settled) { plan.messageId = job.messageId; delivered("patch"); }
@@ -469,6 +481,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       clearTimeout(timeout);
       clearQuestion(job);
       running.delete(chat);
+      job.publishing?.resolve();
       await waiting;
       await progress.drain();
       if (!settled && job.messageId) {
@@ -642,10 +655,14 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (!text?.trim()) return reply(event, "请填写文字后再提交，已选附件保留。");
     // Keep the input and its original deadline until admission succeeds.
     // A slow download can race cancellation, a new turn or a second request.
-    if (form.uploads?.some(part => part.state === "pending")) {
+    let verified = true;
+    if (form.verifyingEdits?.size || form.uploads?.some(part => part.state === "pending")) {
       form.submitting = true;
       try {
-        await withNotice(event, "materials", () => Promise.all(form.uploads.map(part => part.wait)));
+        const [edits] = await withNotice(event, "materials", () => Promise.all([
+          Promise.all(form.verifyingEdits || []), Promise.all((form.uploads || []).map(part => part.wait)),
+        ]));
+        verified = edits.every(Boolean);
       } finally { form.submitting = false; }
       if (forms.get(token) !== form) return;
       session = current(event);
@@ -654,7 +671,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         return reply(event, EXPIRED);
       }
     }
-    const problem = conflict(event.chat_id, form.kind) || materials.problem(form);
+    const problem = conflict(event.chat_id, form.kind)
+      || ((!verified || form.verifyingEdits?.size) && "移除结果尚未确认，请核对最新清单。") || materials.problem(form);
     if (problem) {
       form.retryable = true;
       form.receipt?.refresh();
@@ -692,6 +710,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const { action, chatId, cardMessageId, operatorOpenId, arg } = parsed;
     // Navigation rechecks the current receipt before selecting a page.
     if (action === "file_page") return true;
+    if (action === "file_drop" || action === "file_clear") {
+      const [token, fileId] = arg.split(".");
+      const form = forms.get(token);
+      return form ? form.chat === chatId && form.sender === operatorOpenId && form.receipt?.matches(cardMessageId)
+        && materials.rows(form).some(row => row.id === fileId) : pendingFiles.canRetry(parsed, token, fileId);
+    }
     const slot = pending.get(chatId);
     if (action === "task_input") {
       const form = forms.get(arg);
@@ -746,9 +770,20 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
           const [token, fileId] = arg.split(".");
           const form = forms.get(token);
           if (!form && await pendingFiles.act(event, parsed, token, fileId)) return;
-          if (!form || action === "file_clear" || form.chat !== chat || form.sender !== event.sender_id || !validForm(form, session)
-            || !form.receipt?.matches(parsed.cardMessageId)
-            || !(action === "file_page" ? form.receipt.jump(Number(fileId)) : materials.drop(form, fileId))) {
+          if (!form || action === "file_clear" || form.chat !== chat || form.sender !== event.sender_id || !validForm(form, session)) {
+            return await reply(event, "附件已移除或清单已失效，请查看最新清单。");
+          }
+          const apply = () => allowed(event) && forms.get(token) === form && validForm(form, current(event))
+            && form.receipt?.matches(parsed.cardMessageId)
+            && (action === "file_page" ? form.receipt.jump(Number(fileId)) : materials.drop(form, fileId));
+          const delivery = form.receipt?.pendingDelivery(parsed.cardMessageId);
+          let applied;
+          if (delivery) {
+            const check = delivery.then(apply).catch(() => false);
+            if (action === "file_drop") (form.verifyingEdits ||= new Set()).add(check);
+            try { applied = await check; } finally { form.verifyingEdits?.delete(check); }
+          } else applied = apply();
+          if (!applied) {
             return await reply(event, "附件已移除或清单已失效，请查看最新清单。");
           }
           if (action === "file_drop") form.receipt.refresh();

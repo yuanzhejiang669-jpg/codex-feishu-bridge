@@ -78,7 +78,11 @@ export function createPendingFiles({ runtime, materials, id, allowed, current, s
   async function act(event, parsed, token, arg) {
     const view = views.get(event.chat_id);
     if (!view || view.token !== token) return false;
-    const applied = await store.withAttachmentLock(view.chat, () => {
+    const applied = await store.withAttachmentLock(view.chat, async () => {
+      // Reserve the event's order against a following take in this chat.
+      // Sending a receipt never needs the attachment lock.
+      const delivery = valid(view, event) && view.receipt.pendingDelivery(parsed.cardMessageId);
+      if (delivery) await delivery;
       if (!valid(view, event) || !view.receipt.matches(parsed.cardMessageId)) return false;
       synchronize(view);
       if (views.get(view.chat) !== view) return false;
@@ -96,10 +100,15 @@ export function createPendingFiles({ runtime, materials, id, allowed, current, s
     if (!applied) await reply(event, "清单已变化或仍在下载，本次未移除。请核对最新清单，或发 /queue files。");
     return true;
   }
+  function canRetry(parsed, token, arg) {
+    const view = views.get(parsed.chatId);
+    return view?.token === token && view.sender === parsed.operatorOpenId && view.receipt.matches(parsed.cardMessageId)
+      && (parsed.action === "file_clear" ? view.revision === arg : view.rows.some(row => row.id === arg));
+  }
   function dispose() {
     stopped = true;
     unsubscribe?.();
     for (const view of views.values()) close(view, "本次暂存已结束。");
   }
-  return { present, act, dispose };
+  return { present, act, canRetry, dispose };
 }

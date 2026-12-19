@@ -18,7 +18,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.81 仅面向 Windows 与 Linux，未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.82 仅面向 Windows 与 Linux，未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -93,6 +93,8 @@
 每个受管 Bot 以独立进程运行，由桌面客户端的 `supervisor` 统一采用无黑窗直接拉起并管理全生命周期：冷启动时以受控并发快速恢复已开启自启的 Bot；点击窗口关闭最小化到托盘；右键托盘选择 **退出客户端** 会检测活动任务并保护确认后再干净退出全部受管 Bot（同时保留 **仅退出界面** 选项供按需后台常驻），并支持登录自启、限频崩溃恢复与应用内更新保护。
 
 ## 飞书侧常用命令
+
+**[v0.10.82 清单刚出现就能操作](apps/desktop/docs/release-0.10.82.md)**。如果你点「移除」时飞桥还在等清单的发送回执，飞桥会短暂等待，核对原卡后再处理。收到未移除提示时先核对清单再发文字。插问刚返回就点「继续插问」，也会给上一次回复留出确认时间。
 
 **[v0.10.81 加快卡片更新](apps/desktop/docs/release-0.10.81.md)**。附件清单、临时插问和计划结果优先使用已配置的 Bot 直连通道。未配置直连的 Bot 继续使用 Lark CLI。先发文件再开输入卡，部分失败的提示会保留。多条消息合并接收时会标明整批移除的范围。
 
@@ -207,6 +209,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.82 更新说明（移除附件与继续插问的快速点击）](apps/desktop/docs/release-0.10.82.md)**
 - **[v0.10.81 更新说明（加快附件、进度和结果卡片更新）](apps/desktop/docs/release-0.10.81.md)**
 - **[v0.10.80 更新说明（修正附件后快速重试与翻页）](apps/desktop/docs/release-0.10.80.md)**
 - **[v0.10.79 更新说明（普通附件清单、连续插问与会话隔离）](apps/desktop/docs/release-0.10.79.md)**

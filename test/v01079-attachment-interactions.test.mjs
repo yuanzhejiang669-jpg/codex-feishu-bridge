@@ -69,6 +69,7 @@ function fixture(t, engine = "codex", ttl = 1800000, ackDebounceMs = 0) {
       if (f.failed?.(args[1], card)) return { code: 1, ok: false };
       f.cards.push({ id, card, title: card.header.title.content });
       f.onCard?.(f.cards.at(-1));
+      if (f.beforeAck) await f.beforeAck(f.cards.at(-1), args[1]);
       return { code: 0, data: { message_id: id } };
     },
     async downloadAllAttachments(e) {
@@ -124,6 +125,200 @@ function fixture(t, engine = "codex", ttl = 1800000, ackDebounceMs = 0) {
   t.after(() => { f.hold?.done(); f.slow?.done(); tasks.dispose(); runtime.attachmentIntake.dispose(); });
   return f;
 }
+
+function holdReceipt(t, f, pattern, method = "POST") {
+  const visible = pause(), release = pause();
+  t.after(release.done);
+  f.beforeAck = async (view, verb) => {
+    if (verb !== method || !pattern.test(view.title)) return;
+    f.beforeAck = null;
+    visible.done(view);
+    await release.wait;
+  };
+  return { visible: visible.wait, release: release.done };
+}
+
+test("H82-01 a click preceding the ordinary receipt acknowledgement wins over the following take", async t => {
+  const f = fixture(t);
+  const ack = holdReceipt(t, f, /普通聊天.*4 份/);
+  await f.upload();
+  const list = await ack.visible;
+  const first = f.press(list, "file_drop", 1);
+  const taken = f.store.takePendingAttachments(owner.chat_id);
+  await tick();
+  assert.equal(f.items().length, 4);
+  assert.deepEqual(f.sent, []);
+  ack.release();
+  await first;
+  assert.deepEqual((await taken).map(file => file.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+});
+
+test("H82-01 an early clear still checks the originating message and live revision", async t => {
+  const f = fixture(t);
+  const ack = holdReceipt(t, f, /普通聊天/);
+  await f.upload();
+  const list = await ack.visible;
+  const wrong = f.press(list, "file_clear", 0, { cardMessageId: "om_foreign" });
+  await tick();
+  ack.release();
+  await wrong;
+  assert.equal(f.items().length, 4);
+  assert.match(f.sent.at(-1), /未移除/);
+});
+
+test("H82-01 a form submitted behind an early removal sees the verified selection", async t => {
+  const f = fixture(t);
+  await f.click("ask_plan");
+  const ack = holdReceipt(t, f, /先做计划.*4 份/);
+  await f.upload();
+  const list = await ack.visible;
+  const removing = f.press(list, "file_drop", 1);
+  const sending = f.text("按剩下的三份规划");
+  await tick();
+  assert.equal(f.calls.length, 0);
+  ack.release();
+  await Promise.all([removing, sending]);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.calls[0].attachments.map(file => file.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+});
+
+test("H82-01 an unverified removal blocks a concurrent form submission and leaves the actual selection intact", async t => {
+  const f = fixture(t);
+  await f.click("ask_plan");
+  const form = f.cards.at(-1);
+  const ack = holdReceipt(t, f, /先做计划.*4 份/);
+  await f.upload();
+  const list = await ack.visible;
+  const removing = f.press(list, "file_drop", 1, { cardMessageId: "om_foreign" });
+  const sending = f.text("按剩余的规划");
+  await tick();
+  ack.release();
+  await Promise.all([removing, sending]);
+  assert.equal(f.calls.length, 0);
+  assert.match(f.sent.join(" "), /未提交/);
+  await f.press(list, "file_drop", 1);
+  await throughCardHandler(f).submit(form, "evt_corrected");
+  assert.deepEqual(f.calls[0].attachments.map(file => file.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+});
+
+test("H82-01 cancellation while an early click awaits verification never submits or reopens a form", async t => {
+  const f = fixture(t);
+  await f.click("ask_btw");
+  const form = f.cards.at(-1);
+  const ack = holdReceipt(t, f, /临时插问.*4 份/);
+  await f.upload();
+  const list = await ack.visible;
+  const remove = f.press(list, "file_drop", 0);
+  const submit = f.text("看剩下的附件");
+  await f.press(form, "input_cancel");
+  ack.release();
+  await Promise.all([remove, submit]);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.tasks.takeChatInput(f.event("text", { text: "普通" }), null), undefined);
+});
+
+test("H82-01 reopening from an answer waits for delivery but never issues a second engine request", async t => {
+  const f = fixture(t);
+  const ack = holdReceipt(t, f, /^临时插问$/, "PATCH");
+  const sending = f.text("/btw 第一条");
+  const answer = await ack.visible;
+  const reopening = f.press(answer, "follow_btw");
+  await tick();
+  assert.equal(f.cards.filter(v => v.title.includes("等待输入")).length, 0);
+  ack.release();
+  await Promise.all([sending, reopening]);
+  assert.equal(f.cards.filter(v => v.title.includes("继续插问 · 等待输入")).length, 1);
+  assert.equal(f.calls.length, 1);
+});
+
+test("H82-01 a changed session cannot receive a delayed prompt from an older answer", async t => {
+  const f = fixture(t);
+  const ack = holdReceipt(t, f, /^临时插问$/, "PATCH");
+  const sending = f.text("/btw 第一条");
+  await ack.visible;
+  const reopening = f.click("ask_btw");
+  await tick();
+  f.session.id = "b12bb444";
+  ack.release();
+  await Promise.all([sending, reopening]);
+  assert.ok(!f.cards.some(v => v.title.includes("等待输入")));
+  assert.equal(f.calls.length, 1);
+});
+
+test("H82-01 a delayed receipt times out safely and permits a fresh click only after verification", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1700000000000 });
+  const f = fixture(t);
+  const { click } = throughCardHandler(f);
+  const ack = holdReceipt(t, f, /普通聊天/);
+  await f.upload();
+  const list = await ack.visible;
+  const early = click(list, "file_drop", { event_id: "evt_slow" });
+  await tick();
+  t.mock.timers.tick(1801);
+  await early;
+  assert.equal(f.items().length, 4);
+  assert.match(f.sent.at(-1), /未移除/);
+  ack.release();
+  await tick();
+  await click(list, "file_drop", { event_id: "evt_slow" });
+  assert.equal(f.items().length, 4);
+  await click(list, "file_drop", { event_id: "evt_retry" });
+  assert.deepEqual(f.items().map(row => row.fileName), ["2019年.pdf", "2020年.pdf", "2021年.pdf"]);
+});
+
+test("H82-01 a receipt that never returns cannot stall another chat or alter a switched session", async t => {
+  const f = fixture(t);
+  const ack = holdReceipt(t, f, /普通聊天/);
+  await f.upload();
+  const list = await ack.visible;
+  const removing = f.press(list, "file_clear");
+  await tick();
+  assert.equal(await f.store.withAttachmentLock("other", () => 21), 21);
+  const before = f.session.id;
+  f.session.id = "aa4411cc";
+  ack.release();
+  await removing;
+  assert.equal(f.items().length, 0);
+  f.session.id = before;
+  assert.equal(f.items().length, 4);
+});
+
+test("H82-01 an opener times out without replacing the current answer or consuming later attachments", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1700000000000 });
+  const f = fixture(t);
+  const ack = holdReceipt(t, f, /^临时插问$/, "PATCH");
+  const running = f.text("/btw 第一条");
+  await ack.visible;
+  const reopening = f.click("ask_btw");
+  await tick();
+  assert.deepEqual(f.sent, []);
+  t.mock.timers.tick(1801);
+  await reopening;
+  assert.match(f.sent.at(-1), /正在收尾.*未打开/);
+  await f.upload();
+  ack.release();
+  await running;
+  assert.equal(f.items().length, 4);
+  assert.ok(!f.cards.some(c => c.title.includes("等待输入")));
+});
+
+test("H82-01 a newly posted fallback receipt can be used before the replacement POST returns", async t => {
+  const f = fixture(t);
+  await f.upload();
+  const outdated = f.list();
+  f.failed = method => method === "PATCH";
+  const ack = holdReceipt(t, f, /普通聊天.*3 份/);
+  await f.press(outdated, "file_drop", 1);
+  const fresh = await ack.visible;
+  assert.notEqual(fresh.id, outdated.id);
+  const removing = f.press(fresh, "file_drop", 0);
+  await tick();
+  f.failed = null;
+  ack.release();
+  await removing;
+  await f.press(outdated, "file_drop", 2);
+  assert.deepEqual(f.items().map(row => row.fileName), ["2020年.pdf", "2021年.pdf"]);
+});
 
 test("H80-01 retry immediately through the actual handler, while the old submission and double submit stay blocked", async t => {
   const f = fixture(t);

@@ -1,11 +1,23 @@
 import { ATTACHMENTS_PER_PAGE, attachmentCard, resultCard } from "../feishu/cards/task-controls.mjs";
 
+// A callback can reach the event consumer before the sending process has
+// returned its acknowledgement. Wait only for that write, never for a model.
+export async function waitForDelivery(delivery) {
+  let timer;
+  try {
+    await Promise.race([delivery.promise, new Promise(resolve => {
+      timer = setTimeout(resolve, 1800);
+      timer.unref?.();
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
 // Never patch the form while typing. A separate, short-lived receipt is
 // updated in order, coalescing bursts without delaying submission or the model.
 export function createAttachmentReceipt({ event, form, token, materials, active, show, replace, reply, now, log }) {
   let messageId = "", serial = 0, delay, sending = false, dirty = false, closed = false;
   let notice = "", last = "", warned = false;
-  let page = 0;
+  let page = 0, opening;
   function available() {
     try { return !closed && active(); } catch { return false; }
   }
@@ -29,7 +41,13 @@ export function createAttachmentReceipt({ event, form, token, materials, active,
         let updated = false;
         if (messageId) updated = await replace(messageId, view);
         if (!updated && available() && !dirty) {
-          updated = await show(event, view, "uploads-" + token + "-" + ++serial, id => { messageId = id; });
+          opening = Promise.withResolvers();
+          try {
+            updated = await show(event, view, "uploads-" + token + "-" + ++serial, id => { messageId = id; });
+          } finally {
+            opening.resolve();
+            opening = null;
+          }
         }
         if (!available()) {
           dirty = true; // Finish a POST that returned after cancellation.
@@ -68,6 +86,7 @@ export function createAttachmentReceipt({ event, form, token, materials, active,
     clearTimeout(delay);
     notice = note;
     closed = true;
+    opening?.resolve();
     if (sending || messageId) {
       dirty = true;
       void redraw();
@@ -79,5 +98,10 @@ export function createAttachmentReceipt({ event, form, token, materials, active,
     refresh();
     return true;
   }
-  return { refresh, pending, close, jump, matches: id => Boolean(id && id === messageId && available()) };
+  // Never bind an id supplied by a callback. Recheck the returned id and
+  // chat/form ownership after waiting, including when a POST replaces a card.
+  function pendingDelivery(id) {
+    if (id && id !== messageId && opening && available()) return waitForDelivery(opening);
+  }
+  return { refresh, pending, close, jump, pendingDelivery, matches: id => Boolean(id && id === messageId && available()) };
 }
