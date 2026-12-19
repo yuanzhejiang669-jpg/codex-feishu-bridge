@@ -1,6 +1,6 @@
 {
   "name": "codex-feishu-bridge-desktop",
-  "version": "0.10.77",
+  "version": "0.10.78",
   "private": true,
   "description": "FeiBridge desktop console for local Codex, Claude and Antigravity assistants in Feishu",
   "desktopName": "codex-feishu-bridge.desktop",
@@ -33,10 +33,10 @@
     "dist:linux": "npm run proxy:install && npm run smoke:protocol-proxy && npm run generate:icons && npm run stage:engine && npm run prepare:linux-tools && node scripts/run-electron-builder.cjs --linux deb --x64 -c.productName=\"Codex Feishu Bridge\" --publish never && npm run checksums:linux && node scripts/verify-linux-release.cjs"
   },
   "devDependencies": {
-    "electron": "43.1.0",
+    "electron": "43.10.1",
     "electron-builder": "26.15.3",
     "png-to-ico": "3.0.2",
-    "sharp": "0.35.3"
+    "sharp": "0.35.6"
   },
   "build": {
     "extends": "electron-builder.yml"
@@ -53,6 +53,10 @@
     "axios": "1.21.1",
     "electron-updater": {
       "semver": "7.8.6"
+    },
+    "app-builder-lib": {
+      "tar": "8.1.10",
+      "semver@~7.7.3": "7.8.6"
     }
   }
 }

@@ -841,7 +841,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult }) {
+  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch }) {
     const selected = settings(session);
     const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
     const native = kind === 'btw' || kind === 'plan';
@@ -858,6 +858,24 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       model: selected.model, effort: selected.reasoning, permissionMode: 'plan',
       persistSession: false, disableMcp: true, tools: kind === 'plan' ? 'Read,Glob,Grep,WebSearch' : '', keepAlive: false,
       onPermission: async () => false,
+      onEvent: item => {
+        switch (item.type) {
+          case 'initialized': onProgress?.('waiting'); break;
+          case 'model_progress': onProgress?.('working'); break;
+          case 'text_delta': onProgress?.('generating'); break;
+          case 'upstream_silent': onProgress?.('silent'); break;
+          case 'api_retry': onProgress?.(item.delayMs > 0 ? 'retry' : 'silent'); break;
+          case 'compacting_started': onProgress?.('compacting'); break;
+          case 'compacted': onProgress?.('waiting'); break;
+          case 'tool_start':
+            if (item.name === 'WebSearch') {
+              onProgress?.('searching');
+              onSearch?.();
+            } else onProgress?.(['Read', 'Glob', 'Grep'].includes(item.name) ? 'reading' : 'tool');
+            break;
+          case 'tool_end': onProgress?.(item.error ? 'toolFailed' : 'toolDone'); break;
+        }
+      },
       onStarted: child => activeChildren.set(child.pid, { child, label: 'Claude side' }),
       onClosed: child => activeChildren.delete(child.pid),
     });
@@ -866,6 +884,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     try {
       signal.throwIfAborted();
       const content = claudeContent(source && inheritedPrompt ? inheritedPrompt : prompt, attachments);
+      onProgress?.(source ? 'restoring' : 'connecting');
       const { result } = await (client.runTurn ? client.runTurn(content) : client.run(content));
       onResult?.(result);
       return result;

@@ -5,6 +5,7 @@ import { callFeishuTool } from "../claude/feishu-tools.mjs";
 import { sendInteractiveCard } from "../feishu/cards/action-cards.mjs";
 import { attachmentList, changeCard, choiceCard, confirmGoalCard, planCard, taskForm, waitingCard, resultCard } from "../feishu/cards/task-controls.mjs";
 import { createAttachmentReceipt } from "./attachment-receipt.mjs";
+import { createRequestProgress, slowCommand } from "./request-progress.mjs";
 import { createChatInput } from "./chat-input.mjs";
 import { createSideMaterials, sourceNotes } from "./side-materials.mjs";
 import { createQueueControls } from "./queue-controls.mjs";
@@ -55,6 +56,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   const changes = timedMap(8, 30 * MIN, now);
   const allowances = timedMap(40, 30 * MIN, now);
   const running = new Map();
+  const notices = new Set();
   const creating = new Set();
   const stamp = (s, progress = true) => sessionStamp(s, runtime.effectiveSessionSettings(s), { progress });
   const current = event => runtime.getSession(event.chat_id, runtime.eventAccessContext?.(event, event.chat_id));
@@ -99,6 +101,39 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const plan = drafts.get(chat);
     drafts.delete(chat);
     if (plan?.messageId) void replace(plan.messageId, resultCard(reason, plan.text));
+  }
+
+  // The normal result still uses the original command channel. Only a long
+  // wait warrants a separate status card, never an extra engine request.
+  function watchCommand(event, name, rest) {
+    const label = slowCommand(name, rest);
+    if (!label || !config?.features?.cardButtons || !allowed(event)) return;
+    let messageId, posted = false;
+    const progress = createRequestProgress({ engine, kind: name, now, log,
+      delay: name === "/compact" ? 10000 : 2500,
+      active: () => allowed(event),
+      render: async status => {
+        const view = waitingCard(event, "", label, status);
+        if (messageId) return replace(messageId, view);
+        if (posted) return false;
+        posted = true;
+        return show(event, view, "wait-" + name, value => { messageId = value; });
+      } });
+    const finish = () => {
+      if (!notices.delete(finish)) return;
+      progress.stop();
+      if (!posted) return;
+      void Promise.resolve(progress.drain()).then(() => {
+        if (messageId) return replace(messageId, resultCard(label + " · 等待结束", "请以这次操作的实际回复为准。"));
+      }).catch(() => {});
+    };
+    notices.add(finish);
+    return finish;
+  }
+
+  async function withNotice(event, name, work) {
+    const finish = watchCommand(event, name);
+    try { return await work(); } finally { finish?.(); }
   }
 
   function findChanges(chat, session, token = "") {
@@ -231,6 +266,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         .map(c => ({ label: c.label, description: sliceSafeUtf16(String(c.description || ""), 75), token: remember(c.label) }));
       const wait = new Promise(resolve => { job.question = { resolve, chat: event.chat_id, ids: [token, ...choices.map(c => c.token)] }; });
       try {
+        job.progress.update("choice");
         const form = forms.get(token);
         const acceptText = job.kind === "plan";
         if (acceptText) inbox.start(event.chat_id, token, form, () => abortJob(job));
@@ -239,6 +275,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         }
         const value = await wait;
         if (!value) throw new Error("cancelled");
+        job.progress.update("continuing");
         answers[question.id] = { answers: [value] };
       } finally { clearQuestion(job); }
     }
@@ -258,6 +295,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   }
 
   function abortJob(job) {
+    job.progress?.stop();
     clearQuestion(job);
     job.abort.abort();
   }
@@ -275,6 +313,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         ownerEvent: job.kind === "btw" ? event : undefined,
         inheritedPrompt: sidePrompt(job.kind, data, session, { ...options, inherited: true }),
         attachments: job.files, onFallback: () => { job.fallback = true; },
+        onProgress: job.progress.update,
         onResult: publish, onSearch: () => { job.searched = true; },
         onReview: native => { job.nativeReview = native; },
         signal: job.abort.signal, onQuestion: questions => askQuestions(event, session, job, questions) }));
@@ -312,7 +351,19 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const recorded = runtime.recordActiveRunSafely?.({ chatId: chat, messageId: key, sessionId: session.id,
       startedAt: now(), cardId: "", cardMessageId: "" }, "independent-start");
     const label = { plan: "正在规划", btw: "正在回答插问", recap: "正在回顾进度", review: "正在审查代码", explain: "正在解释变化" }[kind];
-    const waiting = show(event, waitingCard(event, job.id, label), key, value => { job.messageId = value; });
+    const viewFor = status => waitingCard(event, job.id, label, status);
+    const progress = job.progress = createRequestProgress({ engine, kind, now, log,
+      active: () => running.get(chat) === job && allowed(event) && job.matches(current(event)),
+      render: async status => (await waiting) && !!job.messageId && !job.finishing && !job.abort.signal.aborted
+        && replace(job.messageId, viewFor(status)) });
+    const openedAt = now();
+    let opening = true;
+    const waiting = show(event, viewFor(progress.describe()), key, value => { job.messageId = value; })
+      .then(sent => {
+        opening = false;
+        if (!sent || !job.messageId) progress.stop();
+        return sent;
+      });
     let settled = false, resultAt, putAt;
     function delivered(via) {
       const at = now();
@@ -321,13 +372,21 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     }
     try {
       if (kind === "btw" || kind === "plan") {
+        progress.update("attachments");
         job.files = await materials.collect(event, form, files, session.id, form?.guard || guard);
-        if (job.files.length) job.notes = await sourceNotes(job.files);
+        if (job.files.length) {
+          progress.update("reading");
+          job.notes = await sourceNotes(job.files);
+        }
         if (!job.matches(current(event)) || (kind === "plan" && busy(chat))) return reply(event, EXPIRED);
       }
+      progress.update("connecting");
       const result = await ask(event, session, job, input, guard);
       resultAt = now();
-      await waiting;
+      clearTimeout(timeout);
+      job.finishing = true;
+      const patchBusy = progress.stop() || (opening && resultAt - openedAt >= 1500);
+      if (!patchBusy) await waiting;
       job.abort.signal.throwIfAborted();
       if (!job.matches(current(event))) return reply(event, EXPIRED);
       let text = String(result || "").trim();
@@ -346,9 +405,9 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
             history: [...previous, { question: safeSummary(input), answer: sliceSafeUtf16(safeSummary(text), 12000) }].slice(-20) });
         }
         putAt = now();
-        settled = await replace(job.messageId, resultView);
+        settled = !patchBusy && await replace(job.messageId, resultView);
         if (settled) delivered("patch");
-        else if (job.messageId && follow && await show(event, resultView, key + "-follow")) delivered("card");
+        else if ((patchBusy || (job.messageId && follow)) && await show(event, resultView, key + "-follow")) delivered("card");
         else await answer(event, `**${name}**\n\n${safeSummary(text)}`, key + "-answer");
         return;
       }
@@ -358,24 +417,28 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       drafts.set(chat, plan);
       const view = planCard(event, plan);
       putAt = now();
-      settled = await replace(job.messageId, view);
+      settled = !patchBusy && await replace(job.messageId, view);
       if (settled) { plan.messageId = job.messageId; delivered("patch"); }
       else if (await show(event, view, "plan-" + plan.id, msg => { plan.messageId = msg; })) delivered("card");
       else {
         await answer(event, planPreview(plan), "plan-" + plan.id);
       }
     } catch (error) {
+      progress.stop();
       if (!job.abort.signal.aborted && error?.code === "SIDE_INPUT") return reply(event, error.message, "side-input");
       if (!job.abort.signal.aborted || job.expired) {
         await reply(event, job.expired ? "这次独立请求已超时，主任务未受影响。" : "当前引擎未完成独立请求，未改动主会话。请检查模型、登录和额度后重试。", key + "-failed");
       }
     } finally {
+      progress.stop();
       clearTimeout(timeout);
       clearQuestion(job);
       running.delete(chat);
       await waiting;
+      await progress.drain();
       if (!settled && job.messageId) {
-        await replace(job.messageId, resultCard("独立请求", job.abort.signal.aborted ? "本次请求已停止。" : "请求已结束，请查看后续消息。"));
+        const notice = job.expired ? "本次请求已超时。" : job.abort.signal.aborted ? "本次请求已停止。" : "请求已结束，请查看本次回复。";
+        await replace(job.messageId, resultCard("独立请求", notice));
       }
       const ends = await Promise.allSettled(job.clients);
       if (settled && ends.some(end => end.status === "rejected")) log("WARN", "side client closed with an error", { engine, kind });
@@ -444,7 +507,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const label = sliceSafeUtf16((clean || "分支 · " + session.title).replace(/[\r\n\0]/g, " "), 70);
     creating.add(chat);
     try {
-      const binding = await forkBinding(runtime, event, session, summary);
+      const binding = await withNotice(event, "fork", () => forkBinding(runtime, event, session, summary));
       if (!binding) return reply(event, "还没有可继承的记录。请先在源会话完成一次对话。");
       if (guard !== stamp(current(event)) || busy(chat)) return reply(event, EXPIRED);
       const shared = runtime.sessionStore?.shared;
@@ -484,7 +547,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     let value;
     if (op === "git") {
       const cwd = session.codexWorkspace || session.claudeWorkspace || session.antigravityWorkspace || config.workspace;
-      try { value = keepChanges(chat, session, await readGit(cwd), true); }
+      try { value = keepChanges(chat, session, await withNotice(event, "git", () => readGit(cwd)), true); }
       catch { return reply(event, "当前工作区根目录没有可用的 Git 基线，或改动过大。未读取上级目录。"); }
     } else {
       value = findChanges(chat, session, key);
@@ -492,7 +555,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (!value) return reply(event, key ? EXPIRED : op === "git" ? "Git 没有返回已跟踪文件的变化。" :
       "当前会话没有可用的近期差异。引擎未回传、快照过期或程序重启时，可用 /diff git 核对整个仓库的已跟踪改动。");
     if (!value.files.length) return reply(event, "没有可展示的文本差异。受保护、二进制或过大的文件已跳过。");
-    if (op === "download") return download(event, value);
+    if (op === "download") return withNotice(event, "download", () => download(event, value));
     if (op === "review" || op === "explain") {
       const text = changeText(value);
       const partial = value.partial || value.hidden || text.length > 24000;
@@ -521,7 +584,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       const cached = allowances.get(event.chat_id);
       if (cached?.sessionId === session.id && cached.provider === session.providerOverride && cached.channel === selected.provider) limits = cached;
     } else if (engine === "antigravity" || selected.provider === "openai") {
-      try { limits = await service.askSide(session, { kind: "quota", signal: AbortSignal.timeout(18000) }); }
+      try { limits = await withNotice(event, "usage", () => service.askSide(session, { kind: "quota", signal: AbortSignal.timeout(18000) })); }
       catch { /* Never show a stale estimate or a raw account error. */ }
     }
     await answer(event, usageText(session, selected, engine, limits, busy(event.chat_id)), "usage");
@@ -542,7 +605,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     inbox.finish(event.chat_id, token, "已收到本次输入，下一条为普通消息。");
     if (form.kind === "steer") {
       let steerAttachments;
-      try { steerAttachments = await materials.collect(event, form, [], session.id, form.guard); }
+      try { steerAttachments = await withNotice(event, "materials", () => materials.collect(event, form, [], session.id, form.guard)); }
       catch { return reply(event, "补充资料不可用，未追加要求。请重新发送。"); }
       if (!form.matches(current(event)) || runtime.activeCodexJobs?.get(event.chat_id)?.messageId !== form.runId) {
         return reply(event, EXPIRED);
@@ -641,7 +704,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         case "reply_choice": return await input(event, session, arg, parsed.input);
         case "cancel_side": {
           const job = running.get(chat);
-          if (job?.id !== arg) return await reply(event, "这次请求已经结束。");
+          if (job?.id !== arg || job.finishing || job.abort.signal.aborted) return await reply(event, "这次请求已经结束。");
           abortJob(job);
           return await reply(event, "独立请求已取消，主任务不受影响。");
         }
@@ -681,7 +744,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const chat = event.chat_id;
     const session = runtime.getSession(chat, ctx);
     const rest = cmd.rest || "";
-    const job = running.get(chat);
+    const active = running.get(chat);
+    const job = active?.finishing || active?.abort.signal.aborted ? undefined : active;
     if (rest.length > 6000) { await reply(event, "输入过长，请缩短到 6000 字以内。"); return true; }
     switch (cmd.name) {
       case "/actions":
@@ -737,11 +801,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   }
 
   function dispose() {
+    for (const finish of notices) finish();
     for (const job of running.values()) abortJob(job);
     inbox.dispose();
     for (const map of [drafts, sideAnswers, approvedFiles, forms, pending, tickets, failures, changes, allowances, latest]) map.clear();
   }
-  return { handleCard, handleCommand, prepareRun, finishRun, dispose, takeChatInput: inbox.take, queue, getRunGuard, takePlanFiles, attachmentRecalled,
+  return { handleCard, handleCommand, prepareRun, finishRun, dispose, watchCommand, takeChatInput: inbox.take, queue, getRunGuard, takePlanFiles, attachmentRecalled,
     matches: (event, session) => allowed(event) && event.sessionGuard === stamp(session),
     hasChanges: (chat, session) => Boolean(session && findChanges(chat, session)?.files.length) };
 }

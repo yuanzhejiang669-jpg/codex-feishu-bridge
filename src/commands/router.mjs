@@ -239,6 +239,7 @@ export function createCommandRouter(deps = {}) {
   async function handleCommand(event, command) {
     const chatId = event.chat_id;
     const messageId = event.message_id || event.id || chatId;
+    let finishNotice;
     try {
       if (command.name === "/resume") command = { ...command, name: command.rest ? "/switch" : "/list" };
       if (event.synthetic && event.queueGuard) {
@@ -263,6 +264,7 @@ export function createCommandRouter(deps = {}) {
       if (INTERACTIVE_COMMANDS.has(command.name) && deps.interactionFeatures?.tasks) {
         return await deps.interactionFeatures.tasks.handleCommand(event, command, recordChatScope(chatId, event));
       }
+      finishNotice = deps.interactionFeatures?.tasks?.watchCommand?.(event, command.name, command.rest);
       const accessCtx = recordChatScope(chatId, event);
       if (command.name === "/cron") {
         await deps.handleCronCommand(event, command);
@@ -397,6 +399,8 @@ export function createCommandRouter(deps = {}) {
           await sendText(chatId, `${ENGINE_LABEL} 指令失败（${command?.name || "/command"}）：${detail}`, "command-error-fallback", messageId);
         } catch {}
       }
+    } finally {
+      finishNotice?.();
     }
   }
 

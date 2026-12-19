@@ -174,8 +174,13 @@ export function choiceCard(event, question, formId, choices, acceptText = false)
   return view;
 }
 
-export function waitingCard(event, id, label) {
-  return card(label, [buttonRow([buttons(event)("取消", "cancel_side", id)])]);
+export function waitingCard(event, id, label, progress) {
+  const rows = progress ? [
+    { tag: "div", text: plain(progress.field) },
+    noteMd(progress.note),
+  ] : [];
+  if (id) rows.push(buttonRow([buttons(event)("取消", "cancel_side", id)]));
+  return card(label, rows);
 }
 
 export function resultCard(label, text, event = null, id = "", searched = false) {

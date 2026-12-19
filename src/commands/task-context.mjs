@@ -17,6 +17,7 @@ export function taskHelp(engine) {
     "`/actions` 更多操作 · `/usage` 用量与可读取的额度 · `/recap` 回顾最近进度",
     "`/plan 目标` 只规划一次 · `/plan adjust 修改意见` 调整 · `/plan cancel` 取消 · 按卡片确认后才执行。纯文字时按提示使用 `/plan answer` 或 `/plan confirm`。",
     "`/btw 问题` 或 `/side 问题` 独立回答，可能消耗额度。`/btw cancel` 停止插问。`/steer 要求` 改变正在执行的主任务。",
+    "插问、计划、回顾、审查和解释各有进度及用时。取消只停止这次独立请求。要给主任务补文件，可点「补充要求」，在聊天框发文件，核对后点「追加要求」。",
     sideHelp[engine] + (engine === "antigravity" ? "" : " `/btw clear` 清除本会话的插问记忆。"),
     "`/fork 标题` 或 `/branch 标题` 从当前会话创建对话分支（共用文件）· `/fork summary 标题` 仅承接近期文字 · `/resume 序号或ID` 切换",
     "`/del`、`/rm` 是 `/delete` 的别名。`/help` 列出飞桥入口，其他指令能否运行取决于引擎提供的接口。",
@@ -28,10 +29,12 @@ export function taskHelp(engine) {
 
 export function sessionStamp(session, settings, { progress = true } = {}) {
   const s = session || {};
-  const identity = [s.id, s.engine, s.codexThreadId, s.claudeSessionId, s.antigravitySessionId,
-    s.codexWorkspace, s.claudeWorkspace, s.antigravityWorkspace,
+  // The first read of a new store can omit optional strings. Its second
+  // read normalizes them to "". This does not change the chat or its owner.
+  const identity = [s.id, s.engine, s.codexThreadId ?? "", s.claudeSessionId ?? "", s.antigravitySessionId ?? "",
+    s.codexWorkspace ?? "", s.claudeWorkspace ?? "", s.antigravityWorkspace ?? "",
     settings.provider, settings.accountAlias, settings.model, settings.reasoning, settings.permissionMode, settings.serviceTier];
-  if (progress) identity.push(s.messages?.length, s.messages?.at(-1)?.at, s.messages?.at(-1)?.content, s.initialGoal);
+  if (progress) identity.push(s.messages?.length, s.messages?.at(-1)?.at, s.messages?.at(-1)?.content, s.initialGoal ?? "");
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 32);
 }
 

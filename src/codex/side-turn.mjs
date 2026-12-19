@@ -2,7 +2,7 @@
 // A native side request has its own client, so it cannot steal turn notifications.
 export async function askCodexSide(client, { provider, model, reasoning, cwd, kind, prompt, onQuestion,
   native = false, sourceId = "", inheritedPrompt, webSearch, protocol, attachments = [], signal, onFallback,
-  inheritTools = false, disableMcp = false, turnTier, threadTier, onSearch, onReview }) {
+  inheritTools = false, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress }) {
   const planning = kind === "plan";
   const review = kind === "review";
   const research = native && (planning || kind === "btw");
@@ -38,6 +38,7 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
   } : restricted;
   let started, forked = false;
   if (research && sourceId) {
+    onProgress?.("restoring");
     try {
       started = await client.request("thread/fork", { ...options, threadId: sourceId, excludeTurns: true }, 30000);
       forked = true;
@@ -49,7 +50,10 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
     }
   }
   signal?.throwIfAborted();
-  if (!forked) started = await client.request("thread/start", { ...options, allowProviderModelFallback: false }, 30000);
+  if (!forked) {
+    onProgress?.("connecting");
+    started = await client.request("thread/start", { ...options, allowProviderModelFallback: false }, 30000);
+  }
   if (!started?.thread?.id || started.thread.id === sourceId || (model && started.model !== model) || started.modelProvider !== provider) {
     throw new Error("独立请求的模型或渠道与当前选择不一致");
   }
@@ -87,6 +91,7 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
     input: attachments.length ? protocol.inputItems({ attachments }, textInput)
       : [{ type: "text", text: textInput, text_elements: [] }],
   }, 30000);
+  onProgress?.("waiting");
   let text = "", plan = "", findings = "";
   while (!client.closed) {
     signal?.throwIfAborted();
@@ -97,6 +102,10 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
     if (item && !side && (/toolcall|filechange|collab|imageGeneration/i.test(item.type || "") ||
         (!research && /commandexecution|websearch/i.test(item.type || "")))) {
       throw new Error("独立请求尝试调用工具，已停止");
+    }
+    if (onProgress && turnId === turn.turn.id) {
+      const phase = codexProgress(message.method, item);
+      if (phase) onProgress(phase);
     }
     if (message.method === "item/completed" && item?.type === "agentMessage") text += item.text || "";
     if (nativeReview && turnId === turn.turn.id && message.method === "item/completed"
@@ -113,4 +122,26 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
     }
   }
   throw new Error("独立请求已断开");
+}
+
+function codexProgress(method, item) {
+  if (method === "item/agentMessage/delta" || method === "item/plan/delta") return "generating";
+  if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") return "working";
+  if (method === "item/commandExecution/outputDelta") return "command";
+  if (!item || (method !== "item/started" && method !== "item/completed")) return;
+  if (item.type === "agentMessage" || item.type === "plan") return "generating";
+  if (item.type === "reasoning" || item.type === "enteredReviewMode") return "working";
+  let phase;
+  switch (item.type) {
+    case "webSearch": phase = "searching"; break;
+    case "commandExecution": phase = "command"; break;
+    case "fileChange": phase = "editing"; break;
+    case "imageView": phase = "reading"; break;
+    case "contextCompaction": phase = "compacting"; break;
+    case "mcpToolCall":
+    case "dynamicToolCall": phase = "tool"; break;
+    default: return;
+  }
+  if (method === "item/started") return phase;
+  return ["failed", "declined", "cancelled"].includes(item.status) || item.success === false ? "toolFailed" : "toolDone";
 }
