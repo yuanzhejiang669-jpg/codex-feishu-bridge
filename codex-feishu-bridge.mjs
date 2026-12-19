@@ -832,7 +832,7 @@ const claudeBridge = CONFIG.engine === 'claude' ? createClaudeBridge({
 shutdownCallbacks.add(() => claudeBridge?.close());
 const antigravityBridge = CONFIG.engine === 'antigravity' ? createAntigravityBridge({
   config: CONFIG, getSession, getChatState, getChats: () => sessions.chats, resetSession, saveSessions, userText: userTextFromContent,
-  interruptedRuns: Object.values(activeRuns.runs),
+  interruptedRuns: Object.values(activeRuns.runs), isOwnerDm,
   sendMarkdown, activeChildren, activeJobs: activeCodexJobs, appendText: appendRunText,
   reduceEvent: reduceCodexJsonEvent, markPhase: markRunPhase, ensureDone: ensureRunDone,
   markInterrupted: markRunInterrupted, markError: markRunError, queueSummary, sharedSessions: sessionStore.shared, log,
@@ -1108,7 +1108,13 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   if (!event.synthetic && typeof pendingAttachmentStore !== "undefined" && typeof pendingAttachmentStore.waitForDownloads === "function") {
     await pendingAttachmentStore.waitForDownloads(chatId, { maxSeq: event.enqueueSeq });
   }
-  const pendingAttachments = event.synthetic ? retry?.attachments || [] : await withAttachmentLock(chatId, () => (
+  const planFiles = event.synthetic && event.planInputId
+    ? await bridgeRuntime.interactionFeatures.tasks.takePlanFiles(event) : [];
+  if (!planFiles) {
+    await sendText(chatId, "计划附件已失效或会话已切换，未执行。请重新规划。", "plan-files-expired", messageId);
+    return;
+  }
+  const pendingAttachments = event.synthetic ? retry?.attachments || planFiles : await withAttachmentLock(chatId, () => (
     event.enqueueSeq ? takePendingAttachments(chatId, { maxSeq: event.enqueueSeq }) : takePendingAttachments(chatId)
   ));
   const consumedAck = !event.synthetic && typeof attachmentIntake !== "undefined" ? attachmentIntake.consumePendingAck(chatId, { maxSeq: event.enqueueSeq }) : { failures: [] };

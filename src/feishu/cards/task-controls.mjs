@@ -4,7 +4,7 @@ import { markdown, noteMd, sliceSafeUtf16, wrapCodeBlock } from "./primitives.mj
 export const TASK_ACTIONS = new Set([
   "ask_steer", "ask_btw", "ask_plan", "ask_goal", "plan_edit", "plan_ok", "plan_cancel",
   "reply_choice", "changes", "explain_changes", "check_changes", "get_patch",
-  "branch", "recap", "usage", "cancel_side",
+  "branch", "recap", "usage", "cancel_side", "follow_btw",
   "input_cancel", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel",
   "ask_clear", "ask_chat_clear", "ask_stop_clear", "failure_info",
 ]);
@@ -27,7 +27,7 @@ export function taskArg(action, arg) {
   }
   if (action === "changes" && arg) return /^[a-f0-9]{16}(?:\.\d{1,3}\.\d{1,4})?$/.test(arg) ? arg : null;
   if (["check_changes", "explain_changes", "get_patch"].includes(action) && arg) return TOKEN.test(arg) ? arg : null;
-  if (["reply_choice", "plan_edit", "plan_ok", "plan_cancel", "cancel_side"].includes(action)) return TOKEN.test(arg) ? arg : null;
+  if (["reply_choice", "plan_edit", "plan_ok", "plan_cancel", "cancel_side", "follow_btw"].includes(action)) return TOKEN.test(arg) ? arg : null;
   if (action === "branch") return /^[a-f0-9-]{8,36}$/i.test(arg) ? arg : null;
   return arg ? null : "";
 }
@@ -43,21 +43,27 @@ function buttons(event) {
 }
 const INPUTS = {
   steer: ["补充要求", "追加到正在运行的任务，任务结束后自动失效。", "追加要求", "例如，把结论放到第一页"],
-  btw: ["临时插问", "独立回答，主任务继续。只参考最近的对话文字。", "提问", "例如，什么是消融实验？"],
+  btw: ["临时插问", "独立回答，主任务继续。", "提问", "例如，这次改动会影响哪些人？"],
+  follow: ["继续插问", "接着这条插问和原附件聊，主任务继续。", "继续提问", "例如，能举个例子吗？"],
   plan: ["先做计划", "先预览方案，确认后再交给当前会话执行。", "生成计划", "希望完成什么？有什么限制？"],
   adjust: ["调整方案", "提交后重新规划，旧方案将失效。", "更新计划", "例如，保留第一步，换掉第二步"],
   goal: ["持续执行", "先核对目标，确认后交给当前引擎执行，可能持续消耗额度。", "预览目标", "写下目标与完成条件"],
   answer: ["需要你选择", "只回复这次提问，不授权工具操作。", "回复", "输入你的选择"],
 };
-export function taskForm(kind, id, description = "", event = null) {
+export function taskForm(kind, id, description = "", event = null, engine = "codex") {
   const [title, note, submit, placeholder] = INPUTS[kind];
   const chatInput = Boolean(event);
+  const question = kind === "btw" || kind === "follow";
+  const materials = question || kind === "plan" || kind === "adjust" || kind === "steer";
+  const scope = engine === "claude" ? "可结合已有对话、图片和文本资料。Claude 插问不联网、不调用工具。"
+    : "可参考已有对话、读文件并按渠道能力联网。仍共用工作区，明确要求修改会影响实际文件。";
   return card(chatInput ? title + " · 等待输入" : title, [
     ...(description ? [{ tag: "div", text: plain(sliceSafeUtf16(description, 1800)) }] : []),
-    noteMd(note),
+    noteMd(question ? note + scope : note),
     ...(chatInput ? [noteMd(kind === "answer"
       ? "也可以在聊天框直接回答这次提问，最多 2000 字。"
-      : "直接在聊天框发下一条文字（最多 6000 字），或填下方短表单。10 分钟内有效，只接收一次。")] : []),
+      : (materials ? "有附件时，在聊天框先发图片或文件，再发文字。" : "") +
+        "聊天框最多 6000 字，下方表单最多 1000 字。10 分钟内有效，只接收一次文字。")] : []),
     { tag: "form", name: "cfb_task_form", direction: "vertical", elements: [
       { tag: "input", name: "text", placeholder: plain(placeholder), required: true, max_length: 1000, width: "fill" },
       { tag: "button", name: "cfb_task_" + id, text: plain(submit), form_action_type: "submit",
@@ -120,14 +126,16 @@ export function waitingCard(event, id, label) {
   return card(label, [buttonRow([buttons(event)("取消", "cancel_side", id)])]);
 }
 
-export function resultCard(label, text) {
-  return card(label, [markdown(text)]);
+export function resultCard(label, text, event = null, id = "", searched = false) {
+  return card(label, [markdown(text), ...(searched ? [noteMd("引擎已调用网页搜索，请核对回答中的来源。")] : []), ...(event && id
+    ? [buttonRow([buttons(event)("继续插问", "follow_btw", id)])] : [])]);
 }
 
 export function planCard(event, plan) {
   const btn = buttons(event);
   return card("计划待确认", [
-    markdown(plan.text), noteMd("确认后按当前权限和渠道执行。30 分钟内有效，切换会话或提交新任务后请重新规划。"),
+    markdown(plan.text), noteMd((plan.files?.length ? `含 ${plan.files.length} 份附件，确认时会再次核对。` : "") +
+      "确认后按当前权限和渠道执行。30 分钟内有效，切换会话或提交新任务后请重新规划。"),
     buttonRow([btn("确认执行", "plan_ok", plan.id, "primary_filled"),
       btn("调整方案", "plan_edit", plan.id), btn("取消计划", "plan_cancel", plan.id)]),
   ]);

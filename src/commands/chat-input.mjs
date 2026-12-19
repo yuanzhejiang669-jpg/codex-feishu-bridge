@@ -1,6 +1,6 @@
 // One prompt per private chat. A form and a chat reply share the same single-use
 // capability. Nothing is written to sessions, command history or callback values.
-export function createChatInput({ runtime, pending, forms, allowed, current, input, reply, replace, receipt }) {
+export function createChatInput({ runtime, pending, forms, allowed, current, input, reply, replace, receipt, materials }) {
   const expiryTimers = new Map();
   const clearCommands = new Set(["/plan", "/btw", "/side", "/steer", "/goal", "/new", "/reset",
     "/switch", "/resume", "/branch", "/fork", "/stop", "/stopall", "/clearqueue", "/clearqueueall"]);
@@ -35,17 +35,27 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
     if (event.synthetic && (event.synthetic_source !== "card" || !command)) return;
     const chat = event.chat_id;
     const slot = pending.get(chat);
+    const active = slot && forms.get(slot.token);
+    materials?.observe(event, command, active);
     if (!slot || slot.sender !== event.sender_id) return;
-    if (command) {
+    const steering = !event.synthetic && active?.kind === "steer" && command?.name === "/steer" && command.rest;
+    if (command && !steering) {
       if (command.name === "/plan" && /^answer\s/.test(command.rest || "")) return;
       if (clearCommands.has(command.name)) cancel(chat, "已改用斜杠命令。");
       return;
     }
+    const staged = materials?.stage(event, active, async () => {
+      const source = runtime.attachSenderUnionId ? await runtime.attachSenderUnionId(event) : event;
+      if (!allowed(source) || source.chat_id !== chat || source.sender_id !== slot.sender ||
+          current(source)?.id !== active.sessionId) return null;
+      return source;
+    }, note => forms.get(slot.token) && reply(event, note));
+    if (staged) return staged;
     const type = event.message_type || event.msg_type || "text";
     if (type !== "text" && type !== "post") return;
     const content = event.content;
-    const text = String(runtime.userTextFromContent?.(content, type) || "").trim();
-    if (!text || text.startsWith("/")) return;
+    const text = String(steering || runtime.userTextFromContent?.(content, type) || "").trim();
+    if (!text || (!steering && text.startsWith("/"))) return;
     const token = slot.token;
     // Reserve synchronously. A slow identity lookup must never route a second
     // message to this prompt, or send the first to a different task.
@@ -63,8 +73,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
           return reply(verified, "本次输入已经失效，没有提交任务。");
         }
         const limit = form.kind === "answer" ? 2000 : 6000;
-        if (text.length > limit || (type === "post" && /"(?:image_key|file_key)"\s*:/.test(
-          typeof content === "string" ? content : JSON.stringify(content)))) {
+        if (text.length > limit || (!materials?.accepts(form.kind) && materials?.hasFile(verified))) {
           if (!pending.get(chat)) pending.set(chat, slot);
           else finish(chat, token, "请使用新卡片。");
           return reply(verified, text.length > limit
@@ -79,6 +88,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
     };
   }
   function dispose() {
+    materials?.clear();
     for (const timer of expiryTimers.values()) clearTimeout(timer);
     expiryTimers.clear();
   }

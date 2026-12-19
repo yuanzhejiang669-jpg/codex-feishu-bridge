@@ -6,6 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { writeAtomicFile } = require("../src/main/services/atomic-file.cjs");
+const { markerPath, readRecoveryMarker, restoreUpdateBots, writeRecoveryMarker } = require("../src/main/services/update-recovery.cjs");
 const { createCredentialStore } = require("../src/main/services/credential-store.cjs");
 const { writeDesktopSettings } = require("../src/main/services/desktop-settings.cjs");
 const { migrateDesktopData } = require("../src/main/services/data-migrations.cjs");
@@ -32,6 +33,33 @@ function folder(t) {
 }
 
 function ioError(code) { return Object.assign(new Error("simulated " + code), { code }); }
+
+test("H68-05 / H71-01 partial recovery retries a transient marker lock without restarting successful Bots", async t => {
+  const root = folder(t);
+  const names = ["manual", "online"];
+  writeRecoveryMarker(root, names, "update", { recoveryId: "retry-only", exclusive: true });
+  const rename = fs.renameSync;
+  let attempts = 0;
+  const move = t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === markerPath(root) && ++attempts === 1) throw ioError("EPERM");
+    return rename(from, to);
+  });
+  const starts = [];
+  await restoreUpdateBots(root, async name => {
+    starts.push(name);
+    if (name === "manual") throw Error("offline");
+  });
+  assert.equal(attempts, 2);
+  assert.deepEqual(starts, names);
+  assert.deepEqual(readRecoveryMarker(root, true).botNames, ["manual"]);
+  assert.equal(readRecoveryMarker(root, true).recoveryId, "retry-only");
+  move.mock.restore();
+  const permanentlyBusy = t.mock.method(fs, "renameSync", () => { throw ioError("EBUSY"); });
+  await assert.rejects(restoreUpdateBots(root, async () => { throw Error("offline"); }), { code: "EBUSY" });
+  assert.equal(permanentlyBusy.mock.callCount(), 3);
+  assert.deepEqual(readRecoveryMarker(root, true).botNames, ["manual"]);
+  assert.deepEqual(fs.readdirSync(root), [path.basename(markerPath(root))]);
+});
 
 test("H71-01 / S26 replacement failure retains the protected value even after restarting", async (t) => {
   const root = folder(t);

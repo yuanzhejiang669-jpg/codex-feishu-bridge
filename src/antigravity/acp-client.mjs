@@ -268,7 +268,7 @@ export class AntigravityAcpClient {
 
   handleNotification(message) {
     if (message.method !== 'session/update') return;
-    if (this.replaying) this.touchPendingRequests(['session/load', 'session/resume']);
+    if (this.replaying) this.touchPendingRequests(['session/load', 'session/resume', 'session/fork']);
     const { sessionId, update = {} } = message.params || {};
     if (this.sessionId && sessionId !== this.sessionId) return;
     const type = update.sessionUpdate;
@@ -296,15 +296,21 @@ export class AntigravityAcpClient {
     return Boolean(sessionCaps && Object.prototype.hasOwnProperty.call(sessionCaps, 'resume'));
   }
 
-  async openSession({ sessionId, mcpServers = [], model, effort, mode } = {}) {
+  async openSession({ sessionId, forkFrom, mcpServers = [], model, effort, mode } = {}) {
     await this.initialize();
+    if (sessionId && forkFrom) throw new Error('不能同时恢复和派生会话');
     if (this.stopped) throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' });
     this.sessionId = sessionId || '';
-    this.replaying = Boolean(sessionId);
+    this.replaying = Boolean(sessionId || forkFrom);
     const openTimeoutMs = Math.max(this.requestTimeoutMs || 60_000, 180_000);
     let result;
     try {
-      if (sessionId) {
+      if (forkFrom) {
+        const caps = this.runtime.agentCapabilities || this.runtime.agent_capabilities;
+        if (!(caps?.sessionCapabilities || caps?.session_capabilities)?.fork) throw new Error('ACP 不支持分支');
+        result = await this.request('session/fork', { sessionId: forkFrom, cwd: this.cwd, mcpServers }, openTimeoutMs);
+        if (!result?.sessionId || result.sessionId === forkFrom) throw new Error('未返回独立的临时分支');
+      } else if (sessionId) {
         if (this.supportsResume()) {
           try {
             result = await this.request('session/resume', { sessionId, cwd: this.cwd, mcpServers }, openTimeoutMs);

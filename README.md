@@ -18,7 +18,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.75 未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.76 仅面向 Windows 与 Linux，未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -96,6 +96,8 @@
 
 在主用户私聊点「先做计划」，看到「等待输入」后直接在飞书底部发送“把论文做成六页答辩汇报”。可改方案，核对后再点「确认执行」。同样可以用聊天框提交补充要求、临时插问和持续目标。每次只接收一条文字。卡片短表单继续可用。新会话根据开头的需求在本地取名，使用 `/rename` 可固定标题。
 
+有附件时，在「等待输入」后先发图或文件，再发需求。临时插问可以与主任务并行。Codex 和反重力按已有权限查阅资料和使用工具，Claude 插问只使用已有内容和本次提供的资料。按钮不会更改当前会话的权限。详见 [v0.10.76 三引擎对照表与示例](apps/desktop/docs/release-0.10.76.md)。
+
 任务运行时有排队消息才显示第二排按钮。点「查看队列」可移除一条，点「只清队列」会保留运行中的任务。确认前若队列变化，请重新查看。详见 [v0.10.75 操作示例](apps/desktop/docs/release-0.10.75.md)。
 
 ```text
@@ -114,6 +116,9 @@
 # 运行与队列控制
 /steer <补充说明>          # 对正在运行的任务补充要求
 /btw <问题>                # 独立插问，不排在当前任务后面
+/side <问题>               # 同 /btw
+/btw cancel                # 仅停止当前插问
+/btw clear                 # 在 Codex 或 Claude 清除飞桥临时插问记忆
 /plan <任务>               # 只规划一次，核对方案再执行
 /plan adjust <修改意见>    # 调整最新预览，旧确认失效
 /plan cancel               # 停止规划或放弃待确认方案
@@ -192,6 +197,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.76 更新说明（按引擎插问、计划附件与回复速度）](apps/desktop/docs/release-0.10.76.md)**
 - **[v0.10.75 更新说明（聊天框输入、逐条移除排队消息、本地取名与首段正文优先）](apps/desktop/docs/release-0.10.75.md)**
 - **[v0.10.74 更新说明（三引擎先规划、临时插问、分支与代码变化）](apps/desktop/docs/release-0.10.74.md)**
 - [v0.10.73 更新说明（飞桥新图标与三引擎空缓存清理）](apps/desktop/docs/release-0.10.73.md)

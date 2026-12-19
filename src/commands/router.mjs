@@ -2793,7 +2793,7 @@ export function createCommandRouter(deps = {}) {
   function helpMarkdown() {
     return [
       "**Codex Bot 命令**",
-      taskHelp,
+      taskHelp("codex"),
       "",
       "`/help` — 显示帮助",
       "`/status` — 查看 bot、登录、事件监听、当前绑定状态",
@@ -2805,7 +2805,7 @@ export function createCommandRouter(deps = {}) {
       "`/provider [id]` — 查看或切换当前会话 provider；`/provider list` 列出真实 provider；`/provider shortcuts` 列出旧快捷组合",
       "`/model [模型ID] [推理强度]` — 查看或切换当前会话模型；`/model list` 查询当前 provider 的 /models；`/model test <id>` 测活",
       "`/effort [档位|clear]` — 查看、独立切换或清除当前会话推理强度（同 `/model effort`）",
-      "`/fast on|off|status` — 切换或查看 Codex Fast 速度模式",
+      "`/fast on|off|status|clear` — 切换、查看或清除 Codex 速度设置。`/fast save on` 保存默认值",
       "`/compact` — 触发当前原生 thread 的上下文压缩",
       "`/steer <补充内容>` — 将补充指令追加到当前正在运行的 Codex turn；不会创建新任务",
       "`/sessions` / `/list [all]` — 列出飞书会话和 Codex 侧边栏会话（`/list all` 包含全部工作区与残留记录）",

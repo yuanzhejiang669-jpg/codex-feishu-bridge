@@ -43,6 +43,7 @@ export function createInteractionFeatures(runtime) {
   const sendAnchor = (options) => sendAnchorMessage(runtime.larkJsonWithData, options);
   const enqueueSynthetic = (options) => {
     const event = buildSyntheticEvent(options);
+    if (event.targetRunMessageId && options.steerAttachments?.length) event.attachments = options.steerAttachments;
     log("INFO", "synthetic event enqueued", { source: event.synthetic_source, messageId: event.message_id, chatId: event.chat_id });
     runtime.eventDispatcher.enqueue(event);
     return event;

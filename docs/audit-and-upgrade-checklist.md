@@ -107,6 +107,8 @@
 - [ ] **可选监听子进程自愈**：`card.action.trigger`、文档评论、机器人菜单等附加消费进程意外退出后具备指数退避自愈（2s–60s），且不产生重复关闭回调。
 
 ### L1.2 实时卡片、公式渲染与按钮交互
+- [ ] **原生插问与资料归属（v0.10.76）**。参照[三引擎差异和原始依据](../apps/desktop/docs/release-0.10.76.md)。使用隔离 Home 和回环模型，核对真实 CLI 收到的历史标记、工具清单、图片内容、文本摘录、指定文件读回值及是否改变父会话。另测上传前后开卡、追问、取消、撤回、换账号、二次提交和原任务结束。区分工具可见、实际调用、真实联网、手机显示四种证据。
+- [ ] **插问与计划反馈**。对照同一渠道的 `buttonFormAckMs`、`sideResultWaitMs`、`sideResultPutMs` 和 `sideResultAckMs`。用延迟退出样本确认先提交答案并继续跟踪清理。检查卡片更新失败回退，报告样本数和分位，勿将本地回环耗时当成真实手机耗时。
 - [ ] **主人私聊的一次输入（v0.10.75）**。在三引擎分别点先做计划、调整方案、补充要求、临时插问及持续执行。短表单和底部输入共享一次提交。验证主输入 6000 字、规划追问 2000 字、表单 1000 字、超长重填、取消、重启、斜杠命令、图文与附件、任务已结束、旧卡和更换会话。持续执行须确认后才发给引擎。运行中按 0、1、10 条等待消息验收，移除时不按已变化的列表位置操作。
 - [ ] **任务卡与单次请求（v0.10.74）**。私聊实测 `/actions`、`/btw`、`/plan`、`/recap`、`/usage`、`/diff`、`/review`、`/fork` 和 `/resume`。任务运行、队列出现、正常结束、生成变更、失败重试、规划与调整分别看手机窄屏。转发、过期、重复点击、换人、换会话和回调失败不能误执行。检查表单 submit 没有冲突的 behaviors，卡片更新失败可回退，组聊不可导出私聊变更。
 - [ ] **首包直发与节流刷卡（`src/feishu/cards/managed-card.mjs` / `run-card.mjs`）**：首包 Leading-Edge 立即发出（`card.lastFlushAt = 0`，无 400ms 空等）；流式刷卡 Promise 链使用 `.catch(() => {}).then(...)` 防单次失败毒化后续更新；终态严守飞书 Card 2.0 28 KB 字节预算与 UTF-16 安全截断（不劈裂 Emoji 代理项）。
@@ -127,7 +129,7 @@
 ### L1.4 三引擎执行器、斜杠命令、`/cron` 与防静默降级
 - [ ] **30 分钟热会话保活、单写者互斥与热池强制复用（`v0.10.64` 教训）**：Codex / Claude / Antigravity 统一保持 `30 * 60_000`（30 分钟）空闲热保活（`codex-feishu-bridge.mjs:165-168`），单 Bot 最多 1 个热会话；Antigravity 后台观察退出平滑降级入热池（`demoteBackgroundToWarm`）；切模型/渠道/权限模式或 `/new`/`/reset` 立即退休旧热进程，且 `app-server-pool.mjs` 在退休旧空闲进程时必须 `await stop()` 退出后再拉起新进程。**Codex 单写者红线**：新版 Codex CLI 对单 thread 强制独占写锁（`already has an active writer`），因此 `src/codex/runner.mjs` 中所有操作已有 thread 的路径（`runCodexAppServer`、`compactAppServerThread`、`withAppServerThread`、`runGoalLoop`、`prepareProviderBinding`）必须统一经 `appServerPool` 复用同一热进程，严禁绕过热池另起第二个 `codex app-server`（由 `L4 第 1 步` 自动扫描强制拦截）。
 - [ ] **斜杠命令与别名全覆盖（对照 `src/commands/parser.mjs`）**：
-  - 私聊交互（11）见 L1.2，检查 `/actions`、`/btw`、`/side`、`/plan`、`/fork`、`/branch`、`/diff`、`/review`、`/recap`、`/resume`、`/usage`。另验 `/fork summary`、`/diff git`、`/plan answer`，子命令不重复计数。所有引擎都要测未知技能透传。
+  - 私聊交互（11）见 L1.2，检查 `/actions`、`/btw`、`/side`、`/plan`、`/fork`、`/branch`、`/diff`、`/review`、`/recap`、`/resume`、`/usage`。另验 `/btw cancel`、`/btw clear`、 `/fork summary`、`/diff git`、`/plan answer`，子命令不重复计数。所有引擎都要测未知技能透传。
   - 会话管理（11）：`/new`、`/reset`、`/list`、`/sessions`、`/switch`、`/rename`、`/delete`、`/del`、`/rm`、`/confirm`（`/confirm delete`）、`/compact`
   - 状态与控制（10）：`/help`、`/how`、`/status`、`/now`、`/context`、`/stop`、`/stopall`、`/queue`、`/clearqueue`、`/clearqueueall`
   - 模型、渠道与模式（7）：`/model`（`list|refresh|save|clear|effort`）、`/effort`、`/provider`（`list|save|clear`）、`/fast`、`/mode`（Antigravity）、`/goal`（Codex 由 Bridge 控制，Claude 经 stream-json 传给 CLI，反重力透传）、`/steer`
@@ -231,7 +233,7 @@ node --test test/interrupted-upgrade.test.mjs apps/desktop/test/restart-selectio
   - 根目录 `watch-codex-feishu-bridge.ps1`、`install-*-watchdog.ps1`、`start-*.ps1`、`stop-*.ps1`（独立 CLI/守护脚本）：保持 PowerShell 5.1 AST 语法通过，与桌面端受管 Bot 互斥不冲突。
 
 ### L2.7 外部 CLI 升级兼容矩阵
-v0.10.75 的本机协议测试组合为 Codex 0.179.0、Claude Code 2.1.352、Antigravity 1.6.1、Lark CLI 1.0.101。表中的历史版本仅供回归。升级后须以实际进程握手为准。使用独立 Home 和仅本机的模拟上游验证临时请求与分支，另列真实渠道验收情况。禁止用本地模拟代替飞书实发实收。
+v0.10.76 的本机协议测试组合为 Codex 0.179.0、Claude Code 2.1.352、Antigravity 1.6.1、Lark CLI 1.0.101。表中的历史版本仅供回归。升级后须以实际进程握手为准。使用独立 Home 和仅本机的模拟上游验证临时请求与分支，另列真实渠道验收情况。禁止用本地模拟代替飞书实发实收。
 外部 CLI 升级极易引发协议或本地存储格式破坏，每次升级任一外部 CLI 时必须核对下表关键适配文件并重跑对应 `smoke:*` 套件：
 
 | 外部 CLI | 当前已验证版本基线（2026-12-14） | 协议/存储高风险适配文件 | 必跑兼容验收 |
@@ -892,7 +894,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 
 ### L5.5 历史故障回归表
 
-初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，`v0.10.72` 新增桌面本机目录和受管空缓存 2 组，`v0.10.73` 新增改名升级和 Codex 空会话保护 2 组，`v0.10.74` 新增任务交互、隔离、变更保护、进程统计与 Windows 文件占用 6 组，v0.10.75 增加一次输入、队列、正文优先、本地取名和旧卡保护 5 组，合计 104 组。压缩原件、承接标题、摘要复核和目录快照分别扩展 H70-01、H70-03、H70-06 和 H70-04。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
+初始样本取自 `v0.10.60–v0.10.67` 八份发布说明。按原文的一级修复、加固或性能改进条目分组，排除文档同步、构建和测试汇总。`H60-01` 表示 `v0.10.60` 的第 1 组，同组包含多个子项时逐项留证。初始 54 组中有些是性能改进，不能把组数当成独立 Bug 数。`v0.10.68` 增加 15 组，`v0.10.69` 增加 8 组，`v0.10.70` 增加 8 组，`v0.10.71` 增加 4 组，`v0.10.72` 新增桌面本机目录和受管空缓存 2 组，`v0.10.73` 新增改名升级和 Codex 空会话保护 2 组，`v0.10.74` 新增任务交互、隔离、变更保护、进程统计与 Windows 文件占用 6 组，v0.10.75 增加一次输入、队列、正文优先、本地取名和旧卡保护 5 组，v0.10.76 增加原生插问、资料确认、隔离、卡片反馈和协议核验 5 组，合计 109 组。压缩原件、承接标题、摘要复核和目录快照分别扩展 H70-01、H70-03、H70-06 和 H70-04。跨日补跑、领取前取消和脚本中止恢复分别随 H68-10 和 H68-05 复查。表中级别用于安排复测，按本次影响可以上调。
 
 | 编号 | 级别 | 复查动作 | 通过标准及证据 |
 | --- | --- | --- | --- |
@@ -954,7 +956,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H68-02 | P0 | 分别在客户端与脚本预检时破坏任务记录、变更 PID、停机前新增任务 | 两条路径都阻止安装，首次无 Bot 安装可正常通过客户端预检 |
 | H68-03 | P0 | 附件下载、独立命令、定时派发或侧边事件在途时触发条件停机 | 忙时拒绝，完成后可退出，拒绝和超时都不转强停 |
 | H68-04 | P0 | 让安装器同步抛错、立即报错、延迟或重复回报错误 | 每次失败只回滚一次，重新提供服务且可再次预检 |
-| H68-05 | P1 | 一项快速拒绝、另一项慢停，另测 Windows 脚本中途取消 | 等待停机结果后恢复所有原在线实例，含手动启动项，按本次标记处理，失败项单列 |
+| H68-05 | P1 | 一项快速拒绝、另一项慢停，另测 Windows 脚本中途取消及恢复清单短暂或持续被占用 | 等待停机结果后恢复原在线实例，保留本次标识。失败项单列，写入重试不再拉起已恢复的实例，持续失败时原清单可读 |
 | H68-06 | P1 | 去重锁成功，摘要写盘失败，重送同一事件并投递新消息 | 原事件进入队列一次，重送不重复执行，新消息可处理 |
 | H68-07 | P1 | 点任务 A 的停止或停止并清队，在执行前切入 B | B 不被停止，B 的排队消息保留，对照组仍可停止 A |
 | H68-08 | P1 | A 附图后再存图 B，重试 A 或触发定时消息，另测原图撤回和失效 | 重试只带 A 的附件，失效时提示重发，B 和回执留给下一条手工消息 |
@@ -991,7 +993,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H73-02 | P0 | Codex 主用户私聊预览闲置空会话，模拟未命名、已命名、占用、输入、历史、文件变更、链接和磁盘写入失败 | `/delete empty-cache` 只移除当前 Bot 当前私聊已预览的闲置空记录。保留当前会话、用户设置与历史。一次性确认，异常时内存与磁盘均保留 |
 | H74-01 | P0 | 主人卡片被转发、原任务结束、会话或渠道已换、确认连续点击、表单过期 | 不泄露私聊差异。只能给原任务补充要求，操作只消费一次，变更范围时拒绝执行 |
 | H74-02 | P1 | 同时运行主请求和临时插问，取消独立请求，规划中调整一次再确认 | 插问不进入主队列、不改主记录。仅新方案能执行一次，取消时清理在途标记 |
-| H74-03 | P1 | Codex 隔离请求、Claude stream-json、Antigravity ACP 与受限配置 | 隔离线程显式禁用环境和能力根目录，Claude 不持久化插问，反重力不向临时请求开放文件和命令工具。核查临时请求退出和分支 ID |
+| H74-03 | P1 | 分别测只读摘要、计划及按现有授权发起的插问。核查临时请求退出和分支 ID | 摘要、审查与解释仍受限。计划只读。Claude 插问无工具且不持久化。Codex 和反重力仅给主用户的插问复用已有工具，原会话不被续写 |
 | H74-04 | P0 | 原始变更含凭据、受保护文件、超长行、嵌套围栏，跨会话点旧补丁 | 敏感或不完整项不可下载。只导出所选会话可见内容，临时补丁随投递清理 |
 | H74-05 | P2 | 对照真实消息、卡片消费者与其 event _bus 子进程，再加入无关 Lark 进程 | 统计包含受管总线，排除无关进程，子进程不重复计数 |
 | H74-06 | P2 | Windows 短暂占用 Firecrawl 的状态文件，另测持续拒绝替换与 JSON 序列化失败 | 短暂占用可恢复，持续占用时有限次重试并报错。旧状态不变，临时文件清理 |
@@ -1000,6 +1002,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H75-03 | P1 | 先进度后正文，叠加请求在途、更新冲突与终态 | 首段非空正文优先且串行投递，后续继续合并，回执统计无正文 |
 | H75-04 | P2 | 先闲聊后明确需求、敏感格式、手工命名与历史会话 | 标题本地生成，手动标题和已有历史不改，不增加模型请求 |
 | H75-05 | P1 | 正常、失败、中断、有无差异及高上下文各渲染一次，切换后点击旧卡 | 按状态展示按钮，查看原因不重试，旧继续与旧重试不转交到另一会话 |
+| H76-01 | P1 | 对三个引擎发起插问及追问，检查主任务、对话、图片和工具 | 保留主任务。Codex 可接着指定回答追问，Claude 沿用近期问答且无工具，反重力 CLI 单次独立提问 |
+| H76-02 | P0 | 先发文件再用命令，先开卡再发图文，调整、重复确认及撤回 | 只使用指定资料，旧确认无效，重复点击只入队一次，文件撤回、改变、不可用均停止 |
+| H76-03 | P0 | 文件未下载完成时提交短表单，跨聊天、跨渠道、会话变化、过期重放、部分下载失败，在首个原生编号返回前打开队列 | 补充只给原任务，校验失败不执行。仅接受同一在途任务首次绑定自身编号，不允许变更已有编号、工作区或账号 |
+| H76-04 | P1 | 三引擎分别查看帮助，延迟关闭临时客户端，检查卡片投递顺序与指标 | 帮助按实际接口区分。结果就绪即可投递，进程回收后才清除在途记录，计时不含问答原文 |
+| H76-05 | P1 | 隔离 Home 建源会话，用真实 CLI 和本地回环模型检查历史标记、图片、文件读取与临时会话 | 核对 Codex 临时分支和只读计划、Claude 无工具插问及计划读文件、反重力 ACP 分支。拒绝复用父 ID 和静默模型回退 |
 
 #### 复查依据与已有自动化入口
 
@@ -1023,6 +1030,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [0.10.73](../apps/desktop/docs/release-0.10.73.md) | 2 | `v01073-empty-cache.test.mjs`、`v01073-feibridge.test.cjs` | 对照旧安装的身份、桌面启动和空记录保护。用临时数据检查失败回滚 |
 | [0.10.74](../apps/desktop/docs/release-0.10.74.md) | 6 | `v01074-interactions.test.mjs`、`tools/firecrawl-router/test_server.py` | 真机确认按钮、持久化隔离、原生 CLI 与新版飞书事件监听 |
 | [0.10.75](../apps/desktop/docs/release-0.10.75.md) | 5 | `v01075-chat-controls.test.mjs` | 手机输入、队列、首段正文与卡片回执、标题及旧卡 |
+| [0.10.76](../apps/desktop/docs/release-0.10.76.md) | 5 | `v01076-native-interactions.test.mjs` | 分引擎插问、资料、身份边界、结果回执、真实 CLI 回环验收 |
 
 在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 
@@ -1040,7 +1048,8 @@ $historyTests = @(
   'test/empty-new-session-lifecycle.test.mjs', 'apps/desktop/test/v01071-atomic-state.test.cjs',
   'test/v01072-managed-cache.test.mjs',
   'test/v01073-empty-cache.test.mjs', 'apps/desktop/test/v01073-feibridge.test.cjs',
-  'test/v01074-interactions.test.mjs', 'test/v01075-chat-controls.test.mjs'
+  'test/v01074-interactions.test.mjs', 'test/v01075-chat-controls.test.mjs',
+  'test/v01076-native-interactions.test.mjs'
 )
 & node --test --test-concurrency=1 @historyTests
 if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
@@ -1061,7 +1070,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Historical regression tests failed.' }
 | S01 | P1 | 同一事件分别在排队前、运行中、完成后及正常重启后再次送达 | 按事件 ID 查到一次执行、一个终态，另一个新事件能正常处理 |
 | S02 | P1 | 排队期间撤回消息，延迟其附件到达 | 撤回任务不启动，下一轮不携带旧附件 |
 | S03 | P1 | 同一会话先发图片再发文字，交错发 `/steer`、`/clearqueue` 和新消息 | 已清除内容不再投递，保留的附件只归属预期轮次 |
-| S04 | P1 | 对三个引擎分别验证 L1.4 命令、别名和不适用分支 | 对照 `src/commands/parser.mjs` 逐项记录 `parseCommand` 结果。v0.10.75 共 42 个名称 × 3 个引擎，119 项由 Bridge 识别，7 项返回 `null`。分别核查 Codex 的 `/mode`、`/approve`、`/deny`，Claude 的 `/mode`、`/goal`，反重力的 `/goal`、`/compact` 在后续链路中如何处理。单独记录原生支持、权限限制和透传结果 |
+| S04 | P1 | 对三个引擎分别验证 L1.4 命令、别名和不适用分支 | 对照 `src/commands/parser.mjs` 逐项记录 `parseCommand` 结果。v0.10.76 共 42 个名称 × 3 个引擎，119 项由 Bridge 识别，7 项返回 `null`。分别核查 Codex 的 `/mode`、`/approve`、`/deny`，Claude 的 `/mode`、`/goal`，反重力的 `/goal`、`/compact` 在后续链路中如何处理。单独记录原生支持、权限限制和透传结果 |
 | S05 | P1 | 文字、图片、文件和长答复分别经直连及 CLI 回退投递，含超限与不支持视觉的情况 | 原文、附件及卡片终态可核对，必要时明确提示降级，无静默丢图或重复回复 |
 | S06 | P2 | 卡片已显示后让公式渲染或其中一个上传失败，接着发送普通消息 | 原文可读，未失败的内容顺序正确，新消息不阻塞，临时资源可回收 |
 

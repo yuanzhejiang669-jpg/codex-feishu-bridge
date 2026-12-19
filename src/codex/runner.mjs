@@ -1447,16 +1447,33 @@ export function createCodexRunner(deps = {}) {
 
   async function askSide(session, request) {
     const snapshot = runtimeOptionsForSession(session);
-    const cwd = path.join(CONFIG.stateDir, "side-requests");
-    fs.mkdirSync(cwd, { recursive: true });
-    const client = startAppServerClient({ ...snapshot, cwd, disableMcp: true, label: "codex-side" });
+    const native = request.kind === "btw" || request.kind === "plan";
+    const cwd = native ? session.codexWorkspace || CONFIG.workspace : path.join(CONFIG.stateDir, "side-requests");
+    if (!native) fs.mkdirSync(cwd, { recursive: true });
+    const sourceId = native && !session.pendingProviderHandoff && session.codexThreadId &&
+      (!session.codexThreadProvider || session.codexThreadProvider === snapshot.provider) &&
+      (session.codexThreadAccount || "") === (snapshot.accountAlias || "") ? session.codexThreadId : "";
+    request.signal.throwIfAborted();
+    const owner = request.ownerEvent;
+    // Only an independently authenticated private question may reuse this Bot's
+    // existing tool configuration. Planning and passive previews stay isolated.
+    const inheritTools = request.kind === "btw" && CONFIG.codexSandbox === "danger-full-access" &&
+      owner?.chat_type === "p2p" && deps.isOwnerDm?.(owner.chat_id, owner) === true;
+    if (native && session.codexThreadId && !sourceId) request.onFallback?.();
+    const client = startAppServerClient({ ...snapshot, cwd, disableMcp: !inheritTools, label: "codex-side" });
     const stop = () => { void client.stop().catch(() => {}); };
     request.signal.addEventListener("abort", stop, { once: true });
     try {
       await initializeAppServerClient(client);
       request.signal.throwIfAborted();
       if (request.kind === "quota") return await client.request("account/rateLimits/read", {}, 12000);
-      return await askCodexSide(client, { ...request, ...snapshot.settings, provider: snapshot.provider, cwd });
+      const result = await askCodexSide(client, { ...request, ...snapshot.settings, provider: snapshot.provider, cwd,
+        native, sourceId, protocol: deps.appServerProtocol, inheritTools, disableMcp: CONFIG.disableMcp,
+        threadTier: deps.serviceTierForThreadSettings?.(snapshot.settings),
+        turnTier: deps.serviceTierForTurnSettings?.(snapshot.settings),
+        webSearch: deps.resolveCodexConfigValue?.("web_search") });
+      request.onResult?.(result);
+      return result;
     } finally {
       request.signal.removeEventListener("abort", stop);
       await client.stop();

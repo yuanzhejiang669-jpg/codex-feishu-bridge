@@ -841,15 +841,22 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function askSide(session, { signal, prompt }) {
+  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult }) {
     const selected = settings(session);
     const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
+    const native = kind === 'btw' || kind === 'plan';
+    const source = native && !session.pendingProviderHandoff &&
+      (!session.claudeSessionProvider || session.claudeSessionProvider === selected.provider)
+      ? session.claudeSessionId || (session.claudeForkProvider === selected.provider && session.claudeForkFrom) || '' : '';
+    if (native && (session.claudeSessionId || session.claudeForkFrom) && !source) onFallback?.();
+    // Interactive /btw isn't available in stream-json. Resume a non-persistent
+    // fork to include prior tool results without granting the question any tools.
     const client = createClient({
       command: config.claudeCli.command, cwd: session.claudeWorkspace || config.workspace,
       home: sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome,
-      toolHome: config.claudeHome, provider, sessionId: crypto.randomUUID(), resume: false,
+      toolHome: config.claudeHome, provider, sessionId: crypto.randomUUID(), resume: false, forkFrom: source,
       model: selected.model, effort: selected.reasoning, permissionMode: 'plan',
-      persistSession: false, disableMcp: true, tools: '', keepAlive: false,
+      persistSession: false, disableMcp: true, tools: kind === 'plan' ? 'Read,Glob,Grep,WebSearch' : '', keepAlive: false,
       onPermission: async () => false,
       onStarted: child => activeChildren.set(child.pid, { child, label: 'Claude side' }),
       onClosed: child => activeChildren.delete(child.pid),
@@ -858,7 +865,10 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     signal.addEventListener('abort', stop, { once: true });
     try {
       signal.throwIfAborted();
-      return (await client.run(claudeContent(prompt, []))).result;
+      const content = claudeContent(source && inheritedPrompt ? inheritedPrompt : prompt, attachments);
+      const { result } = await (client.runTurn ? client.runTurn(content) : client.run(content));
+      onResult?.(result);
+      return result;
     } finally {
       signal.removeEventListener('abort', stop);
       await client.close?.();

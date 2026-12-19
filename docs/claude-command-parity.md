@@ -33,6 +33,8 @@ from the model's unreported context capacity.
 Since v0.10.74, Claude Code handles `/goal` in its stream-json session. Send `/stop`
 to interrupt a running turn and `/goal clear` to clear the native goal. The
 Codex-specific `/fast` service tier remains unavailable through this adapter.
+In [v0.10.76](../apps/desktop/docs/release-0.10.76.md), Claude side questions use a non-persistent fork when history is available. Stream-json does not expose the terminal overlay. Following [Claude Code’s `/btw` rules](https://code.claude.com/docs/en/interactive-mode#side-questions-with-btw), the question can use prior context, images and supplied text, with no tools. The latest 20 question and answer pairs can be reused for up to 30 minutes. `/btw clear` forgets them in Bridge. Planning uses a separate read-only tool set. Starting the approved task preserves the previous permission mode.
+
 The [task controls](../apps/desktop/docs/release-0.10.74.md) include `/plan`,
 `/btw`, `/diff` and `/usage`. The first prompt in a new Claude branch uses
 `--resume <source> --fork-session --session-id <new>`. Retain the original until

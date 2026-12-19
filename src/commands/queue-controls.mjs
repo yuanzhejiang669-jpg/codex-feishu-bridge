@@ -1,6 +1,7 @@
 import { confirmQueueCard, queueCard, resultCard } from "../feishu/cards/task-controls.mjs";
 import { sliceSafeUtf16 } from "../feishu/cards/primitives.mjs";
 import { safeSummary } from "./changes.mjs";
+import { liveSessionCheck } from "./task-context.mjs";
 
 const pageSize = 5;
 const expired = "队列或任务已变化，本次未操作。请重新查看队列。";
@@ -14,9 +15,9 @@ export function createQueueControls({ runtime, tickets, id, stamp, allowed, curr
   const snapshot = chat => JSON.stringify([list(chat).map(e => e.enqueueSeq),
     live(chat)?.pendingSteerEntries?.map(item => item.id), live(chat)?.clearGeneration]);
   const matches = (ticket, event) => ticket && allowed(event) && ticket.chat === event.chat_id
-    && ticket.sender === event.sender_id && ticket.guard === stamp(current(event), false);
+    && ticket.sender === event.sender_id && ticket.guard(current(event));
 
-  function grant(event, scope, guard = stamp(current(event), false)) {
+  function grant(event, scope, guard = liveSessionCheck(runtime, event.chat_id, current(event), stamp)) {
     const key = id();
     tickets.set(key, { chat: event.chat_id, sender: event.sender_id, guard, ...scope });
     return key;
@@ -31,7 +32,7 @@ export function createQueueControls({ runtime, tickets, id, stamp, allowed, curr
     }
     offset = Math.max(0, Math.min(offset, Math.floor((all.length - 1) / pageSize) * pageSize));
     const panel = {};
-    const guard = stamp(current(event), false);
+    const guard = liveSessionCheck(runtime, event.chat_id, current(event), stamp);
     const make = scope => grant(event, { ...scope, panel }, guard);
     const entries = all.slice(offset, offset + pageSize).map((item, i) => {
       const text = item.synthetic ? "卡片或定时任务" : item.message_type === "text"

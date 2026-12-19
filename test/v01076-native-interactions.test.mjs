@@ -1,0 +1,432 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { setImmediate as tick } from "node:timers/promises";
+import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
+import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
+import { createSideMaterials } from "../src/commands/side-materials.mjs";
+import { buildSyntheticEvent } from "../src/runtime/synthetic-events.mjs";
+import { parseRunButtonAction } from "../src/feishu/card-actions.mjs";
+import { parseCommand } from "../src/commands/parser.mjs";
+import { sidePrompt, taskHelp } from "../src/commands/task-context.mjs";
+import { askCodexSide } from "../src/codex/side-turn.mjs";
+import { AntigravityAcpClient } from "../src/antigravity/acp-client.mjs";
+
+const engines = ["codex", "claude", "antigravity"];
+const owner = { chat_id: "oc_owner", sender_id: "ou_self", chat_type: "p2p", message_id: "om_owner" };
+const local = fileURLToPath(new URL("../apps/desktop/src/renderer/icon.png", import.meta.url));
+const getButton = (card, name) => card.body.elements.flatMap(el => el.columns || [])
+  .flatMap(col => col.elements).find(btn => btn.text?.content === name)?.behaviors?.[0]?.value;
+
+function fixture(t, engine = "codex") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-plan-"));
+  const file = path.join(dir, "资料.txt");
+  fs.writeFileSync(file, "fixture text\napi_key=secret_hidden");
+  let n = 0, now = Date.now();
+  const session = { id: "abcde001", engine, messages: [{ role: "user", content: "原会话" }] };
+  const f = { session, dir, file, cards: [], requests: [], sent: [], enqueued: [], recalled: new Set(),
+    settings: { provider: "original", model: "same", reasoning: "high" },
+    advance: minutes => { now += minutes * 60000; } };
+  f.event = (message_type, body) => ({ ...owner, event_id: "ev_" + ++n, message_id: "om_" + n,
+    message_type, content: JSON.stringify(body), enqueueSeq: n });
+  const askSide = async (s, options) => { f.requests.push(options); return "独立结果 " + f.requests.length; };
+  const send = async (_, text) => f.sent.push(text);
+  const rt = f.runtime = {
+    CONFIG: { engine, features: { cardButtons: true } }, recordChatScope: () => ({}),
+    log: (level, tag, data) => { if (tag === "side result delivered") f.metric = data; },
+    isOwnerDm: (chat, e) => chat === owner.chat_id && e.sender_id === owner.sender_id && e.chat_type === "p2p",
+    getSession: () => session, effectiveSessionSettings: () => f.settings, activeCodexJobs: new Map(),
+    isMessageRecalled: id => f.recalled.has(id), pendingAttachmentStore: createPendingAttachmentStore(),
+    attachmentIntake: { isAttachmentOnlyEvent: e => ["file", "image"].includes(e.message_type) },
+    userTextFromContent: content => JSON.parse(content).text || "", sendMarkdown: send, sendText: send,
+    askSide, claudeBridge: { askSide }, antigravityBridge: { askSide },
+    async downloadAllAttachments(e) {
+      const image = e.message_type !== "file";
+      return [{ type: image ? "image" : "file", messageId: e.message_id, path: image ? local : file,
+        fileName: image ? "icon.png" : "资料.txt", fileKey: "not_a_callback", receivedAt: now }];
+    },
+    async larkJsonWithData(args, data) {
+      assert.ok(Buffer.byteLength(data.content) < 28000);
+      f.cards.push(JSON.parse(data.content));
+      return { code: 0, data: { message_id: "om_result_" + ++n } };
+    },
+  };
+  const tasks = f.tasks = createTaskInteractions(rt, {
+    now: () => now, sendAnchor: async () => ({ messageId: "om_anchor_" + ++n, chatId: owner.chat_id }),
+    enqueueSynthetic: opts => f.enqueued.push(opts),
+  });
+  t.after(() => { tasks.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  f.latest = () => f.cards.at(-1);
+  f.action = (action, arg, extra) => tasks.handleCard({ action, arg, chatType: "p2p", chatId: owner.chat_id,
+    operatorOpenId: owner.sender_id, runMessageId: "om_running", eventId: "ev_click_" + ++n, ...extra });
+  f.click = async (value, extra = {}) => {
+    const event = { action_tag: "button", action_value: value, operator_id: owner.sender_id, chat_id: owner.chat_id,
+      message_id: "om_card_" + ++n, event_id: "evt_" + n, ...extra };
+    const parsed = parseRunButtonAction(event);
+    assert.ok(parsed);
+    await tasks.handleCard(parsed);
+  };
+  f.upload = type => f.event(type, { [type + "_key"]: "sample" });
+  f.receive = async e => {
+    const consume = tasks.takeChatInput(e, null);
+    assert.equal(typeof consume, "function");
+    await consume();
+  };
+  f.text = text => f.receive(f.event("text", { text }));
+  f.command = async (text, extra = {}) => {
+    const event = { ...f.event("text", { text }), ...extra };
+    const command = parseCommand(text, { engine });
+    tasks.takeChatInput(event, command);
+    await tasks.handleCommand(event, command);
+  };
+  return f;
+}
+
+for (const engine of engines) {
+  test(engine + " H76-01 side questions preserve the main run, account and continuation rules", async t => {
+    const f = fixture(t, engine);
+    f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_running" });
+    await f.action("ask_btw");
+    const guide = JSON.stringify(f.latest());
+    assert.match(guide, /6000/);
+    assert.match(guide, /1000/);
+    assert.equal(guide.includes("不联网"), engine === "claude");
+    await f.receive(f.upload("file"));
+    await f.receive(f.event("post", { image_key: "img_inline", text: "解释一下" }));
+    assert.equal(f.requests[0].attachments.length, 2);
+    assert.match(f.requests[0].inheritedPrompt, /fixture text/);
+    assert.doesNotMatch(f.requests[0].inheritedPrompt, /secret_hidden|原会话/);
+    assert.equal(f.requests[0].ownerEvent.sender_id, owner.sender_id);
+    assert.equal(f.requests[0].prompt.includes("可用的联网搜索"), engine !== "claude");
+    const follow = getButton(f.latest(), "继续插问");
+    assert.equal(Boolean(follow), engine !== "antigravity");
+    if (follow) {
+      assert.doesNotMatch(JSON.stringify(follow), /fixture text|secret_hidden|解释一下|not_a_callback/);
+      await f.click(follow);
+      await f.text("第二点呢");
+      assert.match(f.requests[1].prompt, /独立结果 1/);
+      assert.deepEqual(f.requests[1].attachments, f.requests[0].attachments);
+      await f.command("/side 下一题");
+      assert.equal(f.requests.at(-1).attachments.length, 0);
+      assert.equal(f.requests.at(-1).prompt.includes("第二点呢"), engine === "claude");
+      await f.command("/btw clear");
+      await f.click(follow);
+      assert.match(f.sent.at(-1), /过期/);
+    }
+    assert.equal(f.session.messages.length, 1);
+    assert.equal(f.runtime.activeCodexJobs.size, 1);
+    assert.deepEqual(f.enqueued, []);
+  });
+
+  test(engine + " H76-02 plan, adjust, confirm, and consume the same attachments only once", async t => {
+    const f = fixture(t, engine);
+    await f.action("ask_plan");
+    await f.receive(f.upload("file"));
+    await f.text("做汇报");
+    const first = getButton(f.latest(), "确认执行");
+    assert.ok(first);
+    await f.click(getButton(f.latest(), "调整方案"));
+    await f.receive(f.upload("image"));
+    await f.text("改成三页");
+    assert.equal(f.requests.at(-1).attachments.length, 2);
+    assert.match(JSON.stringify(f.latest()), /2 份附件/);
+    const ok = getButton(f.latest(), "确认执行");
+    assert.ok(ok);
+    await f.click(first);
+    assert.equal(f.enqueued.length, 0);
+    await Promise.all([f.click(ok), f.click(ok)]);
+    assert.equal(f.enqueued.length, 1);
+    const task = buildSyntheticEvent(f.enqueued[0]);
+    assert.doesNotMatch(JSON.stringify(task), /资料.txt|not_a_callback/);
+    assert.match(task.content, /改成三页/);
+    assert.equal(await f.tasks.takePlanFiles({ ...task, chat_id: "oc_other" }), null);
+    assert.equal(await f.tasks.takePlanFiles({ ...task, sender_id: "ou_other" }), null);
+    assert.equal(await f.tasks.takePlanFiles({ ...task, sessionGuard: "other" }), null);
+    assert.deepEqual((await f.tasks.takePlanFiles(task)).map(item => item.type), ["file", "image"]);
+    assert.equal(await f.tasks.takePlanFiles(task), null);
+  });
+
+  test(engine + " H76-03 steer reserves an upload even when a single-line form wins the race", async t => {
+    const f = fixture(t, engine);
+    f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_running" });
+    await f.action("ask_steer");
+    const key = getButton(f.latest(), "取消输入").arg;
+    const staged = f.receive(f.upload("image"));
+    await f.action("task_input", key, { input: "按图修改" });
+    await staged;
+    assert.equal(f.enqueued.length, 1);
+    assert.equal(f.enqueued[0].steerAttachments[0].path, local);
+    assert.equal(f.enqueued[0].targetRunMessageId, "om_running");
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.tasks.takeChatInput(f.event("text", { text: "普通消息" }), null), undefined);
+  });
+}
+
+test("H76-02 slash requests consume only the immediately preceding private uploads", async t => {
+  const f = fixture(t);
+  const store = f.runtime.pendingAttachmentStore;
+  const old = f.upload("image"), next = f.upload("file");
+  store.add(owner.chat_id, await f.runtime.downloadAllAttachments(old));
+  f.tasks.takeChatInput(next, null);
+  const handle = store.beginDownload(owner.chat_id, { messageId: next.message_id, enqueueSeq: next.enqueueSeq });
+  const pending = f.command("/plan 请阅读");
+  assert.equal(f.requests.length, 0);
+  store.add(owner.chat_id, await f.runtime.downloadAllAttachments(next));
+  handle.finish();
+  await pending;
+  assert.equal(f.requests[0].attachments[0].messageId, next.message_id);
+  assert.deepEqual(store.take(owner.chat_id).map(x => x.messageId), [old.message_id]);
+  await f.command("/btw 另一题");
+  assert.deepEqual(f.requests.at(-1).attachments, []);
+});
+
+test("H76-02 cancel, file loss, recall and replacement never confirm a partial plan", async t => {
+  for (const failure of ["cancel", "recalled", "missing", "replacement", "after-submit"]) {
+    const f = fixture(t);
+    await f.action("ask_plan");
+    const e = f.upload("file");
+    await f.receive(e);
+    if (failure === "cancel") {
+      await f.click(getButton(f.latest(), "取消输入"));
+      assert.equal(f.tasks.takeChatInput(f.event("text", { text: "新任务" }), null), undefined);
+    } else {
+      await f.command("/plan 请分析");
+      assert.equal(f.requests[0].attachments.length, 1);
+      if (failure === "replacement") fs.writeFileSync(f.file, "changed");
+      if (failure === "recalled") f.recalled.add(e.message_id);
+      if (failure === "missing") fs.unlinkSync(f.file);
+      await f.click(getButton(f.latest(), "确认执行"));
+      if (failure === "after-submit") {
+        f.recalled.add(e.message_id);
+        assert.equal(await f.tasks.takePlanFiles(buildSyntheticEvent(f.enqueued[0])), null);
+        continue;
+      }
+      assert.match(f.sent.at(-1), /撤回|失效/);
+    }
+    assert.equal(f.enqueued.length, 0);
+  }
+});
+
+test("H76-02 cancel after uploading before opening a card never sends that file to the next question", async t => {
+  const f = fixture(t);
+  const upload = f.upload("file");
+  const store = f.runtime.pendingAttachmentStore;
+  f.tasks.takeChatInput(upload, null);
+  store.add(owner.chat_id, await f.runtime.downloadAllAttachments(upload));
+  await f.action("ask_plan");
+  await f.click(getButton(f.latest(), "取消输入"));
+  assert.deepEqual(await store.withAttachmentLock(owner.chat_id, () => store.take(owner.chat_id)), []);
+  assert.equal(f.requests.length, 0);
+});
+
+test("H76-03 stale questions and cross-owner or cross-channel continuations fail closed", async t => {
+  const f = fixture(t);
+  await f.command("/btw example");
+  const button = getButton(f.latest(), "继续插问");
+  await f.click(button, { operator_id: "ou_other" });
+  assert.equal(f.cards.length, 2);
+  await f.click(button);
+  f.settings.provider = "new";
+  await f.text("不该发出");
+  assert.equal(f.requests.length, 1);
+  assert.match(f.sent.at(-1), /过期/);
+  f.settings.provider = "original";
+  f.advance(31);
+  await f.click(button);
+  assert.match(f.sent.at(-1), /过期/);
+  const before = f.cards.length;
+  await f.command("/btw question", { chat_type: "group" });
+  assert.equal(f.cards.length, before);
+});
+
+test("H76-03 attachment validation rejects non-files, forged upload identifiers and incomplete batches", async t => {
+  const f = fixture(t);
+  const materials = createSideMaterials(f.runtime, Date.now);
+  await assert.rejects(materials.checked([{ messageId: "om_bad", path: f.dir }]), /撤回/);
+  await assert.rejects(materials.checked([{ messageId: "om_bad", path: "relative" }]), /撤回/);
+  assert.deepEqual(await materials.collect({ ...owner, sideUploadIds: ["om_x"] }), []);
+  await f.action("ask_btw");
+  f.runtime.downloadAllAttachments = async e => { e.attachmentFailures = [{}]; return []; };
+  await f.receive(f.upload("file"));
+  await f.text("能读吗");
+  assert.equal(f.requests.length, 0);
+  assert.match(f.sent.at(-1), /失效|不完整/);
+});
+
+test("H76-04 engine-specific guidance distinguishes a question from steering and planning", () => {
+  for (const engine of engines) {
+    const help = taskHelp(engine);
+    for (const token of ["/btw", "/side", "/plan", "/fork", "/branch", "/steer", "/resume", "/diff", "/actions"]) assert.ok(help.includes(token));
+    assert.equal(help.includes("不联网"), engine === "claude");
+    assert.equal(help.includes("/btw clear"), engine !== "antigravity");
+    for (const kind of ["review", "explain", "recap"]) {
+      assert.match(sidePrompt(kind, "input", { engine }), /不要调用工具/);
+    }
+  }
+});
+
+test("H76-04 result card starts before process exit and the active marker survives until cleanup", async t => {
+  const f = fixture(t);
+  let close, active = false;
+  const cleanup = new Promise(resolve => { close = resolve; });
+  f.runtime.recordActiveRunSafely = () => (active = true);
+  f.runtime.clearActiveRunSafely = () => { active = false; };
+  f.runtime.askSide = async (_, { onResult, onSearch }) => {
+    onSearch();
+    onResult("validated-final");
+    await cleanup;
+    return "validated-final";
+  };
+  const pending = f.command("/btw private text");
+  await tick();
+  try {
+    assert.equal(active, true);
+    assert.match(JSON.stringify(f.latest()), /validated-final/);
+    assert.match(JSON.stringify(f.latest()), /已调用网页搜索/);
+    assert.deepEqual(f.metric, { engine: "codex", kind: "btw", via: "patch",
+      sideResultWaitMs: 0, sideResultPutMs: 0, sideResultAckMs: 0 });
+  } finally { close(); }
+  await pending;
+  assert.equal(active, false);
+  assert.equal(f.cards.length, 2);
+});
+
+test("H76-03 a queue ticket survives the same job receiving its first native id only", async t => {
+  for (const change of ["first", "other job", "other account", "other workspace", "other id", "rebind"]) {
+    const f = fixture(t, "antigravity");
+    const rt = f.runtime, session = f.session;
+    rt.CONFIG.workspace = f.dir;
+    const job = { sessionId: session.id, messageId: "om_running" };
+    rt.activeCodexJobs.set(owner.chat_id, job);
+    if (change === "rebind") session.antigravitySessionId = "original";
+    const waiting = [{ enqueueSeq: 7 }, { enqueueSeq: 8 }];
+    rt.eventDispatcher = {
+      waitingForChat: () => waiting,
+      removeWaiting: (_, seq) => {
+        assert.equal(seq, 7);
+        waiting.shift();
+        return true;
+      },
+    };
+    // Queue controls take the dispatcher when the controller is constructed.
+    const tasks = createTaskInteractions(rt);
+    t.after(() => tasks.dispose());
+    await tasks.queue.display(owner);
+    const drop = getButton(f.latest(), "移除");
+    session.antigravitySessionId = "new";
+    session.antigravityWorkspace = change === "other workspace" ? path.dirname(f.dir) : f.dir;
+    job.threadId = change === "other id" ? "unrelated" : "new";
+    if (change === "other job") rt.activeCodexJobs.set(owner.chat_id, { ...job });
+    if (change === "other account") f.settings.accountAlias = "different";
+    await tasks.handleCard({ action: drop.action, arg: drop.arg, chatId: owner.chat_id, chatType: "p2p",
+      operatorOpenId: owner.sender_id, runMessageId: owner.message_id });
+    assert.equal(waiting.length, change === "first" ? 1 : 2, change);
+  }
+});
+
+test("H76-03 a steer form opened before the original job receives its native id can submit once", async t => {
+  const f = fixture(t, "codex");
+  const job = { sessionId: f.session.id, messageId: "om_running" };
+  f.runtime.activeCodexJobs.set(owner.chat_id, job);
+  await f.action("ask_steer");
+  await f.receive(f.upload("file"));
+  f.session.codexThreadId = job.threadId = "native";
+  await f.receive(f.event("text", { text: "原任务用本文件" }));
+  assert.equal(f.enqueued.length, 1);
+  assert.equal(f.enqueued[0].targetRunMessageId, job.messageId);
+  assert.equal(f.enqueued[0].steerAttachments.length, 1);
+});
+
+function mockCodex({ missing = false, repeat = false, wrongModel = false } = {}) {
+  const calls = [];
+  const messages = [
+    { method: "item/completed", params: { threadId: "original", item: { type: "agentMessage", text: "unrelated" } } },
+    { method: "item/completed", params: { threadId: "temporary", item: { type: "webSearch" } } },
+    { method: "item/completed", params: { threadId: "temporary", item: { type: "agentMessage", text: "answer" } } },
+    { method: "turn/completed", params: { threadId: "temporary", turn: { id: "t", status: "completed" } } },
+  ];
+  return {
+    calls, async nextNotification() {
+      assert.ok(messages.length, "must finish before running out of events");
+      return messages.shift();
+    },
+    async request(method, args) {
+      calls.push([method, args]);
+      if (missing && method === "thread/fork") throw new Error("no rollout found");
+      if (method === "turn/start") return { turn: { id: "t" } };
+      return { thread: { id: repeat ? "original" : "temporary", ephemeral: true },
+        model: wrongModel ? "other" : args.model, modelProvider: args.modelProvider,
+        sandbox: { type: args.sandbox === "read-only" ? "readOnly" : "dangerFullAccess" }, approvalPolicy: args.approvalPolicy };
+    },
+  };
+}
+
+const codexRequest = {
+  sourceId: "original", model: "picked", provider: "provider", reasoning: "high",
+  native: true, inheritTools: true, kind: "btw", prompt: "recent", inheritedPrompt: "question",
+};
+
+test("H76-05 Codex inherits the selected channel and tools only for the authorized side request", async () => {
+  for (const kind of ["btw", "plan"]) {
+    const client = mockCodex();
+    let searches = 0;
+    const answer = await askCodexSide(client, { ...codexRequest, kind, attachments: [{ path: local }], onSearch: () => searches++,
+      protocol: { inputItems: ({ attachments }, text) => [{ text }, { type: "localImage", path: attachments[0].path }] },
+      turnTier: "priority", threadTier: "priority" });
+    assert.equal(answer, "answer");
+    assert.equal(searches, 1);
+    assert.deepEqual(client.calls.map(c => c[0]), ["thread/fork", "turn/start"]);
+    const [[, fork], [, turn]] = client.calls;
+    assert.ok(fork.ephemeral && fork.excludeTurns);
+    assert.equal(fork.modelProvider, "provider");
+    assert.equal(fork.model, "picked");
+    assert.equal(fork.approvalPolicy, "never");
+    assert.equal(fork.config.web_search, "live");
+    assert.equal(fork.sandbox, kind === "plan" ? "read-only" : "danger-full-access");
+    assert.equal(turn.collaborationMode?.mode, kind === "plan" ? "plan" : undefined);
+    assert.equal(turn.threadId, "temporary");
+    assert.equal(turn.effort, "high");
+    assert.equal(turn.serviceTier, "priority");
+    assert.equal(turn.input[0].text, "question");
+    assert.equal(turn.input[1].path, local);
+  }
+});
+
+test("H76-05 missing Codex history is explicit, no model fallback, no resume or duplicate prompt", async () => {
+  const client = mockCodex({ missing: true });
+  let warned = 0;
+  await askCodexSide(client, { ...codexRequest, inheritTools: false, webSearch: "disabled", onFallback() { warned++; } });
+  assert.equal(warned, 1);
+  assert.deepEqual(client.calls.map(c => c[0]), ["thread/fork", "thread/start", "turn/start"]);
+  assert.equal(client.calls[1][1].config.web_search, "disabled");
+  assert.equal(client.calls[1][1].sandbox, "read-only");
+  assert.equal(client.calls[2][1].input[0].text, "recent");
+  for (const flags of [{ repeat: true }, { wrongModel: true }]) {
+    const invalid = mockCodex(flags);
+    await assert.rejects(askCodexSide(invalid, codexRequest));
+    assert.equal(invalid.calls.length, 1);
+  }
+});
+
+test("H76-05 Antigravity forks an independent session and rejects parent replay as a destination", async () => {
+  for (const id of ["source", "temporary"]) {
+    const client = new AntigravityAcpClient({ cwd: "/workspace" });
+    client.initialize = async () => { client.runtime = { agentCapabilities: { sessionCapabilities: { fork: {} } } }; };
+    const calls = [];
+    client.request = async (method, args) => {
+      calls.push(method);
+      assert.equal(args.sessionId, "source");
+      assert.equal(client.replaying, true);
+      return { sessionId: id };
+    };
+    const result = client.openSession({ forkFrom: "source", mode: "always-proceed" });
+    if (id === "source") await assert.rejects(result, /独立/);
+    else assert.equal((await result).sessionId, id);
+    assert.equal(client.replaying, false);
+    assert.deepEqual(calls, ["session/fork"]);
+    await assert.rejects(client.openSession({ sessionId: "source", forkFrom: "source" }));
+  }
+});

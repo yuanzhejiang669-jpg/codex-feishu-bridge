@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { writeAtomicFile } = require("./atomic-file.cjs");
 
 function markerPath(dataRoot) {
   return path.join(dataRoot, "pending-update-recovery.json");
@@ -8,7 +9,6 @@ function markerPath(dataRoot) {
 function writeRecoveryMarker(dataRoot, names, targetVersion, { exclusive = false, recoveryId = "" } = {}) {
   fs.mkdirSync(dataRoot, { recursive: true });
   const destination = markerPath(dataRoot);
-  const temporary = `${destination}.${process.pid}.${require("node:crypto").randomUUID()}.tmp`;
   const value = {
     schemaVersion: 1,
     ...(recoveryId ? { recoveryId } : {}),
@@ -16,10 +16,16 @@ function writeRecoveryMarker(dataRoot, names, targetVersion, { exclusive = false
     createdAt: new Date().toISOString(),
     botNames: [...new Set((names || []).map((name) => String(name || "").trim()).filter(Boolean))],
   };
+  const content = JSON.stringify(value, null, 2) + "\n";
+  if (!exclusive) {
+    // Retry only the marker replacement. Never repeat the start operations.
+    writeAtomicFile(destination, content);
+    return value;
+  }
+  const temporary = `${destination}.${process.pid}.${require("node:crypto").randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx" });
-    if (exclusive) fs.linkSync(temporary, destination);
-    else fs.renameSync(temporary, destination);
+    fs.writeFileSync(temporary, content, { flag: "wx", mode: 0o600 });
+    fs.linkSync(temporary, destination);
   } finally {
     fs.rmSync(temporary, { force: true });
   }

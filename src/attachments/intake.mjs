@@ -104,11 +104,12 @@ export function createAttachmentIntake(deps = {}) {
     };
   }
 
-  function consumePendingAck(chatId, { maxSeq = Infinity } = {}) {
+  function consumePendingAck(chatId, { maxSeq = Infinity, messageIds } = {}) {
     const state = ackStateByChat.get(chatId);
     if (!state) return summarize([]);
-    const consumed = state.entries.filter(item => item.seq <= maxSeq);
-    state.entries = state.entries.filter(item => item.seq > maxSeq);
+    const matches = item => item.seq <= maxSeq && (!messageIds || messageIds.has(item.messageId));
+    const consumed = state.entries.filter(matches);
+    state.entries = state.entries.filter(item => !matches(item));
     if (!state.entries.length) {
       if (state.timer) clearTimeout(state.timer);
       ackStateByChat.delete(chatId);

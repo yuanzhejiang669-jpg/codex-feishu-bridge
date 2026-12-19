@@ -36,7 +36,7 @@ export function claudeCompactionSettings(config) {
 export function claudeHelpMarkdown({ shared = false } = {}) {
   return [
     '**Claude Bot 命令**', '',
-    taskHelp,
+    taskHelp("claude"),
     '`/help` — 显示帮助',
     '`/status` — 查看内核、模型、渠道、权限和工具状态',
     '`/now` / `/how` — 查看工作区、当前会话、任务和队列',
@@ -70,7 +70,7 @@ export function claudeHelpMarkdown({ shared = false } = {}) {
     `强度：low、medium、high、xhigh、max。切换自动保存于当前${shared ? '共享' : ''}会话；save 同步为全部 Claude Bot 引擎默认，下一轮生效。`,
     shared ? '各 Bot 当前选择独立；同一共享会话同时只允许一个 Bot 执行。' : '',
     '自定义 /技能名 交给 Claude 原生 CLI；普通消息正文原样传递。',
-    '`/goal 完成条件` — 使用 Claude Code 自己的持续执行；停止运行用 `/stop`，清除目标用 `/goal clear`。`/fast` 是 Codex 专属档位。',
+    '`/goal 完成条件` — 使用 Claude Code 自己的持续执行。停止运行用 `/stop`，清除目标用 `/goal clear`。飞桥的 Claude 入口不提供 `/fast` 切换。',
   ].join('\n');
 }
 
