@@ -42,6 +42,13 @@ function createPerChatLimiter(limit) {
 
 export function isAttachmentOnlyEvent(event, { userTextFromContent = null } = {}) {
   const msgType = messageTypeOf(event);
+  if (msgType === "post") {
+    const content = messageContentOf(event);
+    return typeof userTextFromContent === "function" &&
+      /"(?:image_key|file_key|fileKey)"\s*:\s*"[^"]+"|<(?:file|video|audio)\b[^>]*\bkey=|\[(?:Image|File):\s+(?:img|file)_/i
+        .test(typeof content === "string" ? content : JSON.stringify(content || {})) &&
+      !userTextFromContent(content, msgType)?.trim();
+  }
   if (!ATTACHMENT_ONLY_MESSAGE_TYPES.has(msgType)) return false;
   if (typeof userTextFromContent !== "function") return true;
   const content = messageContentOf(event);
@@ -66,6 +73,8 @@ export function createAttachmentIntake(deps = {}) {
     rememberRecalledMessage = () => {},
     cleanupClearedDownloads = () => {},
     onTextFallback = null,
+    onPendingReceipt = null,
+    watchUploads = null,
     stats = null,
     perChatConcurrency = DEFAULT_PER_CHAT_DOWNLOAD_CONCURRENCY,
     ackDebounceMs = null,
@@ -73,6 +82,7 @@ export function createAttachmentIntake(deps = {}) {
 
   const limitersByChat = new Map();
   const ackStateByChat = new Map();
+  const receiving = new Map();
 
   function effectiveAckDebounceMs() {
     const raw = ackDebounceMs ?? CONFIG?.attachmentAckDebounceMs ?? DEFAULT_ACK_DEBOUNCE_MS;
@@ -157,6 +167,18 @@ export function createAttachmentIntake(deps = {}) {
     return "收到附件消息，但附件下载失败；请稍后重发。";
   }
 
+  async function sendPendingAck(source, total, droppedCount, failures, msgType, tag) {
+    const chatId = source.chat_id;
+    if (total.length && onPendingReceipt && source.chat_type === "p2p") {
+      try {
+        const handled = await onPendingReceipt(source);
+        if (handled && !failures.length && !droppedCount) return;
+      } catch { log("WARN", "pending file receipt unavailable", { chatId }); }
+    }
+    const text = formatPendingAckMessage(total, droppedCount, failures, msgType);
+    await sendText(chatId, text, tag, source.message_id);
+  }
+
   function scheduleCoalescedAck(chatId) {
     const state = ackStateByChat.get(chatId);
     if (!state) return;
@@ -167,7 +189,9 @@ export function createAttachmentIntake(deps = {}) {
     if (pendingAttachmentStore?.hasInFlightDownloads?.(chatId)) {
       return;
     }
-    const delayMs = effectiveAckDebounceMs();
+    const quickReceipt = onPendingReceipt && state.entries.every(entry => entry.source?.chat_type === "p2p");
+    const delayMs = quickReceipt && ackDebounceMs == null && !CONFIG?.attachmentAckConfigured
+      ? Math.min(120, effectiveAckDebounceMs()) : effectiveAckDebounceMs();
     const fire = async () => {
       const current = ackStateByChat.get(chatId);
       if (!current) return;
@@ -183,9 +207,9 @@ export function createAttachmentIntake(deps = {}) {
       const { failures, droppedCount } = summarize(current.entries);
       if (!total.length && !failures.length) return;
       const last = current.entries.reduce((a, b) => a.seq > b.seq ? a : b);
-      const text = formatPendingAckMessage(total, droppedCount, failures, last.msgType);
       const tag = total.length ? "attachment-received" : "attachment-download-failed";
-      await sendText(chatId, text, tag, last.messageId).catch((error) => {
+      const source = last.source || { chat_id: chatId, message_id: last.messageId };
+      await sendPendingAck(source, total, droppedCount, failures, last.msgType, tag).catch((error) => {
         log("WARN", "failed to send coalesced attachment ack", {
           chatId,
           messageId: last.messageId,
@@ -218,6 +242,7 @@ export function createAttachmentIntake(deps = {}) {
     }
 
     const initialChatId = chatIdOf(rawEvent);
+    const sessionId = initialChatId && pendingAttachmentStore.sessionForChat?.(initialChatId);
     const enqueueSeq = Number(rawEvent?.enqueueSeq || 0);
     const downloadHandle = initialChatId
       ? pendingAttachmentStore.beginDownload(initialChatId, { messageId, enqueueSeq })
@@ -228,6 +253,10 @@ export function createAttachmentIntake(deps = {}) {
     let shouldScheduleAck = false;
 
     try {
+      if (watchUploads && initialChatId && rawEvent.chat_type === "p2p" && !receiving.has(initialChatId)) {
+        const finish = watchUploads(rawEvent);
+        if (finish) receiving.set(initialChatId, finish);
+      }
       const runInChatPool = limiterForChat(initialChatId || messageId);
       await runInChatPool(async () => {
         if (isMessageRecalled(messageId) || pendingAttachmentStore.isDownloadCancelled(messageId)) {
@@ -264,7 +293,16 @@ export function createAttachmentIntake(deps = {}) {
           return;
         }
 
-        const downloaded = await downloadAllAttachments(event);
+        let downloaded;
+        try {
+          downloaded = (await downloadAllAttachments(event)) || [];
+        } catch {
+          downloaded = [];
+          log("WARN", "attachment download unavailable", { chatId, messageId, msgType });
+        }
+        if (!downloaded.length && !event.attachmentFailures?.length) {
+          event.attachmentFailures = [{ kind: msgType === "image" ? "image" : "file", reason: "download_failed" }];
+        }
         const failures = Array.isArray(event.attachmentFailures) ? event.attachmentFailures : [];
 
         if (isMessageRecalled(messageId) || pendingAttachmentStore.isDownloadCancelled(messageId)) {
@@ -290,12 +328,22 @@ export function createAttachmentIntake(deps = {}) {
             enqueueSeq > 0 && !item.enqueueSeq ? { ...item, enqueueSeq } : item
           ));
           droppedCount = await pendingAttachmentStore.withAttachmentLock(chatId, () => {
-            const added = pendingAttachmentStore.add(chatId, tagged);
+            const added = pendingAttachmentStore.add(chatId, tagged, chatId === initialChatId ? sessionId : undefined);
             pendingAttachmentStore.cleanup(chatId);
             return added?.droppedCount || 0;
           });
         }
-        getAckState(chatId).entries.push({ seq: enqueueSeq, messageId, msgType, failures, droppedCount });
+        if (sessionId && pendingAttachmentStore.sessionForChat?.(chatId) !== sessionId) {
+          await sendText(chatId, downloaded.length
+            ? "接收期间切换了会话。附件仍在原会话暂存，切回后发 /queue files 核对。"
+            : "接收期间切换了会话。附件未成功加入，请重新发送。", "attachment-session-changed", messageId);
+          return;
+        }
+        const source = onPendingReceipt && event.chat_type === "p2p" ? {
+          chat_id: chatId, chat_type: event.chat_type, message_id: messageId, event_id: event.event_id,
+          sender_id: event.sender_id, sender_union_id: event.sender_union_id,
+        } : null;
+        getAckState(chatId).entries.push({ seq: enqueueSeq, messageId, msgType, failures, droppedCount, source });
         shouldScheduleAck = true;
       });
     } catch (error) {
@@ -306,6 +354,10 @@ export function createAttachmentIntake(deps = {}) {
       });
     } finally {
       activeHandle?.finish?.();
+      if (receiving.has(initialChatId) && !pendingAttachmentStore.hasInFlightDownloads(initialChatId)) {
+        receiving.get(initialChatId)();
+        receiving.delete(initialChatId);
+      }
       if (resolvedChatId && shouldScheduleAck) {
         scheduleCoalescedAck(resolvedChatId);
       } else if (resolvedChatId && ackStateByChat.has(resolvedChatId)) {
@@ -315,6 +367,8 @@ export function createAttachmentIntake(deps = {}) {
   }
 
   function dispose() {
+    for (const finish of receiving.values()) finish();
+    receiving.clear();
     for (const state of ackStateByChat.values()) {
       if (state.timer) clearTimeout(state.timer);
     }
@@ -326,6 +380,7 @@ export function createAttachmentIntake(deps = {}) {
     consumePendingAck,
     dispose,
     formatPendingAckMessage,
+    sendPendingAck,
     ingestAttachmentEvent,
     isAttachmentOnlyEvent: (event) => isAttachmentOnlyEvent(event, { userTextFromContent }),
   };

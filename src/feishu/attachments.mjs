@@ -148,6 +148,7 @@ export function createAttachmentManager(deps = {}) {
   }
 
   function parseMessageContentJson(content) {
+    if (content && typeof content === "object") return content;
     const raw = String(content || "").trim();
     if (!raw) return null;
     try {
@@ -155,6 +156,15 @@ export function createAttachmentManager(deps = {}) {
     } catch {
       return null;
     }
+  }
+
+  // The event stream and a subsequent message lookup can deliver differently
+  // wrapped versions of the same rich post. Read one locale, not all copies.
+  function postBody(value) {
+    const post = value?.post || value;
+    if (post?.content || post?.content_v2 || post?.text || !post || typeof post !== "object") return post;
+    return post.zh_cn || post.en_us || post.ja_jp ||
+      Object.entries(post).find(([key, body]) => /^[a-z]{2}_[a-z]{2}$/i.test(key) && (body?.content || body?.content_v2))?.[1] || post;
   }
 
   function formatMediaDuration(raw) {
@@ -202,7 +212,7 @@ export function createAttachmentManager(deps = {}) {
     if (parsed?.content && typeof parsed.content === "string") {
       for (const key of imageKeysFromContent(parsed.content)) keys.add(key);
     }
-    const scanTarget = stripMediaTagsForImageScan(content);
+    const scanTarget = stripMediaTagsForImageScan(type === "post" && parsed ? JSON.stringify(postBody(parsed)) : content);
     for (const match of scanTarget.matchAll(/\b(img_[A-Za-z0-9_:-]+)\b/g)) {
       keys.add(match[1]);
     }
@@ -309,11 +319,12 @@ export function createAttachmentManager(deps = {}) {
         });
       }
       if (value.content) visit(value.content);
+      if (value.content_v2) visit(value.content_v2);
       if (value.media) visit(value.media);
       if (value.video) visit(value.video);
       if (value.audio) visit(value.audio);
     };
-    visit(content);
+    visit(type === "post" ? postBody(parseMessageContentJson(content)) || content : content);
     return entries;
   }
 
@@ -353,22 +364,28 @@ export function createAttachmentManager(deps = {}) {
         });
       }
       if (value.content) visit(value.content);
+      if (value.content_v2) visit(value.content_v2);
       if (value.file) visit(value.file);
       if (value.files) visit(value.files);
     };
-    visit(content);
+    visit(type === "post" ? postBody(parseMessageContentJson(content)) || content : content);
     return entries;
   }
 
   function userTextFromContent(content, messageType = "") {
     const type = String(messageType || "").trim().toLowerCase();
-    const parsed = parseMessageContentJson(content);
+    const payload = parseMessageContentJson(content);
+    const parsed = type === "post" ? postBody(payload) : payload;
     if (typeof parsed?.text === "string") return normalizeUserContent(parsed.text);
     // A Feishu post may contain the same paragraphs in content and content_v2.
     const rows = parsed?.content_v2?.length ? parsed.content_v2 : parsed?.content;
     if (Array.isArray(rows) && rows.length && rows.every(Array.isArray)) {
       const lines = rows.map(row => row.map(node => {
         if (typeof node === "string") return node;
+        if (["file", "media", "audio", "img"].includes(node?.tag) &&
+            (node.file_key || node.fileKey || node.image_key) &&
+            (!node.text || node.text === (node.file_name || node.fileName || node.name) ||
+              /^\[(?:File|Image|Audio|Video):\s*(?:img|file)_[^\]]+\]$/i.test(node.text))) return "";
         if (node?.tag === "a") return [node.text, node.href !== node.text && node.href].filter(Boolean).join(" ");
         if (node?.tag === "at") return "@" + (node.user_name || node.user_id || "");
         if (node?.tag === "emotion") return node.emoji_type || "";
@@ -867,7 +884,7 @@ export function createAttachmentManager(deps = {}) {
   }
 
   async function prepareCommandAttachments(event, command) {
-    if (command?.name !== "/steer") return event;
+    if (command?.name !== "/steer" || event?.synthetic) return event;
     const msgType = messageTypeOf(event);
     const requested = {
       image: imageKeysFromContent(event.content, msgType).length,

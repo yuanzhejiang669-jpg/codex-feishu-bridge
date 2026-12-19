@@ -18,7 +18,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.78 仅面向 Windows 与 Linux，未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.79 仅面向 Windows 与 Linux，未发布 macOS 安装包。
 
 安装后快速上手：
 
@@ -93,6 +93,8 @@
 每个受管 Bot 以独立进程运行，由桌面客户端的 `supervisor` 统一采用无黑窗直接拉起并管理全生命周期：冷启动时以受控并发快速恢复已开启自启的 Bot；点击窗口关闭最小化到托盘；右键托盘选择 **退出客户端** 会检测活动任务并保护确认后再干净退出全部受管 Bot（同时保留 **仅退出界面** 选项供按需后台常驻），并支持登录自启、限频崩溃恢复与应用内更新保护。
 
 ## 飞书侧常用命令
+
+- **[v0.10.79 先核对附件再提交](apps/desktop/docs/release-0.10.79.md)**。在主人私聊单独发送四份 PDF，点其中一份旁的「移除」，再发“比较剩余三年”。要重看普通聊天的暂存附件，发 `/queue files`。点「移除全部」只取消本批选用，飞书原消息和源文件保留。图文一起发送会直接提交。
 
 **[v0.10.78 插问进度和慢操作提示](apps/desktop/docs/release-0.10.78.md)**。在私聊点「临时插问」，卡片显示独立计时和引擎最近报告的阶段。要改变原任务，用 `/steer 你的要求`，也可点「补充要求」，从聊天框发图或文件，再点「追加要求」。
 
@@ -201,6 +203,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.79 更新说明（普通附件清单、连续插问与会话隔离）](apps/desktop/docs/release-0.10.79.md)**
 - **[v0.10.78 更新说明（插问进度、慢操作提示与首次会话修复）](apps/desktop/docs/release-0.10.78.md)**
 - **[v0.10.77 更新说明（附件清单、移除资料与 Codex 原生审查）](apps/desktop/docs/release-0.10.77.md)**
 - [v0.10.76 更新说明（按引擎插问、计划附件与回复速度）](apps/desktop/docs/release-0.10.76.md)

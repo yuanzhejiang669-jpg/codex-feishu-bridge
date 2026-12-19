@@ -1,0 +1,611 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { setImmediate as tick } from "node:timers/promises";
+import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
+import { createAttachmentManager } from "../src/feishu/attachments.mjs";
+import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
+import { createAttachmentIntake, isAttachmentOnlyEvent } from "../src/attachments/intake.mjs";
+import { parseRunButtonAction } from "../src/feishu/card-actions.mjs";
+import { createClaudeBridge } from "../src/claude/bridge-runner.mjs";
+import { createAntigravityBridge } from "../src/antigravity/bridge-runner.mjs";
+import { createCommandRouter } from "../src/commands/router.mjs";
+import { parseCommand } from "../src/commands/parser.mjs";
+
+const owner = { chat_type: "p2p", chat_id: "oc_synthetic", sender_id: "ou_owner", sender_union_id: "on_owner" };
+const resource = fileURLToPath(new URL("../package.json", import.meta.url));
+const years = [2018, 2019, 2020, 2021];
+const post = (ids = years, title = "") => ({ title, content: ids.map(y => [
+  { tag: "file", file_key: "file_fake_" + y, file_name: y + "年.pdf", text: y + "年.pdf" },
+]) });
+const controls = ({ card }, action) => card.body.elements.flatMap(x => x.columns || [])
+  .flatMap(x => x.elements).map(x => x.behaviors?.[0]?.value).filter(x => x?.action === action);
+const manager = createAttachmentManager({ CONFIG: {} });
+function pause() {
+  let done;
+  const wait = new Promise(resolve => { done = resolve; });
+  return { wait, done };
+}
+
+function fixture(t, engine = "codex", ttl = 1800000) {
+  let seq = 0;
+  const session = { id: "c22aa003", engine, messages: [] };
+  const store = createPendingAttachmentStore({ pendingTtlMs: ttl, sessionForChat: () => session.id });
+  const f = { cards: [], sent: [], calls: [], synthetic: [], downloads: [], missing: new Set(), recalled: new Set(), session, store };
+  const send = async (_, text) => { f.sent.push(text); };
+  const askSide = async (_, options) => {
+    f.calls.push(options);
+    if (f.hold) await f.hold.wait;
+    return "独立回答";
+  };
+  const runtime = f.runtime = {
+    CONFIG: { engine, features: { cardButtons: true }, attachmentPendingTtlMs: ttl },
+    activeCodexJobs: new Map(), pendingAttachmentStore: store,
+    isOwnerDm: (chat, e) => chat === owner.chat_id && owner.sender_id === e.sender_id && e.chat_type === "p2p",
+    isMessageRecalled: id => f.recalled.has(id), getSession: () => session, recordChatScope: () => ({}),
+    effectiveSessionSettings: () => ({ model: "test", provider: "fixture" }),
+    userTextFromContent: manager.userTextFromContent, fileEntriesFromContent: manager.fileEntriesFromContent,
+    imageKeysFromContent: manager.imageKeysFromContent, sendText: send, sendMarkdown: send, log() {},
+    askSide, claudeBridge: { askSide }, antigravityBridge: { askSide },
+    async larkJsonWithData(args, data) {
+      const card = JSON.parse(data.content);
+      const id = args[1] === "PATCH" ? args[2].split("/").pop() : "om_card_" + ++seq;
+      if (f.failed?.(args[1], card)) return { code: 1, ok: false };
+      f.cards.push({ id, card, title: card.header.title.content });
+      f.onCard?.(f.cards.at(-1));
+      return { code: 0, data: { message_id: id } };
+    },
+    async downloadAllAttachments(e) {
+      f.downloads.push(e);
+      if (f.slow) await f.slow.wait;
+      e.attachmentFailures = [];
+      return manager.fileEntriesFromContent(e.content, e.message_type).flatMap(({ fileKey, fileName }) => {
+        if (f.missing.has(fileName)) {
+          e.attachmentFailures.push({ kind: "file", fileName, fileKey, reason: "download_failed" });
+          return [];
+        }
+        return [{ type: "file", path: resource, fileName, fileKey, messageId: e.message_id, receivedAt: Date.now() }];
+      });
+    },
+  };
+  runtime.attachmentIntake = createAttachmentIntake({ ...runtime, ackDebounceMs: 0,
+    watchUploads: e => f.tasks.watchCommand(e, "receiving"),
+    enrichEvent: async e => e, formatAttachmentCounts: items => items.length + " 份文件",
+    formatAttachmentFailureNotice: failures => failures.length ? "有下载失败" : "",
+    onPendingReceipt: e => f.tasks.pendingFiles.present(e),
+  });
+  const tasks = f.tasks = createTaskInteractions(runtime, { enqueueSynthetic: item => f.synthetic.push(item) });
+  f.event = (type, body) => ({ ...owner, message_type: type, content: JSON.stringify(body),
+    message_id: "om_event_" + ++seq, event_id: "event_" + seq, enqueueSeq: seq });
+  f.click = (action, arg, extra) => tasks.handleCard({ action, arg, chatId: owner.chat_id, chatType: "p2p",
+    operatorOpenId: owner.sender_id, operatorUnionId: owner.sender_union_id, eventId: "ev_" + ++seq,
+    runMessageId: "om_active", cardMessageId: "om_owner", ...extra });
+  f.press = async (view, action, index = 0, extra = {}) => {
+    const action_value = controls(view, action)[index];
+    assert.ok(action_value, action);
+    assert.doesNotMatch(JSON.stringify(action_value), /file_fake|\.pdf|package\.json/);
+    const parsed = parseRunButtonAction({ action_tag: "button", chat_id: owner.chat_id, operator_id: owner.sender_id,
+      message_id: view.id, event_id: "ev_press_" + ++seq, action_value });
+    assert.ok(parsed);
+    await tasks.handleCard({ ...parsed, ...extra });
+    await tick();
+  };
+  f.send = async (e, cmd = null) => {
+    const consume = tasks.takeChatInput(e, cmd);
+    if (consume) await consume();
+    else if (cmd) await tasks.handleCommand(e, cmd, {});
+    else if (runtime.attachmentIntake.isAttachmentOnlyEvent(e)) await runtime.attachmentIntake.ingestAttachmentEvent(e);
+    else assert.fail("Unexpected ordinary input");
+    await tick();
+  };
+  f.upload = body => f.send(f.event("post", body || post()));
+  f.text = body => f.send(f.event("text", { text: body }), parseCommand(body, { engine }));
+  f.list = () => f.cards.findLast(row => controls(row, "file_drop").length);
+  f.items = () => store.cleanup(owner.chat_id);
+  t.after(() => { f.hold?.done(); f.slow?.done(); tasks.dispose(); runtime.attachmentIntake.dispose(); });
+  return f;
+}
+
+test("H79-01 localized rich posts distinguish file labels from instructions and never double-count v2", () => {
+  const { content } = post();
+  for (const value of [{ content }, { content_v2: content }, { zh_cn: { content }, en_us: post([10]) },
+    { post: { zh_cn: { content_v2: content } } }, { content, content_v2: content }]) {
+    for (const body of [value, JSON.stringify(value)]) {
+      const event = { message_type: "post", content: body };
+      assert.equal(isAttachmentOnlyEvent(event, manager), true);
+      assert.deepEqual(manager.fileEntriesFromContent(body, "post").map(f => f.fileName), years.map(n => n + "年.pdf"));
+    }
+  }
+  const isUpload = body => isAttachmentOnlyEvent({ message_type: "post", content: JSON.stringify(body) }, manager);
+  assert.equal(isUpload({ content: [] }), false);
+  assert.equal(isUpload(post(years, "请检查")), false);
+  assert.equal(isUpload({ content: [...content, [{ tag: "text", text: "/steer 新要求" }]] }), false);
+  assert.equal(isUpload({ content: [[{ ...content[0][0], text: "核对日期" }]] }), false);
+  assert.equal(isUpload({ content: [[{ tag: "text", text: "file_key" }]] }), false);
+});
+
+for (const engine of ["codex", "claude", "antigravity"]) {
+  test(engine + " H79-01 busy question does not open or consume a second prompt, four files can be recovered", async t => {
+    const f = fixture(t, engine);
+    f.hold = pause();
+    const first = f.text("/btw 第一条");
+    await tick();
+    await f.click("ask_btw");
+    assert.match(f.sent.at(-1), /已有临时插问.*未打开/);
+    assert.equal(f.cards.some(c => c.title.includes("等待输入")), false);
+    await f.upload();
+    assert.match(f.list().title, /普通聊天.*4 份/);
+    assert.equal(f.calls.length, 1);
+    await f.press(f.list(), "file_drop", 1);
+    assert.deepEqual(f.items().map(f => f.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+    f.hold.done();
+    await first;
+    await f.click("ask_btw");
+    await f.text("只看选中的三份");
+    assert.deepEqual(f.calls[1].attachments.map(f => f.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+    assert.equal(f.downloads.length, 1);
+    assert.equal(f.items().length, 0);
+    assert.equal(f.synthetic.length, 0);
+  });
+
+  test(engine + " H79-02 one failed sibling retains three good PDFs, form stays usable", async t => {
+    const f = fixture(t, engine);
+    await f.click("ask_plan");
+    f.missing.add("2019年.pdf");
+    await f.upload();
+    const list = f.list();
+    assert.match(list.title, /3 份附件/);
+    assert.match(JSON.stringify(list), /接收失败.*2019年\.pdf/);
+    await f.text("只生成计划");
+    assert.match(f.sent.at(-1), /未提交.*保留/);
+    assert.equal(f.calls.length, 0);
+    await f.press(list, "file_drop", 3);
+    await f.text("/plan 确认选择");
+    assert.deepEqual(f.calls[0].attachments.map(x => x.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+    assert.equal(f.synthetic.length, 0);
+  });
+
+  test(engine + " H79-03 preuploads and in-form steer share the visible selection", async t => {
+    const f = fixture(t, engine);
+    f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_active" });
+    await f.upload(post([2018, 2019]));
+    await f.click("ask_steer");
+    await f.upload(post([2020]));
+    await f.press(f.list(), "file_drop", 1);
+    await f.text("/steer 继续");
+    assert.equal(f.synthetic.length, 1);
+    assert.equal(f.synthetic[0].targetRunMessageId, "om_active");
+    assert.deepEqual(f.synthetic[0].steerAttachments.map(x => x.fileName), ["2018年.pdf", "2020年.pdf"]);
+    assert.equal(f.items().length, 0);
+    assert.equal(f.calls.length, 0);
+  });
+}
+
+test("H79-01 different download completion times preserve file order within a post", async t => {
+  const f = fixture(t);
+  const receive = f.runtime.attachmentIntake;
+  const time = Date.now();
+  const files = years.map((year, i) => ({ type: "file", fileKey: "file_" + year,
+    messageId: "om_batch", enqueueSeq: 2, fileName: year + "年.pdf", receivedAt: time - 10 * i }));
+  const earlier = { ...files[0], messageId: "om_early", fileName: "先发.pdf", enqueueSeq: 1 };
+  const intake = createAttachmentIntake({ ...f.runtime, ackDebounceMs: 0,
+    downloadAllAttachments: async () => files, onPendingReceipt: event => f.tasks.pendingFiles.present(event) });
+  t.after(() => intake.dispose());
+  const event = { ...f.event("post", post()), message_id: "om_batch", enqueueSeq: 2 };
+  assert.ok(receive.isAttachmentOnlyEvent(event));
+  await intake.ingestAttachmentEvent(event);
+  await tick();
+  assert.deepEqual(f.items(), files);
+  await f.press(f.list(), "file_drop", 1);
+  f.store.add(owner.chat_id, [earlier]);
+  assert.deepEqual(f.items(), [earlier, files[0], files[2], files[3]]);
+});
+
+test("H79-01 slow ordinary downloads show one shared wait, fast ones do not", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1700000000000 });
+  const f = fixture(t);
+  f.slow = pause();
+  const uploads = [f.upload(post([1])), f.upload(post([2]))];
+  await tick();
+  t.mock.timers.tick(2499);
+  await tick();
+  assert.equal(f.cards.length, 0);
+  t.mock.timers.tick(1);
+  await tick();
+  assert.equal(f.cards.length, 1);
+  assert.match(f.cards[0].title, /正在接收附件/);
+  assert.doesNotMatch(JSON.stringify(f.cards[0]), /年\.pdf|file_fake/);
+  f.slow.done();
+  await Promise.all(uploads);
+  assert.match(f.list().title, /暂存 2 份/);
+  assert.ok(f.cards.some(c => c.title.includes("等待结束")));
+  await f.upload(post([3]));
+  t.mock.timers.tick(30000);
+  await tick();
+  assert.equal(f.cards.filter(c => c.title === "正在接收附件").length, 1);
+});
+
+test("H79-01 ordinary paging, identical names and old clear cannot remove later uploads", async t => {
+  const f = fixture(t);
+  const two = post([1, 2]);
+  for (const [r] of two.content) r.text = r.file_name = "报表.pdf";
+  await f.upload(two);
+  const first = f.list();
+  await f.upload(post([3, 4, 5, 6]));
+  await f.press(first, "file_clear");
+  assert.equal(f.items().length, 6);
+  assert.match(f.sent.at(-1), /未移除/);
+  await f.press(f.list(), "file_page");
+  assert.equal(controls(f.list(), "file_drop").length, 2);
+  await f.press(f.list(), "file_page");
+  await f.press(first, "file_drop", 0);
+  assert.equal(f.items().length, 5);
+  assert.equal(f.items()[0].fileKey, "file_fake_2");
+  await f.press(first, "file_drop", 0);
+  assert.equal(f.items().length, 5);
+  await f.press(f.list(), "file_clear");
+  assert.equal(f.items().length, 0);
+  assert.match(f.cards.at(-1).title, /已关闭/);
+  await f.click("ask_plan");
+  await f.text("不带文件");
+  assert.equal(f.calls[0].attachments.length, 0);
+});
+
+test("H79-01 identity, message and session are checked before every ordinary removal", async t => {
+  const f = fixture(t);
+  await f.upload();
+  const old = f.list();
+  await f.press(old, "file_drop", 1, { operatorOpenId: "ou_other" });
+  await f.press(old, "file_drop", 1, { cardMessageId: "om_another" });
+  await f.press(old, "file_drop", 1, { chatType: "group" });
+  await f.tasks.pendingFiles.present(f.event("text", { text: "/queue files" }), true);
+  await tick();
+  assert.notEqual(f.list().id, old.id);
+  await f.press(old, "file_clear");
+  const before = f.session.id;
+  f.session.id = "abc00220";
+  await f.press(f.list(), "file_drop", 1);
+  assert.equal(f.items().length, 0);
+  f.session.id = before;
+  assert.equal(f.items().length, 4);
+  assert.equal(f.calls.length, 0);
+  assert.equal(await f.tasks.pendingFiles.present({ ...owner, chat_type: "group" }, true), false);
+  assert.equal(await f.tasks.pendingFiles.present({ ...owner, sender_id: "ou_other" }, true), false);
+});
+
+test("H79-01 consume, recall, expiry and stale cards do not target the next batch", async t => {
+  const f = fixture(t);
+  const e = f.event("post", post());
+  await f.send(e);
+  const old = f.list();
+  await f.store.dropByMessageId(e.message_id, owner.chat_id);
+  await tick();
+  assert.match(f.cards.at(-1).title, /已关闭/);
+  await f.upload();
+  const next = f.list();
+  assert.notEqual(old.id, next.id);
+  await f.press(old, "file_drop");
+  assert.equal(f.items().length, 4);
+  assert.equal((await f.store.takePendingAttachments(owner.chat_id)).length, 4);
+  await tick();
+  assert.match(f.cards.at(-1).title, /已关闭/);
+  await f.upload();
+  f.items().forEach(item => { item.receivedAt -= 1900000; });
+  await f.press(f.list(), "file_clear");
+  assert.equal(f.items().length, 0);
+  assert.match(f.sent.at(-1), /未移除/);
+});
+
+test("H79-01 missing permission or unavailable cards preserve text acknowledgement and partial failure notices", async t => {
+  const f = fixture(t);
+  f.failed = () => true;
+  await f.upload();
+  assert.match(f.sent.at(-1), /4 份.*queue files/);
+  f.failed = null;
+  f.runtime.CONFIG.features.cardButtons = false;
+  await f.upload(post([2022]));
+  assert.match(f.sent.at(-1), /已收到.*5 份/);
+  f.runtime.CONFIG.features.cardButtons = true;
+  f.missing.add("2024年.pdf");
+  await f.upload(post([2023, 2024]));
+  assert.match(f.sent.at(-1), /有下载失败/);
+  assert.equal(f.items().length, 6);
+  assert.match(f.list().title, /6 份/);
+});
+
+test("H79-02 repeated open, switching with files and busy submit keep the original selection", async t => {
+  const f = fixture(t);
+  await f.click("ask_plan");
+  await f.upload();
+  await f.click("ask_plan");
+  assert.match(f.sent.at(-1), /已打开/);
+  await f.click("ask_btw");
+  assert.match(f.sent.at(-1), /没有切换/);
+  await f.text("/btw 另一件事");
+  assert.match(f.sent.at(-1), /原输入.*没有执行/);
+  assert.equal(f.cards.filter(c => c.title.includes("等待输入")).length, 1);
+  f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_other" });
+  await f.text("等待主任务");
+  assert.equal(f.calls.length, 0);
+  assert.match(f.sent.at(-1), /保留/);
+  f.runtime.activeCodexJobs.clear();
+  await f.text("新计划");
+  assert.equal(f.calls[0].attachments.length, 4);
+});
+
+test("H79-02 cancelling during download beats both form and chat submission", async t => {
+  const f = fixture(t);
+  await f.click("ask_btw");
+  const view = f.cards.at(-1);
+  const token = controls(view, "input_cancel")[0].arg;
+  f.slow = pause();
+  const upload = f.upload();
+  const submission = f.text("先等等");
+  await tick();
+  await f.click("task_input", token, { input: "不要重复" });
+  assert.match(f.sent.at(-1), /重复/);
+  await f.press(view, "input_cancel");
+  f.slow.done();
+  await Promise.all([submission, upload]);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.items().length, 0);
+  assert.equal(f.tasks.takeChatInput(f.event("text", { text: "普通聊天" }), null), undefined);
+});
+
+test("H79-02 removing a slow upload releases an existing submit without waiting for the network", { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1700000000000 });
+  const f = fixture(t);
+  await f.click("ask_btw");
+  f.slow = pause();
+  const uploading = f.upload();
+  await tick();
+  t.mock.timers.tick(270);
+  await tick();
+  const send = f.text("不用文件了");
+  await tick();
+  const entry = f.list();
+  assert.match(JSON.stringify(entry), /接收中/);
+  await f.press(entry, "file_drop");
+  await send;
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].attachments.length, 0);
+  f.slow.done();
+  await uploading;
+  assert.equal(f.items().length, 0);
+  assert.equal(f.calls.length, 1);
+});
+
+test("H79-02 a post exceeding the selection limit stays editable and cannot run silently truncated", async t => {
+  const f = fixture(t);
+  await f.click("ask_plan");
+  await f.upload(post(Array.from({ length: 13 }, (_, i) => i)));
+  await f.text("全部");
+  assert.match(f.sent.at(-1), /12 份/);
+  assert.equal(f.calls.length, 0);
+  await f.press(f.list(), "file_drop");
+  await f.text("剩下的");
+  assert.equal(f.calls[0].attachments.length, 12);
+});
+
+test("H79-02 cancelled or stale selections never attach to an unrelated main conversation", async t => {
+  const f = fixture(t);
+  await f.upload();
+  const old = f.list();
+  await f.click("ask_plan");
+  const form = f.cards.findLast(c => c.title.includes("等待输入"));
+  await f.press(old, "file_clear");
+  await f.press(form, "input_cancel");
+  assert.equal(f.items().length, 0);
+  assert.equal(f.tasks.takeChatInput(f.event("text", { text: "普通消息" }), null), undefined);
+  assert.equal(f.calls.length, 0);
+});
+
+test("H79-03 a form only awaits the uploads it claimed and does not wait on a different message", { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  await f.upload();
+  const other = f.store.beginDownload(owner.chat_id, { messageId: "om_other_batch" });
+  try {
+    await f.click("ask_btw");
+    await f.text("本批");
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].attachments.length, 4);
+    assert.equal(f.store.hasInFlightDownloads(owner.chat_id), true);
+  } finally { other.finish(); }
+});
+
+test("H79-03 a matching command cannot resurrect a removal from a plan revision", { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  await f.click("ask_plan");
+  await f.upload();
+  await f.text("生成");
+  const plan = f.cards.findLast(c => controls(c, "plan_edit").length);
+  const previous = f.list();
+  const ready = pause();
+  f.onCard = view => { if (view.title === "调整方案 · 已接收 4 份附件") ready.done(view); };
+  await f.press(plan, "plan_edit");
+  // Inherited files are stat'ed asynchronously. Select the new receipt
+  // only after it actually rendered, never the one above the plan.
+  const revision = await ready.wait;
+  assert.notEqual(revision.id, previous.id);
+  await f.press(revision, "file_drop", 1);
+  assert.equal(controls(f.list(), "file_drop").length, 3);
+  await f.text("/plan adjust 只看三份");
+  assert.deepEqual(f.calls[1].attachments.map(x => x.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+  assert.equal(f.synthetic.length, 0);
+});
+
+test("H79-03 partial inline input fails closed, genuine instructions with a post submit once", async t => {
+  const f = fixture(t);
+  await f.click("ask_btw");
+  await f.upload(post(years, "请核对"));
+  assert.equal(f.calls[0].attachments.length, 4);
+  await f.click("ask_btw");
+  f.missing.add("2020年.pdf");
+  await f.upload(post(years, "不应只提交三份"));
+  assert.equal(f.calls.length, 1);
+  assert.match(f.sent.at(-1), /不完整/);
+});
+
+test("H79-04 end of the targeted run closes only its own unsubmitted steer input", async t => {
+  const f = fixture(t);
+  f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_active" });
+  await f.click("ask_steer");
+  await f.upload();
+  f.tasks.endSteerInput(owner.chat_id, "om_other");
+  assert.match(f.cards.at(-1).title, /已接收/);
+  f.tasks.endSteerInput(owner.chat_id, "om_active");
+  await tick();
+  assert.match(JSON.stringify(f.cards.at(-1)), /原任务已结束/);
+  assert.equal(f.items().length, 0);
+  await f.click("ask_btw");
+  f.tasks.endSteerInput(owner.chat_id, "om_active");
+  await f.text("插问保留");
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.synthetic.length, 0);
+});
+
+test("H79-04 stale steer refuses another upload even when the new job is in the same session", async t => {
+  const f = fixture(t);
+  f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_active" });
+  await f.click("ask_steer");
+  f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_new" });
+  await f.upload();
+  assert.match(f.sent.at(-1), /过期.*未提交/);
+  assert.equal(f.downloads.length, 0);
+  assert.equal(f.synthetic.length, 0);
+});
+
+test("H79-04 switch during download never moves private attachments to another thread", async t => {
+  const f = fixture(t);
+  const source = f.session.id;
+  f.slow = pause();
+  const waiting = f.upload();
+  await tick();
+  f.session.id = "next";
+  f.slow.done();
+  await waiting;
+  assert.match(f.sent.at(-1), /原会话/);
+  assert.equal(f.store.take(owner.chat_id).length, 0);
+  await f.upload(post([2022]));
+  assert.equal(f.items().length, 1);
+  await f.press(f.list(), "file_clear");
+  assert.equal(f.items().length, 0);
+  f.session.id = source;
+  assert.equal(f.items().length, 4);
+  await f.tasks.pendingFiles.present(f.event("text", { text: "/queue files" }), true);
+  await tick();
+  await f.press(f.list(), "file_drop", 0);
+  assert.equal(f.store.take(owner.chat_id).length, 3);
+});
+
+test("H79-04 slow form delivery cannot put a live input card below its own answer", async t => {
+  const f = fixture(t);
+  const release = pause();
+  const post = f.runtime.larkJsonWithData;
+  f.runtime.larkJsonWithData = async (args, data) => {
+    if (data.content.includes("等待输入")) await release.wait;
+    return post(args, data);
+  };
+  const open = f.click("ask_btw");
+  await f.text("提前发送要求");
+  release.done();
+  await open;
+  await tick();
+  assert.equal(f.calls.length, 1);
+  assert.match(f.cards.at(-1).title, /输入已结束/);
+  assert.equal(controls(f.cards.at(-1), "input_cancel").length, 0);
+});
+
+test("H79-04 a late synthetic steer never cancels a recently opened input", async t => {
+  const f = fixture(t);
+  await f.click("ask_btw");
+  const e = { ...f.event("text", { text: "/steer 旧要求" }), synthetic: true, synthetic_source: "card", targetRunMessageId: "om_old" };
+  assert.equal(f.tasks.takeChatInput(e, { name: "/steer", rest: "旧要求" }), undefined);
+  await f.text("新问题");
+  assert.equal(f.calls[0].kind, "btw");
+});
+
+function steerHarness(t, engine) {
+  const f = fixture(t, engine);
+  const activeJobs = f.runtime.activeCodexJobs;
+  const chat = { sessions: [f.session], currentSessionId: f.session.id };
+  const delivered = [];
+  const send = async (_, text) => {
+    if (f.brokenReply && text.includes("已将补充")) throw new Error("unavailable receipt");
+    f.sent.push(text);
+  };
+  const root = fileURLToPath(new URL(".", import.meta.url));
+  const options = { config: { stateDir: root, workspace: root, claudeHome: root, antigravityHome: root },
+    activeJobs, getChatState: () => chat, getSession: () => f.session, getChats: () => ({ [owner.chat_id]: chat }),
+    sendMarkdown: send, sendText: send, saveSessions: () => {}, log: () => {},
+    activeChildren: new Map(), pendingAttachments: f.store, queueSummary: () => "0" };
+  const transmit = payload => {
+    if (f.reject) throw new Error("fixture rejection");
+    delivered.push(JSON.stringify(payload));
+  };
+  activeJobs.set(owner.chat_id, { mode: engine === "codex" ? "app-server" : engine, sessionId: f.session.id,
+    messageId: "om_active", threadId: "t", turnId: "n", client: {
+      steer: transmit, request: async (_, payload) => { transmit(payload); return {}; },
+    } });
+  const bridge = engine === "codex" ? createCommandRouter({ ...f.runtime, ...options,
+    ENGINE_LABEL: "Codex", sessions: { chats: { [owner.chat_id]: chat } }, activeGoalRuns: new Map(),
+    addPendingAttachments: f.store.add, cleanupPendingAttachments: f.store.cleanup, takePendingAttachments: f.store.take,
+    withAttachmentLock: f.store.withAttachmentLock, appServerSteerParams: (_, __, event) => event.attachments,
+    appendHistory: () => {}, isActiveTurnRaceError: () => false, interactionFeatures: { tasks: f.tasks } })
+    : engine === "claude" ? createClaudeBridge(options) : createAntigravityBridge(options);
+  t.after(() => bridge.close?.());
+  f.delivered = delivered;
+  f.submit = (selected, attachments) => {
+    const e = { ...f.event("text", { text: "/steer update" }), attachments,
+      ...selected && { synthetic: true, synthetic_source: "card", targetRunMessageId: "om_active" } };
+    return engine === "codex" ? bridge.handleSteerCommand(e, "update", e.message_id)
+      : bridge.handleCommand(e, { name: "/steer", rest: "update" });
+  };
+  const make = name => ({ type: "file", fileName: name + ".pdf", messageId: "om_" + name,
+    receivedAt: Date.now(), path: resource + "." + name + ".pdf" });
+  f.ordinary = make("ordinary");
+  f.chosen = make("chosen");
+  f.store.add(owner.chat_id, [f.ordinary]);
+  return f;
+}
+
+for (const engine of ["codex", "claude", "antigravity"]) {
+  test(engine + " H79-03 native steer only sees the selection, slash keeps the normal pending behavior", async t => {
+    const f = steerHarness(t, engine);
+    await f.submit(true, [f.chosen]);
+    assert.match(f.delivered[0], /chosen/);
+    assert.doesNotMatch(f.delivered[0], /ordinary/);
+    await f.submit(true, []);
+    assert.doesNotMatch(f.delivered[1], /ordinary/);
+    assert.deepEqual(f.items(), [f.ordinary]);
+    await f.submit(false, []);
+    assert.match(f.delivered[2], /ordinary/);
+    assert.equal(f.items().length, 0);
+  });
+  test(engine + " H79-03 failed card dispatch and failed acknowledgements cannot requeue dispatched files", async t => {
+    const f = steerHarness(t, engine);
+    f.reject = true;
+    const failed = f.submit(true, [f.chosen]);
+    if (engine === "codex") await failed;
+    else await assert.rejects(failed, /fixture rejection/);
+    assert.deepEqual(f.items(), [f.ordinary]);
+    f.reject = false;
+    f.brokenReply = true;
+    await f.submit(false, []);
+    assert.deepEqual(f.items(), []);
+    assert.equal(f.delivered.length, 1);
+    assert.match(f.sent.at(-1), /请勿重复/);
+  });
+  test(engine + " H79-03 changing jobs while a slash command waits does not steer either job", async t => {
+    const f = steerHarness(t, engine);
+    const handle = f.store.beginDownload(owner.chat_id, { messageId: "om_gate" });
+    const attempt = f.submit(false, []);
+    await tick();
+    f.runtime.activeCodexJobs.delete(owner.chat_id);
+    handle.finish();
+    await attempt;
+    assert.deepEqual(f.items(), [f.ordinary]);
+    assert.equal(f.delivered.length, 0);
+    assert.match(f.sent.at(-1), /结束/);
+  });
+}

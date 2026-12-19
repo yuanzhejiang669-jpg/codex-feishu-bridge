@@ -1,6 +1,6 @@
 // One prompt per private chat. A form and a chat reply share the same single-use
 // capability. Nothing is written to sessions, command history or callback values.
-export function createChatInput({ runtime, pending, forms, allowed, current, input, reply, replace, receipt, materials }) {
+export function createChatInput({ runtime, pending, forms, allowed, current, validForm, input, reply, replace, receipt, materials }) {
   const expiryTimers = new Map();
   const clearCommands = new Set(["/plan", "/btw", "/side", "/steer", "/goal", "/new", "/reset",
     "/switch", "/resume", "/branch", "/fork", "/stop", "/stopall", "/clearqueue", "/clearqueueall"]);
@@ -9,6 +9,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
     clearTimeout(expiryTimers.get(token));
     expiryTimers.delete(token);
     forms.delete(token);
+    for (const part of form?.uploads || []) part.release();
     if (pending.get(chat)?.token === token) pending.delete(chat);
     form?.receipt?.close(note);
     if (form?.messageId) void replace(form.messageId, receipt("输入已结束", note));
@@ -26,6 +27,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
       expiryTimers.delete(token);
       if (pending.get(chat)?.token === token) pending.delete(chat);
       forms.delete(token);
+      for (const part of form.uploads || []) part.release();
       form.receipt?.close("本次输入已过期。");
       if (form.messageId) void replace(form.messageId, receipt("输入已过期", "已恢复普通聊天。需要时请重新打开。"));
     }, 10 * 60_000);
@@ -35,33 +37,58 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
   function take(event, command) {
     if (event.chat_type !== "p2p" || !event.sender_id || !event.message_id || event.cardReference) return;
     if (event.synthetic && (event.synthetic_source !== "card" || !command)) return;
+    if (event.synthetic && command.name === "/steer" && event.targetRunMessageId) return;
     const chat = event.chat_id;
     const slot = pending.get(chat);
     const active = slot && forms.get(slot.token);
     materials?.observe(event, command, active);
     if (!slot || slot.sender !== event.sender_id) return;
-    const steering = !event.synthetic && active?.kind === "steer" && command?.name === "/steer" && command.rest;
-    if (command && !steering) {
+    // Reuse the exact selection on the open card, including removals from a
+    // follow-up or a revision. A matching slash command is another submit.
+    const rest = !event.synthetic && command?.rest;
+    const submit = rest && (
+      (active?.kind === "steer" && command.name === "/steer" && rest) ||
+      (["btw", "follow"].includes(active?.kind) && ["/btw", "/side"].includes(command.name) &&
+        !/^(?:cancel|clear)$/.test(rest) && rest) ||
+      (command.name === "/plan" && active?.kind === "plan" && !/^(?:confirm|cancel|answer|adjust)(?:\s|$)/.test(rest) && rest) ||
+      (command.name === "/plan" && active?.kind === "adjust" && /^adjust\s+([\s\S]+)$/.exec(rest)?.[1]));
+    if (command && !submit) {
       if (command.name === "/plan" && /^answer\s/.test(command.rest || "")) return;
+      if (active?.uploads?.length && ["/btw", "/side", "/plan", "/steer", "/goal"].includes(command.name) &&
+          !/^(?:cancel|clear|stop)$/.test(command.rest || "")) {
+        return () => reply(event, "已有输入卡选用了附件。请先提交或取消原输入，本次命令没有执行。");
+      }
+      if (!command.rest && ((command.name === "/plan" && active?.kind === "plan") ||
+        (["/btw", "/side"].includes(command.name) && active?.kind === "btw"))) return;
       if (clearCommands.has(command.name)) cancel(chat, "已改用斜杠命令。");
+      return;
+    }
+    if (slot.claimed || active?.submitting) {
+      if (submit || materials?.hasFile(event) || runtime.attachmentIntake?.isAttachmentOnlyEvent(event)) {
+        return () => reply(event, "正在核对上一条输入。本条没有追加，请等结果后再发。");
+      }
       return;
     }
     const staged = materials?.stage(event, active, async () => {
       const source = runtime.attachSenderUnionId ? await runtime.attachSenderUnionId(event) : event;
-      if (!allowed(source) || source.chat_id !== chat || source.sender_id !== slot.sender ||
-          current(source)?.id !== active.sessionId) return null;
+      if (!allowed(source) || source.chat_id !== chat || source.sender_id !== slot.sender || forms.get(slot.token) !== active) return null;
+      if (!validForm(active, current(source))) {
+        finish(chat, slot.token, "会话或原任务已变化，本条附件未提交。");
+        await reply(source, "原输入已过期，本条附件未提交。请从当前会话重新打开后再发。");
+        return null;
+      }
       return source;
     }, note => forms.get(slot.token) && reply(event, note));
     if (staged) return staged;
     const type = event.message_type || event.msg_type || "text";
     if (type !== "text" && type !== "post") return;
     const content = event.content;
-    const text = String(steering || runtime.userTextFromContent?.(content, type) || "").trim();
-    if (!text || (!steering && text.startsWith("/"))) return;
+    const text = String(submit || runtime.userTextFromContent?.(content, type) || "").trim();
+    if (!text || (!submit && text.startsWith("/"))) return;
     const token = slot.token;
     // Reserve synchronously. A slow identity lookup must never route a second
     // message to this prompt, or send the first to a different task.
-    pending.delete(chat);
+    slot.claimed = true;
     return async () => {
       try {
         const verified = runtime.attachSenderUnionId ? await runtime.attachSenderUnionId(event) : event;
@@ -76,8 +103,6 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
         }
         const limit = form.kind === "answer" ? 2000 : 6000;
         if (text.length > limit || (!materials?.accepts(form.kind) && materials?.hasFile(verified))) {
-          if (!pending.get(chat)) pending.set(chat, slot);
-          else finish(chat, token, "请使用新卡片。");
           return reply(verified, text.length > limit
             ? `超过 ${limit} 字，未提交。请缩短后再发，或取消输入。`
             : "这个入口仅接收文字。本条图文没有提交，请单独发文字，或取消输入后把图文发给主任务。");
@@ -86,6 +111,8 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
       } catch {
         finish(chat, token, "请重新打开操作。");
         await reply(event, "未能确认这次输入的处理结果，请查看状态。不会作为普通任务重发。");
+      } finally {
+        slot.claimed = false;
       }
     };
   }
@@ -93,6 +120,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, inp
     materials?.clear();
     for (const [token, timer] of expiryTimers) {
       clearTimeout(timer);
+      for (const part of forms.get(token)?.uploads || []) part.release();
       forms.get(token)?.receipt?.close("本次输入已结束。");
     }
     expiryTimers.clear();

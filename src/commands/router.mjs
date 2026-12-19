@@ -35,6 +35,7 @@ import {
   STEER_CANCELLED_BY_CLEARQUEUE_REPLY,
   clearQueuedWorkAndAdvanceGeneration,
   ensureSteerEntry,
+  hasSteerSelection,
   formatClearQueueReply,
   isSteerEntryCancelled,
   markSteerEntryDispatched,
@@ -263,6 +264,12 @@ export function createCommandRouter(deps = {}) {
       }
       if (INTERACTIVE_COMMANDS.has(command.name) && deps.interactionFeatures?.tasks) {
         return await deps.interactionFeatures.tasks.handleCommand(event, command, recordChatScope(chatId, event));
+      }
+      if (command.name === "/queue" && command.rest === "files") {
+        if (!await deps.interactionFeatures?.tasks?.pendingFiles?.present(event, true)) {
+          await sendText(chatId, "普通附件清单需要在已启用卡片的主人私聊中查看。", "files-unavailable", messageId);
+        }
+        return;
       }
       finishNotice = deps.interactionFeatures?.tasks?.watchCommand?.(event, command.name, command.rest);
       const accessCtx = recordChatScope(chatId, event);
@@ -2541,6 +2548,7 @@ export function createCommandRouter(deps = {}) {
   async function handleSteerCommand(event, rest, messageId) {
     const chatId = event.chat_id;
     const userContent = String(rest || "").trim();
+    const selected = hasSteerSelection(event);
     const directAttachments = Array.isArray(event.attachments) ? event.attachments : [];
     const capturedJob = event._steerJob || activeCodexJobs.get(chatId);
     const steerEntry = capturedJob ? ensureSteerEntry({ event, job: capturedJob, chatId, messageId }) : null;
@@ -2548,7 +2556,7 @@ export function createCommandRouter(deps = {}) {
     // Checkpoint 1: cancelled before reaching steerInFlight (e.g. during prepareCommandAttachments)
     if (steerEntry && isSteerEntryCancelled(capturedJob, steerEntry)) {
       removeSteerEntry(capturedJob, steerEntry);
-      cleanupClearedDownloads(directAttachments);
+      if (!selected) cleanupClearedDownloads(directAttachments);
       await sendText(chatId, STEER_CANCELLED_BY_CLEARQUEUE_REPLY, "steer-cancelled", messageId);
       return;
     }
@@ -2557,7 +2565,7 @@ export function createCommandRouter(deps = {}) {
       + Number(event.attachmentDownload?.failed?.file || 0);
     if (downloadFailures) {
       if (steerEntry) { steerEntry.state = "failed"; removeSteerEntry(capturedJob, steerEntry); }
-      if (directAttachments.length) {
+      if (!selected && directAttachments.length) {
         await withAttachmentLock(chatId, () => addPendingAttachments(chatId, directAttachments));
       }
       const failedParts = [];
@@ -2570,7 +2578,7 @@ export function createCommandRouter(deps = {}) {
       await sendText(
         chatId,
         `附件下载不完整（${failedParts.join("、")}失败），本次补充指令没有追加。`
-          + (directAttachments.length
+          + (!selected && directAttachments.length
             ? ` 已成功下载的${formatAttachmentCounts(directAttachments)}已暂存，重试 /steer 时会自动带上。`
             : " 请重新发送附件后再试。"),
         "steer-attachment-download-failed",
@@ -2579,7 +2587,7 @@ export function createCommandRouter(deps = {}) {
       return;
     }
 
-    const pendingPreview = cleanupPendingAttachments(chatId);
+    const pendingPreview = selected ? [] : cleanupPendingAttachments(chatId);
     if (!userContent && !directAttachments.length && !pendingPreview.length) {
       if (steerEntry) { steerEntry.state = "failed"; removeSteerEntry(capturedJob, steerEntry); }
       await sendText(chatId, "用法：/steer <要追加到当前任务的补充指令>", "steer-usage", messageId);
@@ -2589,7 +2597,7 @@ export function createCommandRouter(deps = {}) {
     const job = activeCodexJobs.get(chatId);
     if (!job || (capturedJob && job !== capturedJob)) {
       if (steerEntry) { steerEntry.state = "failed"; removeSteerEntry(capturedJob, steerEntry); }
-      if (directAttachments.length) {
+      if (!selected && directAttachments.length) {
         await withAttachmentLock(chatId, () => addPendingAttachments(chatId, directAttachments));
       }
       await sendText(
@@ -2609,13 +2617,13 @@ export function createCommandRouter(deps = {}) {
       || !["app-server", "app-server-goal"].includes(job.mode)
     ) {
       if (steerEntry) { steerEntry.state = "failed"; removeSteerEntry(job, steerEntry); }
-      if (directAttachments.length) {
+      if (!selected && directAttachments.length) {
         await withAttachmentLock(chatId, () => addPendingAttachments(chatId, directAttachments));
       }
       await sendText(
         chatId,
         "当前任务尚未进入可追加指令的原生 Codex turn，未追加任何内容。请稍后重试。"
-          + (directAttachments.length ? " 已下载附件会为下次 /steer 暂存。" : ""),
+          + (!selected && directAttachments.length ? " 已下载附件会为下次 /steer 暂存。" : ""),
         "steer-not-ready",
         messageId,
       );
@@ -2623,13 +2631,14 @@ export function createCommandRouter(deps = {}) {
     }
 
     let steerAttachments = [];
+    let accepted = false;
     let outcome = "sent";
     const previous = job.steerInFlight || Promise.resolve();
     const current = previous.catch(() => {}).then(async () => {
       // Checkpoint 2: inside serial steerInFlight slot, before touching pendingAttachments or RPC
       if (steerEntry && isSteerEntryCancelled(job, steerEntry)) {
         outcome = "cancelled";
-        cleanupClearedDownloads(directAttachments);
+        if (!selected) cleanupClearedDownloads(directAttachments);
         return;
       }
       if (
@@ -2640,14 +2649,14 @@ export function createCommandRouter(deps = {}) {
         || !job.turnId
       ) {
         outcome = "ended";
-        if (directAttachments.length) {
+        if (!selected && directAttachments.length) {
           await withAttachmentLock(chatId, () => addPendingAttachments(chatId, directAttachments));
         }
         return;
       }
 
-      await pendingAttachmentStore?.waitForDownloads?.(chatId, { maxSeq: event?.enqueueSeq });
-      const pendingTaken = await withAttachmentLock(chatId, () => (
+      if (!selected) await pendingAttachmentStore?.waitForDownloads?.(chatId, { maxSeq: event?.enqueueSeq });
+      const pendingTaken = selected ? [] : await withAttachmentLock(chatId, () => (
         event?.enqueueSeq ? takePendingAttachments(chatId, { maxSeq: event.enqueueSeq }) : takePendingAttachments(chatId)
       ));
       steerAttachments = [...pendingTaken, ...directAttachments];
@@ -2659,11 +2668,16 @@ export function createCommandRouter(deps = {}) {
         if (pendingTaken.length) {
           await withAttachmentLock(chatId, () => addPendingAttachments(chatId, pendingTaken));
         }
-        cleanupClearedDownloads(directAttachments);
+        if (!selected) cleanupClearedDownloads(directAttachments);
         steerAttachments = [];
         return;
       }
 
+      if (activeCodexJobs.get(chatId) !== job || !job.client || job.client.closed || !job.turnId) {
+        outcome = "ended";
+        if (!selected && steerAttachments.length) await withAttachmentLock(chatId, () => addPendingAttachments(chatId, steerAttachments));
+        return;
+      }
       // Irreversible point of no return: transition to dispatched synchronously right before RPC
       markSteerEntryDispatched(job, steerEntry);
       const result = await job.client.request(
@@ -2671,6 +2685,7 @@ export function createCommandRouter(deps = {}) {
         appServerSteerParams(job.threadId, job.turnId, event, userContent),
         60_000,
       );
+      accepted = true;
       job.turnId = result?.turnId || job.turnId;
 
       const session = sessions.chats[chatId]?.sessions?.find((item) => item.id === job.sessionId);
@@ -2708,8 +2723,13 @@ export function createCommandRouter(deps = {}) {
         );
       }
     } catch (error) {
+      if (accepted) {
+        log("WARN", "steer accepted but confirmation failed", { chatId, messageId });
+        await sendText(chatId, "Codex 已接收补充要求，但记录或回执异常，请勿重复提交。", "steer-accepted", messageId).catch(() => {});
+        return;
+      }
       if (steerEntry && steerEntry.state === "pending") steerEntry.state = "failed";
-      if (steerAttachments.length) {
+      if (!selected && steerAttachments.length) {
         await withAttachmentLock(chatId, () => addPendingAttachments(chatId, steerAttachments));
       }
       const detail = isActiveTurnRaceError(error)
@@ -2724,7 +2744,7 @@ export function createCommandRouter(deps = {}) {
       });
       await sendText(
         chatId,
-        detail + (steerAttachments.length ? " 附件已暂存，可在下一次 /steer 中重试。" : ""),
+        detail + (!selected && steerAttachments.length ? " 附件已暂存，可在下一次 /steer 中重试。" : ""),
         "steer-error",
         messageId,
       );

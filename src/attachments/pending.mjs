@@ -1,11 +1,38 @@
 export function createPendingAttachmentStore({
   maxPendingAttachments = 50,
   pendingTtlMs = 30 * 60_000,
+  sessionForChat = () => "",
 } = {}) {
   const pendingAttachmentsByChat = new Map();
+  // The Feishu chat can switch threads during a download. Bind at arrival,
+  // without exporting session ids in attachment objects or button values.
+  const owners = new WeakMap();
+  function visible(chatId, items) {
+    const scope = sessionForChat(chatId);
+    return items.filter(item => {
+      if (!owners.get(item) && scope) owners.set(item, scope);
+      return !owners.get(item) || owners.get(item) === scope;
+    });
+  }
   const chatLocks = new Map();
   const inFlightByChat = new Map();
   const cancelledDownloadMessageIds = new Set();
+  const listeners = new Set();
+  const changed = new Set();
+  function notify(chatId) {
+    if (!listeners.size || changed.has(chatId)) return;
+    changed.add(chatId);
+    queueMicrotask(() => {
+      changed.delete(chatId);
+      for (const listener of listeners) {
+        try { listener(chatId); } catch { /* A receipt cannot block the queue. */ }
+      }
+    });
+  }
+  function subscribe(listener) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
 
   function attachmentIdentity(item) {
     return [
@@ -20,17 +47,18 @@ export function createPendingAttachmentStore({
     const key = String(chatId || "__global__");
     const previous = chatLocks.get(key) || Promise.resolve();
     const result = previous.catch(() => {}).then(() => fn());
-    const tail = result.finally(() => {
+    const tail = result.catch(() => {}).finally(() => {
       if (chatLocks.get(key) === tail) chatLocks.delete(key);
     });
     chatLocks.set(key, tail);
     return result;
   }
 
-  function add(chatId, attachments) {
+  function add(chatId, attachments, scope = sessionForChat(chatId)) {
     if (!chatId || !Array.isArray(attachments) || !attachments.length) {
-      return { total: pendingAttachmentsByChat.get(chatId) || [], droppedCount: 0, droppedItems: [] };
+      return { total: cleanup(chatId), droppedCount: 0, droppedItems: [] };
     }
+    for (const item of attachments) if (scope && !owners.has(item)) owners.set(item, scope);
     cleanup(chatId);
     const current = pendingAttachmentsByChat.get(chatId) || [];
     const byIdentity = new Map();
@@ -41,14 +69,18 @@ export function createPendingAttachmentStore({
       .sort((a, b) => {
         const seqA = Number(a?.enqueueSeq || 0);
         const seqB = Number(b?.enqueueSeq || 0);
-        if (seqA && seqB && seqA !== seqB) return seqA - seqB;
+        // A rich message shares one enqueue sequence. Its download promises
+        // already returned in source order. Completion timestamps can invert it.
+        if (seqA && seqB) return seqA - seqB;
+        if (a.messageId && a.messageId === b.messageId) return 0;
         return Number(a?.receivedAt || 0) - Number(b?.receivedAt || 0);
       });
     const droppedCount = Math.max(0, sorted.length - maxPendingAttachments);
     const droppedItems = droppedCount > 0 ? sorted.slice(0, droppedCount) : [];
     const next = droppedCount > 0 ? sorted.slice(-maxPendingAttachments) : sorted;
     pendingAttachmentsByChat.set(chatId, next);
-    return { total: next, droppedCount, droppedItems };
+    notify(chatId);
+    return { total: visible(chatId, next), droppedCount, droppedItems };
   }
 
   function cleanup(chatId) {
@@ -56,28 +88,36 @@ export function createPendingAttachmentStore({
     if (!current?.length) return [];
     const cutoff = Date.now() - pendingTtlMs;
     const next = current.filter((item) => Number(item.receivedAt || 0) >= cutoff);
+    if (next.length !== current.length) notify(chatId);
     if (next.length) pendingAttachmentsByChat.set(chatId, next);
     else pendingAttachmentsByChat.delete(chatId);
-    return next;
+    return visible(chatId, next);
   }
 
   function take(chatId, options = {}) {
     const current = cleanup(chatId);
     const maxSeq = Number(options?.maxSeq);
-    if (!Number.isFinite(maxSeq) || maxSeq <= 0) {
-      pendingAttachmentsByChat.delete(chatId);
-      return current;
-    }
-    const taken = [];
-    const remaining = [];
-    for (const item of current) {
+    const taken = current.filter(item => {
       const seq = Number(item?.enqueueSeq || 0);
-      if (seq <= 0 || seq <= maxSeq) taken.push(item);
-      else remaining.push(item);
-    }
-    if (remaining.length) pendingAttachmentsByChat.set(chatId, remaining);
-    else pendingAttachmentsByChat.delete(chatId);
+      return !Number.isFinite(maxSeq) || maxSeq <= 0 || seq <= 0 || seq <= maxSeq;
+    });
+    if (taken.length) remove(chatId, new Set(taken));
     return taken;
+  }
+
+  // Called inside the same lock as take(). Identity is per file, not per
+  // message: one rich message can contain several files with the same name.
+  function dropSelected(chatId, selected) {
+    const current = cleanup(chatId);
+    if (!selected.size || ![...selected].every(file => current.includes(file))) return false;
+    remove(chatId, selected);
+    return true;
+  }
+  function remove(chatId, selected) {
+    const next = pendingAttachmentsByChat.get(chatId).filter(file => !selected.has(file));
+    if (next.length) pendingAttachmentsByChat.set(chatId, next);
+    else pendingAttachmentsByChat.delete(chatId);
+    notify(chatId);
   }
 
   function restore(chatId, attachments) {
@@ -97,6 +137,7 @@ export function createPendingAttachmentStore({
       }
       if (next.length) pendingAttachmentsByChat.set(key, next);
       else pendingAttachmentsByChat.delete(key);
+      if (next.length !== items.length) notify(key);
     }
     return dropped;
   }
@@ -155,7 +196,8 @@ export function createPendingAttachmentStore({
     while (true) {
       const set = inFlightByChat.get(key);
       if (!set || !set.size) return;
-      const matching = [...set].filter((entry) => !hasCap || entry.enqueueSeq <= 0 || entry.enqueueSeq <= maxSeq);
+      const matching = [...set].filter((entry) => (!options.messageIds || options.messageIds.has(entry.messageId)) &&
+        (!hasCap || entry.enqueueSeq <= 0 || entry.enqueueSeq <= maxSeq));
       if (!matching.length) return;
       await Promise.all(matching.map((entry) => entry.done));
     }
@@ -223,12 +265,15 @@ export function createPendingAttachmentStore({
     dropByMessageId,
     dropForMessage,
     dropItemsForMessage,
+    dropSelected,
     endDownload,
     hasInFlightDownloads,
     isDownloadCancelled,
     pendingAttachmentsByChat,
     restore,
     restorePendingAttachments,
+    sessionForChat,
+    subscribe,
     take,
     takePendingAttachments,
     waitForDownloads,

@@ -1,3 +1,9 @@
+// The card has already claimed and validated its selection, including an
+// intentionally empty one. A plain slash command still uses chat uploads.
+export function hasSteerSelection(event) {
+  return Boolean(event?.synthetic && event.synthetic_source === "card" && event.targetRunMessageId);
+}
+
 export const STEER_CANCELLED_BY_CLEARQUEUE_REPLY =
   "本次补充指令在发送前已被 /clearqueue 取消，未追加到当前任务。";
 

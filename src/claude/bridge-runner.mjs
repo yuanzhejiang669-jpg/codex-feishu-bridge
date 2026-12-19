@@ -35,6 +35,7 @@ const { claudeDataRootFromConfig, readClaudeEngineDefaults } = claudeDefaults;
 import {
   STEER_CANCELLED_BY_CLEARQUEUE_REPLY,
   ensureSteerEntry,
+  hasSteerSelection,
   isSteerEntryCancelled,
   markSteerEntryDispatched,
   removeSteerEntry,
@@ -1425,12 +1426,13 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       return true;
     }
     if (command.name === '/steer') {
+      const selected = hasSteerSelection(event);
       const directAttachments = Array.isArray(event.attachments) ? event.attachments : [];
       const userContent = command.rest.trim();
       const job = event._steerJob || activeJobs.get(chatId);
       const entry = job ? ensureSteerEntry({ event, job, chatId, messageId }) : null;
       const cleanupDirect = () => {
-        if (directAttachments.length && typeof cleanupClearedDownloads === 'function') {
+        if (!selected && directAttachments.length && typeof cleanupClearedDownloads === 'function') {
           cleanupClearedDownloads(directAttachments);
         }
       };
@@ -1444,12 +1446,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const failed = event.attachmentDownload?.failed;
       if (failed?.image || failed?.file) {
         if (entry) { entry.state = 'failed'; removeSteerEntry(job, entry); }
-        if (directAttachments.length) {
+        if (!selected && directAttachments.length) {
           await withAttachmentLock(chatId, () => restorePendingForChat(chatId, directAttachments));
         }
         throw new Error('附件下载不完整，本次补充指令未发送，请重试');
       }
-      const pendingPreview = cleanupPendingForChat(chatId);
+      const pendingPreview = selected ? [] : cleanupPendingForChat(chatId);
       if (!userContent && !directAttachments.length && !pendingPreview.length) {
         if (entry) { entry.state = 'failed'; removeSteerEntry(job, entry); }
         await reply('用法：/steer <要追加到当前任务的补充指令>');
@@ -1460,7 +1462,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         if (entry) { entry.state = 'failed'; removeSteerEntry(job, entry); }
         delete event._steerEntry;
         delete event._steerJob;
-        if (directAttachments.length) {
+        if (!selected && directAttachments.length) {
           await withAttachmentLock(chatId, () => restorePendingForChat(chatId, directAttachments));
         }
         await reply(job && liveJob !== job ? '当前任务已结束，未追加任何内容。' : '当前没有可追加指令的 Claude 任务。');
@@ -1468,6 +1470,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       }
       const previous = liveJob.steerInFlight || Promise.resolve();
       let outcome = 'sent';
+      let accepted = false;
       let takenAttachments = [];
       const current = previous.catch(() => {}).then(async () => {
         // Checkpoint 2: inside serial steerInFlight slot, before touching pending attachments or stdin
@@ -1478,13 +1481,13 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         }
         if (activeJobs.get(chatId) !== liveJob || !liveJob.client?.steer) {
           outcome = 'ended';
-          if (directAttachments.length) {
+          if (!selected && directAttachments.length) {
             await withAttachmentLock(chatId, () => restorePendingForChat(chatId, directAttachments));
           }
           return;
         }
-        await waitForDownloadsForChat(chatId, { maxSeq: event?.enqueueSeq });
-        takenAttachments = await withAttachmentLock(chatId, () => [
+        if (!selected) await waitForDownloadsForChat(chatId, { maxSeq: event?.enqueueSeq });
+        takenAttachments = selected ? directAttachments : await withAttachmentLock(chatId, () => [
           ...takePendingForChat(chatId, { maxSeq: event?.enqueueSeq }),
           ...directAttachments,
         ]);
@@ -1499,9 +1502,15 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           cleanupDirect();
           return;
         }
+        if (activeJobs.get(chatId) !== liveJob || !liveJob.client?.steer) {
+          outcome = 'ended';
+          if (!selected && takenAttachments.length) await withAttachmentLock(chatId, () => restorePendingForChat(chatId, takenAttachments));
+          return;
+        }
         // Point of no return: mark dispatched synchronously before writing to native Claude stdin
         markSteerEntryDispatched(liveJob, entry);
         liveJob.client.steer(payload);
+        accepted = true;
         const running = chat.sessions.find((s) => s.id === liveJob.sessionId);
         if (running) {
           running.messages ||= [];
@@ -1520,10 +1529,15 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           await reply('已将补充指令发送到当前 Claude 任务，在工具调用结束后读取；不会另开会话。');
         }
       } catch (error) {
+        if (accepted) {
+          log?.('WARN', 'steer sent but confirmation failed', { chatId, messageId });
+          await reply('补充要求已发送，记录或回执异常，请勿重复提交。').catch(() => {});
+          return true;
+        }
         if (entry && entry.state === 'pending') entry.state = 'failed';
-        if (takenAttachments.length) {
+        if (!selected && takenAttachments.length) {
           await withAttachmentLock(chatId, () => restorePendingForChat(chatId, takenAttachments));
-        } else if (directAttachments.length) {
+        } else if (!selected && directAttachments.length) {
           await withAttachmentLock(chatId, () => restorePendingForChat(chatId, directAttachments));
         }
         throw error;

@@ -14,6 +14,9 @@ export function canSkipMessageEnrich(event, { wasQueued = false } = {}) {
   }
   if (type === "image") return Boolean(content.image_key);
   if (type === "file" || type === "media" || type === "audio") return Boolean(content.file_key);
-  if (type === "post") return Boolean(content.title || content.content || content.zh_cn || content.en_us);
+  if (type === "post") {
+    const post = content.post || content;
+    return Boolean(post.title || post.content || post.content_v2 || post.zh_cn || post.en_us || post.ja_jp);
+  }
   return false;
 }

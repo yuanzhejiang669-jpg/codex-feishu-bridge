@@ -24,7 +24,7 @@ export function createAttachmentReceipt({ event, form, token, materials, active,
         page = Math.min(page, Math.max(0, Math.ceil(rows.length / ATTACHMENTS_PER_PAGE) - 1));
         const state = page + "|" + rows.map(row => row.id + ":" + row.state).join(",");
         if (state === last && messageId) continue;
-        const view = attachmentCard(event, token, form.kind, rows, page);
+        const view = attachmentCard(event, token, form.kind, rows, page, form.revision);
         const started = now();
         let updated = false;
         if (messageId) updated = await replace(messageId, view);
@@ -39,7 +39,9 @@ export function createAttachmentReceipt({ event, form, token, materials, active,
             receiptAckMs: now() - started });
         } else if (!dirty && !warned) {
           warned = true;
-          await reply(event, "附件清单暂时无法更新。请核对计划里的附件，或取消输入后重发。", "uploads-" + token);
+          await reply(event, form.kind === "ordinary"
+            ? `普通聊天已暂存 ${rows.length} 份附件，清单暂时无法显示。可发 /queue files 重看，或发文字提交。`
+            : "附件清单暂时无法更新。请取消输入后重新打开并发送附件。", "uploads-" + token);
         }
       }
     } catch {

@@ -24,7 +24,7 @@ const PHASES = Object.freeze({
 
 const COMMANDS = new Map([
   ["fork", "新建分支"], ["usage", "查询状态和额度"], ["git", "读取工作区变化"],
-  ["download", "发送补丁"], ["materials", "核对补充资料"],
+  ["download", "发送补丁"], ["materials", "核对附件"], ["receiving", "正在接收附件"],
   ["/steer", "追加要求"], ["/list", "读取会话列表"], ["/sessions", "读取会话列表"],
   ["/switch", "切换会话"], ["/model", "读取或更新模型设置"], ["/effort", "核对思考强度"],
   ["/provider", "查询或切换渠道"], ["/context", "读取上下文用量"],
@@ -53,7 +53,7 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
   function describe() {
     const time = now();
     const seconds = time - lastEvent;
-    const field = delay ? "等待操作结果" : PHASES[phase];
+    const field = kind === "receiving" ? "附件下载中，完成后请核对清单" : delay ? "等待操作结果" : PHASES[phase];
     const stale = !delay && phase !== "choice" && seconds >= 15000
       ? ` · ${duration(seconds)}没有新进展` : "";
     return { field, note: `${name} · 已用 ${duration(time - start)}${stale}` };

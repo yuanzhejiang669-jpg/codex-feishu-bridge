@@ -61,6 +61,7 @@ import { markRunPhase } from "./src/runtime/run-activity.mjs";
 import { createSeenEventsStore } from "./src/runtime/seen-events.mjs";
 import {
   createChatCommandQueue,
+  hasSteerSelection,
   registerPendingSteerOnEnqueue,
 } from "./src/runtime/steer-generation.mjs";
 import { createSessionStore } from "./src/sessions/store.mjs";
@@ -203,6 +204,7 @@ const CONFIG = {
   maxFileAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_FILE_ATTACHMENT_BYTES || `${50 * 1024 * 1024}`),
   maxMediaAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_MEDIA_ATTACHMENT_BYTES || `${100 * 1024 * 1024}`),
   attachmentAckDebounceMs: Number(process.env.CODEX_FEISHU_ATTACHMENT_ACK_DEBOUNCE_MS || "1500"),
+  attachmentAckConfigured: Boolean(process.env.CODEX_FEISHU_ATTACHMENT_ACK_DEBOUNCE_MS),
   attachmentDownloadConcurrency: Number(process.env.CODEX_FEISHU_ATTACHMENT_DOWNLOAD_CONCURRENCY || "6"),
   recalledMessageTtlMs: parseDurationMs(process.env.CODEX_FEISHU_RECALLED_MESSAGE_TTL_MS, 24 * 60 * 60_000),
   eventReplayGraceMs: parseDurationMs(process.env.CODEX_FEISHU_EVENT_REPLAY_GRACE_MS, 2 * 60_000),
@@ -324,6 +326,7 @@ function touchActiveRunSafely(messageId) {
   }
 }
 const pendingAttachmentStore = createPendingAttachmentStore({
+  sessionForChat: chatId => sessions.chats[chatId]?.currentSessionId || "",
   maxPendingAttachments: CONFIG.maxPendingAttachments,
   pendingTtlMs: CONFIG.attachmentPendingTtlMs,
 });
@@ -755,6 +758,8 @@ const attachmentIntake = createAttachmentIntake({
   formatAttachmentCounts, formatAttachmentFailureNotice, formatBytes, sendText,
   rememberEvent, isMessageRecalled, rememberRecalledMessage, cleanupClearedDownloads, stats,
   onTextFallback: (event) => handleEvent(event, { wasQueued: false }),
+  onPendingReceipt: event => bridgeRuntime.interactionFeatures?.tasks?.pendingFiles?.present(event),
+  watchUploads: event => bridgeRuntime.interactionFeatures?.tasks?.watchCommand(event, "receiving"),
 });
 bridgeRuntime.attachmentIntake = attachmentIntake;
 shutdownCallbacks.add(() => attachmentIntake.dispose());
@@ -959,7 +964,7 @@ async function handleOutOfBandCommand(rawEvent, command) {
   });
   const executeCommand = async () => {
     try {
-      if (command?.name === "/steer") attachmentIntake.cancelPendingAck(chatId, { maxSeq: event.enqueueSeq });
+      if (command?.name === "/steer" && !hasSteerSelection(event)) attachmentIntake.cancelPendingAck(chatId, { maxSeq: event.enqueueSeq });
       await prepareCommandAttachments(event, command);
       await handleCommand(event, command);
     } catch (error) {
@@ -1078,26 +1083,15 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   });
 
   if (!userContent && (["image", "file", "media", "audio"].includes(msgType) || downloadedAttachments.length || attachmentFailures.length)) {
-    const formatAck = (total, droppedCount, failures) => (
-      typeof attachmentIntake !== "undefined"
-        ? attachmentIntake.formatPendingAckMessage(total, droppedCount, failures, msgType)
-        : (total.length ? `已收到 ${formatAttachmentCounts(total)}，请继续发送文字消息来触发处理。` : "收到附件消息，但附件下载失败；请稍后重发。")
-    );
     if (!downloadedAttachments.length) {
-      await sendText(
-        chatId,
-        formatAck([], 0, attachmentFailures),
-        msgType === "image" ? "image-download-failed" : msgType === "file" ? "file-download-failed" : "attachment-download-failed",
-        messageId,
-      );
-      return;
+      const tag = msgType === "image" ? "image-download-failed" : msgType === "file" ? "file-download-failed" : "attachment-download-failed";
+      return attachmentIntake.sendPendingAck(event, [], 0, attachmentFailures, msgType, tag);
     }
     const { total, droppedCount } = await withAttachmentLock(chatId, () => {
       const added = addPendingAttachments(chatId, downloadedAttachments);
       return { total: cleanupPendingAttachments(chatId), droppedCount: added?.droppedCount || 0 };
     });
-    await sendText(chatId, formatAck(total, droppedCount, attachmentFailures), "attachment-received", messageId);
-    return;
+    return attachmentIntake.sendPendingAck(event, total, droppedCount, attachmentFailures, msgType, "attachment-received");
   }
 
   const retry = event.synthetic && event.retryRunMessageId ? bridgeRuntime.interactionFeatures.getRetryInput(event.retryRunMessageId, chatId) : null;
@@ -1440,6 +1434,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     }
     throw error;
   } finally {
+    tasks?.endSteerInput?.(chatId, messageId);
     queueViews.delete(chatId);
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (!cardOpenAbandoned) await awaitCardOpenBounded();

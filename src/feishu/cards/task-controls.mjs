@@ -6,7 +6,7 @@ export const TASK_ACTIONS = new Set([
   "ask_steer", "ask_btw", "ask_plan", "ask_goal", "plan_edit", "plan_ok", "plan_cancel",
   "reply_choice", "changes", "explain_changes", "check_changes", "get_patch",
   "branch", "recap", "usage", "cancel_side", "follow_btw",
-  "input_cancel", "file_drop", "file_page", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel",
+  "input_cancel", "file_drop", "file_page", "file_clear", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel",
   "ask_clear", "ask_chat_clear", "ask_stop_clear", "failure_info",
 ]);
 const TOKEN = /^[a-f0-9]{16}$/;
@@ -23,7 +23,7 @@ export function parseTaskSubmit(event) {
 }
 
 export function taskArg(action, arg) {
-  if (action === "file_drop") return /^[a-f0-9]{16}\.[a-f0-9]{16}$/.test(arg || "") ? arg : null;
+  if (action === "file_drop" || action === "file_clear") return /^[a-f0-9]{16}\.[a-f0-9]{16}$/.test(arg || "") ? arg : null;
   if (action === "file_page") return /^[a-f0-9]{16}\.\d{1,2}$/.test(arg || "") ? arg : null;
   if (["input_cancel", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel", "failure_info"].includes(action)) {
     return TOKEN.test(arg || "") ? arg : null;
@@ -65,7 +65,7 @@ export function taskForm(kind, id, description = "", event = null, engine = "cod
     noteMd(question ? note + scope : note),
     ...(chatInput ? [noteMd(kind === "answer"
       ? "也可以在聊天框直接回答这次提问，最多 2000 字。"
-      : (materials ? "有附件？先在飞书底部聊天框发图片或文件，在附件清单里核对、移除。下方小框只填文字。\n" : "") +
+      : (materials ? "有附件？先在飞书底部聊天框单独发图片或文件，在附件清单里核对、移除。图文一起发会直接提交。下方小框只填文字。\n" : "") +
         "填下方表单（最多 1000 字），或直接发到聊天框（最多 6000 字）。10 分钟内有效，只接收一次文字。")] : []),
     { tag: "form", name: "cfb_task_form", direction: "vertical", elements: [
       { tag: "input", name: "text", placeholder: plain(placeholder), required: true, max_length: 1000, width: "fill" },
@@ -94,16 +94,18 @@ export function attachmentList(files) {
 }
 
 export const ATTACHMENTS_PER_PAGE = 4;
-export function attachmentCard(event, token, kind, rows, page = 0) {
+export function attachmentCard(event, token, kind, rows, page = 0, revision = "") {
   const btn = buttons(event);
+  const ordinary = kind === "ordinary";
   const offset = page * ATTACHMENTS_PER_PAGE;
   const pages = Math.ceil(rows.length / ATTACHMENTS_PER_PAGE);
   const nav = [];
   if (page > 0) nav.push(btn("上一页", "file_page", token + "." + (page - 1)));
   if (page + 1 < pages) nav.push(btn("下一页", "file_page", token + "." + (page + 1)));
   const ready = rows.filter(row => row.state === "ready").length;
-  const failed = rows.some(row => row.state === "failed" || row.state === "recalled");
-  const title = INPUTS[kind][0] + " · " + (rows.length ? `已接收 ${ready} 份附件` : "未选附件");
+  const failed = rows.some(row => ["failed", "recalled", "expired"].includes(row.state));
+  const title = ordinary ? `普通聊天 · 已暂存 ${ready} 份附件`
+    : INPUTS[kind][0] + " · " + (rows.length ? `已接收 ${ready} 份附件` : "未选附件");
   const note = rows.length > 12 ? "超过 12 份，请先移除多余附件。"
     : failed ? "有附件无法使用，请移除后按需重发。"
     : ready < rows.length ? "正在接收，完成后自动更新。"
@@ -112,7 +114,8 @@ export function attachmentCard(event, token, kind, rows, page = 0) {
     ...(pages > 1 ? [noteMd(`第 ${page + 1} / ${pages} 页`)] : []),
     ...rows.slice(offset, offset + ATTACHMENTS_PER_PAGE).map(({ id, file, state, inherited }, position) => {
       const i = offset + position;
-      const label = state === "pending" ? "接收中…" : state === "failed" ? "接收失败" : state === "recalled" ? "已撤回"
+      const label = state === "pending" ? "接收中（整条消息）" : state === "failed" ? "接收失败" + (file?.fileName ? " · " + attachmentName(file, i) : "")
+        : state === "recalled" ? "已撤回" : state === "expired" ? "已过期"
         : attachmentName(file, i) + (inherited ? "（沿用）" : "");
       return { tag: "column_set", flex_mode: "none", horizontal_spacing: "small", columns: [
         { tag: "column", width: "weighted", weight: 3, elements: [{ tag: "div", text: plain(`${i + 1}. ${label}`) }] },
@@ -120,8 +123,13 @@ export function attachmentCard(event, token, kind, rows, page = 0) {
       ] };
     }),
     ...(nav.length ? [buttonRow(nav)] : []),
-    noteMd(note + "\n回到上方卡片点「" + INPUTS[kind][2] + "」，或在聊天框发送要求。"),
-    buttonRow([btn("取消输入", "input_cancel", token)]),
+    ...(ordinary ? [
+      noteMd("还没提交。发普通文字会带上暂存附件。移除只取消选用，原消息和文件保留。发 /queue files 可重看。"),
+      buttonRow([btn(`移除全部（${ready} 份）`, "file_clear", token + "." + revision)]),
+    ] : [
+      noteMd(note + "\n回到上方卡片点「" + INPUTS[kind][2] + "」，或在聊天框发送要求。"),
+      buttonRow([btn("取消输入", "input_cancel", token)]),
+    ]),
   ]);
 }
 

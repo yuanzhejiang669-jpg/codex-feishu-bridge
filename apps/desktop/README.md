@@ -1,5 +1,7 @@
 # 飞桥 FeiBridge Desktop
 
+The **[v0.10.79 release notes](docs/release-0.10.79.md)** cover file selection and overlapping requests. In a private owner chat, send the files separately, check the list, then send instructions. Use `/queue files` to reopen the ordinary attachment list. Removing a selection keeps the original file and Feishu message. Each conversation keeps its own pending files.
+
 The **[v0.10.78 release notes](docs/release-0.10.78.md)** describe progress in private Feishu chats. Side questions, plans, recaps, reviews and explanations show elapsed time and the latest activity reported by the selected engine. A slow progress update cannot overwrite a finished answer.
 
 The **[v0.10.77 release notes](docs/release-0.10.77.md)** cover the new attachment list, removing a file before submission, and native Codex review of the displayed patch. Upload files in chat, then submit the form or send the request in chat. The desktop update preserves existing Bot settings and CLI installations.
@@ -22,7 +24,7 @@ The **[v0.10.70 release notes](docs/release-0.10.70.md)** cover deletion across 
 
 See also the release notes for [v0.10.68](docs/release-0.10.68.md), [v0.10.67](docs/release-0.10.67.md), [v0.10.66](docs/release-0.10.66.md), [v0.10.65](docs/release-0.10.65.md), [v0.10.64](docs/release-0.10.64.md), [v0.10.63](docs/release-0.10.63.md), [v0.10.62](docs/release-0.10.62.md), [v0.10.61](docs/release-0.10.61.md), [v0.10.60](docs/release-0.10.60.md), [v0.10.59](docs/release-0.10.59.md), and [v0.10.50–v0.10.58](docs/release-0.10.58.md).
 
-The v0.10.78 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
+The v0.10.79 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
 
 ## User workflow
 
