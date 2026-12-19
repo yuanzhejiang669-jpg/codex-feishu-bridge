@@ -4,6 +4,8 @@ import { sliceSafeUtf16 } from "../feishu/cards/primitives.mjs";
 
 export const taskHelp = [
   "快捷操作（主人私聊）",
+  "点「先做计划」「补充要求」「临时插问」「持续执行」后，可直接发下一条文字（10 分钟内，最多 6000 字），点「取消输入」恢复普通聊天。斜杠命令照常处理。",
+  "有消息等待时，点「查看队列」或发 /queue 可逐条移除。新会话自动取名，/rename 可固定标题。",
   "`/actions` 更多操作 · `/usage` 用量与可读取的额度 · `/recap` 回顾最近进度",
   "`/plan 目标` 先规划 · `/plan adjust 修改意见` 调整 · `/plan cancel` 取消。按预览确认执行。",
   "`/btw 问题` 独立插问，参考近期文字，可能消耗额度。`/btw cancel` 取消插问。`/steer 要求` 则改变主任务。",

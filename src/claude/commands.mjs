@@ -356,7 +356,8 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
           fs.appendFileSync(file, JSON.stringify({ type: 'custom-title', customTitle: title, sessionId: target.claudeSessionId }) + '\n', 'utf8');
         }
       }
-      target.title = title; changed(target); await reply(`会话已命名为：${title}`); return true;
+      target.title = title; target.userRenamed = true; delete target.localTitleSeed;
+      changed(target); await reply(`会话已命名为：${title}`); return true;
     }
     if (command.name === '/provider') {
       if (!action || (action === 'list' && !args[1]) || ['status', 'view'].includes(action)) {

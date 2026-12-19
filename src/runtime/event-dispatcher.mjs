@@ -10,6 +10,8 @@ export function createEventDispatcher({
   parseCommand = () => null,
   isOutOfBandCommand = () => false,
   isAttachmentOnlyEvent = () => false,
+  takeTaskInput = null,
+  onQueueChanged = null,
   onOutOfBandEnqueued = null,
   onCommandEnqueued = null,
   handleRecallEvent = () => {},
@@ -36,6 +38,16 @@ export function createEventDispatcher({
     finally { independentJobs--; }
   }
   let nextEnqueueSeq = 0;
+  const dirtyChats = new Set();
+  function queueChanged(chat) {
+    if (!onQueueChanged || !chat || dirtyChats.has(chat)) return;
+    dirtyChats.add(chat);
+    queueMicrotask(() => {
+      dirtyChats.delete(chat);
+      try { onQueueChanged(chat); }
+      catch { log("WARN", "queue status refresh failed"); }
+    });
+  }
 
   function enqueue(event) {
     if (isRecallEvent(event)) {
@@ -56,6 +68,15 @@ export function createEventDispatcher({
     const stampedEvent = { ...event, enqueueSeq };
 
     const command = parseCommand(stampedEvent);
+    // Reserve an owner's one-shot reply before the normal busy-chat queue.
+    // Never run a failed/expired submission again as a regular message.
+    if (takeTaskInput && (!event.synthetic || (command && event.synthetic_source === "card"))) {
+      const consume = takeTaskInput(stampedEvent, command);
+      if (consume) {
+        void trackIndependent(consume).catch(() => log("WARN", "task reply handling failed", { messageId }));
+        return;
+      }
+    }
     if (isOutOfBandCommand(command, stampedEvent)) {
       const hook = onOutOfBandEnqueued || onCommandEnqueued;
       if (typeof hook === "function") hook(stampedEvent, command);
@@ -80,7 +101,8 @@ export function createEventDispatcher({
     const chatBusy = Boolean(chatId) && [...inFlight].some((state) => chatIdOf(state.event) === chatId);
     const wasQueued = activeJobs >= concurrency || chatBusy || queue.countForChat(chatId) > 0;
     if (wasQueued) {
-      void acknowledgeQueued(stampedEvent, queue.length + activeJobs)
+      queueChanged(chatId);
+      void acknowledgeQueued(stampedEvent, queue.length + activeJobs, queue.countForChat(chatId) + 1)
         .catch((error) => log("WARN", "queue ack failed", {
           messageId,
           chatId,
@@ -99,6 +121,7 @@ export function createEventDispatcher({
     while (activeJobs < concurrency && queue.length) {
       const entry = queue.dequeue(candidate => ![...inFlight].some(state => chatIdOf(state.event) === chatIdOf(candidate.event)));
       if (!entry) break;
+      if (entry.wasQueued) queueChanged(chatIdOf(entry.event));
       const state = {
         event: entry.event,
         wasQueued: entry.wasQueued,
@@ -142,13 +165,15 @@ export function createEventDispatcher({
   function removeByMessageId(messageId) {
     const target = String(messageId || "").trim();
     if (!target) return 0;
-    return queue.removeByMessageId(target)
+    return queue.removeByMessageId(target, entry => queueChanged(chatIdOf(entry.event)))
       + cancelInFlight((event) => messageIdOf(event) === target);
   }
 
   function clearForChat(chatId, { all = false } = {}) {
     const target = String(chatId || "").trim();
     const matches = (event) => all || (target && chatIdOf(event) === target);
+    if (!all) queueChanged(target);
+    else for (const state of inFlight) queueChanged(chatIdOf(state.event));
     const removedQueued = queue.clearForChat(target, { all });
     const cancelledPreflight = cancelInFlight(matches, { queuedOnly: false });
     return { removedQueued, cancelledPreflight };
@@ -166,6 +191,15 @@ export function createEventDispatcher({
   return {
     enqueue,
     drain,
+    // The sequence is assigned here and cannot be supplied by an inbound message.
+    // Removing a waiting item must never interrupt preflight or the running task.
+    waitingForChat: chat => queue.forChat(chat).map(entry => entry.event),
+    removeWaiting(chat, seq) {
+      if (!chat || !Number.isSafeInteger(seq)) return false;
+      const entry = queue.dequeue(({ event }) => chatIdOf(event) === chat && event.enqueueSeq === seq);
+      if (entry) queueChanged(chat);
+      return Boolean(entry);
+    },
     removeByMessageId,
     clearForChat,
     cancelForChat,

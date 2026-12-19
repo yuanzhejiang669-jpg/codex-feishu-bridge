@@ -581,7 +581,9 @@ export function createRunCardRenderer(deps = {}) {
     }
 
     if (state.terminal === "running") {
-      elements.push(noteMd(renderFooterText(state.footer, elapsed, state.meta?.engine)));
+      const waiting = state.taskControls?.queueCount?.() || 0;
+      elements.push(noteMd(renderFooterText(state.footer, elapsed, state.meta?.engine)
+        + (waiting ? ` · 等待执行 ${waiting} 条` : "")));
     } else if (state.terminal === "interrupted") {
       elements.push(noteMd(`已停止 · ${elapsed}`));
     } else if (state.terminal === "error") {

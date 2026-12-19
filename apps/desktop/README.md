@@ -1,6 +1,6 @@
 # 飞桥 FeiBridge Desktop
 
-The **[v0.10.74 release notes](docs/release-0.10.74.md)** cover contextual controls for planning, independent questions, goals, branches, quota reporting and code review. Windows and Linux bundle Lark CLI 1.0.101. The three agent CLIs are installed separately.
+The **[v0.10.75 release notes](docs/release-0.10.75.md)** cover one-time chat input, queue management, automatic local titles and priority delivery of the first answer text. The [v0.10.74 notes](docs/release-0.10.74.md) describe planning, independent questions, goals, branches, quota reporting and code review. Windows and Linux bundle Lark CLI 1.0.101. The three agent CLIs are installed separately.
 
 The **[v0.10.73 release notes](docs/release-0.10.73.md)** describe the new desktop identity and the owner-only empty-cache command for all three engines. The existing Codex Feishu Bridge installation and Bot data remain in place.
 
@@ -16,7 +16,7 @@ The **[v0.10.70 release notes](docs/release-0.10.70.md)** cover deletion across 
 
 See also the release notes for [v0.10.68](docs/release-0.10.68.md), [v0.10.67](docs/release-0.10.67.md), [v0.10.66](docs/release-0.10.66.md), [v0.10.65](docs/release-0.10.65.md), [v0.10.64](docs/release-0.10.64.md), [v0.10.63](docs/release-0.10.63.md), [v0.10.62](docs/release-0.10.62.md), [v0.10.61](docs/release-0.10.61.md), [v0.10.60](docs/release-0.10.60.md), [v0.10.59](docs/release-0.10.59.md), and [v0.10.50–v0.10.58](docs/release-0.10.58.md).
 
-The v0.10.74 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
+The v0.10.75 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
 
 ## User workflow
 

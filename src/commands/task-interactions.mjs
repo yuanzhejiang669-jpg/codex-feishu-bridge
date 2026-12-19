@@ -3,7 +3,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { callFeishuTool } from "../claude/feishu-tools.mjs";
 import { sendInteractiveCard } from "../feishu/cards/action-cards.mjs";
-import { changeCard, choiceCard, planCard, taskForm, waitingCard, resultCard } from "../feishu/cards/task-controls.mjs";
+import { changeCard, choiceCard, confirmGoalCard, planCard, taskForm, waitingCard, resultCard } from "../feishu/cards/task-controls.mjs";
+import { createChatInput } from "./chat-input.mjs";
+import { createQueueControls } from "./queue-controls.mjs";
 import { sliceSafeUtf16, wrapCodeBlock } from "../feishu/cards/primitives.mjs";
 import { createChangeCollector, parseChanges, gitChanges, changeText, safeSummary } from "./changes.mjs";
 import { forkBinding, recentText, sessionStamp, sidePrompt, usageText } from "./task-context.mjs";
@@ -41,6 +43,10 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   const service = engine === "claude" ? runtime.claudeBridge : engine === "antigravity" ? runtime.antigravityBridge : runtime;
   const drafts = timedMap(32, 30 * MIN, now);
   const forms = timedMap(100, 10 * MIN, now);
+  const pending = timedMap(64, 10 * MIN, now);
+  const tickets = timedMap(256, 2 * MIN, now);
+  const failures = timedMap(32, 30 * MIN, now);
+  const latest = timedMap(200, Number.POSITIVE_INFINITY, now);
   const changes = timedMap(8, 30 * MIN, now);
   const allowances = timedMap(40, 30 * MIN, now);
   const running = new Map();
@@ -56,6 +62,14 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     runtime.sendText(event.chat_id, text, tag, event.message_id);
   const answer = (event, text, tag) =>
     runtime.sendMarkdown(event.chat_id, text, tag, event.message_id);
+  const inbox = createChatInput({ runtime, pending, forms, allowed, current, input, reply, replace, receipt: resultCard });
+  const queue = createQueueControls({ runtime, tickets, id, stamp, allowed, current, reply, show, replace, enqueueSynthetic });
+  function getRunGuard(parsed) {
+    const run = latest.get(parsed.chatId);
+    if (!run || run.sender !== parsed.operatorOpenId || run.messageId !== parsed.runMessageId) return "";
+    const session = runtime.getSession(parsed.chatId);
+    return session?.id === run.sessionId ? stamp(session) : "";
+  }
 
   async function show(event, card, tag, onSent) {
     if (!config?.features?.cardButtons || !card || Buffer.byteLength(JSON.stringify(card)) > 28000) return false;
@@ -76,6 +90,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     } catch { return false; }
   }
 
+  function retirePlan(chat, reason) {
+    const plan = drafts.get(chat);
+    drafts.delete(chat);
+    if (plan?.messageId) void replace(plan.messageId, resultCard(reason, plan.text));
+  }
+
   function findChanges(chat, session, token = "") {
     const matches = item => item?.chat === chat && item.sessionId === session?.id;
     const item = token ? changes.get(token) : changes.values().find(item => !item.git && matches(item));
@@ -94,11 +114,23 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   function prepareRun(state) {
     const { event, session } = state;
     if (!allowed(event)) return;
-    drafts.delete(event.chat_id);
+    latest.set(event.chat_id, { sender: event.sender_id, messageId: event.message_id, sessionId: session.id });
+    inbox.cancel(event.chat_id, "主任务已开始，旧输入不再生效。");
+    retirePlan(event.chat_id, "主任务已开始 · 旧计划已失效");
     const collector = engine === "codex" ? null : createChangeCollector();
     const turns = new Map();
     let length = 0, partial = false;
-    state.taskControls = { sessionId: session.id, hasQueue: () => runtime.eventDispatcher?.countForChat?.(event.chat_id) > 0 };
+    const queueCount = () => runtime.eventDispatcher?.countForChat?.(event.chat_id) || 0;
+    state.taskControls = { sessionId: session.id, queueCount, hasQueue: () => queueCount() > 0 };
+    let failureId;
+    state.taskControls.rememberFailure = failure => {
+      if (!failure || failureId) return failureId;
+      failureId = id();
+      const info = [failure.label, failure.message, failure.suggestion].filter(Boolean).join("\n");
+      failures.set(failureId, { chat: event.chat_id, sender: event.sender_id, sessionId: session.id,
+        text: sliceSafeUtf16(safeSummary(info), 1200) || "请在当前任务的错误提示中核对原因。" });
+      return failureId;
+    };
     state.captureChange = (item, turnId = "turn") => {
       try {
         if (engine === "codex") {
@@ -144,15 +176,22 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   }
   async function openForm(event, session, kind, extra = {}) {
     if (["plan", "goal", "adjust"].includes(kind) && busy(event.chat_id)) return reply(event, BUSY);
+    if (running.get(event.chat_id)?.question) return reply(event, "请先回答或取消当前规划问题。");
     const token = rememberForm(event, session, kind, { ...extra, guard: stamp(session, !["btw", "steer"].includes(kind)) });
-    if (!await show(event, taskForm(kind, token), "input-" + token)) {
-      forms.delete(token);
+    const form = forms.get(token);
+    inbox.start(event.chat_id, token, form);
+    const opened = await show(event, taskForm(kind, token, "", event), "input-" + token, msg => { form.messageId = msg; });
+    if (opened && event.buttonAt != null) log("INFO", "input card sent", { kind, buttonFormAckMs: now() - event.buttonAt });
+    if (!opened) {
+      if (!forms.get(token)) return;
+      inbox.finish(event.chat_id, token, "输入卡未送达。");
       await reply(event, "请直接发送 " + inputHint[kind]);
     }
   }
 
   function clearQuestion(job) {
     if (job.question) {
+      if (job.question.chat) inbox.finish(job.question.chat, job.question.ids[0], "这次提问已结束。");
       for (const key of job.question.ids) forms.delete(key);
       job.question.resolve(null);
       job.question = null;
@@ -168,9 +207,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       const choices = (Array.isArray(question.options) ? question.options : []).slice(0, 6)
         .filter(c => typeof c?.label === "string" && c.label && c.label.length <= 160)
         .map(c => ({ label: c.label, description: sliceSafeUtf16(String(c.description || ""), 75), token: remember(c.label) }));
-      const wait = new Promise(resolve => { job.question = { resolve, ids: [token, ...choices.map(c => c.token)] }; });
+      const wait = new Promise(resolve => { job.question = { resolve, chat: event.chat_id, ids: [token, ...choices.map(c => c.token)] }; });
       try {
-        if (!await show(event, choiceCard(event, question, token, choices), "choice-" + token)) {
+        const form = forms.get(token);
+        const acceptText = job.kind === "plan";
+        if (acceptText) inbox.start(event.chat_id, token, form, () => abortJob(job));
+        if (!await show(event, choiceCard(event, question, token, choices, acceptText), "choice-" + token, msg => { form.messageId = msg; })) {
           await reply(event, safeSummary(question.question) + "\n/plan answer " + token + " 你的答复", "question-" + token);
         }
         const value = await wait;
@@ -226,7 +268,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const guard = stamp(session, kind === "plan");
     const job = { id: id(), kind, abort: new AbortController() };
     running.set(chat, job);
-    if (kind === "plan") drafts.delete(chat);
+    if (kind === "plan") retirePlan(chat, "正在重新规划 · 旧方案已失效");
     const timeout = setTimeout(() => { job.expired = true; abortJob(job); }, kind === "plan" ? 10 * MIN : 3 * MIN);
     timeout.unref?.();
     const key = "side_" + job.id;
@@ -253,7 +295,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       drafts.set(chat, plan);
       const view = planCard(event, plan);
       settled = await replace(job.messageId, view);
-      if (!settled && !await show(event, view, "plan-" + plan.id)) {
+      if (settled) plan.messageId = job.messageId;
+      if (!settled && !await show(event, view, "plan-" + plan.id, msg => { plan.messageId = msg; })) {
         await answer(event, `**计划待确认**\n\n${plan.text}\n\n确认执行请发 /plan confirm ${plan.id}\n调整请发 /plan adjust 修改意见，取消请发 /plan cancel`, "plan-" + plan.id);
       }
     } catch {
@@ -272,13 +315,13 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     }
   }
 
-  async function enqueueChecked(event, session, text, label, guard) {
+  async function enqueueChecked(event, session, text, label, guard, titleHint = "") {
     if (guard !== stamp(session) || busy(event.chat_id)) return reply(event, EXPIRED);
     const anchor = await sendAnchor({ receiveIdType: "chat_id", receiveId: event.chat_id,
       text: label, dedupeKey: "task:" + (event.event_id || event.message_id) });
     if (anchor?.chatId !== event.chat_id || guard !== stamp(current(event)) || busy(event.chat_id)) return reply(event, EXPIRED);
     enqueueSynthetic({ source: "card", senderOpenId: event.sender_id, senderUnionId: event.sender_union_id,
-      chatType: "p2p", anchor, text, sessionGuard: guard });
+      chatType: "p2p", anchor, text, sessionGuard: guard, titleHint });
   }
 
   async function revise(event, session, action, token, extra = "") {
@@ -286,16 +329,16 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const plan = drafts.get(chat);
     if (!plan || (token && token !== plan.id) || event.sender_id !== plan.sender || stamp(session) !== plan.guard) return reply(event, EXPIRED);
     if (action === "cancel") {
-      drafts.delete(chat);
+      retirePlan(chat, "计划已取消 · 未执行");
       return reply(event, "计划已取消，未提交执行。");
     }
     if (busy(chat)) return reply(event, BUSY);
     if (action === "adjust" && !extra) return openForm(event, session, "adjust", { planId: plan.id });
     if (action === "adjust") return side(event, session, "plan", { request: plan.request, previous: plan.text, revision: extra });
     if (token !== plan.id) return reply(event, EXPIRED);
-    drafts.delete(chat);
+    retirePlan(chat, "计划已确认 · 请查看执行结果");
     const text = `请按我刚确认的方案执行。以本次已确认的目标和范围为限，遵循现有权限和安全要求。\n原始目标：${plan.request}\n确认方案：\n${plan.text}`;
-    await enqueueChecked(event, session, text, "已确认计划，准备执行", plan.guard);
+    await enqueueChecked(event, session, text, "已确认计划，准备执行", plan.guard, plan.request);
   }
 
   async function fork(event, session, title, ctx) {
@@ -319,7 +362,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         Object.assign(child, binding);
         runtime.saveSessions();
       }
-      drafts.delete(chat);
+      retirePlan(chat, "会话已切换 · 旧计划已失效");
       const detail = summary ? "仅承接近期文字。" : engine === "claude" ? "首条消息将从原记录创建独立 Claude 分支，在此之前请保留源记录。" : "已取得独立原生会话。";
       return await reply(event, `已切换至「${label}」(${child.id})。${detail}文件仍在同一个工作区。返回原会话请发 /resume ${session.id}。`, "fork");
     } catch {
@@ -390,19 +433,35 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     await answer(event, usageText(session, selected, engine, limits, busy(event.chat_id)), "usage");
   }
 
-  async function input(event, session, token, text) {
+  async function input(event, session, token, text, fromChat = false) {
     const form = forms.get(token);
-    if (!form || form.chat !== event.chat_id || form.sender !== event.sender_id || form.sessionId !== session.id) return reply(event, EXPIRED);
+    if (!form || form.chat !== event.chat_id || form.sender !== event.sender_id) return reply(event, EXPIRED);
+    if (form.sessionId !== session.id) {
+      inbox.finish(event.chat_id, token, EXPIRED);
+      return reply(event, EXPIRED);
+    }
     if (form.kind === "answer") return submitAnswer(event, session, token, form.value || text);
-    forms.delete(token);
-    if (!text || form.guard !== stamp(session, !["btw", "steer"].includes(form.kind))) return reply(event, EXPIRED);
+    if (!text || form.guard !== stamp(session, !["btw", "steer"].includes(form.kind))
+      || (form.kind === "steer" && runtime.activeCodexJobs?.get(event.chat_id)?.messageId !== form.runId)) {
+      inbox.finish(event.chat_id, token, EXPIRED);
+      return reply(event, EXPIRED);
+    }
+    inbox.finish(event.chat_id, token, "已收到本次输入，下一条为普通消息。");
     if (form.kind === "steer") {
-      if (runtime.activeCodexJobs?.get(event.chat_id)?.messageId !== form.runId) return reply(event, EXPIRED);
       return enqueueSynthetic({ source: "card", senderOpenId: event.sender_id, senderUnionId: event.sender_union_id,
         chatType: "p2p", anchor: { chatId: event.chat_id, messageId: event.message_id },
-        replyToMessageId: event.reply_to_message_id, targetRunMessageId: form.runId, text: "/steer " + text });
+        replyToMessageId: fromChat ? event.message_id : event.reply_to_message_id, targetRunMessageId: form.runId, text: "/steer " + text });
     }
-    if (form.kind === "goal") return enqueueChecked(event, session, "/goal " + text, "已提交持续目标", form.guard);
+    if (form.kind === "goal") {
+      if (safeSummary(text) !== text) return reply(event, "目标可能含有凭据。请去掉敏感信息后重新提交，尚未执行。");
+      const key = rememberForm(event, session, "confirm_goal", { guard: form.guard, text });
+      const proposal = forms.get(key);
+      if (!await show(event, confirmGoalCard(event, key, safeSummary(text)), "goal-" + key, msg => { proposal.messageId = msg; })) {
+        forms.delete(key);
+        await reply(event, "未能发送确认卡，目标没有执行。请重新打开「持续执行」。");
+      }
+      return;
+    }
     if (form.kind === "adjust") return revise(event, session, "adjust", form.planId, text);
     if (form.kind === "plan") return side(event, session, "plan", { request: text });
     if (form.kind === "btw") return side(event, session, "btw", text);
@@ -414,7 +473,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const event = {
       chat_id: chat, chat_type: parsed.chatType, sender_id: parsed.operatorOpenId, sender_union_id: parsed.operatorUnionId,
       message_id: "synthetic_action_" + (parsed.eventId || randomUUID()), event_id: parsed.eventId,
-      reply_to_message_id: parsed.cardMessageId, synthetic: true, synthetic_source: "card",
+      reply_to_message_id: parsed.cardMessageId, synthetic: true, synthetic_source: "card", buttonAt: parsed.receivedAt,
     };
     try {
       if (!event.sender_union_id && runtime.attachSenderUnionId) Object.assign(event, await runtime.attachSenderUnionId(event));
@@ -422,12 +481,41 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       const ctx = runtime.recordChatScope(chat, event);
       const session = runtime.getSession(chat, ctx);
       switch (action) {
+        case "failure_info": {
+          const item = failures.get(arg);
+          if (item?.chat !== chat || item.sender !== event.sender_id || item.sessionId !== session.id) return reply(event, EXPIRED);
+          return await reply(event, item.text + "\n本次只查看原因，没有重新执行。");
+        }
+        case "queue_drop":
+        case "queue_page":
+        case "queue_confirm":
+        case "queue_cancel":
+        case "ask_clear":
+        case "ask_stop_clear": return await queue.handle(event, parsed);
         case "ask_steer":
           if (runtime.activeCodexJobs?.get(chat)?.messageId !== runMessageId) return await reply(event, "找不到这条正在运行的任务，尚未追加要求。");
           return await openForm(event, session, "steer", { runId: runMessageId });
         case "ask_btw": return await openForm(event, session, "btw");
         case "ask_goal": return await openForm(event, session, "goal");
         case "ask_plan": return await openForm(event, session, "plan");
+        case "input_cancel":
+        case "goal_ok": {
+          const form = forms.get(arg);
+          if (!form || form.chat !== chat || form.sender !== event.sender_id || form.sessionId !== session.id) return reply(event, EXPIRED);
+          if (form.kind === "answer") {
+            const job = running.get(chat);
+            if (action !== "input_cancel" || job?.kind !== "plan" || !job.question?.ids.includes(arg)) return reply(event, EXPIRED);
+            abortJob(job);
+            return await reply(event, "已取消规划，主任务不受影响。");
+          }
+          if (action === "input_cancel") {
+            inbox.finish(chat, arg, "已取消，没有提交。");
+            return reply(event, "已取消输入，没有提交任务。");
+          }
+          if (form.kind !== "confirm_goal") return reply(event, EXPIRED);
+          inbox.finish(chat, arg, "已收到确认。");
+          return await enqueueChecked(event, session, "/goal " + form.text, "已确认持续目标", form.guard);
+        }
         case "plan_ok": return await revise(event, session, "confirm", arg);
         case "plan_edit": return await revise(event, session, "adjust", arg);
         case "plan_cancel": return await revise(event, session, "cancel", arg);
@@ -511,9 +599,10 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
 
   function dispose() {
     for (const job of running.values()) abortJob(job);
-    for (const map of [drafts, forms, changes, allowances]) map.clear();
+    inbox.dispose();
+    for (const map of [drafts, forms, pending, tickets, failures, changes, allowances, latest]) map.clear();
   }
-  return { handleCard, handleCommand, prepareRun, finishRun, dispose,
+  return { handleCard, handleCommand, prepareRun, finishRun, dispose, takeChatInput: inbox.take, queue, getRunGuard,
     matches: (event, session) => allowed(event) && event.sessionGuard === stamp(session),
     hasChanges: (chat, session) => Boolean(session && findChanges(chat, session)?.files.length) };
 }

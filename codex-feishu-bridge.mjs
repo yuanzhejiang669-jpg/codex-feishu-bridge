@@ -31,7 +31,7 @@ import {
   parseEventCommand,
   prepareCardEvent,
 } from "./src/feishu/card-content.mjs";
-import { createManagedCardClass } from "./src/feishu/cards/managed-card.mjs";
+import { createManagedCardClass, observeRunText } from "./src/feishu/cards/managed-card.mjs";
 import { createFormulaImageService, simplifySimpleFormulasInMarkdown } from "./src/feishu/cards/formula-renderer.mjs";
 import {
   idempotencyKey,
@@ -64,6 +64,7 @@ import {
   registerPendingSteerOnEnqueue,
 } from "./src/runtime/steer-generation.mjs";
 import { createSessionStore } from "./src/sessions/store.mjs";
+import { suggestLocalTitle } from "./src/sessions/local-title.mjs";
 import { createSharedClaudeSessionStore } from "./src/claude/shared-sessions.mjs";
 import {
   OWNER_OPEN_ID_PATTERN,
@@ -669,6 +670,7 @@ const eventReplayGuard = createEventReplayGuard({
   graceMs: CONFIG.eventReplayGraceMs,
 });
 const chatCommandQueue = createChatCommandQueue();
+const queueViews = new Map();
 const eventDispatcher = createEventDispatcher({
   maxConcurrent: CONFIG.maxConcurrent,
   chatIdOf,
@@ -677,6 +679,8 @@ const eventDispatcher = createEventDispatcher({
   isRecallEvent,
   isMessageRecalled,
   parseCommand: (event) => parseEventCommand(event, (content) => bridgeRuntime.parseCommand(content)),
+  takeTaskInput: (event, command) => bridgeRuntime.interactionFeatures?.tasks?.takeChatInput(event, command),
+  onQueueChanged: chat => queueViews.get(chat)?.(),
   isOutOfBandCommand,
   isAttachmentOnlyEvent: (event) => Boolean(bridgeRuntime.attachmentIntake?.isAttachmentOnlyEvent(event)),
   onOutOfBandEnqueued: (event, command) => registerPendingSteerOnEnqueue({
@@ -688,11 +692,14 @@ const eventDispatcher = createEventDispatcher({
   }),
   handleRecallEvent,
   handleOutOfBandCommand,
-  handleAttachmentOnlyEvent: (event) => bridgeRuntime.attachmentIntake?.ingestAttachmentEvent(event),
+  handleAttachmentOnlyEvent: (event) => {
+    bridgeRuntime.interactionFeatures?.tasks?.queue?.invalidate(chatIdOf(event));
+    return bridgeRuntime.attachmentIntake?.ingestAttachmentEvent(event);
+  },
   handleEvent,
-  acknowledgeQueued: (event, ahead) => sendText(
+  acknowledgeQueued: (event, _ahead, position) => sendText(
     chatIdOf(event),
-    `已加入等待队列：前面还有 ${ahead} 个任务。斜杠命令仍可立即执行；如需停止当前任务，请发送 /stop。`,
+    `本聊天等待执行 · 第 ${position} 条${event.chat_type === "p2p" && CONFIG.features?.cardButtons ? "。点「查看队列」可单独移除。" : "。可发 /queue 查看队列。"}`,
     "queued",
     messageIdOf(event),
   ),
@@ -700,6 +707,8 @@ const eventDispatcher = createEventDispatcher({
   log,
 });
 
+const { removeByMessageId: removePendingEventsByMessageId, clearForChat: clearPendingEventsForChat,
+  countForChat: pendingEventsForChat, cancelForChat: cancelQueuedExecution, summary: queueSummary } = eventDispatcher;
 let interactionFeatures = null;
 const bridgeRuntime = {
   acceptedEfforts, capabilityOutcomeLines, loadReasoningRegistry, mapReasoningEffort, reasoningReviewStatus,
@@ -861,26 +870,6 @@ function parseTokens(stdout) {
 
 function safeFilePart(value) {
   return String(value).replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 80);
-}
-
-function removePendingEventsByMessageId(messageId) {
-  return eventDispatcher.removeByMessageId(messageId);
-}
-
-function clearPendingEventsForChat(chatId, { all = false } = {}) {
-  return eventDispatcher.clearForChat(chatId, { all });
-}
-
-function pendingEventsForChat(chatId) {
-  return eventDispatcher.countForChat(chatId);
-}
-
-function cancelQueuedExecution(chatId, { all = false } = {}) {
-  return eventDispatcher.cancelForChat(chatId, { all });
-}
-
-function queueSummary(chatId) {
-  return eventDispatcher.summary(chatId);
 }
 
 function handleRecallEvent(rawEvent) {
@@ -1179,6 +1168,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   let latestCardState = cardState;
   let lastCardTickAt = Date.now();
   const updateCard = async (state) => {
+    observeRunText(state, card);
     if (state.terminal === "done") tasks?.finishRun(state);
     latestCardState = state;
     if (!card) return;
@@ -1354,8 +1344,15 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     return recalled;
   };
 
+  if (cardState.taskControls) queueViews.set(chatId, () => {
+    if (card && !card.closed && latestCardState.terminal === "running") card.update(renderRunCard(latestCardState));
+  });
   try {
     const sessionUpdatedAtBeforeTurn = session.updatedAt ?? null;
+    if (event.chat_type === "p2p" && isOwnerDm(chatId, event)) {
+      const subject = event.synthetic ? event.titleHint : userContent;
+      if (subject) suggestLocalTitle(session, subject);
+    }
     appendHistory(session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`);
     const result = await runCodex(event, session, cardState, updateCard, { sessionUpdatedAtBeforeTurn });
     tasks?.finishRun(cardState);
@@ -1436,6 +1433,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     }
     throw error;
   } finally {
+    queueViews.delete(chatId);
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (!cardOpenAbandoned) await awaitCardOpenBounded();
     if (activeRunRecorded) clearActiveRunSafely(messageId, "message-finally");

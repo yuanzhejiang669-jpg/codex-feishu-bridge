@@ -15,10 +15,13 @@ export function createEventQueue({ chatIdOf, messageIdOf } = {}) {
       const index = events.findIndex(predicate);
       return index < 0 ? undefined : events.splice(index, 1)[0];
     },
-    removeByMessageId(messageId) {
+    forChat(chatId) {
+      return chatId ? events.filter(event => chatIdOf(event) === chatId) : [];
+    },
+    removeByMessageId(messageId, onRemove) {
       const target = String(messageId || "").trim();
       if (!target) return 0;
-      return removeMatching(events, (event) => messageIdOf(event) === target);
+      return removeMatching(events, (event) => messageIdOf(event) === target, onRemove);
     },
     clearForChat(chatId, { all = false } = {}) {
       const target = String(chatId || "").trim();
@@ -40,10 +43,11 @@ export function createEventQueue({ chatIdOf, messageIdOf } = {}) {
   };
 }
 
-function removeMatching(events, predicate) {
+function removeMatching(events, predicate, onRemove) {
   let removed = 0;
   for (let index = events.length - 1; index >= 0; index -= 1) {
     if (!predicate(events[index])) continue;
+    onRemove?.(events[index]);
     events.splice(index, 1);
     removed += 1;
   }

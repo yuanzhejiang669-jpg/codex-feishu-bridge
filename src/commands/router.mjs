@@ -1,4 +1,5 @@
 import { sessionStatusLines, sessionListDate } from '../sessions/session-status.mjs';
+import { selectionNote } from "../sessions/local-title.mjs";
 import { taskHelp } from "./task-context.mjs";
 import { INTERACTIVE_COMMANDS } from "./parser.mjs";
 import { codexEmptyCache, planCodexDeletion } from '../codex/deletion-plan.mjs';
@@ -240,6 +241,15 @@ export function createCommandRouter(deps = {}) {
     const messageId = event.message_id || event.id || chatId;
     try {
       if (command.name === "/resume") command = { ...command, name: command.rest ? "/switch" : "/list" };
+      if (event.synthetic && event.queueGuard) {
+        // No await between checking the exact queue and the synchronous clear.
+        if (!deps.interactionFeatures?.tasks?.queue?.accept(event, command.name)) {
+          await sendText(chatId, "队列或任务已变化，没有清空或停止。请重新查看队列。", "stale-queue", messageId);
+        } else if (command.name === "/stop") {
+          await stopCurrentJob(chatId, messageId, { clearMode: "queue", target: event.targetRunMessageId });
+        } else await clearQueueCommand(chatId, "", messageId);
+        return;
+      }
       if (event.synthetic && event.sessionGuard &&
           !deps.interactionFeatures?.tasks?.matches(event, getSession(chatId, deps.eventAccessContext?.(event, chatId)))) {
         await sendText(chatId, "会话已变化，旧卡片操作已取消。", "stale-command", messageId);
@@ -276,7 +286,8 @@ export function createCommandRouter(deps = {}) {
           return;
         }
         const session = resetSession(chatId, command.rest || "新会话", accessCtx);
-        await sendText(chatId, `已创建 ${ENGINE_LABEL} 会话 (${session.id})`, "new", messageId);
+        if (command.rest) { session.userRenamed = true; saveSessions(); }
+        await sendText(chatId, `已创建 ${ENGINE_LABEL} 会话 (${session.id})${command.rest ? "" : "，发出需求后自动命名。"}`, "new", messageId);
         return;
       }
       case "/how":
@@ -317,6 +328,7 @@ export function createCommandRouter(deps = {}) {
         await stopAllActiveJobs(chatId, messageId);
         return;
       case "/queue":
+        if (await deps.interactionFeatures?.tasks?.queue?.display(event)) return;
         await sendText(chatId, `当前队列：${queueSummary(chatId)}`, "queue", messageId);
         return;
       case "/clearqueue":
@@ -422,7 +434,7 @@ export function createCommandRouter(deps = {}) {
       return;
     }
     const session = materializeSessionForChat(chatId, match.entry);
-    await sendText(chatId, `已切换到：${session.title || "未命名会话"} (${session.id})`, "switch", messageId);
+    await sendText(chatId, `已切换到：${session.title || "未命名会话"} (${session.id})\n${selectionNote(effectiveSessionSettings, session)}`, "switch", messageId);
   }
 
   function parseRenameCommand(rest) {

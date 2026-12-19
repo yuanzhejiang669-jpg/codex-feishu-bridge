@@ -1,3 +1,12 @@
+// A progress/heartbeat update may precede the first visible answer. Measure
+// the bridge wait and the Feishu API acknowledgement separately from model time.
+export function observeRunText(state, card) {
+  if (!state.firstBodyAt && state.blocks?.some(block => block.kind === "text" && /\S/.test(block.content || ""))) {
+    state.firstBodyAt = Date.now();
+  }
+  if (card && state.firstBodyAt && !card.firstBodyAt) card.firstBodyAt = state.firstBodyAt;
+}
+
 export function createManagedCardClass({
   larkJson,
   larkJsonWithData,
@@ -110,7 +119,10 @@ export function createManagedCardClass({
     update(card) {
       if (this.closed) return;
       this.pendingCard = card;
-      if (this.pendingTimer || this.inFlight) return;
+      if (this.inFlight) return;
+      // Bypass the throttle once, without a concurrent PUT or a stale timer.
+      if (this.firstBodyAt && !this.firstBodyAttempted) return void this.flush();
+      if (this.pendingTimer) return;
       const wait = this.lastFlushAt ? Math.max(0, cardThrottleMs - (Date.now() - this.lastFlushAt)) : 0;
       if (wait === 0) return void this.flush();
       this.pendingTimer = setTimeout(() => {
@@ -140,11 +152,24 @@ export function createManagedCardClass({
       this.pendingCard = null;
       this.inFlight = (async () => {
         this.lastFlushAt = Date.now();
+        const started = this.lastFlushAt;
+        const bodyAt = this.firstBodyAt && !this.firstBodyDelivered ? this.firstBodyAt : 0;
+        if (bodyAt) this.firstBodyAttempted = true;
+        const delivered = () => {
+          this.lastFlushOk = true;
+          if (bodyAt) {
+            this.firstBodyDelivered = true;
+            log("INFO", "first answer card accepted", {
+              cardId: this.cardId, firstBodyWaitMs: Math.max(0, started - bodyAt),
+              firstBodyPutMs: Date.now() - started, firstBodyAckMs: Date.now() - bodyAt,
+            });
+          }
+          return true;
+        };
         let sequence = this.nextSequence();
         try {
           await this.putCard(next, sequence);
-          this.lastFlushOk = true;
-          return true;
+          return delivered();
         } catch (error) {
           let finalError = error;
           if (isSequenceCompareError(error)) {
@@ -157,8 +182,7 @@ export function createManagedCardClass({
             });
             try {
               await this.putCard(next, retrySequence);
-              this.lastFlushOk = true;
-              return true;
+              return delivered();
             } catch (retryError) {
               sequence = retrySequence;
               finalError = retryError;

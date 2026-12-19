@@ -50,8 +50,8 @@ export function runCardButtonElements(state, config) {
       ])];
       if (controls.hasQueue?.()) rows.push(buttonRow([
         ["查看队列", "default", { ...base, action: "queue" }],
-        ["只清队列", "default", { ...base, action: "clear_queue" }],
-        ["停并清空", "default", { ...base, action: "stop_queue" }],
+        ["只清队列", "default", { ...base, action: "ask_clear" }],
+        ["停并清空", "default", { ...base, action: "ask_stop_clear" }],
       ]));
       return rows;
     }
@@ -65,23 +65,31 @@ export function runCardButtonElements(state, config) {
   }
 
   const isFailedOrStopped = state.terminal === "error" || state.terminal === "interrupted";
-  const firstBtn = isFailedOrStopped && state.retryable === true
-    ? ["重试", "primary_filled", { ...base, action: "retry" }]
-    : ["继续", controls?.changeId ? "default" : "primary_filled", { ...base, action: "continue" }];
+  const failed = state.terminal === "error";
+  const stopped = controls && state.terminal === "interrupted";
+  const usage = state.meta?.contextUsage;
+  const nearlyFull = Number(usage?.percent) >= 85 || (usage?.contextWindow > 0 && usage.usedTokens >= 0.85 * usage.contextWindow);
+  const bound = controls ? { ...base, scope: "run" } : base;
+  const firstBtn = !stopped && isFailedOrStopped && state.retryable === true
+    ? ["重试", "primary_filled", { ...bound, action: "retry" }]
+    : [stopped ? "继续执行" : "继续", controls?.changeId || nearlyFull ? "default" : "primary_filled", { ...bound, action: "continue" }];
+  const infoId = failed && controls?.rememberFailure?.(state.failure);
 
   return [
     ...(controls?.changeId && !isFailedOrStopped ? [buttonRow([
       ["查看变化", "primary_filled", { ...base, action: "changes", arg: controls.changeId }],
+      ["通俗解释", "default", { ...base, action: "explain_changes", arg: controls.changeId }],
       ["代码审查", "default", { ...base, action: "check_changes", arg: controls.changeId }],
-      ["新建分支", "default", { ...base, action: "branch", arg: controls.sessionId }],
     ])] : []),
     buttonRow([
       firstBtn,
-      ["新会话", "default", { ...base, action: "new" }],
+      infoId ? ["查看原因", "default", { ...base, action: "failure_info", arg: infoId }]
+        : stopped ? ["回顾进度", "default", { ...base, action: "recap" }]
+          : ["新会话", "default", { ...base, action: "new" }],
       ["会话列表", "default", { ...base, action: "list" }],
     ]),
     buttonRow([
-      ["压缩", "default", { ...base, action: "compact" }],
+      ["压缩", nearlyFull ? "primary_filled" : "default", { ...base, action: "compact" }],
       ["模型列表", "default", { ...base, action: "model_list" }],
       ["渠道列表", "default", { ...base, action: "provider_list" }],
     ]),

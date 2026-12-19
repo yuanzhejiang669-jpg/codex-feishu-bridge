@@ -7,6 +7,7 @@ import { hasDuration } from "../config/env.mjs";
 import { sameResolvedPath } from "../config/paths.mjs";
 import { codexCloakBrowserArgs } from "../config/cloakbrowser.mjs";
 import { partitionVisionAttachments } from "../attachments/vision-guard.mjs";
+import { observeRunText } from "../feishu/cards/managed-card.mjs";
 import {
   markdown,
   truncateCardText,
@@ -909,6 +910,7 @@ export function createCodexRunner(deps = {}) {
     });
     run.updateCard = async () => {
       if (!run.card) return;
+      observeRunText(run.state, run.card);
       if (run.activeRunRecorded && run.state.terminal === "running") touchActiveRunSafely(run.messageId);
       const rendered = renderRunCard(run.state);
       if (run.state.terminal === "running") {

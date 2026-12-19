@@ -1,4 +1,5 @@
 import { sessionListDate, resetThreadUsage } from '../sessions/session-status.mjs';
+import { selectionNote } from "../sessions/local-title.mjs";
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1274,7 +1275,8 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       if (activeJobs.has(chatId)) { await reply('当前会话正在执行任务，请等待完成或先发送 /stop 后再执行 /new。'); return true; }
       await stopBackground(chatId);
       const next = resetSession(chatId, command.rest || '新会话', accessCtx);
-      await reply(`已创建 Claude 会话：${next.title} (${next.id})`);
+      if (command.rest) { next.userRenamed = true; saveSessions(); }
+      await reply(`已创建 Claude 会话：${next.title} (${next.id})${command.rest ? '' : '，发出需求后自动命名。'}`);
       return true;
     }
     if (['/sessions', '/list'].includes(command.name)) {
@@ -1352,12 +1354,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           Object.assign(bound, seed);
           saveSessions();
         }
-        await reply(`已切换到原生 Claude 会话：${bound.title} (${bound.id})\n工作区：${bound.claudeWorkspace || config.workspace}`);
+        await reply(`已切换到原生 Claude 会话：${bound.title} (${bound.id})\n${selectionNote(settings, bound)}\n工作区：${bound.claudeWorkspace || config.workspace}`);
         return true;
       }
       const target = resolved.session;
       sharedSessions?.assertIdle(target);
-      chat.currentSessionId = target.id; saveSessions(); await reply(`当前 Claude 会话：${target.title} (${target.id})`); return true;
+      chat.currentSessionId = target.id; saveSessions(); await reply(`当前 Claude 会话：${target.title} (${target.id})\n${selectionNote(settings, target)}`); return true;
     }
     if (command.name === '/reset') {
       if (activeJobs.has(chatId)) throw new Error('请先停止当前任务');

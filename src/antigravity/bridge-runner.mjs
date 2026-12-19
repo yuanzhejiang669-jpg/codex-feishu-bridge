@@ -1,4 +1,5 @@
 import { sessionStatusLines, sessionListDate, resetThreadUsage } from '../sessions/session-status.mjs';
+import { selectionNote } from "../sessions/local-title.mjs";
 import { taskHelp } from "../commands/task-context.mjs";
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1732,7 +1733,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const next = resetSession(event.chat_id, customTitle || '新 Antigravity 会话', accessCtx);
       if (command.name === '/new' && customTitle) next.userRenamed = true;
       if (previous) for (const key of ['providerOverride', 'modelOverride', 'reasoningOverride']) next[key] = previous[key];
-      saveSessions(); await reply(`已创建 Antigravity 会话：${next.title} (${next.id})${stoppedBg ? '\n（已结束原会话的后台保活）' : ''}`); return true;
+      saveSessions(); await reply(`已创建 Antigravity 会话：${next.title} (${next.id})${customTitle ? '' : '，发出需求后自动命名。'}${stoppedBg ? '\n（已结束原会话的后台保活）' : ''}`); return true;
     }
     if (['/list', '/sessions'].includes(command.name)) {
       const showAll = /\ball\b/i.test(command.rest || '');
@@ -1834,14 +1835,14 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           Object.assign(bound, seed);
           saveSessions();
         }
-        await reply(`已切换到原生对话：${bound.title} (${bound.id})\n工作区：${bound.antigravityWorkspace || config.workspace}${stoppedBg ? '\n（已结束原会话的后台保活）' : ''}`);
+        await reply(`已切换到原生对话：${bound.title} (${bound.id})\n${selectionNote(settings, bound)}\n工作区：${bound.antigravityWorkspace || config.workspace}${stoppedBg ? '\n（已结束原会话的后台保活）' : ''}`);
         return true;
       }
       const target = resolved.session;
       if (backgroundSessions.get(event.chat_id)?.session?.id !== target.id) sharedSessions?.assertIdle(target);
       await retireWarmSession(event.chat_id, 'switch-session');
       const stoppedBg = await retireBackgroundSession(event.chat_id, 'switch-session', { interrupt: true, flush: true });
-      chat.currentSessionId = target.id; saveSessions(); await reply(`已切换：${target.title} (${target.id})${stoppedBg ? '\n（已结束原会话的后台保活）' : ''}`); return true;
+      chat.currentSessionId = target.id; saveSessions(); await reply(`已切换：${target.title} (${target.id})\n${selectionNote(settings, target)}${stoppedBg ? '\n（已结束原会话的后台保活）' : ''}`); return true;
     }
     if (command.name === '/rename') {
       if (activeJobs.has(event.chat_id)) { await reply('当前会话正在运行，请等待本轮结束后再重命名。'); return true; }

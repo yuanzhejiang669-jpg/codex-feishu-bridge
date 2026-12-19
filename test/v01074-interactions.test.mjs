@@ -264,7 +264,8 @@ test("native changes are isolated, page safely, export faithfully and remove tem
   f.tasks.finishRun(state);
   assert.equal(state.captureChange, undefined);
   const view = f.grid(state);
-  assert.deepEqual(labels(view)[0], ["查看变化", "代码审查", "新建分支"]);
+  assert.deepEqual(labels(view)[0], ["查看变化", "通俗解释", "代码审查"]);
+  assert.ok(button(buildQuickActionsCard({ chatId: cid, chatType: "p2p", sessionId: state.session.id, engine: "codex", compactMenu: true }).body.elements, "新建分支"));
   await f.click(button(view, "查看变化"));
   const first = f.cards.at(-1);
   assert.ok(JSON.stringify(first).includes("```diff"));
@@ -491,6 +492,8 @@ test("More is a short 3x3 menu; full panel and native goal submission remain rea
     assert.ok(button(buildQuickActionsCard(opts).body.elements,"清空重置"));
     await f.click(button(grid, "持续执行"));
     await f.type(input(f), "做完所有核对步骤");
+    assert.equal(f.queued.length, 0);
+    await f.click(button(f.cards.at(-1).body.elements, "开始执行"));
     assert.equal(JSON.parse(f.queued[0].content).text, "/goal 做完所有核对步骤");
     assert.ok(f.tasks.matches(f.queued[0], f.session));
   }

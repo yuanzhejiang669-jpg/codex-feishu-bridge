@@ -91,7 +91,7 @@ export function createInteractionFeatures(runtime) {
     if (!features.cardButtons) return false;
     const session = chatType === "p2p" ? runtime.getSession?.(chatId) : null;
     const card = buildQuickActionsCard({ chatId, chatType, runMessageId, engine: session && CONFIG.engine,
-      sessionId: session?.id, compactMenu });
+      sessionId: session?.id, compactMenu, hasChanges: Boolean(session && tasks.hasChanges(chatId, session)) });
     if (!card) return false;
     return sendInteractiveCard(runtime.larkJsonWithData, {
       chatId,
@@ -250,6 +250,7 @@ export function createInteractionFeatures(runtime) {
   const tasks = createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, sendQuickActionsPanel });
   const handleCardAction = createCardActionHandler({
     handleTaskAction: tasks.handleCard,
+    getRunGuard: tasks.getRunGuard,
     isOwner,
     isRunActive: (runMessageId, chatId = "") => {
       const runs = runtime.activeRuns?.runs || {};

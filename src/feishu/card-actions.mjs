@@ -181,8 +181,11 @@ export function parseRunButtonAction(event) {
   if (TASK_ACTIONS.has(action) && (chatType !== "p2p" || !event.chat_id || !event.message_id)) return null;
   const operatorUnionId = String(event?.operator_union_id || event?.operator?.union_id || "").trim();
   const chatScoped = value.scope === "chat";
+  const runScoped = value.scope === "run" && ["continue", "retry"].includes(action);
+  if (runScoped && (chatType !== "p2p" || !event.chat_id || !event.message_id)) return null;
   return {
     action,
+    ...(runScoped && { runScoped: true }),
     ...(arg ? { arg } : {}),
     ...(chatScoped ? { chatScoped: true } : {}),
     runMessageId,
@@ -206,6 +209,7 @@ export function createCardActionHandler({
   sendResetConfirmCard = null,
   getRunPrompt = null,
   getRetryInput = null,
+  getRunGuard = null,
   log = () => {},
   now = () => Date.now(),
   dedupeWindowMs = 10 * 60_000,
@@ -226,6 +230,11 @@ export function createCardActionHandler({
   }
 
   async function dispatchSynthetic(parsed, { text, anchorText }) {
+    const sessionGuard = parsed.runScoped ? getRunGuard?.(parsed) : "";
+    if (parsed.runScoped && !sessionGuard) {
+      await notify(parsed.chatId, "旧任务卡已失效。请从当前会话的最新回复继续，或重新发送原始需求。", parsed.cardMessageId);
+      return;
+    }
     const direct = new Set(["model_list", "model_refresh", "provider_list", "set_effort", "apply_model_form", "apply_provider_form", "save_model_current", "clear_model", "save_provider_current", "clear_provider", "list", "switch_session", "status", "help", "cron_list", "queue", "clear_queue", "stop", "stop_queue", "confirm_delete", "reset_confirm", "new", "compact"]);
     const useDirect = direct.has(parsed.action);
     const anchor = useDirect ? { messageId: `synthetic_action_${parsed.eventId || randomUUID()}`, chatId: parsed.chatId } : await sendAnchor({
@@ -236,6 +245,7 @@ export function createCardActionHandler({
     });
     enqueueSynthetic({
       source: "card",
+      ...(sessionGuard && { sessionGuard }),
       ...(!parsed.chatScoped && ["stop", "stop_queue"].includes(parsed.action) && { targetRunMessageId: parsed.runMessageId }),
       ...(parsed.action === "retry" && { retryRunMessageId: parsed.runMessageId }),
       ...(parsed.action === "confirm_delete" && { deletePreviewMessageId: parsed.runMessageId }),
@@ -255,6 +265,7 @@ export function createCardActionHandler({
   }
 
   return async function handleCardAction(event) {
+    const receivedAt = now();
     const parsed = parseRunButtonAction(event);
     if (!parsed) {
       log("INFO", "card action ignored: not a bridge run button", { eventId: event?.event_id, actionTag: event?.action_tag });
@@ -269,7 +280,7 @@ export function createCardActionHandler({
       const key = `task:${parsed.chatId}:${parsed.cardMessageId}:${parsed.action}:${parsed.arg || ""}`;
       if (parsed.eventId && seenRecently("event:" + parsed.eventId, dedupeWindowMs)) return;
       if (seenRecently(key, shortDebounceMs)) return;
-      await handleTaskAction?.(parsed);
+      await handleTaskAction?.({ ...parsed, receivedAt });
       return;
     }
 

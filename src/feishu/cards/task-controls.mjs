@@ -5,6 +5,8 @@ export const TASK_ACTIONS = new Set([
   "ask_steer", "ask_btw", "ask_plan", "ask_goal", "plan_edit", "plan_ok", "plan_cancel",
   "reply_choice", "changes", "explain_changes", "check_changes", "get_patch",
   "branch", "recap", "usage", "cancel_side",
+  "input_cancel", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel",
+  "ask_clear", "ask_chat_clear", "ask_stop_clear", "failure_info",
 ]);
 const TOKEN = /^[a-f0-9]{16}$/;
 
@@ -20,6 +22,9 @@ export function parseTaskSubmit(event) {
 }
 
 export function taskArg(action, arg) {
+  if (["input_cancel", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel", "failure_info"].includes(action)) {
+    return TOKEN.test(arg || "") ? arg : null;
+  }
   if (action === "changes" && arg) return /^[a-f0-9]{16}(?:\.\d{1,3}\.\d{1,4})?$/.test(arg) ? arg : null;
   if (["check_changes", "explain_changes", "get_patch"].includes(action) && arg) return TOKEN.test(arg) ? arg : null;
   if (["reply_choice", "plan_edit", "plan_ok", "plan_cancel", "cancel_side"].includes(action)) return TOKEN.test(arg) ? arg : null;
@@ -41,26 +46,67 @@ const INPUTS = {
   btw: ["临时插问", "独立回答，主任务继续。只参考最近的对话文字。", "提问", "例如，什么是消融实验？"],
   plan: ["先做计划", "先预览方案，确认后再交给当前会话执行。", "生成计划", "希望完成什么？有什么限制？"],
   adjust: ["调整方案", "提交后重新规划，旧方案将失效。", "更新计划", "例如，保留第一步，换掉第二步"],
-  goal: ["持续执行", "提交后交给当前引擎的 /goal，可能持续消耗额度。", "开始执行", "写下目标与完成条件"],
+  goal: ["持续执行", "先核对目标，确认后交给当前引擎执行，可能持续消耗额度。", "预览目标", "写下目标与完成条件"],
   answer: ["需要你选择", "只回复这次提问，不授权工具操作。", "回复", "输入你的选择"],
 };
-export function taskForm(kind, id, description = "") {
+export function taskForm(kind, id, description = "", event = null) {
   const [title, note, submit, placeholder] = INPUTS[kind];
-  return card(title, [
+  const chatInput = Boolean(event);
+  return card(chatInput ? title + " · 等待输入" : title, [
     ...(description ? [{ tag: "div", text: plain(sliceSafeUtf16(description, 1800)) }] : []),
     noteMd(note),
+    ...(chatInput ? [noteMd(kind === "answer"
+      ? "也可以在聊天框直接回答这次提问，最多 2000 字。"
+      : "直接在聊天框发下一条文字（最多 6000 字），或填下方短表单。10 分钟内有效，只接收一次。")] : []),
     { tag: "form", name: "cfb_task_form", direction: "vertical", elements: [
       { tag: "input", name: "text", placeholder: plain(placeholder), required: true, max_length: 1000, width: "fill" },
       { tag: "button", name: "cfb_task_" + id, text: plain(submit), form_action_type: "submit",
         type: "primary_filled", width: "fill", size: "small" },
     ] },
+    ...(chatInput ? [buttonRow([buttons(event)(kind === "answer" ? "取消规划" : "取消输入", "input_cancel", id)])] : []),
   ]);
 }
 
-export function choiceCard(event, question, formId, choices) {
+export function confirmGoalCard(event, token, text) {
+  const btn = buttons(event);
+  return card("持续执行 · 待确认", [
+    { tag: "div", text: plain(text) },
+    noteMd("按当前渠道和权限持续执行，可能持续消耗额度。10 分钟内有效。"),
+    buttonRow([btn("开始执行", "goal_ok", token, "primary_filled"), btn("取消目标", "input_cancel", token)]),
+  ]);
+}
+
+export function queueCard(event, { entries, count, previous, next, removed = false }) {
+  const btn = buttons(event);
+  const nav = [];
+  if (previous) nav.push(btn("上一页", "queue_page", previous));
+  if (next) nav.push(btn("下一页", "queue_page", next));
+  return card(`${removed ? "已移除 1 条 · " : ""}等待执行 ${count} 条`, [
+    ...entries.map(({ index, preview, token }) => ({
+      tag: "column_set", flex_mode: "none", horizontal_spacing: "small",
+      columns: [
+        { tag: "column", width: "weighted", weight: 2,
+          elements: [{ tag: "div", text: plain(`${index}. ${preview}`) }] },
+        ...buttonRow([btn("移除", "queue_drop", token)]).columns,
+      ],
+    })),
+    ...(nav.length ? [buttonRow(nav)] : []),
+    noteMd("只移除选中的等待消息，不中断正在进行的任务。"),
+  ]);
+}
+
+export function confirmQueueCard(event, token, count, stop) {
+  const btn = buttons(event);
+  return card(stop ? "停止并清空" : "清空等待队列", [
+    noteMd(`${stop ? "停止当前任务" : "保留正在运行的任务"}，清除本聊天的 ${count} 条等待消息和尚未提交的补充要求。其他聊天不受影响。`),
+    buttonRow([btn(stop ? "停并清空" : "确认清空", "queue_confirm", token, "danger"), btn("取消", "queue_cancel", token)]),
+  ]);
+}
+
+export function choiceCard(event, question, formId, choices, acceptText = false) {
   const btn = buttons(event);
   const text = [question.question, ...choices.map((c, i) => `${i + 1}. ${c.label}  ${c.description || ""}`)].join("\n");
-  const view = taskForm("answer", formId, text);
+  const view = taskForm("answer", formId, text, acceptText ? event : null);
   const rows = [];
   for (let n = 0; n < choices.length; n += 3) {
     rows.push(buttonRow(choices.slice(n, n + 3).map((c, i) =>

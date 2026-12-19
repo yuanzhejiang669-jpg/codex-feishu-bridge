@@ -234,6 +234,8 @@ export function createSessionInventory(deps = {}) {
       antigravityWorkspace: typeof session?.antigravityWorkspace === 'string' ? session.antigravityWorkspace : '',
       antigravityOriginBot: typeof session?.antigravityOriginBot === 'string' ? session.antigravityOriginBot : '',
       userRenamed: session?.userRenamed === true,
+      ...(session?.localTitleSeed && session.localTitleSeed === session.title && !session.userRenamed
+        && { localTitleSeed: session.localTitleSeed }),
       codexRenamedThreadId: String(session?.codexRenamedThreadId || "").trim(),
       claudeSessionHome: typeof session?.claudeSessionHome === 'string' ? session.claudeSessionHome : '',
       claudeWorkspace: typeof session?.claudeWorkspace === 'string' ? session.claudeWorkspace : '',
@@ -1379,6 +1381,11 @@ export function createSessionInventory(deps = {}) {
         const sameEntry = sourceChatId === chatId && entry?.id && session.id === entry.id;
         const sameThread = threadId && String(session.codexThreadId || "").trim() === threadId;
         if (!sameEntry && !sameThread) continue;
+        if (!session.userRenamed) {
+          session.userRenamed = true;
+          delete session.localTitleSeed;
+          changed = true;
+        }
         if (threadId && session.codexRenamedThreadId !== threadId) {
           session.codexRenamedThreadId = threadId;
           changed = true;

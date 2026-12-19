@@ -95,7 +95,7 @@ function clipOptionText(text, max = 48) {
   return clean.length > max ? `${sliceSafeUtf16(clean, Math.max(0, max - 1))}…` : clean;
 }
 
-export function buildQuickActionsCard({ chatId, chatType, runMessageId = "", engine = "", sessionId = "", compactMenu = false } = {}) {
+export function buildQuickActionsCard({ chatId, chatType, runMessageId = "", engine = "", sessionId = "", compactMenu = false, hasChanges = false } = {}) {
   const safeChatId = String(chatId || "").trim();
   const safeChatType = String(chatType || "").trim();
   if (!safeChatId || !VALID_CHAT_TYPES.has(safeChatType)) return null;
@@ -108,7 +108,8 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "", eng
     ]),
     weightedButtonRow([
       ["临时插问", "default", { ...base, action: "ask_btw" }],
-      ["查看变化", "default", { ...base, action: "changes" }],
+      hasChanges ? ["查看变化", "default", { ...base, action: "changes" }]
+        : ["状态额度", "default", { ...base, action: "usage" }],
       ["查看队列", "default", { ...base, action: "queue" }],
     ]),
   ] : [];
@@ -148,7 +149,7 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "", eng
         weightedButtonRow([
           ["定时任务", "default", { ...base, action: "cron_list" }],
           extra.length ? ["先做计划", "default", { ...base, action: "ask_plan" }] : ["查看队列", "default", { ...base, action: "queue" }],
-          ["清空队列", "default", { ...base, action: "clear_queue" }],
+          ["清空队列", "default", { ...base, action: extra.length ? "ask_chat_clear" : "clear_queue" }],
         ]),
         weightedButtonRow([
           ["清空重置", "danger", { ...base, action: "reset_request" }],
@@ -731,6 +732,7 @@ export async function sendInteractiveCard(larkJsonWithData, { chatId, card, dedu
         uuid: idempotencyKey(String(dedupeKey || `${chatId}:${Date.now()}`), "action-card"),
       },
     );
+    if (result?.ok === false || (result?.code && result.code !== 0)) return false;
     onSent?.(result?.data?.message_id || result?.message_id || "");
     return true;
   } catch (error) {
