@@ -75,7 +75,7 @@ export function createAppServerProtocol({
   }
 
   function userText(event, userContent, demotedImages = null, limits = null) {
-    const text = String(userContent || userTextFromContent(event.content) || "").trim();
+    const text = String(userContent ?? userTextFromContent(event.content, event.message_type || event.msg_type) ?? "");
     const attachments = Array.isArray(event.attachments) ? event.attachments : [];
     const failures = Array.isArray(event.attachmentFailures) ? event.attachmentFailures : [];
     const effectiveDemoted = demotedImages ?? partitionVisionAttachments(attachments).demotedImages;

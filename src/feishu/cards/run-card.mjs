@@ -12,7 +12,6 @@ import {
   wrapCodeBlock,
 } from "./primitives.mjs";
 import { runCardButtonElements } from "./run-card-buttons.mjs";
-import { safeSummary } from "../../commands/changes.mjs";
 import {
   appServerToolStatus,
   createRunActivity,
@@ -32,11 +31,24 @@ import {
   classifyCodexFailure,
   errorText,
   failureDetailText,
+  inputReceipt,
   nativeRetryExhaustedFailure,
   normalizeFailure,
   safeJson,
   shouldWaitForNativeRetry,
 } from "../../logging/errors.mjs";
+
+// Group progress is visible to multiple people. Keep the existing group-only
+// safeguard separate from the unmodified owner conversation and tool input.
+const groupSensitiveLine = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:Bearer\s+\S{8,}|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{12,})|(?:api[_-]?key|(?:access|refresh|auth)[_-]?token|password|secret|authorization|cookie)["']?\s*[:=]\s*\S|:\/\/[^/\s:]+:[^/\s@]+@/i;
+
+function goalStepLabel(step, event) {
+  const text = String(step || "");
+  const label = event?.chat_type === "group"
+    ? text.split(/\r?\n/).map(line => groupSensitiveLine.test(line) ? "（已隐藏可能含凭据的内容）" : line).join(" ")
+    : text;
+  return truncateCardText(label.replace(/\s+/g, " "), 120);
+}
 
 export function createRunCardRenderer(deps = {}) {
   const {
@@ -69,12 +81,13 @@ export function createRunCardRenderer(deps = {}) {
       blocks: [],
       footer: "thinking",
       terminal: "running",
+      inputStage: "local",
       startedAt,
       activity: createRunActivity(startedAt),
       session,
       event,
       userContent,
-      retryable: Boolean(String(userContent || "").trim()),
+      retryable: Boolean(userContent),
       threadId: "",
       goalMode: false,
       goal: null,
@@ -381,7 +394,7 @@ export function createRunCardRenderer(deps = {}) {
       state.goalPlan = {
         count: params.plan.length,
         completed: params.plan.filter(step => step?.status === "completed").length,
-        current: truncateCardText(safeSummary(current?.step).replace(/\s+/g, " "), 120),
+        current: goalStepLabel(current?.step, state.event),
       };
       markModelEvent(state, "model_thinking");
       return true;
@@ -465,6 +478,10 @@ export function createRunCardRenderer(deps = {}) {
       try { error.engine = state.meta.engine; } catch {}
     }
     const failure = classifyCodexFailure(error);
+    if (state.inputStage && !["goal_limit", "goal_input", "model_refusal"].includes(failure.kind)) {
+      const receipt = inputReceipt(state.inputStage, error);
+      if (!failure.message.startsWith(receipt)) failure.message = receipt + " " + failure.message;
+    }
     const disconnected = /app-server\s+(?:exited|ended before)|broken pipe|write after end/i.test(errorText(error));
     closeStreamingBlocks(state);
     state.terminal = "error";
@@ -539,7 +556,7 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function recoveryEventFromFailure(event, state, failure, attempt) {
-    const original = String(state.userContent || userTextFromContent(event.content) || "").trim();
+    const original = String(state.userContent ?? userTextFromContent(event.content, event.message_type || event.msg_type) ?? "");
     const partial = resultTextFromState(state);
     const partialBlock = partial
       ? [
@@ -612,6 +629,7 @@ export function createRunCardRenderer(deps = {}) {
       elements.push(markdown(`**${failure.message}**${failure.suggestion ? `\n\n${failure.suggestion}` : ""}`));
       if (state.errorMsg) elements.push(markdown(wrapCodeBlock(truncateCardText(state.errorMsg, 1500))));
     } else {
+      if (state.inputStage === "refused") elements.push(noteMd(inputReceipt("refused")));
       elements.push(noteMd(renderDoneMeta(state)));
     }
 

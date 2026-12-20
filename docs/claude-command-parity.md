@@ -48,7 +48,9 @@ that first turn succeeds. Changes to files in the shared workspace affect both.
 
 **Feishu integration.** The current `stream-json` interface does not expose the interactive terminal overlay. The [Claude runner](../src/claude/bridge-runner.mjs) starts a separate request with the selected model and provider. When a compatible native record is available, the [CLI client](../src/claude/cli-client.mjs) uses [`--resume <source> --fork-session --no-session-persistence`](https://code.claude.com/docs/en/cli-reference). Otherwise, Bridge can supply recent conversation text. It passes `--tools ""` and an empty, strict MCP configuration to preserve the tool boundary.
 
-**Follow-ups.** Bridge can supply images and text with the question and reuse up to 20 recent question and answer pairs for up to 30 minutes. `/btw clear` clears this session’s Bridge memory for side questions. The main conversation stays selected. See the [three-engine comparison](../apps/desktop/docs/release-0.10.76.md) for attachment and follow-up differences.
+**Follow-ups.** Bridge can supply images and text with the question and reuse up to 20 recent question and answer pairs for up to 30 minutes. `/btw clear` clears this session’s Bridge memory for side questions. The main conversation stays selected. Bridge supplies UTF-8 source text and extracts available text from PDF, DOCX, XLSX and PPTX locally. It reports files supplied only by path, such as untranscribed media. Send a transcript or ask the main session to open these files. See [attachment handling](configuration-and-security.md#附件选择和会话边界v01084).
+
+In v0.10.85 a batch of attachments without a question stays in the open input form or the ordinary chat selection. A mixed post submits its text and selected files together. Claude receives supported pictures as image blocks. The Bridge keeps the existing tool policy for each mode.
 
 **Planning.** `/plan` has a separate tool list (`Read`, `Glob`, `Grep` and `WebSearch`). Confirming the plan sends it to the main task under the existing permission mode.
 

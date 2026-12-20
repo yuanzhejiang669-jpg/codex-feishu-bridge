@@ -66,6 +66,17 @@ export function runCardButtonElements(state, config) {
 
   const isFailedOrStopped = state.terminal === "error" || state.terminal === "interrupted";
   const failed = state.terminal === "error";
+  if (failed && state.failure?.kind === "goal_limit") {
+    const token = chatType === "p2p" && controls?.goalAsMessage?.();
+    return token ? [buttonRow([["单次发送", "primary_filled", { ...base, action: "goal_text", arg: token }]])] : [];
+  }
+  if (failed && state.failure?.kind === "fork_history_missing") {
+    return [buttonRow([
+      ["会话列表", "primary_filled", { ...base, action: "list" }],
+      ["新会话", "default", { ...base, action: "new" }],
+      ["命令帮助", "default", { ...base, action: "help" }],
+    ])];
+  }
   const stopped = controls && state.terminal === "interrupted";
   const usage = state.meta?.contextUsage;
   const nearlyFull = Number(usage?.percent) >= 85 || (usage?.contextWindow > 0 && usage.usedTokens >= 0.85 * usage.contextWindow);

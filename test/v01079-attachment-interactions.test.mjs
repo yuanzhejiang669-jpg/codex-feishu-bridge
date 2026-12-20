@@ -872,7 +872,7 @@ function steerHarness(t, engine) {
   const options = { config: { stateDir: root, workspace: root, claudeHome: root, antigravityHome: root },
     activeJobs, getChatState: () => chat, getSession: () => f.session, getChats: () => ({ [owner.chat_id]: chat }),
     sendMarkdown: send, sendText: send, saveSessions: () => {}, log: () => {},
-    activeChildren: new Map(), pendingAttachments: f.store, queueSummary: () => "0" };
+    activeChildren: new Map(), pendingAttachments: f.store, queueSummary: () => "0", interactionFeatures: { tasks: f.tasks } };
   const transmit = payload => {
     if (f.reject) throw new Error("fixture rejection");
     delivered.push(JSON.stringify(payload));
@@ -896,7 +896,7 @@ function steerHarness(t, engine) {
       : bridge.handleCommand(e, { name: "/steer", rest: "update" });
   };
   const make = name => ({ type: "file", fileName: name + ".pdf", messageId: "om_" + name,
-    receivedAt: Date.now(), path: resource + "." + name + ".pdf" });
+    receivedAt: Date.now(), path: resource });
   f.ordinary = make("ordinary");
   f.chosen = make("chosen");
   f.store.add(owner.chat_id, [f.ordinary]);
@@ -915,6 +915,22 @@ for (const engine of ["codex", "claude", "antigravity"]) {
     await f.submit(false, []);
     assert.match(f.delivered[2], /ordinary/);
     assert.equal(f.items().length, 0);
+  });
+  test(engine + " H84-14 a selected file missing at final steer dispatch is never sent or moved to ordinary intake", async t => {
+    const f = steerHarness(t, engine);
+    const request = f.submit(true, [{ ...f.chosen, path: resource + ".unavailable" }]);
+    if (engine === "codex") await request;
+    else await assert.rejects(request, { code: "SIDE_INPUT" });
+    assert.equal(f.delivered.length, 0);
+    assert.deepEqual(f.items(), [f.ordinary]);
+  });
+  test(engine + " H84-17 a finished task reports unsubmitted selected files without polluting the next ordinary message", async t => {
+    const f = steerHarness(t, engine);
+    f.runtime.activeCodexJobs.clear();
+    await f.submit(true, [f.chosen]);
+    assert.equal(f.delivered.length, 0);
+    assert.deepEqual(f.items(), [f.ordinary]);
+    assert.match(f.sent.at(-1), /1 份附件.*原消息.*重发/);
   });
   test(engine + " H79-03 failed card dispatch and failed acknowledgements cannot requeue dispatched files", async t => {
     const f = steerHarness(t, engine);

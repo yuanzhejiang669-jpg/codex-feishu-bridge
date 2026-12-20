@@ -43,6 +43,7 @@ import {
 import { createPendingAttachmentStore } from "./src/attachments/pending.mjs";
 import { createAttachmentIntake } from "./src/attachments/intake.mjs";
 import { createLogger } from "./src/logging/logger.mjs";
+import { registerInjectedSecrets, redactSecrets } from "./src/logging/secret-values.mjs";
 import { createServiceTierPolicy } from "./src/config/service-tier.mjs";
 import openaiAccounts from "./src/codex/openai-accounts.cjs";
 import { createAppServerPool } from "./src/codex/app-server-pool.mjs";
@@ -81,6 +82,7 @@ import {
   classifyCodexFailure,
   errorText,
   failureShortText,
+  inputReceipt,
 } from "./src/logging/errors.mjs";
 import modelReasoning from "./src/config/model-reasoning.cjs";
 import { createAttachmentManager } from "./src/feishu/attachments.mjs";
@@ -230,6 +232,7 @@ applyFeatureConfig(CONFIG, { dataRoot: DEFAULT_DATA_ROOT });
 const { engineDisplayName } = agentEngine;
 const ENGINE_LABEL = engineDisplayName(CONFIG.engine);
 const logPath = path.join(CONFIG.logDir, "codex-feishu-bridge.log");
+registerInjectedSecrets(process.env);
 const log = createLogger(logPath, {
   maxBytes: CONFIG.logMaxBytes,
   maxBackups: CONFIG.logMaxBackups,
@@ -681,7 +684,7 @@ const eventDispatcher = createEventDispatcher({
   eventIdOf,
   isRecallEvent,
   isMessageRecalled,
-  parseCommand: (event) => parseEventCommand(event, (content) => bridgeRuntime.parseCommand(content)),
+  parseCommand: (event) => parseEventCommand(event, (content, source) => bridgeRuntime.parseCommand(content, source)),
   takeTaskInput: (event, command) => bridgeRuntime.interactionFeatures?.tasks?.takeChatInput(event, command),
   onQueueChanged: chat => queueViews.get(chat)?.(),
   isOutOfBandCommand,
@@ -730,7 +733,7 @@ const bridgeRuntime = {
   singleInstanceLock, acquireSingleInstanceLock, releaseSingleInstanceLock,
   shutdownCallbacks, activeChildren, activeCodexJobs, activeGoalRuns, pendingDeleteConfirmations, stoppedJobs,
   processRunner, isProcessAlive, runTool, terminateProcessTree,
-  larkClient, larkJson, larkJsonWithData, replyFallback, runLark, sendMarkdown, sendText, uploadImage, delay,
+  larkClient, larkJson, larkJsonWithData, recallMessage, replyFallback, runLark, sendMarkdown, sendText, uploadImage, delay,
   formulaImageService, ManagedCard,
   MODEL_REASONING_REGISTRY, REASONING_EFFORTS, MIN_SIDEBAR_RECONCILE_INTERVAL_MS,
   PROVIDER_MODEL_LIST_TIMEOUT_MS, PROVIDER_MODEL_TEST_TIMEOUT_MS, CODEX_THREAD_ID_PATTERN, PROVIDER_BUNDLES,
@@ -755,9 +758,10 @@ const {
 } = attachments;
 const attachmentIntake = createAttachmentIntake({
   CONFIG, log, pendingAttachmentStore, enrichEvent, downloadAllAttachments, userTextFromContent,
+  imageKeysFromContent: attachments.imageKeysFromContent, fileEntriesFromContent: attachments.fileEntriesFromContent,
   formatAttachmentCounts, formatAttachmentFailureNotice, formatBytes, sendText,
   rememberEvent, isMessageRecalled, rememberRecalledMessage, cleanupClearedDownloads, stats,
-  onTextFallback: (event) => handleEvent(event, { wasQueued: false }),
+  onTextFallback: (event) => handleEvent(event, { wasQueued: false, enriched: true }),
   onPendingReceipt: event => bridgeRuntime.interactionFeatures?.tasks?.pendingFiles?.present(event),
   watchUploads: event => bridgeRuntime.interactionFeatures?.tasks?.watchCommand(event, "receiving"),
 });
@@ -964,7 +968,7 @@ async function handleOutOfBandCommand(rawEvent, command) {
   });
   const executeCommand = async () => {
     try {
-      if (command?.name === "/steer" && !hasSteerSelection(event)) attachmentIntake.cancelPendingAck(chatId, { maxSeq: event.enqueueSeq });
+      if (command?.name === "/steer" && !hasSteerSelection(event)) event.pendingSteerIncomplete = attachmentIntake.cancelPendingAck(chatId, { maxSeq: event.enqueueSeq });
       await prepareCommandAttachments(event, command);
       await handleCommand(event, command);
     } catch (error) {
@@ -1001,11 +1005,14 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     return;
   }
 
-  // Fast path: fresh unqueued plain-text messages already carry full chat/sender/content payload;
-  // skipping the redundant `im +messages-mget` subprocess saves ~1.5-2.5s on every idle turn.
+  // Reuse complete events and already verified intake fallbacks.
   const canSkipEnrich = rawEvent?.synthetic === true || !dispatchControl.wasQueued
-    && (typeof canSkipMessageEnrich === "function" ? canSkipMessageEnrich(rawEvent, { wasQueued: false }) : false);
+    && (dispatchControl.enriched || (typeof canSkipMessageEnrich === "function" && canSkipMessageEnrich(rawEvent, { wasQueued: false })));
   let event = prepareCardEvent(canSkipEnrich ? rawEvent : await enrichEvent(rawEvent));
+  if (event.sourceMismatch) {
+    if (event.chat_id) await sendText(event.chat_id, "无法核对原消息来源，本次未提交。请在本聊天重新发送。", "message-source", messageId);
+    return;
+  }
   if (event?.recalled || isMessageRecalled(messageId)) {
     rememberRecalledMessage(messageId, { chatId: chatIdOf(event), eventId: eventIdOf(event), reason: event?.recallReason || "preflight" });
     dropPendingAttachmentsForMessage(messageId, chatIdOf(event));
@@ -1038,7 +1045,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
       chatId,
       chatType: event.chat_type,
       senderId: event.sender_id,
-      contentPreview: userContent.slice(0, 120),
+      contentPreview: redactSecrets(userContent).slice(0, 120),
     });
     stats.commands += 1;
     try {
@@ -1062,13 +1069,14 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     return;
   }
 
+  const attachmentScope = bridgeRuntime.pendingAttachmentStore?.sessionForChat?.(chatId);
   const downloadedAttachments = event.cardReference
     ? (event.cardImageKeys?.length ? await downloadImageAttachments(event, { keys: event.cardImageKeys }) : [])
     : await downloadAllAttachments(event);
   const attachmentFailures = Array.isArray(event.attachmentFailures) ? event.attachmentFailures : [];
-  if (dispatchControl.commit && !dispatchControl.commit()) {
+  if (isMessageRecalled(messageId) || (dispatchControl.commit && !dispatchControl.commit())) {
     cleanupClearedDownloads(downloadedAttachments);
-    log("INFO", "queued message cleared before execution", { messageId, chatId });
+    log("INFO", "queued message cleared or recalled before execution", { messageId, chatId });
     return;
   }
 
@@ -1079,10 +1087,10 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     chatId,
     chatType: event.chat_type,
     senderId: event.sender_id,
-    contentPreview: userContent.slice(0, 120),
+    contentPreview: redactSecrets(userContent).slice(0, 120),
   });
 
-  if (!userContent && (["image", "file", "media", "audio"].includes(msgType) || downloadedAttachments.length || attachmentFailures.length)) {
+  if (!userContent.trim() && (["image", "file", "media", "video", "audio"].includes(msgType) || downloadedAttachments.length || attachmentFailures.length)) {
     if (!downloadedAttachments.length) {
       const tag = msgType === "image" ? "image-download-failed" : msgType === "file" ? "file-download-failed" : "attachment-download-failed";
       return attachmentIntake.sendPendingAck(event, [], 0, attachmentFailures, msgType, tag);
@@ -1102,11 +1110,12 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   if (retry) event.retryOriginalMessageId = retry.originalMessageId || event.retryRunMessageId;
   if (!event.synthetic && typeof pendingAttachmentStore !== "undefined" && typeof pendingAttachmentStore.waitForDownloads === "function") {
     await pendingAttachmentStore.waitForDownloads(chatId, { maxSeq: event.enqueueSeq });
+    if (await attachmentIntake.canConsume?.(event, userContent, attachmentScope) === false) return;
   }
   const planFiles = event.synthetic && event.planInputId
     ? await bridgeRuntime.interactionFeatures.tasks.takePlanFiles(event) : [];
   if (!planFiles) {
-    await sendText(chatId, "计划附件已失效或会话已切换，未执行。请重新规划。", "plan-files-expired", messageId);
+    await sendText(chatId, "确认的附件已失效或会话已切换，未执行。请重新核对。", "plan-files-expired", messageId);
     return;
   }
   const pendingAttachments = event.synthetic ? retry?.attachments || planFiles : await withAttachmentLock(chatId, () => (
@@ -1118,6 +1127,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     event.attachmentFailures = attachmentFailures;
   }
   event.attachments = [...pendingAttachments, ...downloadedAttachments];
+  if (await bridgeRuntime.interactionFeatures?.tasks?.beforeMessage?.(event, consumedAck) === false) return;
 
   if (attachmentFailures.length && userContent) {
     await sendText(
@@ -1348,6 +1358,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   if (cardState.taskControls) queueViews.set(chatId, () => {
     if (card && !card.closed && latestCardState.terminal === "running") card.update(renderRunCard(latestCardState));
   });
+  let deliveringReply = false;
   try {
     const sessionUpdatedAtBeforeTurn = session.updatedAt ?? null;
     if (event.chat_type === "p2p" && isOwnerDm(chatId, event)) {
@@ -1356,14 +1367,14 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     }
     appendHistory(session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`);
     const result = await runCodex(event, session, cardState, updateCard, { sessionUpdatedAtBeforeTurn });
+    if (cardState.inputStage !== "refused") cardState.inputStage = "accepted";
     tasks?.finishRun(cardState);
     await awaitCardOpenBounded();
     appendHistory(session, "assistant", result.text);
     codexRunner.syncWarmSessionStamp?.(chatId, session);
-    stats.answered += 1;
-    bridgeRuntime.interactionFeatures?.onRunAnswered({ messageId, chatId, text: result.text });
     if (!card || !finalCardFlushOk) {
       const formatted = formatAnswer(result, session);
+      deliveringReply = true;
       await sendMarkdown(
         chatId,
         CONFIG.formulaRendering ? simplifySimpleFormulasInMarkdown(formatted) : formatted,
@@ -1372,6 +1383,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
       );
       if (card && !finalCardFlushOk) await recallStuckCard("answer-fallback");
     } else if (latestCardState?.cardOverflowText) {
+      deliveringReply = true;
       await sendMarkdown(
         chatId,
         `**${ENGINE_LABEL} 续发内容**\n\n${latestCardState.cardOverflowText}`,
@@ -1379,8 +1391,13 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
         messageId,
       );
     }
+    deliveringReply = false;
+    stats.answered += 1;
+    bridgeRuntime.interactionFeatures?.onRunAnswered({ messageId, chatId, text: result.text });
     if (activeRunRecorded) clearActiveRunSafely(messageId, "answer-completed");
-    await maybeSendThreadHealthReminder(chatId, messageId, session, result);
+    await maybeSendThreadHealthReminder(chatId, messageId, session, result, event, userContent).catch(error => {
+      log("WARN", "thread health reminder failed", { messageId, error: errorText(error).slice(0, 500) });
+    });
     log("INFO", "message answered", { messageId, sessionId: session.id, durationMs: result.durationMs });
   } catch (error) {
     if (stoppedJobs.has(messageId)) {
@@ -1392,45 +1409,31 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
       return;
     }
     stats.failed += 1;
+    if (deliveringReply) {
+      // Keep the finished turn and any delivered part of its card intact.
+      // A failed Feishu send is not a reason to re-run completed tools.
+      const receipt = inputReceipt("delivery", error);
+      log("ERROR", "Feishu answer delivery failed", { messageId, receipt, error: errorText(error).slice(0, 1000) });
+      await sendText(chatId, receipt + " 请先核对原会话，避免重复执行。", "delivery-error", messageId).catch(() => {});
+      return;
+    }
     if (error && typeof error === "object" && !error.engine && CONFIG.engine) {
       error.engine = CONFIG.engine;
     }
-    const failure = classifyCodexFailure(error);
-    recordFailureStats(failure);
     markRunError(cardState, error);
+    const failure = cardState.failure || classifyCodexFailure(error);
+    recordFailureStats(failure);
     await updateCard(cardState);
     await awaitCardOpenBounded();
-    if (card) {
-      if (!finalCardFlushOk) {
-        await sendMarkdown(
-          chatId,
-          [
-            `**${ENGINE_LABEL} 处理失败**`,
-            "",
-            "动态卡片最终刷新失败，以下是错误兜底：",
-            "",
-            failureShortText(failure),
-            "",
-            wrapCodeBlock(truncateCardText(errorText(error), 1500)),
-          ].join("\n"),
-          "error-fallback",
-          messageId,
-        );
-        await recallStuckCard("error-fallback");
-      }
-    } else {
-      await sendMarkdown(
-        chatId,
-        [
-          `**${ENGINE_LABEL} 处理失败**`,
-          "",
-          failureShortText(failure),
-          "",
-          wrapCodeBlock(truncateCardText(errorText(error), 1500)),
-        ].join("\n"),
-        "error",
-        messageId,
-      );
+    if (!card || !finalCardFlushOk) {
+      const details = [
+        `**${ENGINE_LABEL} 处理失败**`,
+        ...(card ? ["动态卡片最终刷新失败，以下为本次错误说明。"] : []),
+        failureShortText(failure),
+        wrapCodeBlock(truncateCardText(errorText(error), 1500)),
+      ];
+      await sendMarkdown(chatId, details.join("\n\n"), card ? "error-fallback" : "error", messageId);
+      if (card) await recallStuckCard("error-fallback");
     }
     throw error;
   } finally {

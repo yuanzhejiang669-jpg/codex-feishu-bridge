@@ -1,4 +1,3 @@
-import { safeSummary } from "../commands/changes.mjs";
 import { sliceSafeUtf16 } from "../feishu/cards/primitives.mjs";
 
 // The Codex TUI composes a temporary structured turn. App Server 0.179
@@ -24,7 +23,7 @@ function transcript(turns) {
         ? item.content.filter(x => x?.type === "text" && typeof x.text === "string").map(x => x.text).join("\n")
         : !user && item.text;
       if (typeof text !== "string" || !text.trim()) continue;
-      const content = sliceSafeUtf16(safeSummary(text), Math.min(2500, remaining));
+      const content = sliceSafeUtf16(text, Math.min(2500, remaining));
       messages.unshift({ role: user ? "user" : "assistant", content });
       remaining -= content.length;
     }

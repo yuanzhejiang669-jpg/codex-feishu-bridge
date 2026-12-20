@@ -19,6 +19,8 @@ import { createClaudeBridge } from '../src/claude/bridge-runner.mjs';
 import { createAntigravityBridge } from '../src/antigravity/bridge-runner.mjs';
 import { createLarkClient } from '../src/feishu/lark-cli.mjs';
 import { createSessionInventory } from '../src/sessions/inventory.mjs';
+import { createEventDispatcher } from '../src/runtime/event-dispatcher.mjs';
+import { createCommandRouter } from '../src/commands/router.mjs';
 
 const require = createRequire(import.meta.url);
 const { readDesktopSettings, writeDesktopSettings } = require('../apps/desktop/src/main/services/desktop-settings.cjs');
@@ -59,7 +61,8 @@ function createFixture(t, engine = 'claude', configuredOwnerOpenId = '') {
     fs.mkdirSync(c.workspace, { recursive: true });
     fs.mkdirSync(c.stateDir, { recursive: true });
     fs.writeFileSync(c.claudeBotConfig, JSON.stringify({
-      provider: { id: 'fixture', model: 'claude-opus-5-5', reasoning: 'high' },
+      provider: engine === 'antigravity' ? { id: 'official', mode: 'antigravity', model: 'gemini-4-neon', reasoning: 'high' }
+        : { id: 'fixture', model: 'claude-opus-5-5', reasoning: 'high' },
       claude: { permissionMode: 'bypassPermissions' },
       antigravity: { permissionMode: 'always-proceed' },
     }));
@@ -91,7 +94,7 @@ function createFixture(t, engine = 'claude', configuredOwnerOpenId = '') {
     }),
     normalizeSessionData: (s) => ({ ...s }),
   });
-  const makeBridge = (index, store) => {
+  const makeBridge = (index, store, extra = {}) => {
     const replies = [];
     const common = {
       config: configs[index],
@@ -102,6 +105,7 @@ function createFixture(t, engine = 'claude', configuredOwnerOpenId = '') {
       activeJobs: new Map(),
       activeChildren: new Map(),
       sendMarkdown: async (_chat, text) => replies.push(text),
+      ...extra,
     };
     const instance = engine === 'antigravity' ? createAntigravityBridge(common) : createClaudeBridge(common);
     t.after(() => instance.close());
@@ -112,6 +116,148 @@ function createFixture(t, engine = 'claude', configuredOwnerOpenId = '') {
     };
   };
   return { root, configs, makeStore, makeBridge };
+}
+
+for (const engine of ['claude', 'antigravity']) {
+  for (const count of [0, 128]) {
+    test('H84-08 ' + engine + ' first messages create one new binding with ' + count + ' visible histories', { timeout: 20000 }, async t => {
+      const f = createFixture(t, engine);
+      const native = engine + 'SessionId';
+      const dm = i => ({ chat_id: 'oc_dm' + i, chat_type: 'p2p', sender_id: 'ou_bot' + i, sender_union_id: 'on_oneOwner' });
+      const a = f.makeStore(0);
+      const ctxA = a.shared.accessContextForEvent(dm(0));
+      const b = f.makeStore(1);
+      const ctxB = b.shared.accessContextForEvent(dm(1));
+      const pool = () => JSON.parse(fs.readFileSync(b.shared.catalogFile, 'utf8')).sessions;
+      if (count) {
+        const first = a.getSession(ctxA.chatId, ctxA);
+        first[native] = crypto.randomUUID();
+        first.messages = [{ role: 'user', content: 'private-source-marker' }];
+        a.saveSessions();
+        a.shared.withCatalog(catalog => {
+          for (let n = 1; n < count; n++) {
+            const id = 'shared' + n;
+            catalog.sessions[id] = { ...first, id, [native]: crypto.randomUUID(), createdAt: Date.now() + n, updatedAt: Date.now() + count - n };
+          }
+        });
+      }
+      const before = pool();
+      const list = b.getChatState(ctxB.chatId, ctxB);
+      assert.equal(list.sessions.length, count);
+      assert.equal(list.currentSessionId, '');
+      const opened = [];
+      const { instance } = f.makeBridge(1, b, { createClient: options => ({
+        runtime: {}, interrupt() {}, close: async () => {},
+        run: async () => {
+          opened.push({ resume: options.resume, id: options.sessionId, cwd: options.cwd });
+          options.onSession(options.sessionId);
+          return { result: 'OK' };
+        },
+        openSession: async input => {
+          const id = input.sessionId || crypto.randomUUID();
+          opened.push({ resume: Boolean(input.sessionId), id, cwd: options.cwd });
+          return { sessionId: id };
+        },
+        prompt: async () => ({ text: 'OK' }),
+      }) });
+      const ids = [], finished = Promise.withResolvers();
+      const dispatcher = createEventDispatcher({
+        maxConcurrent: 4, chatIdOf: e => e.chat_id, messageIdOf: e => e.message_id,
+        handleEvent: async (event, control) => {
+          try {
+            assert.ok(control.commit());
+            const session = b.getSession(event.chat_id, b.shared.accessContextForEvent(event));
+            if (!ids.length) {
+              assert.equal(session[native], '');
+              assert.deepEqual(session.messages, []);
+              assert.equal(session[engine + 'OriginBot'], f.configs[1].larkProfile);
+              assert.equal(session[engine + 'Workspace'], f.configs[1].workspace);
+            }
+            ids.push(session.id);
+            const result = await instance.run(event, session, null);
+            assert.equal(result.text, 'OK');
+            session.messages.push({ role: 'user', content: event.content });
+            b.saveSessions();
+            if (ids.length === 3) finished.resolve();
+          } catch (error) { finished.reject(error); }
+        },
+      });
+      for (const text of ['one', 'two', 'three']) dispatcher.enqueue({ ...dm(1), content: text, message_id: text });
+      await finished.promise;
+      assert.equal(new Set(ids).size, 1);
+      assert.equal(opened[0].resume, false);
+      assert.equal(opened[0].cwd, f.configs[1].workspace);
+      assert.ok(opened[0].id);
+      assert.ok(opened.slice(1).every(item => item.resume && item.id === opened[0].id));
+      const after = pool();
+      assert.equal(Object.keys(after).length, count + 1);
+      for (const item of Object.values(before)) {
+        assert.deepEqual(after[item.id], item);
+        assert.notEqual(item[native], opened[0].id);
+      }
+      const restarted = f.makeStore(1).getSession(ctxB.chatId, ctxB);
+      assert.equal(restarted.id, ids[0]);
+      assert.equal(restarted[native], opened[0].id);
+      assert.deepEqual(restarted.messages.map(m => m.content), ['one', 'two', 'three']);
+      const other = a.getSession(ctxA.chatId, ctxA);
+      assert.notEqual(other.id, ids[0]);
+      if (count) assert.equal(other.messages[0].content, 'private-source-marker');
+    });
+  }
+
+  test('H84-08 ' + engine + ' browse never selects history, explicit /resume survives restart and /new stays independent', async t => {
+    const f = createFixture(t, engine), a = f.makeStore(0), b = f.makeStore(1);
+    const origin = { chat_id: 'oc_a', chat_type: 'p2p', sender_id: 'ou_a', sender_union_id: 'on_owner' };
+    const target = { ...origin, chat_id: 'oc_b', sender_id: 'ou_b' };
+    const ctx = b.shared.accessContextForEvent(target);
+    const original = a.resetSession(origin.chat_id, 'manual-only', a.shared.accessContextForEvent(origin));
+    original[engine + 'SessionId'] = crypto.randomUUID();
+    original.messages = [{ role: 'user', content: 'old-marker' }];
+    a.saveSessions();
+    const ui = f.makeBridge(1, b);
+    const router = createCommandRouter({ CONFIG: f.configs[1], [engine + 'Bridge']: ui.instance,
+      recordChatScope: () => ctx, activeCodexJobs: new Map(), log: () => {}, ...b,
+      sendText: async (_chat, text) => assert.fail(text) });
+    const send = (name, rest = '') => router.handleCommand({ ...target, message_id: crypto.randomUUID() }, { name, rest });
+    for (const cmd of ['/help', '/list', '/resume', '/status']) {
+      await send(cmd);
+      if (cmd === '/list' || cmd === '/resume') assert.match(ui.replies.at(-1), /manual-only/);
+      assert.notEqual(b.sessions.chats[target.chat_id]?.currentSessionId, original.id);
+    }
+    await send('/resume', original.id);
+    const selected = b.getSession(target.chat_id, ctx);
+    assert.equal(selected.id, original.id);
+    assert.equal(selected.messages[0].content, 'old-marker');
+    a.resetSession(origin.chat_id, 'newer', a.shared.accessContextForEvent(origin));
+    const restarted = f.makeStore(1);
+    assert.throws(() => restarted.getSession(target.chat_id), { code: 'SESSION_SCOPE_REQUIRED' });
+    assert.equal(restarted.sessions.chats[target.chat_id].currentSessionId, original.id);
+    assert.equal(restarted.getSession(target.chat_id, ctx)[engine + 'SessionId'], original[engine + 'SessionId']);
+    await send('/new', 'independent');
+    assert.deepEqual(b.getSession(target.chat_id, ctx).messages, []);
+    await send('/switch', original.id);
+    assert.equal(b.getSession(target.chat_id, ctx).id, original.id);
+  });
+
+  test('H84-08 ' + engine + ' preserves an older single-record binding when a newer shared session exists', t => {
+    const f = createFixture(t, engine, 'ou_ownerA');
+    const a = f.makeStore(0);
+    const ctx = { chatId: 'oc_old', chatType: 'p2p', senderId: 'ou_ownerA' };
+    const old = a.resetSession(ctx.chatId, 'old binding', ctx);
+    old[engine + 'SessionId'] = crypto.randomUUID();
+    old.messages = [{ role: 'user', content: 'preserve-this' }];
+    a.saveSessions();
+    const legacy = JSON.stringify({ chats: { [ctx.chatId]: old } });
+    const local = path.join(f.configs[0].stateDir, 'sessions.json');
+    fs.writeFileSync(local, legacy);
+    const b = f.makeStore(1);
+    b.resetSession('oc_other', 'newer history', { ...ctx, chatId: 'oc_other' });
+    const actual = f.makeStore(0).getSession(ctx.chatId, ctx);
+    assert.equal(actual.id, old.id);
+    assert.equal(actual[engine + 'SessionId'], old[engine + 'SessionId']);
+    assert.deepEqual(actual.messages, old.messages);
+    assert.equal(fs.readFileSync(local, 'utf8'), legacy);
+  });
 }
 
 test('Scenario 1: primary owner DM shares sessions across multiple Bots (list, switch, delete)', async (t) => {

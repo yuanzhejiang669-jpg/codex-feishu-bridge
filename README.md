@@ -20,7 +20,7 @@
 
 - **Windows（x64）**：下载最新的 `Codex-Feishu-Bridge-Setup-<version>.exe` 并安装；支持在 **系统与诊断** 中检查、后台下载并在无活动任务时自动安装更新，升级后自动恢复原本在线的受管 Bot。
 - **Ubuntu（x64）**：首次下载 `Codex-Feishu-Bridge-<version>-linux-amd64.deb` 并执行 `sudo apt install ./Codex-Feishu-Bridge-<version>-linux-amd64.deb`；后续可在 **系统与诊断** 内完成 SHA-256 校验并通过 PolicyKit 授权进行应用内更新。
-- **macOS** 暂不支持应用内自动安装更新。v0.10.83 仅面向 Windows 与 Linux，未发布 macOS 安装包。
+- **macOS** 暂不支持应用内自动安装更新。v0.10.85 面向 Windows 与 Linux，未提供 macOS 安装包。
 
 安装后快速上手：
 
@@ -66,7 +66,7 @@
 
 - **三引擎统一接入**：同一桌面控制台并行管理 **Codex CLI（`app-server`）**、**Claude Code CLI（原生流式 JSON / `--resume`）** 与 **Antigravity CLI（`agy acp`）**，共享飞书消息/附件接入、队列调度、实时卡片、公式渲染、停止控制与内置 `feishu_bridge` MCP 文件回传。
 - **多 Bot 与批量空间工厂**：每个 Bot 拥有独立飞书应用身份、workspace、运行目录与日志；支持 `1-16` 批量空间工厂队列创建、垂类 Codex 隔离空间共享，以及避开在途任务的安全滚动重启。
-- **跨 Bot 共享私聊会话与主用户归属**：支持同引擎受管 Bot 之间按 `/list`、`/switch` 续接会话（通过跨进程会话租约防并发冲突），并支持以飞书 Union ID（`on_*`）统一声明跨 Bot 主用户私聊归属边界。
+- **跨 Bot 共享私聊会话与主用户归属**：未绑定的聊天首次发言会创建独立会话，已绑定的聊天在重启后继续原会话。可从 `/list` 查看同引擎的可访问历史，按 `/switch` 或 `/resume` 加序号或 ID 主动续接（通过跨进程会话租约防并发冲突），并支持以飞书 Union ID（`on_*`）统一声明跨 Bot 主用户私聊归属边界。
 - **多引擎官方账号与第三方渠道**：
   - **Codex**：支持 OpenAI 官方多账号池、第三方 Responses API，以及通过内置 `mimo2codex` 本机回环协议代理接入 Chat Completions 接口。
   - **Claude Code**：支持官方登录 / OAuth 账号与兼容 Anthropic Messages API 的第三方渠道，并支持 `/model list`、`/model test` 与无感更换密钥（空闲自动滚动生效）。
@@ -96,6 +96,10 @@
 
 ## 飞书侧常用命令
 
+**[v0.10.85 批量附件等待输入，混发一次提交](apps/desktop/docs/release-0.10.85.md)**。先发多张图或多份文件，飞桥会在普通聊天或当前输入卡列出附件并等你提问。图片和文字放在同一条消息里时，不用换行，整批资料会与之前的选择一起提交。空白表单保留选择。独立请求优先把结果写回原等待卡。见[附件选择和会话边界](docs/configuration-and-security.md#附件选择和会话边界v01084)。
+
+**[v0.10.84 目标附件、私聊原文与分支保护](apps/desktop/docs/release-0.10.84.md)**。Codex 分支依赖父会话时，飞桥会阻止删除源记录。三引擎主人私聊保留正文、首尾空白、缩进、@ 和技术配置示例。飞书表单最多 1000 字，长文请用底部聊天框。原生目标受限、模型拒绝或飞书投递失败时，按[回执说明](docs/configuration-and-security.md#输入长度与送达状态)核对实际状态。工具审批、群聊和跨 Bot 隔离仍生效。
+
 **[v0.10.83 持续目标实时进度、独立请求诊断与 Antigravity 规划修复](apps/desktop/docs/release-0.10.83.md)**。Codex `/goal` 接入持续实时刷卡与心跳更新，不再因旧快照提前脱离；独立请求失败给出明确分类与诊断编号，Codex 与 Claude `/recap` 对齐原生；Antigravity `/plan` 放行安全只读查阅并修复误杀；同时增加长任务卡片 `300308` 指数退避与主事件消费者远程总线冲突重试。
 
 **[v0.10.82 清单刚出现就能操作](apps/desktop/docs/release-0.10.82.md)**。如果你点「移除」时飞桥还在等清单的发送回执，飞桥会短暂等待，核对原卡后再处理。收到未移除提示时先核对清单再发文字。插问刚返回就点「继续插问」，也会给上一次回复留出确认时间。
@@ -112,7 +116,9 @@
 
 在主用户私聊点「先做计划」，看到「等待输入」后直接在飞书底部发送“把论文做成六页答辩汇报”。可改方案，核对后再点「确认执行」。同样可以用聊天框提交补充要求、临时插问和持续目标。每次只接收一条文字。卡片短表单继续可用。新会话根据开头的需求在本地取名，使用 `/rename` 可固定标题。
 
-有附件时，在「等待输入」后先发图或文件，再发需求。临时插问可以与主任务并行。Codex 和反重力按已有权限查阅资料和使用工具，Claude 插问只使用已有内容和本次提供的资料。按钮不会更改当前会话的权限。详见 [v0.10.76 三引擎对照表与示例](apps/desktop/docs/release-0.10.76.md)。
+有附件时，可先发图或文件再开卡，或在「等待输入」后分批发文件，再发需求。「持续执行」会先列出目标和所选附件。直接 `/goal` 可带上之前暂存或图文混发的附件。计划、插问可利用 PDF 文字层和现代 Office 文件中的文本，音视频未转写时会说明。详见[附件使用与限制](docs/configuration-and-security.md#附件选择和会话边界v01084)。
+
+临时插问可以与主任务并行。Codex 和反重力按已有权限查阅资料和使用工具，Claude 插问只使用已有内容和本次提供的资料。按钮不会更改当前会话的权限。详见 [v0.10.76 三引擎对照表与示例](apps/desktop/docs/release-0.10.76.md)。
 
 任务运行时有排队消息才显示第二排按钮。点「查看队列」可移除一条，点「只清队列」会保留运行中的任务。确认前若队列变化，请重新查看。详见 [v0.10.75 操作示例](apps/desktop/docs/release-0.10.75.md)。
 
@@ -134,9 +140,10 @@
 /btw <问题>                # 独立插问，不排在当前任务后面
 /side <问题>               # 同 /btw
 /btw cancel                # 仅停止当前插问
-/btw clear                 # 在 Codex 或 Claude 清除飞桥临时插问记忆
+/btw clear                 # 清除当前会话的飞桥临时插问记忆
 /plan <任务>               # 只规划一次，核对方案再执行
 /plan adjust <修改意见>    # 调整最新预览，旧确认失效
+/plan full                 # 查看待确认计划全文
 /plan cancel               # 停止规划或放弃待确认方案
 /goal <完成条件>           # 使用当前引擎的原生持续执行，可能消耗额外额度
 /recap                     # 基于近期聊天回顾进度
@@ -213,6 +220,8 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.85 更新说明（批量附件、图文混发与等待卡）](apps/desktop/docs/release-0.10.85.md)**
+- **[v0.10.84 更新说明（目标附件、私聊原文与分支保护）](apps/desktop/docs/release-0.10.84.md)**
 - **[v0.10.83 更新说明（持续目标实时进度、独立请求诊断与 Antigravity 规划修复）](apps/desktop/docs/release-0.10.83.md)**
 - **[v0.10.82 更新说明（移除附件与继续插问的快速点击）](apps/desktop/docs/release-0.10.82.md)**
 - **[v0.10.81 更新说明（加快附件、进度和结果卡片更新）](apps/desktop/docs/release-0.10.81.md)**

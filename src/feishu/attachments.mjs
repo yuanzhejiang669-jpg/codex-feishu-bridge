@@ -1,10 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-  normalizeUserContent,
-  parseCommand as parseCommandInput,
-} from "../commands/parser.mjs";
+import { parseCommand as parseCommandInput } from "../commands/parser.mjs";
+import { decodeXmlAttribute, isStructuredPost, messageParts, parseMessageContentJson, xmlAttribute } from "./message-content.mjs";
 import { messageIdOf, messageTypeOf } from "./events.mjs";
+import { extractCardContent } from "./card-content.mjs";
 import { formatRecentHistory } from "../codex/prompt.mjs";
 import { parseJsonLoose } from "../utils/json.mjs";
 import {
@@ -21,19 +20,6 @@ import {
 const DEFAULT_ATTACHMENT_DOWNLOAD_CONCURRENCY = 6;
 const DEFAULT_ATTACHMENT_DOWNLOAD_ATTEMPTS = 3;
 const DEFAULT_MAX_MEDIA_ATTACHMENT_BYTES = 100 * 1024 * 1024;
-const MEDIA_ONLY_JSON_KEYS = new Set([
-  "file_key",
-  "fileKey",
-  "file_name",
-  "fileName",
-  "name",
-  "image_key",
-  "imageKey",
-  "cover_image_key",
-  "duration",
-  "width",
-  "height",
-]);
 
 function createConcurrencyLimiter(limit) {
   const max = Math.max(1, Math.min(16, Number(limit) || DEFAULT_ATTACHMENT_DOWNLOAD_CONCURRENCY));
@@ -58,12 +44,13 @@ function createConcurrencyLimiter(limit) {
   });
 }
 
-async function mapWithLimiter(items, limiter, worker) {
-  const results = new Array(items.length);
-  await Promise.all(items.map((item, index) => limiter(async () => {
-    results[index] = await worker(item, index);
-  })));
-  return results;
+async function mapWithLimiter(items, limiter, worker, onFailure) {
+  const results = await Promise.allSettled(items.map((item, index) => limiter(() => worker(item, index))));
+  return results.map((result, index) => {
+    if (result.status === "fulfilled") return result.value;
+    onFailure(items[index]);
+    return null;
+  });
 }
 
 export function createAttachmentManager(deps = {}) {
@@ -125,6 +112,12 @@ export function createAttachmentManager(deps = {}) {
       const parsed = JSON.parse(result.stdout);
       const msg = parsed?.data?.messages?.[0] ?? parsed?.data?.items?.[0] ?? parsed?.messages?.[0];
       if (!msg) return event;
+      if ((msg.message_id && msg.message_id !== messageId) ||
+          (msg.chat_id && event.chat_id && msg.chat_id !== event.chat_id) ||
+          (msg.sender?.id && event.sender_id && msg.sender.id !== event.sender_id)) {
+        log?.("WARN", "message mget identity mismatch", { messageId });
+        return { ...event, sourceMismatch: true };
+      }
       if (messageRecordLooksRecalled(msg)) {
         return {
           ...event,
@@ -133,11 +126,20 @@ export function createAttachmentManager(deps = {}) {
           recallReason: "message record is recalled",
         };
       }
+      // +messages-mget flattens formatting. Still check recalls, edits and
+      // identity, but do not replace a complete original with a display copy.
+      const type = msg.msg_type || msg.message_type || messageTypeOf(event);
+      const original = parseMessageContentJson(event.content);
+      const complete = (type === "text" && typeof original?.text === "string") ||
+        (type === "post" && isStructuredPost(original));
+      const edited = msg.updated === true || msg.edited === true || msg.is_edited === true ||
+        Number(msg.update_time) > Number(msg.create_time || event.create_time || 0);
+      const retain = complete && !edited && type === messageTypeOf(event);
       return {
         ...event,
         chat_id: msg.chat_id || event.chat_id,
-        content: msg.content ?? msg.body?.content ?? event.content,
-        message_type: msg.msg_type || event.message_type,
+        content: retain ? event.content : msg.body?.content ?? msg.content ?? event.content,
+        message_type: type,
         sender_id: msg.sender?.id || event.sender_id,
         sender_union_id: msg.sender?.union_id || event.sender_union_id || event.event?.sender?.sender_id?.union_id || "",
       };
@@ -145,26 +147,6 @@ export function createAttachmentManager(deps = {}) {
       log("WARN", "message mget parse failed", { messageId, error: String(error) });
       return event;
     }
-  }
-
-  function parseMessageContentJson(content) {
-    if (content && typeof content === "object") return content;
-    const raw = String(content || "").trim();
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return null;
-    }
-  }
-
-  // The event stream and a subsequent message lookup can deliver differently
-  // wrapped versions of the same rich post. Read one locale, not all copies.
-  function postBody(value) {
-    const post = value?.post || value;
-    if (post?.content || post?.content_v2 || post?.text || !post || typeof post !== "object") return post;
-    return post.zh_cn || post.en_us || post.ja_jp ||
-      Object.entries(post).find(([key, body]) => /^[a-z]{2}_[a-z]{2}$/i.test(key) && (body?.content || body?.content_v2))?.[1] || post;
   }
 
   function formatMediaDuration(raw) {
@@ -180,57 +162,6 @@ export function createAttachmentManager(deps = {}) {
       return `${secs}s`;
     }
     return text;
-  }
-
-  function isMediaPayloadObject(value, messageType = "") {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const type = String(messageType || "").trim().toLowerCase();
-    const hasFileKey = Boolean(value.file_key || value.fileKey);
-    if (!hasFileKey) return false;
-    if (type === "media" || type === "audio") return true;
-    const fileName = String(value.file_name || value.fileName || value.name || "").trim();
-    if (value.duration != null || value.cover_image_key) return true;
-    if (value.image_key && mediaKindFromFile(fileName)) return true;
-    return false;
-  }
-
-  function stripMediaTagsForImageScan(text) {
-    return String(text || "")
-      .replace(/<video\b[^>]*\/?>/gi, " ")
-      .replace(/<audio\b[^>]*\/?>/gi, " ");
-  }
-
-  function imageKeysFromContent(content, messageType = "") {
-    const type = String(messageType || "").trim().toLowerCase();
-    if (type === "media" || type === "audio") return [];
-    const keys = new Set();
-    const parsed = parseMessageContentJson(content);
-    if (parsed && isMediaPayloadObject(parsed, type)) {
-      return [];
-    }
-    if (parsed?.image_key) keys.add(String(parsed.image_key));
-    if (parsed?.content && typeof parsed.content === "string") {
-      for (const key of imageKeysFromContent(parsed.content)) keys.add(key);
-    }
-    const scanTarget = stripMediaTagsForImageScan(type === "post" && parsed ? JSON.stringify(postBody(parsed)) : content);
-    for (const match of scanTarget.matchAll(/\b(img_[A-Za-z0-9_:-]+)\b/g)) {
-      keys.add(match[1]);
-    }
-    return [...keys];
-  }
-
-  function decodeXmlAttribute(value) {
-    return String(value || "")
-      .replace(/&quot;/g, "\"")
-      .replace(/&apos;/g, "'")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&amp;/g, "&");
-  }
-
-  function xmlAttribute(tag, name) {
-    const match = String(tag || "").match(new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i"));
-    return match ? decodeXmlAttribute(match[1] ?? match[2] ?? "") : "";
   }
 
   function defaultMediaFileName(fileKey, mediaKind) {
@@ -270,150 +201,31 @@ export function createAttachmentManager(deps = {}) {
     entries.push(entry);
   }
 
-  function mediaEntriesFromContent(content, messageType = "") {
-    const type = String(messageType || "").trim().toLowerCase();
-    const entries = [];
-    const seen = new Map();
-    const visit = (value) => {
-      if (value == null) return;
-      if (typeof value === "string") {
-        const parsed = parseMessageContentJson(value);
-        if (parsed && parsed !== value) visit(parsed);
-        for (const match of value.matchAll(/<video\b[^>]*\/?>/gi)) {
-          const tag = match[0];
-          addFileEntry(entries, seen, xmlAttribute(tag, "key") || xmlAttribute(tag, "file_key"), xmlAttribute(tag, "name") || xmlAttribute(tag, "file_name"), {
-            mediaKind: "video",
-            duration: xmlAttribute(tag, "duration"),
-            coverImageKey: xmlAttribute(tag, "cover_image_key") || xmlAttribute(tag, "image_key"),
-            sourceKind: "media",
-          });
-        }
-        for (const match of value.matchAll(/<audio\b[^>]*\/?>/gi)) {
-          const tag = match[0];
-          addFileEntry(entries, seen, xmlAttribute(tag, "key") || xmlAttribute(tag, "file_key"), xmlAttribute(tag, "name") || xmlAttribute(tag, "file_name"), {
-            mediaKind: "audio",
-            duration: xmlAttribute(tag, "duration"),
-            sourceKind: "audio",
-          });
-        }
-        return;
-      }
-      if (Array.isArray(value)) {
-        for (const item of value) visit(item);
-        return;
-      }
-      if (typeof value !== "object") return;
-      if (isMediaPayloadObject(value, type)) {
-        const fileKey = value.file_key || value.fileKey;
-        const fileName = value.file_name || value.fileName || value.name || "";
-        const detectedKind = type === "audio"
-          ? "audio"
-          : type === "media"
-            ? "video"
-            : (mediaKindFromFile(fileName) || (value.image_key || value.cover_image_key ? "video" : "audio"));
-        addFileEntry(entries, seen, fileKey, fileName, {
-          mediaKind: detectedKind,
-          duration: value.duration,
-          coverImageKey: value.cover_image_key || value.image_key || "",
-          sourceKind: detectedKind === "audio" ? "audio" : "media",
-        });
-      }
-      if (value.content) visit(value.content);
-      if (value.content_v2) visit(value.content_v2);
-      if (value.media) visit(value.media);
-      if (value.video) visit(value.video);
-      if (value.audio) visit(value.audio);
-    };
-    visit(type === "post" ? postBody(parseMessageContentJson(content)) || content : content);
-    return entries;
+  function imageKeysFromContent(content, messageType = "") {
+    const { nodes } = messageParts(content, messageType);
+    return [...new Set(nodes.filter(n => n.tag === "img").map(n => n.image_key))];
   }
 
   function fileEntriesFromContent(content, messageType = "") {
-    const type = String(messageType || "").trim().toLowerCase();
-    const entries = [];
-    const seen = new Map();
-    for (const mediaEntry of mediaEntriesFromContent(content, type)) {
-      addFileEntry(entries, seen, mediaEntry.fileKey, mediaEntry.fileName, mediaEntry);
+    const entries = [], seen = new Map();
+    for (const node of messageParts(content, messageType).nodes) {
+      if (!node.file_key) continue;
+      const kind = node.tag === "audio" ? "audio" : ["media", "video"].includes(node.tag) ? "video" :
+        mediaKindFromFile(node.file_name) || (node.cover_image_key ? "video" : node.duration != null ? "audio" : "");
+      addFileEntry(entries, seen, node.file_key, node.file_name, {
+        mediaKind: kind, duration: node.duration, coverImageKey: node.cover_image_key,
+        sourceKind: kind === "audio" ? "audio" : kind === "video" ? "media" : "file",
+      });
     }
-    const visit = (value) => {
-      if (value == null) return;
-      if (typeof value === "string") {
-        const parsed = parseMessageContentJson(value);
-        if (parsed && parsed !== value) visit(parsed);
-        for (const match of value.matchAll(/<file\b[^>]*\/?>/gi)) {
-          const tag = match[0];
-          addFileEntry(entries, seen, xmlAttribute(tag, "key"), xmlAttribute(tag, "name"), {
-            sourceKind: "file",
-          });
-        }
-        return;
-      }
-      if (Array.isArray(value)) {
-        for (const item of value) visit(item);
-        return;
-      }
-      if (typeof value !== "object") return;
-      const fileKey = value.file_key || value.fileKey;
-      const fileName = value.file_name || value.fileName || value.name;
-      if (fileKey) {
-        addFileEntry(entries, seen, fileKey, fileName, {
-          sourceKind: isMediaPayloadObject(value, type)
-            ? (type === "audio" ? "audio" : "media")
-            : "file",
-          ...(value.duration != null ? { duration: value.duration } : {}),
-        });
-      }
-      if (value.content) visit(value.content);
-      if (value.content_v2) visit(value.content_v2);
-      if (value.file) visit(value.file);
-      if (value.files) visit(value.files);
-    };
-    visit(type === "post" ? postBody(parseMessageContentJson(content)) || content : content);
     return entries;
   }
 
-  function userTextFromContent(content, messageType = "") {
-    const type = String(messageType || "").trim().toLowerCase();
-    const payload = parseMessageContentJson(content);
-    const parsed = type === "post" ? postBody(payload) : payload;
-    if (typeof parsed?.text === "string") return normalizeUserContent(parsed.text);
-    // A Feishu post may contain the same paragraphs in content and content_v2.
-    const rows = parsed?.content_v2?.length ? parsed.content_v2 : parsed?.content;
-    if (Array.isArray(rows) && rows.length && rows.every(Array.isArray)) {
-      const lines = rows.map(row => row.map(node => {
-        if (typeof node === "string") return node;
-        if (["file", "media", "audio", "img"].includes(node?.tag) &&
-            (node.file_key || node.fileKey || node.image_key) &&
-            (!node.text || node.text === (node.file_name || node.fileName || node.name) ||
-              /^\[(?:File|Image|Audio|Video):\s*(?:img|file)_[^\]]+\]$/i.test(node.text))) return "";
-        if (node?.tag === "a") return [node.text, node.href !== node.text && node.href].filter(Boolean).join(" ");
-        if (node?.tag === "at") return "@" + (node.user_name || node.user_id || "");
-        if (node?.tag === "emotion") return node.emoji_type || "";
-        if (node?.tag === "hr") return "---";
-        return node?.text || "";
-      }).join(""));
-      const body = [parsed.title, ...lines].filter(line => typeof line === "string").join("\n").trim();
-      if (body || rows.flat().every(n => ["img", "media", "file", "audio", "text"].includes(n?.tag))) return normalizeUserContent(body);
-    }
-    if (parsed?.image_key && Object.keys(parsed).every((key) => key === "image_key")) return "";
-    if (parsed && !parsed.text && !parsed.content) {
-      if (isMediaPayloadObject(parsed, type)) return "";
-      const keys = Object.keys(parsed);
-      if (keys.length && keys.every((key) => MEDIA_ONLY_JSON_KEYS.has(key))) return "";
-      if (fileEntriesFromContent(content, type).length) return "";
-    }
+  function mediaEntriesFromContent(content, messageType = "") {
+    return fileEntriesFromContent(content, messageType).filter(entry => entry.mediaKind);
+  }
 
-    let text = normalizeUserContent(content);
-    text = text.replace(/^\s*\[Image:\s+img_[^\]]+\]\s*/gmi, "");
-    text = text.replace(/^\s*\[File:\s+file_[^\]]+\]\s*/gmi, "");
-    text = text.replace(/^\s*\[Video:\s+[^\]]+\]\s*/gmi, "");
-    text = text.replace(/^\s*\[Audio:\s+[^\]]+\]\s*/gmi, "");
-    text = text.replace(/<file\b[^>]*\/?>/gi, "");
-    text = text.replace(/<video\b[^>]*\/?>/gi, "");
-    text = text.replace(/<audio\b[^>]*\/?>/gi, "");
-    if (parsed?.image_key && !text.includes(parsed.image_key)) return text.trim();
-    if (parsed?.image_key && text === JSON.stringify(parsed)) return "";
-    return text.trim();
+  function userTextFromContent(content, messageType = "") {
+    return messageParts(content, messageType).text;
   }
 
   function relAttachmentPath(messageId, fileKey, index, fileName = "") {
@@ -581,7 +393,7 @@ export function createAttachmentManager(deps = {}) {
         receivedAt: Date.now(),
         ...(enqueueSeq > 0 ? { enqueueSeq } : {}),
       };
-    });
+    }, fileKey => recordAttachmentFailure(event, { kind: "image", fileKey, fileName: fileKey, reason: "download_failed" }));
 
     const attachments = settled.filter(Boolean);
     if (attachments.length) {
@@ -758,7 +570,8 @@ export function createAttachmentManager(deps = {}) {
         receivedAt: Date.now(),
         ...(enqueueSeq > 0 ? { enqueueSeq } : {}),
       };
-    });
+    }, entry => recordAttachmentFailure(event, { kind: entry.mediaKind || "file", fileKey: entry.fileKey,
+      fileName: entry.fileName, reason: "download_failed" }));
 
     const attachments = settled.filter(Boolean);
     if (attachments.length) {
@@ -771,12 +584,29 @@ export function createAttachmentManager(deps = {}) {
     return attachments;
   }
 
+  // Image and file downloads run concurrently. A receipt must follow the
+  // original rich post, not the order of the two download batches.
+  function orderedAttachments(event, items) {
+    if (messageTypeOf(event) !== "post" || items.length < 2) return items;
+    const positions = new Map();
+    for (const node of messageParts(event.content, "post").nodes) {
+      const key = node.file_key || node.image_key;
+      if (key && !positions.has(key)) positions.set(key, positions.size);
+    }
+    const position = file => positions.get(file.fileKey) ?? positions.size;
+    return items.sort((a, b) => position(a) - position(b));
+  }
+
   async function downloadAllAttachments(event) {
     if (!event || typeof event !== "object") return [];
     event.attachmentFailures = [];
     // A retry's synthetic card anchor owns no Feishu resources. The dispatcher
     // revalidates and supplies the original local files immediately before use.
     if (event.synthetic && event.retryRunMessageId) return [];
+    if (messageTypeOf(event) === "interactive") {
+      const keys = event.cardImageKeys || extractCardContent(event.content).imageKeys || [];
+      return downloadImageAttachments(event, { keys });
+    }
     const sharedLimiter = createConcurrencyLimiter(downloadConcurrency());
     eventLimiters.set(event, sharedLimiter);
     try {
@@ -796,7 +626,7 @@ export function createAttachmentManager(deps = {}) {
         log("WARN", "file attachment batch failed unexpectedly", { messageId: event.message_id || event.id, error: detail });
         recordAttachmentFailure(event, { kind: "file", reason: "download_failed", detail });
       }
-      return [...images, ...files];
+      return orderedAttachments(event, [...images, ...files]);
     } finally {
       eventLimiters.delete(event);
     }
@@ -883,8 +713,12 @@ export function createAttachmentManager(deps = {}) {
     return `${prefix}${reasons.join("；")}。${suffix}`;
   }
 
+  const preparedGoals = new WeakMap();
   async function prepareCommandAttachments(event, command) {
-    if (command?.name !== "/steer" || event?.synthetic) return event;
+    const goal = command?.name === "/goal" && CONFIG.engine === "codex";
+    if (event?.synthetic || (!goal && command?.name !== "/steer")) return event;
+    if (goal && (event.chat_type !== "p2p" || deps.isOwnerDm?.(event.chat_id, event) === false ||
+        !command.rest || /^(?:status|view|pause|resume|clear|delete|remove)$/i.test(command.rest))) return event;
     const msgType = messageTypeOf(event);
     const requested = {
       image: imageKeysFromContent(event.content, msgType).length,
@@ -892,19 +726,7 @@ export function createAttachmentManager(deps = {}) {
     };
     if (!requested.image && !requested.file) return event;
 
-    event.attachmentFailures = [];
-    const sharedLimiter = createConcurrencyLimiter(downloadConcurrency());
-    eventLimiters.set(event, sharedLimiter);
-    let downloadedAttachments;
-    try {
-      const [images, files] = await Promise.all([
-        downloadImageAttachments(event),
-        downloadFileAttachments(event),
-      ]);
-      downloadedAttachments = [...images, ...files];
-    } finally {
-      eventLimiters.delete(event);
-    }
+    const downloadedAttachments = await downloadAllAttachments(event);
     const downloaded = attachmentCounts(downloadedAttachments, { bySourceKind: true });
     event.attachments = [
       ...(Array.isArray(event.attachments) ? event.attachments : []),
@@ -919,6 +741,7 @@ export function createAttachmentManager(deps = {}) {
       },
       failures: Array.isArray(event.attachmentFailures) ? [...event.attachmentFailures] : [],
     };
+    if (goal) preparedGoals.set(event, downloadedAttachments);
     return event;
   }
 
@@ -930,7 +753,10 @@ export function createAttachmentManager(deps = {}) {
     return `${(value / 1024 / 1024).toFixed(1)} MB`;
   }
 
-  const parseCommand = (content) => parseCommandInput(content, { extractText: userTextFromContent, engine: CONFIG.engine });
+  const parseCommand = (content, event) => parseCommandInput(content, {
+    extractText: value => userTextFromContent(value, event?.message_type || event?.msg_type),
+    engine: CONFIG.engine, group: event?.chat_type === "group",
+  });
 
   function attachmentPromptBlock(attachments) {
     const items = Array.isArray(attachments) ? attachments : [];
@@ -938,7 +764,7 @@ export function createAttachmentManager(deps = {}) {
       .filter((item) => item?.type === "image" && item.path)
       .map((item, index) => `${index + 1}. ${item.path}`);
     const mediaLines = items
-      .filter((item) => (item?.type === "video" || item?.type === "audio") && item.path)
+      .filter(item => ["video", "audio", "media"].includes(item?.type) && item.path)
       .map((item, index) => {
         const label = item.fileName || path.basename(item.path);
         const size = formatBytes(item.sizeBytes);
@@ -946,7 +772,7 @@ export function createAttachmentManager(deps = {}) {
         return `${index + 1}. ${label}: ${item.path}${meta ? ` (${meta})` : ""}`;
       });
     const fileLines = items
-      .filter((item) => item?.type === "file" && item.path)
+      .filter(item => item?.path && !["image", "video", "audio", "media"].includes(item.type))
       .map((item, index) => {
         const label = item.fileName || path.basename(item.path);
         const size = formatBytes(item.sizeBytes);
@@ -1045,6 +871,7 @@ export function createAttachmentManager(deps = {}) {
     formatAttachmentFailureNotice,
     formatAttachmentFailurePromptNote,
     prepareCommandAttachments,
+    preparedGoalAttachments: event => preparedGoals.get(event),
     formatBytes,
     parseCommand,
     attachmentPromptBlock,

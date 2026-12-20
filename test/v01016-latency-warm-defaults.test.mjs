@@ -378,6 +378,9 @@ test('Antigravity warm idle pool reuses live ACP worker, releases shared leases 
   assert.equal(fixtures[0].client.closed, false);
 
   // Lease MUST be released while warm so Bot B is never blocked!
+  storeB.getChatState('chat-2').currentSessionId = sessionA.id;
+  storeB.saveSessions();
+  assert.equal(storeB.getSession('chat-2').id, sessionA.id);
   const leaseB = storeB.shared.acquire(storeB.getSession('chat-2'));
   leaseB();
   assert.equal(fs.readdirSync(path.join(root, 'antigravity-account-usage')).length, 0);
@@ -514,6 +517,9 @@ test('Claude warm idle pool reuses persistent stream-json client, updates feishu
   assert.equal(spawnedClients[0].closed, false);
 
   // Lease MUST be released while warm!
+  storeB.getChatState('oc_chat1').currentSessionId = sessionA.id;
+  storeB.saveSessions();
+  assert.equal(storeB.getSession('oc_chat1').id, sessionA.id);
   const leaseB = storeB.shared.acquire(storeB.getSession('oc_chat1'));
   leaseB();
 

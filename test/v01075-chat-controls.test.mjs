@@ -107,11 +107,11 @@ for (const engine of engines) {
     const f = fixture(t, engine);
     await f.open("ask_plan");
     const original = f.last();
-    assert.match(JSON.stringify(original), /6000/);
+    assert.match(JSON.stringify(original), /长文本可直接发到底部聊天框（不限字数）/);
     const form = original.find(e => e.tag === "form");
     assert.equal(form.elements[0].max_length, 1000);
     assert.ok(!form.elements[1].behaviors);
-    const text = "设计".repeat(3000);
+    const text = " \t设计\n\n    cookie: 格式\r\n" + "设计".repeat(6001) + "  \n";
     f.send(text);
     await tick();
     assert.equal(f.prompts.length, 1);
@@ -172,14 +172,31 @@ for (const engine of engines) {
   });
 }
 
-test("H75-01 cancel, slash commands, stale input, failed delivery and input limits", async t => {
+test("H84-05 goal confirmation and private queue keep normal technical examples without leaking them into callbacks", async t => {
+  const f = fixture(t);
+  const text = "secret: 配置 token: 类型 cookie: 选项";
+  await f.open("ask_goal");
+  f.send(text);
+  await tick();
+  assert.equal(f.synthetic.length, 0);
+  assert.ok(JSON.stringify(f.last()).includes(text));
+  const confirmation = button(f.last(), "开始执行");
+  assert.ok(!JSON.stringify(confirmation).includes(text));
+  await f.click(confirmation);
+  assert.equal(JSON.parse(f.synthetic[0].content).text, "/goal " + text);
+  f.busy();
+  f.send(text);
+  await tick();
+  assert.equal(await f.tasks.queue.display({ ...base, chat_type: "group" }), false);
+  assert.ok(await f.tasks.queue.display(base));
+  assert.ok(JSON.stringify(f.last()).includes(text));
+  assert.ok(!JSON.stringify(button(f.last(), "移除")).includes(text));
+});
+
+test("H75-01 cancel, slash commands, stale input and failed delivery", async t => {
   const f = fixture(t);
   await f.open("ask_plan");
   const cancel = button(f.last(), "取消输入");
-  f.send("字".repeat(6001));
-  await tick();
-  assert.match(f.answers.at(-1), /6000/);
-  assert.equal(f.normal.length, 0);
   await f.click(cancel);
   f.send("正常对话");
   await tick();
@@ -472,16 +489,17 @@ test("H75-01 planning clarification supports direct chat text and cancellation w
     const service = engine === "codex" ? f.rt : f.rt[engine + "Bridge"];
     let selected = "";
     service.askSide = async (_, { prompt }) => {
-      if (!prompt.includes('"selection"')) return JSON.stringify({ question: "几页？", choices: ["三页", "六页"] });
+      if (!prompt.includes("用户选择\n")) return JSON.stringify({ question: "几页？", choices: ["三页", "六页"] });
       selected = prompt;
       return "建议做六页";
     };
     const first = f.tasks.handleCommand(base, parseCommand("/plan 准备演讲"), {});
     await tick();
     assert.match(JSON.stringify(f.last()), /直接回答/);
-    f.send("六页");
+    const detail = "  六页\n    保留示例：" + "内容".repeat(3050) + "\n  ";
+    f.send(detail);
     await first;
-    assert.match(selected, /"selection":"六页"/);
+    assert.ok(selected.includes("用户选择\n" + detail));
     assert.equal(f.normal.length + f.synthetic.length, 0);
     const second = f.tasks.handleCommand(base, parseCommand("/plan 准备另一场演讲"), {});
     await tick();

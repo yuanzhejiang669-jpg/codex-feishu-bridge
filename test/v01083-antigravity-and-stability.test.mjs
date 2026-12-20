@@ -6,6 +6,12 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createAntigravityBridge } from "../src/antigravity/bridge-runner.mjs";
+import { AntigravityAcpClient, antigravityArguments, safeMessage } from "../src/antigravity/acp-client.mjs";
+import { randomUUID } from "node:crypto";
+import { createLogger } from "../src/logging/logger.mjs";
+import { registerInjectedSecrets } from "../src/logging/secret-values.mjs";
+import { errorText, classifyCodexFailure, failureDetailText } from "../src/logging/errors.mjs";
+import { createCodexProviderConfig } from "../src/providers/codex-config.mjs";
 import { sideFailure } from "../src/commands/side-failure.mjs";
 import { createManagedCardClass } from "../src/feishu/cards/managed-card.mjs";
 import { createBridgeLifecycle } from "../src/runtime/lifecycle.mjs";
@@ -85,9 +91,7 @@ test("H83-05 Antigravity plan allows safe owner read permissions and blocks sens
       const checks = [
         ["normalRead", { toolCall: { name: "read_file", kind: "read", rawInput: { Path: "C:\\repo\\package.json" } } }],
         ["searchWeb", { toolCall: { name: "search_web", kind: "search", rawInput: { query: "feishu cardkit" } } }],
-        ["secretBin", { toolCall: { name: "read_file", kind: "read", rawInput: { Path: "C:\\data\\lark-secret.bin" } } }],
         ["dotEnv", { toolCall: { name: "read_file", kind: "read", rawInput: { Path: "C:\\repo\\.env.local" } } }],
-        ["sshKey", { toolCall: { name: "read_file", kind: "read", locations: [{ path: "C:\\Users\\a\\.ssh\\id_rsa" }] } }],
         ["editTool", { toolCall: { name: "write_file", kind: "edit", rawInput: { Path: "C:\\repo\\plan.md" } } }],
         ["execTool", { toolCall: { name: "run_command", kind: "execute", rawInput: { CommandLine: "dir" } } }],
         ["otherTool", { toolCall: { name: "manage_task", kind: "read" } }],
@@ -111,13 +115,111 @@ test("H83-05 Antigravity plan allows safe owner read permissions and blocks sens
   assert.deepEqual(captured.permissions, [
     ["normalRead", true],
     ["searchWeb", true],
-    ["secretBin", false],
-    ["dotEnv", false],
-    ["sshKey", false],
+    ["dotEnv", true],
     ["editTool", false],
     ["execTool", false],
     ["otherTool", false],
   ]);
+});
+
+for (const kind of ["plan", "btw"]) {
+  for (const permissionMode of ["always-proceed", "auto"]) {
+    test("H84-06 real ACP replies for " + kind + " " + permissionMode + " allow only verified reads and explain exclusions", async t => {
+      const ownerEvent = { chat_id: "oc_owner", chat_type: "p2p" };
+      let checkedAll = false;
+      const { bridge, workspace } = makeAntigravitySideFixture(t, { permissionMode,
+        behavior: async ({ client, options }) => {
+          assert.ok(!antigravityArguments(options).includes("--dangerously-skip-permissions"));
+          const acp = new AntigravityAcpClient({ ...options, onPermission: client.onPermission });
+          let choice;
+          acp.write = message => { choice = message.result.outcome.optionId; };
+          const request = async (toolCall, expected) => {
+            choice = undefined;
+            await acp.handleRequest({ method: "session/request_permission", id: 1, params: {
+              toolCall, options: ["allow_always", "allow_once", "reject_once"].map(k => ({ kind: k, optionId: k })),
+            } });
+            assert.equal(choice, expected);
+          };
+          for (const name of [".env.local", "bot.json", "auth.json", "config.toml", "key-pool-example.json", "credentials/schema.bin"]) {
+            const file = path.join(workspace, name);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, "secret: technical example\n");
+            await request({ name: "read_file", kind: "read", rawInput: { Path: file } }, "allow_once");
+          }
+          await request({ name: "search_web", kind: "search" }, "allow_once");
+          await request({ name: "read_file", kind: "read" }, "reject_once");
+          await request({ kind: "read", rawInput: { Path: path.join(workspace, "bot.json") } }, "reject_once");
+          await request({ name: "run_command", kind: "execute" }, "reject_once");
+          await request({ name: "write_file", kind: "edit" }, "reject_once");
+          for (const file of ["lark-secret.bin", "provider-secret.bin", ".ssh/id_rsa", ".codex/auth.json",
+            "provider-credentials/test.bin", "antigravity-account-credentials/test.bin"]) {
+            await request({ name: "read_file", kind: "read", locations: [{ path: path.join(workspace, file) }] }, "reject_once");
+          }
+          checkedAll = true;
+          return { text: "partial output" };
+        } });
+      await assert.rejects(bridge.askSide({ id: "s" }, { kind, ownerEvent, prompt: "check", signal: new AbortController().signal }),
+        err => sideFailure(err) === "key_file" && /系统密钥文件/.test(err.message) && !err.message.includes(workspace));
+      assert.ok(checkedAll, "permission errors must not mask a failed assertion inside the ACP prompt");
+    });
+  }
+}
+
+for (const kind of ["plan", "btw"]) for (const permissionMode of ["default", "accept-edits"]) {
+  test("H84-16 Antigravity " + kind + " " + permissionMode + " limits cross-workspace reads to selected uploads", async t => {
+    const { bridge, workspace } = makeAntigravitySideFixture(t, { permissionMode,
+      behavior: async ({ client, options }) => {
+        assert.ok(options.additionalDirectories.includes(root));
+        assert.ok(!antigravityArguments(options).includes("--dangerously-skip-permissions"));
+        const allow = (file, name = "read_file", kind = "read") => client.onPermission({
+          toolCall: { name, kind, rawInput: { Path: file } },
+        });
+        assert.equal(await allow(selected), true);
+        assert.equal(await allow(other), false);
+        assert.equal(await allow(path.join(workspace, "private.txt")), false);
+        assert.equal(await allow(selected, "write_file", "edit"), false);
+        assert.equal(await allow(selected, "run_command", "execute"), false);
+        assert.equal(await client.onPermission({ toolCall: { name: "read_file", kind: "read",
+          rawInput: { Path: selected }, locations: [{ path: other }] } }), false);
+        return { text: "verified" };
+      },
+    });
+    const root = path.join(workspace, ".codex-feishu-attachments");
+    const selected = path.join(root, "example.pdf"), other = path.join(root, "other.pdf");
+    fs.mkdirSync(root);
+    fs.writeFileSync(selected, "content");
+    fs.writeFileSync(other, "unselected");
+    const ownerEvent = { chat_id: "oc_owner", chat_type: "p2p" };
+    const text = await bridge.askSide({ id: "s", antigravityWorkspace: path.dirname(workspace) }, {
+      kind, ownerEvent, prompt: "check", signal: new AbortController().signal,
+      attachments: [{ type: "file", messageId: "om_self", fileName: "example.pdf", path: selected }],
+    });
+    assert.equal(text, "verified");
+  });
+}
+
+test("H84-07 redact only injected values in logs and errors, including custom provider names", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-log-values-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bot = randomUUID(), provider = randomUUID(), custom = randomUUID(), agy = randomUUID();
+  const environment = { FEISHU_APP_SECRET: bot, CLAUDE_PROVIDER_EXAMPLE_API_KEY: provider, CFB_ANTIGRAVITY_TEST_KEY: agy };
+  registerInjectedSecrets(environment);
+  delete environment.FEISHU_APP_SECRET;
+  const key = "TEST_CFB_" + randomUUID().replaceAll("-", "");
+  process.env[key] = custom;
+  t.after(() => { delete process.env[key]; });
+  fs.writeFileSync(path.join(dir, "config.toml"), '[model_providers.fixture]\nname="test"\nenv_key="' + key + '"\n');
+  // A command may be logged before the first explicit provider lookup.
+  createCodexProviderConfig({ codexHome: dir });
+  const example = "secret: schema token: count cookie: 技术示例 api_key=sample sk-example";
+  const value = [example, bot, provider, custom, agy].join(" ");
+  const logFile = path.join(dir, "test.log");
+  createLogger(logFile, { mirrorToConsole: false })("WARN", "test", { error: value });
+  for (const text of [fs.readFileSync(logFile, "utf8"), errorText(new Error(value)), safeMessage(value), failureDetailText(classifyCodexFailure(new Error(value)))]) {
+    assert.ok(text.includes(example));
+    for (const secret of [bot, provider, custom, agy]) assert.ok(!text.includes(secret));
+    assert.match(text, /redacted/);
+  }
 });
 
 test("H83-05 Antigravity plan denies read permissions for non-owner or default mode and classifies empty cancel as denied", async (t) => {

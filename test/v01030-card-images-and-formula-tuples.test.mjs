@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { redactSecrets } from "../src/logging/secret-values.mjs";
 
 import { chatIdOf, eventIdOf, messageIdOf } from "../src/feishu/events.mjs";
 import { extractCardContent, parseEventCommand, prepareCardEvent } from "../src/feishu/card-content.mjs";
 import { createAttachmentManager } from "../src/feishu/attachments.mjs";
+import { createSideMaterials } from "../src/commands/side-materials.mjs";
 import { parseCommand } from "../src/commands/parser.mjs";
 import {
   planFormulaRendering,
@@ -36,7 +38,7 @@ test("v0.10.30 (#1): extractCardContent & prepareCardEvent extract embedded card
   });
   assert.equal(prepared.cardReadable, true);
   assert.deepEqual(prepared.cardImageKeys, extracted.imageKeys);
-  assert.match(JSON.parse(prepared.content).text, /图片已自动下载/);
+  assert.match(JSON.parse(prepared.content).text, /实际附带的卡片图片/);
 
   const schema2Card = {
     schema: "2.0",
@@ -58,7 +60,10 @@ test("v0.10.30 (#1): handleEvent downloads authentic forwarded card img_keys and
   const start = source.indexOf("async function handleEvent(");
   const end = source.indexOf("  await syncChatSessionsWithCodex(", start);
   const downloadedKeys = [];
+  const tasks = createSideMaterials({ CONFIG: { engine: "codex" }, sendText: async () => {} }, Date.now);
   const context = {
+    bridgeRuntime: { interactionFeatures: { tasks } },
+    redactSecrets,
     messageIdOf, eventIdOf, chatIdOf, prepareCardEvent, parseEventCommand,
     parseCommand: (content) => parseCommand(JSON.parse(content).text),
     userTextFromContent: (content) => JSON.parse(content).text,

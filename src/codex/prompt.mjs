@@ -1,15 +1,15 @@
-export function formatRecentHistory(session, maxTurns = 8, maxChars = 4000) {
+export function formatRecentHistory(session, maxTurns = 8) {
   const items = Array.isArray(session?.history) ? session.history.slice(-maxTurns) : [];
   const lines = items
-    .filter((item) => item && typeof item.text === "string" && item.text.trim())
-    .map((item) => `${item.role === "assistant" ? "Assistant" : "User"}: ${item.text.trim()}`);
-  return lines.join("\n").slice(-maxChars);
+    .filter((item) => item && typeof item.text === "string" && item.text)
+    .map((item) => `${item.role === "assistant" ? "Assistant" : "User"}: ${item.text}`);
+  return lines.join("\n");
 }
 
 export function buildExecPrompt(event, session, { userTextFromContent, attachmentPromptBlock } = {}) {
   const content = typeof userTextFromContent === "function"
-    ? userTextFromContent(event?.content)
-    : String(event?.content || "").trim();
+    ? userTextFromContent(event?.content, event?.message_type || event?.msg_type)
+    : String(event?.content ?? "");
   const attachments = Array.isArray(event?.attachments) ? event.attachments : [];
   const history = formatRecentHistory(session);
   const parts = [];

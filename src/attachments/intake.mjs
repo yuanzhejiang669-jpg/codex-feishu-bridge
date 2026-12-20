@@ -6,11 +6,14 @@ import {
   messageTypeOf,
 } from "../feishu/events.mjs";
 import { canSkipMessageEnrich } from "../feishu/message-enrich.mjs";
+import { messageParts } from "../feishu/message-content.mjs";
+import { extractCardContent } from "../feishu/card-content.mjs";
 
 export const ATTACHMENT_ONLY_MESSAGE_TYPES = Object.freeze(new Set([
   "image",
   "file",
   "media",
+  "video",
   "audio",
 ]));
 
@@ -40,20 +43,25 @@ function createPerChatLimiter(limit) {
   });
 }
 
-export function isAttachmentOnlyEvent(event, { userTextFromContent = null } = {}) {
-  const msgType = messageTypeOf(event);
-  if (msgType === "post") {
-    const content = messageContentOf(event);
-    return typeof userTextFromContent === "function" &&
-      /"(?:image_key|file_key|fileKey)"\s*:\s*"[^"]+"|<(?:file|video|audio)\b[^>]*\bkey=|\[(?:Image|File):\s+(?:img|file)_/i
-        .test(typeof content === "string" ? content : JSON.stringify(content || {})) &&
-      !userTextFromContent(content, msgType)?.trim();
-  }
-  if (!ATTACHMENT_ONLY_MESSAGE_TYPES.has(msgType)) return false;
-  if (typeof userTextFromContent !== "function") return true;
+export function hasMessageAttachments(event, reader = {}) {
+  const type = messageTypeOf(event);
+  if (type === "interactive") return Boolean(event.cardImageKeys?.length || extractCardContent(messageContentOf(event)).imageKeys?.length);
+  if (type !== "post") return ATTACHMENT_ONLY_MESSAGE_TYPES.has(type);
   const content = messageContentOf(event);
-  if (!content) return true;
-  return !userTextFromContent(content, msgType);
+  if (reader.imageKeysFromContent && reader.fileEntriesFromContent) {
+    return Boolean(reader.imageKeysFromContent(content, type).length || reader.fileEntriesFromContent(content, type).length);
+  }
+  return messageParts(content, type).nodes.length > 0;
+}
+
+export function isAttachmentOnlyEvent(event, reader = {}) {
+  if (messageTypeOf(event) === "interactive" && !event.cardReference) return Boolean(extractCardContent(messageContentOf(event)).imageOnly);
+  if (!hasMessageAttachments(event, reader)) return false;
+  if (event.cardReference) return !event.cardHasBody;
+  const content = messageContentOf(event);
+  const type = messageTypeOf(event);
+  const text = reader.userTextFromContent?.(content, type) ?? messageParts(content, type).text;
+  return !text.trim();
 }
 
 export function createAttachmentIntake(deps = {}) {
@@ -134,7 +142,8 @@ export function createAttachmentIntake(deps = {}) {
   }
 
   function cancelPendingAck(chatId, options) {
-    consumePendingAck(chatId, options);
+    const pending = consumePendingAck(chatId, options);
+    return Boolean(pending.failures.length || pending.droppedCount);
   }
 
   function formatPendingAckMessage(total, droppedCount, failures = [], lastMessageType = "") {
@@ -270,6 +279,10 @@ export function createAttachmentIntake(deps = {}) {
           return;
         }
         const event = canSkipMessageEnrich(rawEvent, { wasQueued: false }) ? rawEvent : await enrichEvent(rawEvent);
+        if (event.sourceMismatch) {
+          if (initialChatId) await sendText(initialChatId, "附件来源与原消息不一致，未加入清单。请在本聊天重新发送。", "attachment-source", messageId);
+          return;
+        }
         if (enqueueSeq > 0 && !event.enqueueSeq) event.enqueueSeq = enqueueSeq;
         if (event?.recalled || isMessageRecalled(messageId) || pendingAttachmentStore.isDownloadCancelled(messageId)) {
           const cid = chatIdOf(event) || resolvedChatId;
@@ -292,10 +305,11 @@ export function createAttachmentIntake(deps = {}) {
 
         const msgType = messageTypeOf(event);
         const text = userTextFromContent(event.content, msgType);
-        if (text && typeof onTextFallback === "function") {
+        if (text.trim() && !isAttachmentOnlyEvent(event, deps) && typeof onTextFallback === "function") {
           activeHandle?.finish?.();
           activeHandle = null;
-          await onTextFallback(event);
+          // Intake has already claimed this ID and looked up the message.
+          await onTextFallback({ ...event, _alreadyRemembered: true });
           return;
         }
 
@@ -373,6 +387,22 @@ export function createAttachmentIntake(deps = {}) {
     }
   }
 
+  async function canConsume(event, text, scope) {
+    const chatId = chatIdOf(event);
+    const messageId = messageIdOf(event);
+    if (isMessageRecalled(messageId)) return false;
+    if (scope && pendingAttachmentStore.sessionForChat?.(chatId) !== scope) {
+      await sendText(chatId, "接收期间会话已切换。本条消息没有提交，请切回原会话核对附件后重发。", "upload-scope-changed", messageId);
+      return false;
+    }
+    if (!text.trim() && pendingAttachmentStore.cleanup(chatId).some(file =>
+      !event.enqueueSeq || !file.enqueueSeq || file.enqueueSeq <= event.enqueueSeq)) {
+      await sendText(chatId, "附件还在暂存，请输入问题后再提交。", "pending-needs-text", messageId);
+      return false;
+    }
+    return true;
+  }
+
   function dispose() {
     for (const finish of receiving.values()) finish();
     receiving.clear();
@@ -383,6 +413,7 @@ export function createAttachmentIntake(deps = {}) {
   }
 
   return {
+    canConsume,
     cancelPendingAck,
     consumePendingAck,
     failuresForSelection,
@@ -390,6 +421,6 @@ export function createAttachmentIntake(deps = {}) {
     formatPendingAckMessage,
     sendPendingAck,
     ingestAttachmentEvent,
-    isAttachmentOnlyEvent: (event) => isAttachmentOnlyEvent(event, { userTextFromContent }),
+    isAttachmentOnlyEvent: (event) => isAttachmentOnlyEvent(event, deps),
   };
 }

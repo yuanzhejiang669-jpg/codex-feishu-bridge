@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import configuration from './configuration.cjs';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
+import { redactSecrets } from '../logging/secret-values.mjs';
 import { formatDemotedVisionNotice, mediaMimeType, partitionVisionAttachments } from '../attachments/vision-guard.mjs';
 
 export const DEFAULT_MAX_LINE_BYTES = 128 * 1024 * 1024;
@@ -80,9 +81,10 @@ export function antigravityContent(text, attachments = [], options = {}) {
 }
 
 export function safeMessage(value, secrets = []) {
-  let text = String(value || '');
+  let text = redactSecrets(value);
   for (const secret of secrets) if (secret) text = text.split(secret).join('[redacted]');
-  return text.replace(/\bsk-[A-Za-z0-9_-]+/g, '[redacted]').replace(/Bearer\s+[^\s"\\]+/gi, 'Bearer [redacted]').slice(-3000);
+  // CLI diagnostics may contain a transport token acquired by the CLI itself.
+  return text.replace(/Bearer\s+[^\s"\\]+/gi, 'Bearer [redacted]').slice(-3000);
 }
 
 export class AntigravityAcpClient {

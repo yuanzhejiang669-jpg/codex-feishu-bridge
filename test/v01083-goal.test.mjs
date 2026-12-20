@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCodexRunner } from "../src/codex/runner.mjs";
+import { AppServerClient } from "../src/codex/app-server-client.mjs";
+import { createManagedCardClass } from "../src/feishu/cards/managed-card.mjs";
 import { createRunCardRenderer } from "../src/feishu/cards/run-card.mjs";
 import { setImmediate as nextFrame } from "node:timers/promises";
 
@@ -94,12 +96,183 @@ test("H83-01 a confirmed clear releases the goal", async () => {
   assert.equal(f.registered.size, 0);
 });
 
+for (const queuedAt of ["thread/goal/set", "thread/goal/get"]) {
+  test("H84-03 terminal status cannot overtake queued turn output during " + queuedAt, { timeout: 4000 }, async () => {
+    const f = fixture({ card: true });
+    const client = new AppServerClient({ tool: { command: "fixture" } });
+    client.child = { pid: 110 };
+    const acquire = f.deps.appServerPool.acquire;
+    f.deps.appServerPool.acquire = async () => ({ ...await acquire(), client });
+    const threadId = "thread";
+    const goal = { threadId, objective: "test", status: "active" };
+    const complete = { ...goal, status: "complete" };
+    const notify = (method, params) => client.handleMessage({ method, params: { threadId, ...params } });
+    let queued = false;
+    client.write = ({ id, method }) => {
+      if (method === "thread/start") {
+        notify("thread/goal/cleared");
+        return client.handleMessage({ id, result: { thread: { id: threadId } } });
+      }
+      if (method === queuedAt && !queued) {
+        queued = true;
+        notify("turn/started", { turn: { id: "a" } });
+        notify("thread/goal/updated", { goal: complete });
+        notify("item/completed", { turnId: "a", item: { text: "real final answer" } });
+        notify("turn/completed", { turn: { id: "a", status: "completed" } });
+      }
+      client.handleMessage({ id, result: { goal: method === "thread/goal/get" ? complete : goal } });
+    };
+    f.release.resolve();
+    const { run } = await f.start();
+    await run.promise;
+    assert.deepEqual(f.answers, ["real final answer"]);
+    assert.equal(client.notifications.length, 0);
+    assert.equal(f.registered.size, 0);
+  });
+}
+
+test("H84-03 disconnected active goal is not reported as successfully answered", async () => {
+  const f = fixture({ card: true });
+  f.client.nextNotification = async () => { f.client.closed = true; return null; };
+  f.release.resolve();
+  const { run } = await f.start();
+  await run.promise;
+  assert.equal(run.state.terminal, "error");
+  assert.equal(f.deps.stats.answered, 0);
+  assert.equal(f.deps.stats.failed, 1);
+  assert.equal(f.registered.size, 0);
+  assert.deepEqual(f.answers, []);
+});
+
+test("H84-17 disconnect with a deferred file steer reports the unsubmitted entry without replay", async () => {
+  const f = fixture({ card: true });
+  const notices = [];
+  f.deps.sendMarkdown = async (_, text, tag) => notices.push({ text, tag });
+  const runner = createCodexRunner(f.deps);
+  f.client.nextNotification = async () => {
+    const run = f.activeGoalRuns.get("chat");
+    run.pendingSteers.push({ event: { message_id: "om_gap", attachments: [{ path: "private.txt" }] } });
+    f.client.closed = true;
+    return null;
+  };
+  f.release.resolve();
+  const { run } = await runner.startGoalRun("chat", { message_id: "om_start" }, { id: "one" },
+    { objective: "example", status: "active" });
+  await run.promise;
+  assert.equal(run.pendingSteers.length, 0);
+  const unsent = notices.filter(n => n.tag === "goal-steer-unsent");
+  assert.equal(unsent.length, 1);
+  assert.match(unsent[0].text, /1 条补充要求未提交.*1 份附件.*重发/);
+  assert.doesNotMatch(unsent[0].text, /private.txt/);
+});
+
+test("H84-11 automatic goal steering retries only after an explicit no-active-turn rejection", async () => {
+  const raw = "  @owner token: 演示\n    code \t\r\n".repeat(450);
+  for (const [code, message, retry] of [
+    ["APP_SERVER_REQUEST_TIMEOUT", "turn/steer timeout", false],
+    ["EPIPE", "no active turn to steer", false],
+    [-32600, "invalid input", false],
+    [-32600, "no active turn to steer", true],
+  ]) {
+    const f = fixture();
+    const requests = [], sent = [], history = [];
+    const params = (_thread, event, text) => ({ text });
+    const runner = createCodexRunner({ ...f.deps,
+      appServerTurnParams: params, appServerSteerParams: (thread, _turn, event, text) => params(thread, event, text),
+      sendMarkdown: async (_chat, text) => sent.push(text), appendHistory: (_, role, text) => history.push(text) });
+    const run = { chatId: "chat", session: {}, state: { goalSteerCount: 0 }, threadId: "t", currentTurnId: "turn",
+      turnActive: true, client: { async request(method, payload) {
+        assert.equal(payload.text, raw);
+        requests.push(method);
+        if (method === "turn/steer") throw Object.assign(new Error(message), { code, method });
+        return { turn: { id: "next" } };
+      } } };
+    await runner.submitGoalSteer(run, { event: { message_id: "msg" }, userContent: raw });
+    assert.deepEqual(requests, retry ? ["turn/steer", "turn/start"] : ["turn/steer"]);
+    assert.deepEqual(history, retry ? [raw] : []);
+    assert.equal(run.state.goalSteerCount, Number(retry));
+    if (!retry) assert.match(sent.join("\n"), typeof code === "number" ? /原生 CLI/ : /尚未确认/);
+  }
+});
+
+test("H84-11 goal delivery failure keeps native completion separate from Feishu rejection", async () => {
+  const f = fixture();
+  const sent = [];
+  const runner = createCodexRunner({ ...f.deps,
+    sendMarkdown: async (_, text, key) => { if (key === "goal-done") throw new Error("Feishu code 230022"); },
+    sendText: async (_, text) => sent.push(text) });
+  f.add("item/completed", { item: { text: "verified" } });
+  f.add("thread/goal/updated", { goal: { status: "complete", objective: "check" } }, true);
+  f.release.resolve();
+  const { run } = await runner.startGoalRun("chat", { message_id: "msg" }, { id: "one" }, { status: "active", objective: "check" });
+  await run.promise;
+  assert.deepEqual(f.answers, ["verified"]);
+  assert.equal(run.state.terminal, "done");
+  assert.equal(f.deps.stats.answered, 0);
+  assert.equal(f.deps.stats.failed, 1);
+  assert.match(sent.join("\n"), /引擎已返回.*飞书平台拒绝/);
+  assert.equal(f.registered.size, 0);
+});
+
+test("H84-04 a failed final PUT after an in-flight progress PUT sends exactly one text fallback", async () => {
+  const f = fixture({ card: true });
+  const Card = createManagedCardClass({ cardThrottleMs: 400 });
+  const card = new Card("card", "message");
+  const gate = Promise.withResolvers(), flushing = Promise.withResolvers(), writes = [], sent = [];
+  f.deps.ManagedCard.open = async () => card;
+  f.deps.renderRunCard = state => state.terminal;
+  const flush = card.flush.bind(card);
+  card.flush = view => {
+    if (view === "done") flushing.resolve();
+    return flush(view);
+  };
+  card.putCard = async view => {
+    writes.push(view);
+    if (view === "done") throw new Error("Feishu HTTP 200 code 300308: Server Internal Error");
+    await gate.promise;
+  };
+  // The fixture already bound sendMarkdown, so create the runner with the delivery spy.
+  const runner = createCodexRunner({ ...f.deps, sendMarkdown: async (_, text, key) => sent.push({ text, key }) });
+  f.add("turn/started", { turn: { id: "one" } });
+  f.add("item/completed", { item: { text: "final body" } });
+  f.add("thread/goal/updated", { goal: { status: "complete", objective: "check" } }, true);
+  f.add("turn/completed", { turn: { id: "one" } });
+  f.release.resolve();
+  const { run } = await runner.startGoalRun("chat", { message_id: "msg" }, { id: "one" }, { status: "active", objective: "check" });
+  await flushing.promise;
+  gate.resolve();
+  await run.promise;
+  assert.deepEqual(writes, ["running", "done"]);
+  assert.equal(card.lastFlushOk, false);
+  assert.equal(run.finalCardFlushOk, false);
+  assert.deepEqual(sent.map(m => m.key), ["goal-done"]);
+  assert.match(sent[0].text, /final body/);
+});
+
 test("H83-01 failed card fallback or lease rejects readiness and frees the run", { timeout: 3000 }, async () => {
   for (const opt of [{ openError: true }, { card: true, acquireError: true }]) {
     const f = fixture(opt);
     await assert.rejects(f.start(), /delivery failed|lease failed/);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.registered.size + f.activeGoalRuns.size + f.activeCodexJobs.size, 0);
+  }
+});
+
+test("H84-05 the same progress event preserves owner text while keeping group protection", () => {
+  const f = fixture({ card: true });
+  const api = createRunCardRenderer(f.deps);
+  const step = "cookie: 配置字段说明";
+  for (const chat_type of ["p2p", "group"]) {
+    const state = api.createRunState({ id: "s" }, { chat_type }, "goal");
+    state.goalMode = true;
+    const update = text => api.reduceAppServerEvent(state, {
+      method: "turn/plan/updated", params: { plan: [{ status: "inProgress", step: text }] },
+    });
+    update(step);
+    if (chat_type === "p2p") assert.equal(state.goalPlan.current, step);
+    else assert.ok(!state.goalPlan.current.includes("cookie"));
+    update("整理变更");
+    assert.equal(state.goalPlan.current, "整理变更");
   }
 });
 

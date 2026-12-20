@@ -29,7 +29,7 @@ export function extractReplyText(reply, { botOpenId = "" } = {}) {
       return userId && userId !== botOpenId ? `@${userId}` : "";
     }
     return "";
-  }).join("").replace(/\s+/g, " ").trim();
+  }).join("");
 }
 
 export function pickComment(result, commentId) {
@@ -46,10 +46,10 @@ export function buildDocCommentPrompt({ fileType, fileToken, quote = "", isWhole
     `文档 token：${fileToken}`,
     `评论位置：${isWhole ? "全文评论（针对整篇文档）" : "划词评论（针对下面这段原文）"}`,
   ];
-  if (!isWhole && quote) lines.push("", "被评论的原文：", `「${clip(quote, 2000)}」`);
+  if (!isWhole && quote) lines.push("", "被评论的原文：", `「${quote}」`);
   if (thread.length) {
     lines.push("", "这条评论里更早的回复（从旧到新）：");
-    for (const item of thread) lines.push(`- ${item.author || "某人"}：${clip(item.text, 300)}`);
+    for (const item of thread) lines.push(`- ${item.author || "某人"}：${item.text}`);
   }
   lines.push(
     "",

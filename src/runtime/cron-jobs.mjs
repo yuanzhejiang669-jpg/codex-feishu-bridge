@@ -5,7 +5,6 @@ export const CRON_LIMITS = Object.freeze({
   maxJobs: 20,
   minIntervalMinutes: 10,
   maxIntervalMinutes: 7 * 24 * 60,
-  maxPromptChars: 2000,
   catchUpMs: 6 * 60 * 60 * 1000,
   tickMs: 20_000,
   maxFiresPerTick: 3,
@@ -49,32 +48,31 @@ export function describeSchedule(schedule) {
 }
 
 function finish(schedule, rawPrompt) {
-  const prompt = String(rawPrompt || "").trim();
+  const prompt = String(rawPrompt ?? "");
   if (!prompt) return { error: "缺少要执行的提示词" };
-  if (prompt.length > CRON_LIMITS.maxPromptChars) return { error: `提示词过长（最多 ${CRON_LIMITS.maxPromptChars} 字）` };
   return { schedule, scheduleText: describeSchedule(schedule), prompt };
 }
 
 // Input is everything after "/cron add". Returns { schedule, scheduleText, prompt } or { error }.
 export function parseCronAdd(input, nowMs = Date.now()) {
-  const text = String(input || "").trim();
+  const text = String(input ?? "").trimStart();
   if (!text) return { error: "缺少时间和提示词" };
-  let m = text.match(new RegExp(String.raw`^(?:每天|每日)\s*${TIME}\s+([\s\S]+)$`));
+  let m = text.match(new RegExp(String.raw`^(?:每天|每日)\s*${TIME}(?:\r\n|\s)([\s\S]+)$`));
   if (m) {
     const time = parseTime(m[1], m[2]);
     return time ? finish({ kind: "daily", ...time }, m[3]) : { error: "时间无效，请用 00:00–23:59" };
   }
-  m = text.match(new RegExp(String.raw`^(?:工作日|每个工作日|每工作日)\s*${TIME}\s+([\s\S]+)$`));
+  m = text.match(new RegExp(String.raw`^(?:工作日|每个工作日|每工作日)\s*${TIME}(?:\r\n|\s)([\s\S]+)$`));
   if (m) {
     const time = parseTime(m[1], m[2]);
     return time ? finish({ kind: "weekdays", ...time }, m[3]) : { error: "时间无效，请用 00:00–23:59" };
   }
-  m = text.match(new RegExp(String.raw`^(?:每周|每星期|每礼拜)([一二三四五六日天1-7])\s*${TIME}\s+([\s\S]+)$`));
+  m = text.match(new RegExp(String.raw`^(?:每周|每星期|每礼拜)([一二三四五六日天1-7])\s*${TIME}(?:\r\n|\s)([\s\S]+)$`));
   if (m) {
     const time = parseTime(m[2], m[3]);
     return time ? finish({ kind: "weekly", weekday: WEEKDAY_BY_CHAR[m[1]], ...time }, m[4]) : { error: "时间无效，请用 00:00–23:59" };
   }
-  m = text.match(/^每\s*(\d{1,4})?\s*(分钟|小时)\s+([\s\S]+)$/);
+  m = text.match(/^每\s*(\d{1,4})?\s*(分钟|小时)(?:\r\n|\s)([\s\S]+)$/);
   if (m) {
     const count = m[1] ? Number(m[1]) : 1;
     const minutes = m[2] === "小时" ? count * 60 : count;
@@ -82,7 +80,7 @@ export function parseCronAdd(input, nowMs = Date.now()) {
     if (minutes > CRON_LIMITS.maxIntervalMinutes) return { error: "间隔太长，最长 7 天" };
     return finish({ kind: "interval", minutes }, m[3]);
   }
-  m = text.match(new RegExp(String.raw`^(今天|明天|后天)\s*${TIME}\s+([\s\S]+)$`));
+  m = text.match(new RegExp(String.raw`^(今天|明天|后天)\s*${TIME}(?:\r\n|\s)([\s\S]+)$`));
   if (m) {
     const time = parseTime(m[2], m[3]);
     if (!time) return { error: "时间无效，请用 00:00–23:59" };
@@ -92,7 +90,7 @@ export function parseCronAdd(input, nowMs = Date.now()) {
     if (at <= nowMs) return { error: "这个时间已经过去了" };
     return finish({ kind: "once", at }, m[4]);
   }
-  m = text.match(new RegExp(String.raw`^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+${TIME}\s+([\s\S]+)$`));
+  m = text.match(new RegExp(String.raw`^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+${TIME}(?:\r\n|\s)([\s\S]+)$`));
   if (m) {
     const year = Number(m[1]);
     const month = Number(m[2]);
@@ -160,6 +158,8 @@ function isValidJob(job) {
       && typeof job.chatId === "string" && job.chatId
       && ["p2p", "group"].includes(job.chatType)
       && typeof job.prompt === "string" && job.prompt
+      && (!Object.hasOwn(job, "materials") || (job.chatType === "p2p" && typeof job.materials?.scope === "string"
+        && Array.isArray(job.materials.references) && job.materials.references.length > 0))
       && isValidSchedule(job.schedule) && typeof job.enabled === "boolean"
       && Number.isSafeInteger(job.nextRunAt) && job.nextRunAt >= (job.enabled ? 1 : 0)
       && (job.schedule.kind !== "once" || !job.enabled || job.schedule.at === job.nextRunAt),
@@ -211,7 +211,7 @@ export function createCronJobs({ file, now = () => Date.now() } = {}) {
     return list(chatId).find((job) => job.id === Number(id)) || null;
   }
 
-  function add({ chatId, chatType, creatorOpenId, creatorUnionId = "", schedule, prompt }) {
+  function add({ chatId, chatType, creatorOpenId, creatorUnionId = "", schedule, prompt, materials }) {
     const data = read();
     if (data.jobs.length >= CRON_LIMITS.maxJobs) {
       throw new Error(`定时任务已达上限（${CRON_LIMITS.maxJobs} 个），请先用 /cron del <编号> 删除不用的任务`);
@@ -228,6 +228,7 @@ export function createCronJobs({ file, now = () => Date.now() } = {}) {
       schedule,
       scheduleText: describeSchedule(schedule),
       prompt,
+        ...(materials && { materials }),
       enabled: true,
       createdAt,
       nextRunAt,

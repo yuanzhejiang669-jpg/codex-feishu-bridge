@@ -91,18 +91,19 @@ for (const engine of engines) {
     f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_running" });
     await f.action("ask_btw");
     const guide = JSON.stringify(f.latest());
-    assert.match(guide, /6000/);
+    assert.match(guide, /长文本可直接发到底部聊天框（不限字数）/);
     assert.match(guide, /1000/);
     assert.equal(guide.includes("不联网"), engine === "claude");
     await f.receive(f.upload("file"));
     await f.receive(f.event("post", { image_key: "img_inline", text: "解释一下" }));
     assert.equal(f.requests[0].attachments.length, 2);
     assert.match(f.requests[0].inheritedPrompt, /fixture text/);
-    assert.doesNotMatch(f.requests[0].inheritedPrompt, /secret_hidden|原会话/);
+    assert.match(f.requests[0].inheritedPrompt, /api_key=secret_hidden/);
+    assert.doesNotMatch(f.requests[0].inheritedPrompt, /原会话/);
     assert.equal(f.requests[0].ownerEvent.sender_id, owner.sender_id);
     assert.equal(f.requests[0].prompt.includes("可用的联网搜索"), engine !== "claude");
     const follow = getButton(f.latest(), "继续插问");
-    assert.equal(Boolean(follow), engine !== "antigravity");
+    assert.ok(follow);
     if (follow) {
       assert.doesNotMatch(JSON.stringify(follow), /fixture text|secret_hidden|解释一下|not_a_callback/);
       await f.click(follow);
@@ -205,6 +206,158 @@ function attachmentHarness(t, engine = "codex") {
 }
 
 for (const engine of engines) {
+  test(engine + " H84-12 goal owns uploads before/after opening, rechecks selection and delivers once", async t => {
+    const f = attachmentHarness(t, engine);
+    const before = f.upload("image");
+    assert.equal(f.tasks.takeChatInput(before, null), undefined);
+    f.runtime.pendingAttachmentStore.add(owner.chat_id, await f.runtime.downloadAllAttachments(before));
+    await f.action("ask_goal");
+    const form = f.latest();
+    const files = ["report.pdf", "results.docx", "sheet.xlsx", "slides.pptx", "demo.mjs", "sound.mp3", "clip.mp4", "data.zip"];
+    const paths = files.map(name => path.join(f.dir, name));
+    for (const file of paths) fs.writeFileSync(file, "test resource");
+    f.runtime.downloadAllAttachments = async e => files.map((fileName, i) => ({
+      fileName, path: paths[i], messageId: e.message_id, receivedAt: Date.now(),
+      type: fileName.endsWith(".mp3") ? "audio" : fileName.endsWith(".mp4") ? "video" : "file",
+    }));
+    await f.receive(f.upload("file"));
+    await tick();
+    assert.equal(f.runtime.pendingAttachmentStore.cleanup(owner.chat_id).length, 0);
+    const list = f.receipt();
+    assert.match(list.view.header.title.content, /持续执行.*9 份/);
+    assert.doesNotMatch(JSON.stringify(list.view), /普通聊天/);
+    await f.click(getButton(list.view, "下一页"), { message_id: list.message });
+    await tick();
+    assert.match(JSON.stringify(f.receipt().view), /slides.pptx/);
+    await f.receipt().drop(0);
+    await tick();
+    const goal = "  @owner 目标\r\n    token: 示例\n   ";
+    await f.submit(form, goal);
+    assert.equal(f.enqueued.length, 0);
+    const preview = f.cards.findLast(v => getButton(v, "开始执行"));
+    assert.match(JSON.stringify(preview), /8 份附件/);
+    assert.doesNotMatch(JSON.stringify(preview), /slides\.pptx|not_a_callback/);
+    const ok = getButton(preview, "开始执行");
+    await Promise.all([f.click(ok), f.click(ok)]);
+    assert.equal(f.enqueued.length, 1);
+    const queued = buildSyntheticEvent(f.enqueued[0]);
+    assert.equal(JSON.parse(queued.content).text, "/goal " + goal);
+    assert.doesNotMatch(JSON.stringify(queued), /report\.pdf|icon\.png/);
+    assert.equal(await f.tasks.takePlanFiles({ ...queued, sender_id: "ou_other" }), null);
+    const selected = await f.tasks.takePlanFiles(queued);
+    assert.deepEqual(selected.map(x => x.path), [local, ...paths.filter((_, i) => i !== 3)]);
+    assert.equal(await f.tasks.takePlanFiles(queued), null);
+    assert.ok(paths.every(file => fs.existsSync(file)));
+  });
+
+  test(engine + " H84-12 no file falls through to ordinary intake during goal confirmation", async t => {
+    const f = fixture(t, engine);
+    await f.action("ask_goal");
+    await f.text("检查选择");
+    const preview = f.cards.findLast(v => getButton(v, "开始执行"));
+    for (const type of ["image", "file", "media", "audio", "video"]) {
+      await f.receive(f.upload(type));
+      assert.match(f.sent.at(-1), /没有加入目标.*普通暂存/);
+    }
+    await f.receive(f.event("post", { image_key: "img_mixed", text: "later" }));
+    assert.equal(f.enqueued.length, 0);
+    await f.click(getButton(preview, "开始执行"));
+    assert.equal(f.enqueued.length, 1);
+    assert.ok(!f.enqueued[0].planInputId);
+    assert.equal(f.runtime.pendingAttachmentStore.cleanup(owner.chat_id).length, 0);
+  });
+
+  test(engine + " H84-12 a slow goal post owns the slot until confirmation, including cancellation", async t => {
+    for (const cancel of [false, true]) {
+      const f = fixture(t, engine);
+      const started = Promise.withResolvers(), done = Promise.withResolvers();
+      const download = f.runtime.downloadAllAttachments;
+      f.runtime.downloadAllAttachments = async event => {
+        started.resolve();
+        await done.promise;
+        return download(event);
+      };
+      await f.action("ask_goal");
+      const discard = getButton(f.latest(), "取消输入");
+      const submit = f.receive(f.event("post", { image_key: "first", text: "完整的要求" }));
+      await started.promise;
+      await f.receive(f.upload("image"));
+      await f.receive({ ...f.upload("media"), message_type: undefined, msg_type: "media" });
+      assert.equal(f.sent.filter(text => text.includes("本条没有追加")).length, 2);
+      if (cancel) await f.click(discard);
+      done.resolve();
+      await submit;
+      const preview = f.cards.findLast(c => getButton(c, "开始执行"));
+      assert.equal(Boolean(preview), !cancel);
+      if (!cancel) assert.match(JSON.stringify(preview), /1 份附件/);
+      assert.equal(f.enqueued.length, 0);
+    }
+  });
+
+  test(engine + " H84-12 goal removes only the checked batch and rejects recalled files at confirmation", async t => {
+    const f = attachmentHarness(t, engine);
+    await f.action("ask_goal");
+    await f.receive(f.upload("file"));
+    await tick();
+    const old = f.receipt(), clear = getButton(old.view, "移除全部（1 份）");
+    await f.receive(f.upload("image"));
+    await tick();
+    await f.click(clear, { message_id: old.message });
+    assert.equal(f.receipt().drops.length, 2);
+    await f.click(getButton(f.receipt().view, "移除全部（2 份）"), { message_id: old.message });
+    await tick();
+    const current = f.upload("file");
+    await f.receive(current);
+    await tick();
+    assert.equal(f.receipt().drops.length, 1);
+    await f.text("检查附件");
+    const preview = f.cards.findLast(v => getButton(v, "开始执行"));
+    f.recalled.add(current.message_id);
+    await f.click(getButton(preview, "开始执行"));
+    assert.equal(f.enqueued.length, 0);
+    assert.match(f.sent.at(-1), /附件.*未/);
+    assert.ok(fs.existsSync(f.file));
+    assert.equal(f.runtime.pendingAttachmentStore.cleanup(owner.chat_id).length, 0);
+  });
+
+  for (const native of [true, false]) {
+    test(engine + " H84-14 plan answers carry the selected files into the revised draft and execution, native=" + native, async t => {
+      const f = attachmentHarness(t, engine);
+      const service = engine === "codex" ? f.runtime : f.runtime[engine + "Bridge"];
+      const answer = "  six pages\r\n    token: example\n   ";
+      service.askSide = async (_, options) => {
+        f.requests.push(options);
+        if (f.requests.length > 1) return "revised with attachment";
+        if (!native) return JSON.stringify({ question: "pages?", choices: ["4", "6"] });
+        const response = await options.onQuestion([{ id: "pages", question: "how many?" }]);
+        assert.deepEqual(response.pages.answers, [answer]);
+        return "prior draft";
+      };
+      const draft = f.command("/plan prepare");
+      await f.waitForCard(v => v.header.title.content.includes("需要你选择"));
+      const question = f.latest();
+      const key = getButton(question, "取消规划").arg;
+      await f.receive(f.upload("file"));
+      await f.receive(f.upload("image"));
+      await tick();
+      await f.receipt().drop(0);
+      if (native) await f.text(answer);
+      else await f.command("/plan answer " + key + " " + answer);
+      await draft;
+      assert.equal(f.requests.length, 2);
+      assert.ok(f.requests[1].prompt.includes(answer));
+      assert.deepEqual(f.requests[1].attachments.map(a => a.path), [local]);
+      assert.equal(f.enqueued.length, 0);
+      const last = f.cards.findLast(v => getButton(v, "确认执行"));
+      await f.click(getButton(last, "确认执行"));
+      assert.equal(f.enqueued.length, 1);
+      assert.ok(f.enqueued[0].text.includes(answer));
+      const approved = await f.tasks.takePlanFiles(buildSyntheticEvent(f.enqueued[0]));
+      assert.deepEqual(approved.map(a => a.path), [local]);
+      assert.equal(f.runtime.pendingAttachmentStore.cleanup(owner.chat_id).length, 0);
+    });
+  }
+
   test(engine + " H77-01 receipt preserves draft, removes by id and carries exactly the selected files to execution", async t => {
     const f = attachmentHarness(t, engine);
     await f.action("ask_plan");
@@ -271,14 +424,12 @@ for (const engine of engines) {
     f.settings.provider = "original";
     await f.text("读附件");
     assert.equal(f.requests[0].attachments.length, 1);
-    if (engine !== "antigravity") {
-      await f.click(getButton(f.latest(), "继续插问"));
-      await f.receive(f.upload("image"));
-      await tick();
-      await f.receipt().drop(0);
-      await f.text("再看图片");
-      assert.deepEqual(f.requests.at(-1).attachments.map(x => x.type), ["image"]);
-    }
+    await f.click(getButton(f.latest(), "继续插问"));
+    await f.receive(f.upload("image"));
+    await tick();
+    await f.receipt().drop(0);
+    await f.text("再看图片");
+    assert.deepEqual(f.requests.at(-1).attachments.map(x => x.type), ["image"]);
     await f.action("ask_btw");
     await f.receive(f.upload("image"));
     await tick();
@@ -303,7 +454,8 @@ test("H77-02 paging and removal use opaque, stable ids, with no resource key or 
   await tick();
   const first = f.receipt();
   const body = JSON.stringify(first.view);
-  assert.doesNotMatch(body, /private|not_a_callback|202e|\u202e|privatesecret/);
+  assert.match(body, /password=privatesecret/);
+  assert.doesNotMatch(body, /private[\\/]|not_a_callback|202e|\u202e/);
   assert.equal(first.drops.length, 4);
   assert.match(body, /第 1 \/ 3 页/);
   await f.click(getButton(first.view, "下一页"), { message_id: first.message });
@@ -416,6 +568,27 @@ test("H77-03 plain form does not create a list and attached steer removes only t
   assert.equal(f.enqueued[0].targetRunMessageId, "om_running");
 });
 
+test("H84-12 slash subcommand lookalikes, draft queries and rich form openers keep their attachments", async t => {
+  const f = fixture(t);
+  for (const text of ["/btw answer my question", "/side confirm this", "/btw clear cache?", "/plan clear cache"]) {
+    const file = f.upload("file");
+    f.tasks.takeChatInput(file, null);
+    f.runtime.pendingAttachmentStore.add(owner.chat_id, await f.runtime.downloadAllAttachments(file));
+    await f.command(text);
+    assert.deepEqual(f.requests.at(-1).attachments.map(a => a.messageId), [file.message_id]);
+    assert.ok(f.requests.at(-1).prompt.includes(text.split(" ").slice(1).join(" ")));
+  }
+  const before = f.upload("image");
+  f.tasks.takeChatInput(before, null);
+  f.runtime.pendingAttachmentStore.add(owner.chat_id, await f.runtime.downloadAllAttachments(before));
+  await f.command("/plan full");
+  await f.command("/plan");
+  await f.command("/plan adjust", { message_type: "post", content: JSON.stringify({ text: "/plan adjust", image_key: "extra" }) });
+  await f.text("修订");
+  assert.equal(f.requests.at(-1).attachments.length, 3);
+  assert.equal(f.runtime.pendingAttachmentStore.cleanup(owner.chat_id).length, 0);
+});
+
 test("H76-02 slash requests consume only the immediately preceding private uploads", async t => {
   const f = fixture(t);
   const store = f.runtime.pendingAttachmentStore;
@@ -512,7 +685,7 @@ test("H76-04 engine-specific guidance distinguishes a question from steering and
     const help = taskHelp(engine);
     for (const token of ["/btw", "/side", "/plan", "/fork", "/branch", "/steer", "/resume", "/diff", "/actions"]) assert.ok(help.includes(token));
     assert.equal(help.includes("不联网"), engine === "claude");
-    assert.equal(help.includes("/btw clear"), engine !== "antigravity");
+    assert.ok(help.includes("/btw clear"));
     for (const kind of ["review", "explain", "recap"]) {
       assert.match(sidePrompt(kind, "input", { engine }), /不要调用工具/);
     }

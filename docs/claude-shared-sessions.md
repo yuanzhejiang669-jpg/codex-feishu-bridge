@@ -5,7 +5,10 @@ Managed Claude Bots using the same tools/data root share a catalog at
 `CLAUDE_FEISHU_SHARED_SESSIONS_ROOT` to choose another catalog root. Standalone
 instances without a tools root keep the existing private-store behavior.
 
-Each Bot's existing `state/sessions.json` retains its chat's current selection.
+Each Bot's `state/sessions.json` retains the chat's current selection across restarts.
+The first message in an unbound chat starts a fresh native session. Browsing
+the catalog never selects another Bot's history. To continue an existing task,
+use `/switch` or `/resume` with its index or ID.
 The shared catalog is authoritative for titles, native IDs, context state and
 session overrides. `/new` creates a globally visible session. `/list` and
 `/sessions` show all shared entries. `/switch` can resume a session created by

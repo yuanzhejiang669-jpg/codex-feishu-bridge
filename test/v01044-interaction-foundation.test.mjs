@@ -125,7 +125,7 @@ test("v0.10.44 synthetic events carry a real anchor and skip enrichment", async 
   assert.equal(event.chat_type, "p2p");
   assert.equal(event.sender_id, "ou_owner");
   assert.equal(event.message_type, "text");
-  assert.deepEqual(JSON.parse(event.content), { text: "总结今天的新闻" });
+  assert.deepEqual(JSON.parse(event.content), { text: "  总结今天的新闻  " });
   assert.equal(parseCommand(buildSyntheticEvent({ source: "card", anchor: { messageId: "om_b", chatId: "oc_chat" }, chatType: "group", senderOpenId: "ou_owner", text: "/stop" }).content, {
     extractText: (content) => JSON.parse(content).text,
     engine: "claude",
@@ -135,7 +135,8 @@ test("v0.10.44 synthetic events carry a real anchor and skip enrichment", async 
   assert.throws(() => buildSyntheticEvent({ source: "card", anchor: {}, chatType: "p2p", senderOpenId: "ou", text: "a" }), /real anchor/);
   assert.throws(() => buildSyntheticEvent({ source: "card", anchor: { messageId: "om", chatId: "oc" }, chatType: "topic", senderOpenId: "ou", text: "a" }), /chat_type/);
   assert.throws(() => buildSyntheticEvent({ source: "card", anchor: { messageId: "om", chatId: "oc" }, chatType: "p2p", senderOpenId: "", text: "a" }), /open_id/);
-  assert.throws(() => buildSyntheticEvent({ source: "card", anchor: { messageId: "om", chatId: "oc" }, chatType: "p2p", senderOpenId: "ou", text: " " }), /empty/);
+  assert.throws(() => buildSyntheticEvent({ source: "card", anchor: { messageId: "om", chatId: "oc" }, chatType: "p2p", senderOpenId: "ou", text: "" }), /empty/);
+  assert.equal(JSON.parse(buildSyntheticEvent({ source: "card", anchor: { messageId: "om", chatId: "oc" }, chatType: "p2p", senderOpenId: "ou", text: " \t " }).content).text, " \t ");
 
   const calls = [];
   const anchor = await sendAnchorMessage(async (args, data) => {

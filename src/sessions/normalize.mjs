@@ -1,6 +1,6 @@
 export function normalizeGoal(value) {
   if (!value || typeof value !== "object") return null;
-  const objective = String(value.objective || "").trim();
+  const objective = String(value.objective ?? "");
   if (!objective) return null;
   const status = String(value.status || "active");
   return {

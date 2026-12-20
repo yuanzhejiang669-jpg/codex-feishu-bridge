@@ -5,6 +5,7 @@ import { classifyCodexFailure, errorText } from "../logging/errors.mjs";
 const reasons = {
   auth: "当前渠道的身份验证失败。请在客户端核对登录或渠道凭据。",
   denied: "引擎或渠道拒绝了这次操作。请核对当前账号的模型和工具权限。",
+  key_file: "本次请求涉及受保护的系统密钥文件，已停止查阅。可提供去掉真实凭据的配置示例继续排查。",
   quota: "当前渠道报告额度不足。请查看额度或等待恢复。",
   rate: "请求过于频繁。请稍后再试。",
   timeout: "等待引擎响应超时。请先核对已有结果，再决定是否重试。",
@@ -14,6 +15,7 @@ const reasons = {
   attachment: "附件已失效、无法读取或当前模型不支持。请核对附件和模型后重新提交。",
   model: "模型或渠道不可用，或与当前会话不一致。请检查所选模型和渠道。",
   history: "未能读取当前会话的记录。请确认记录仍可用。",
+  fork_history_missing: "原生分支的来源记录缺失或不完整。请保留原件，可用 /fork summary 标题 仅承接近期文字。",
   empty: "引擎没有返回可显示的最终答案。请先核对已有结果。",
   no_history: "这条会话暂时没有可回顾的文字。",
   format: "模型没有按回顾格式返回摘要。请检查当前渠道的结构化输出支持。",
@@ -28,7 +30,10 @@ export function sideFailure(error, { expired, publishing } = {}) {
   if (expired) return "timeout";
   if (publishing) return "delivery";
   if (error?.code === "SIDE_INPUT") return "attachment";
+  if (error?.code === "SIDE_KEY_FILE") return "key_file";
   const detail = error?.cause || error;
+  const known = classifyCodexFailure(detail).kind;
+  if (known === "fork_history_missing") return known;
   const message = [errorText(detail, ""), errorText(error, ""), detail?.code, detail?.status, detail?.statusCode]
     .join(" ").slice(0, 8192);
   if (/RECAP_EMPTY/.test(message)) return "no_history";
@@ -46,7 +51,6 @@ export function sideFailure(error, { expired, publishing } = {}) {
   if (/thread not found|no (?:saved )?rollout|no conversation found|session not found/i.test(message)) return "history";
   if (/empty reply|未返回最终结论/.test(message)) return "empty";
   if (/ANTIGRAVITY_TIMEOUT|timed?[_ ]?out|超时/i.test(message)) return "timeout";
-  const known = classifyCodexFailure(detail).kind;
   const kind = new Map([
     ["auth", "auth"], ["rate_limit", "rate"], ["quota", "quota"], ["upstream_http", "service"],
     ["timeout", "timeout"], ["upstream_timeout", "timeout"], ["stream_disconnect", "network"],

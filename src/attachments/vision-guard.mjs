@@ -30,7 +30,9 @@ export const MEDIA_AUDIO_MIME_TYPES = Object.freeze({
   ".amr": "audio/amr",
 });
 
-export const DEFAULT_MAX_INLINE_VISION_IMAGES = 10;
+// One full interaction selection can contain twelve images. The independent
+// per-image and aggregate byte budgets still apply to the encoded resources.
+export const DEFAULT_MAX_INLINE_VISION_IMAGES = 12;
 export const DEFAULT_MAX_SINGLE_VISION_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_MAX_TOTAL_VISION_IMAGE_BYTES = 20 * 1024 * 1024;
 
@@ -255,7 +257,10 @@ export function partitionVisionAttachments(attachments = [], options = {}) {
       totalInlineBytes += size;
       continue;
     }
-    files.push({ attachment, demoted: false });
+    if (isImage && exists) {
+      demotedImages.push({ attachment, mimeType, reason: "unsupported_format" });
+      files.push({ attachment, demoted: true, reason: "unsupported_format" });
+    } else files.push({ attachment, demoted: false });
   }
 
   return {
@@ -273,7 +278,7 @@ export function formatDemotedVisionNotice(demotedImages = [], limits = {}) {
   const maxTotalMb = Math.round((limits.maxTotalBytes || DEFAULT_MAX_TOTAL_VISION_IMAGE_BYTES) / (1024 * 1024));
   const lines = demotedImages.map((entry, idx) => {
     const label = entry.attachment?.fileName || entry.attachment?.name || path.basename(entry.attachment?.path || "");
-    const reasonText = entry.reason === "too_large"
+    const reasonText = entry.reason === "unsupported_format" ? "格式无法直接识图" : entry.reason === "too_large"
       ? "单张超限"
       : entry.reason === "count_limit"
         ? `超出单轮直传张数上限(${maxImages}张)`

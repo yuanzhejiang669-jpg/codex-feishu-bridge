@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createSessionStore } from "../src/sessions/store.mjs";
 import { createSessionInventory } from "../src/sessions/inventory.mjs";
 import { createCommandRouter } from "../src/commands/router.mjs";
+import { createEventDispatcher } from "../src/runtime/event-dispatcher.mjs";
 import { createSharedClaudeSessionStore } from "../src/claude/shared-sessions.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -159,6 +160,72 @@ function makeCodexHarness({ keepEmptySessionMs = 0, mirror = false } = {}) {
     cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
   };
 }
+
+for (const count of [0, 128]) {
+  test("H84-08 Codex unbound chat starts independently with " + count + " native histories", { timeout: 15000 }, async t => {
+    const h = makeCodexHarness();
+    t.after(h.cleanup);
+    const existing = h.dbRows.get(h.existingThreadId);
+    h.dbRows.clear();
+    for (let n = 0; n < count; n++) {
+      const id = n === 0 ? h.existingThreadId : "019a0000-0000-7000-8000-" + String(n + 1).padStart(12, "0");
+      h.dbRows.set(id, { ...existing, id, created_at_ms: existing.created_at_ms + n, updated_at_ms: existing.updated_at_ms + count - n });
+    }
+    const chatId = "oc_first_bot";
+    const previous = h.store.getSession(h.chatId);
+    const snapshot = structuredClone(previous.messages);
+    const fresh = [], done = Promise.withResolvers();
+    const dispatcher = createEventDispatcher({ maxConcurrent: 4, chatIdOf: e => e.chat_id, messageIdOf: e => e.message_id,
+      handleEvent: async (event, control) => {
+        try {
+          assert.ok(control.commit());
+          await h.inventory.syncChatSessionsWithCodex(chatId, { ensureRunnableCurrent: false, reason: "message-preflight" });
+          const current = h.store.getSession(chatId);
+          if (!fresh.length) {
+            assert.deepEqual(current.messages, []);
+            assert.equal(current.codexThreadId, "");
+            current.codexThreadId = "019a0000-0000-7000-8000-000000001234";
+            assert.ok(!h.dbRows.has(current.codexThreadId));
+            h.dbRows.set(current.codexThreadId, { ...existing, id: current.codexThreadId });
+          }
+          fresh.push(current.id);
+          h.inventory.appendHistory(current, "user", event.content);
+          if (fresh.length === 3) done.resolve();
+        } catch (error) { done.reject(error); }
+      },
+    });
+    for (const text of ["one", "two", "three"]) dispatcher.enqueue({ chat_id: chatId, message_id: text, content: text });
+    await done.promise;
+    assert.equal(new Set(fresh).size, 1);
+    assert.notEqual(fresh[0], previous.id);
+    assert.deepEqual(h.store.getSession(h.chatId).messages, snapshot);
+    const reopened = createSessionStore({ ...h.inventory, sessionsPath: path.join(h.tmpDir, "state", "sessions.json") });
+    assert.equal(reopened.getSession(chatId).id, fresh[0]);
+    assert.deepEqual(reopened.getSession(chatId).messages.map(item => item.content), ["one", "two", "three"]);
+    if (count) {
+      const old = await h.inventory.listChatSessionsSynced(chatId);
+      const index = old.findIndex(item => item.codexThreadId === h.existingThreadId) + 1;
+      assert.ok(index);
+      assert.equal(h.store.getSession(chatId).id, fresh[0]);
+      await h.router.handleCommand({ chat_id: chatId, message_id: "resume" }, { name: "/resume", rest: String(index) });
+      assert.equal(h.store.getSession(chatId).codexThreadId, h.existingThreadId);
+    }
+  });
+}
+
+test("H84-08 an unbound Codex list cache cannot silently select its first history", async t => {
+  const h = makeCodexHarness();
+  t.after(h.cleanup);
+  const chat = h.store.getChatState(h.chatId);
+  const old = chat.sessions[0];
+  chat.currentSessionId = "";
+  h.store.saveSessions();
+  await h.inventory.syncChatSessionsWithCodex(h.chatId, { ensureRunnableCurrent: false });
+  const fresh = h.store.getSession(h.chatId);
+  assert.notEqual(fresh.id, old.id);
+  assert.equal(fresh.codexThreadId, "");
+  assert.ok(chat.sessions.some(row => row.id === old.id && row.codexThreadId === h.existingThreadId));
+});
 
 test("H70-01 inventory discovers compressed originals by exact filename without parsing binary content", async () => {
   const h = makeCodexHarness();

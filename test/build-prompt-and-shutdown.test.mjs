@@ -49,7 +49,7 @@ test("buildExecPrompt formats history, text, and attachments without ReferenceEr
       attachmentPromptBlock: (items) => `ATTACH:${items.length}`,
     },
   );
-  assert.match(prompt, /^最近上下文：\nUser: first question\nAssistant: first answer\n\nfollow up\n\nATTACH:1$/);
+  assert.equal(prompt, "最近上下文：\nUser: first question\nAssistant: first answer\nUser:    \n\nfollow up\n\nATTACH:1");
   assert.equal(formatRecentHistory(null), "");
   assert.equal(buildExecPrompt({ content: "" }, {}), "(empty message)");
   assert.equal(

@@ -431,8 +431,12 @@ export class ClaudeCliClient {
       new Error(`上游连续 ${Math.round(this.upstreamTimedOutMs / 1000)} 秒没有产生新响应，本轮等待已结束。`),
       { code: 'CLAUDE_UPSTREAM_TIMEOUT', engine: 'claude', statusCode: this.lastUpstreamError?.statusCode });
     if (this.stopped) return Object.assign(new Error('Claude Code 已停止'), { code: 'USER_STOP' });
-    return new Error(this.redact(this.result?.errors?.join('; ') || this.result?.result
+    const error = new Error(this.redact(this.result?.errors?.join('; ') || this.result?.result
       || this.stderr || `Claude Code 未正常完成（${status?.code ?? status?.signal ?? 'closed'}）`));
+    if (this.result?.stop_reason === 'refusal') error.code = 'MODEL_REFUSAL';
+    else if (this.result?.is_error) error.code = 'CLAUDE_INPUT_REJECTED';
+    if (this.lastUpstreamError?.statusCode) error.statusCode = this.lastUpstreamError.statusCode;
+    return error;
   }
 
   interrupt() {
@@ -561,6 +565,9 @@ export class ClaudeCliClient {
       this.onEvent({ type: 'compacted', at: Date.now(), metadata: message.compact_metadata });
     } else if (message.type === 'stream_event') {
       const event = message.event || {};
+      if (this.turnActive && !message.parent_tool_use_id && event.type === 'message_delta' && event.delta?.stop_reason) {
+        this.lastStopReason = event.delta.stop_reason;
+      }
       if (event.type === 'message_start') {
         this.waitForUpstream();
         this.onEvent({ type: 'model_progress' });
@@ -592,6 +599,9 @@ export class ClaudeCliClient {
       }
       this.waitForUpstream();
       const assistantUsedTokens = extractUsageInputTokens(message.message?.usage);
+      if (this.turnActive && !message.parent_tool_use_id && message.message?.stop_reason) {
+        this.lastStopReason = message.message.stop_reason;
+      }
       if (assistantUsedTokens !== null) this.onEvent({ type: 'context', usedTokens: assistantUsedTokens });
       for (const block of message.message?.content || []) {
         if (block.type === 'text' && !this.streamedMessages.has(message.message?.id)) {
@@ -650,6 +660,7 @@ export class ClaudeCliClient {
         return;
       }
       this.pauseUpstreamWait();
+      if (!message.stop_reason && this.lastStopReason === 'refusal') message = { ...message, stop_reason: 'refusal' };
       this.result = message;
       this.onEvent({ type: 'result', result: message });
       if (this.keepAlive) {
@@ -733,6 +744,7 @@ export class ClaudeCliClient {
     if (onPermission) this.onPermission = onPermission;
     if (onSession) this.onSession = onSession;
     this.result = null;
+    this.lastStopReason = null;
     this.hasSteered = false;
     this.turnHasModelOutput = false;
     this.pendingInputs.clear();
@@ -765,7 +777,7 @@ export class ClaudeCliClient {
       this.turnReject = reject;
     });
     try {
-      if (dispatchCommand && /^\/compact(?:\s|$)/.test(typeof content === 'string' ? content : content[0]?.text || '')) {
+      if (dispatchCommand && /^\/compact(?:\s|$)/.test(typeof content === 'string' ? content : content.at(-1)?.text || '')) {
         this.compacting = true;
         this.waitForUpstream();
       }
@@ -832,7 +844,7 @@ export class ClaudeCliClient {
     this.waitForUpstream();
     try {
       // This is the native CLI's SDK control protocol, not a replacement agent loop.
-      if (this.dispatchCommand && /^\/compact(?:\s|$)/.test(typeof content === 'string' ? content : content[0]?.text || '')) {
+      if (this.dispatchCommand && /^\/compact(?:\s|$)/.test(typeof content === 'string' ? content : content.at(-1)?.text || '')) {
         this.compacting = true;
         this.waitForUpstream();
       }
@@ -845,8 +857,7 @@ export class ClaudeCliClient {
       if (this.upstreamTimedOut) throw this.buildTurnFailure(status);
       if (this.stopped) throw Object.assign(new Error('Claude Code 已停止'), { code: 'USER_STOP' });
       if (!this.result || this.result.is_error || status.code !== 0) {
-        throw new Error(this.redact(this.result?.errors?.join('; ') || this.result?.result
-          || this.stderr || `Claude Code 未正常完成（${status.code ?? status.signal}）`));
+        throw this.buildTurnFailure(status);
       }
       return this.result;
     } finally {

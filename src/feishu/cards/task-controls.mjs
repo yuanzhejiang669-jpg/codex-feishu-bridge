@@ -1,23 +1,25 @@
 import { buttonRow, RUN_BUTTON_MARKER } from "./run-card-buttons.mjs";
 import { markdown, noteMd, sliceSafeUtf16, wrapCodeBlock } from "./primitives.mjs";
-import { safeSummary } from "../../commands/changes.mjs";
+import { omittedChanges } from "../../commands/changes.mjs";
+import { acceptsMaterials } from "../../commands/side-materials.mjs";
 
 export const TASK_ACTIONS = new Set([
   "ask_steer", "ask_btw", "ask_plan", "ask_goal", "plan_edit", "plan_ok", "plan_cancel",
   "reply_choice", "changes", "explain_changes", "check_changes", "get_patch",
   "branch", "recap", "usage", "cancel_side", "follow_btw",
   "input_cancel", "file_drop", "file_page", "file_clear", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel",
-  "ask_clear", "ask_chat_clear", "ask_stop_clear", "failure_info",
+  "ask_clear", "ask_chat_clear", "ask_stop_clear", "failure_info", "goal_text",
 ]);
 const TOKEN = /^[a-f0-9]{16}$/;
 
 export function parseTaskSubmit(event) {
   const id = /^cfb_task_([a-f0-9]{16})$/.exec(event?.action_name || "")?.[1];
   if (!id || !event.chat_id || !event.message_id || !event.operator_id) return null;
+  if (event.chat_type && event.chat_type !== "p2p") return null;
   let input = event.form_value;
   if (typeof input === "string") { try { input = JSON.parse(input); } catch { return null; } }
-  if (!input || typeof input.text !== "string" || !input.text.trim() || input.text.length > 2000 || input.text.includes("\0")) return null;
-  return { action: "task_input", arg: id, input: input.text.trim(), chatId: event.chat_id, chatType: "p2p",
+  if (!input || typeof input.text !== "string" || !input.text) return null;
+  return { action: "task_input", arg: id, input: input.text, chatId: event.chat_id, chatType: "p2p",
     runMessageId: event.message_id, cardMessageId: event.message_id, eventId: event.event_id || "",
     operatorOpenId: event.operator_id, operatorUnionId: event.operator_union_id || event.operator?.union_id || "" };
 }
@@ -25,7 +27,7 @@ export function parseTaskSubmit(event) {
 export function taskArg(action, arg) {
   if (action === "file_drop" || action === "file_clear") return /^[a-f0-9]{16}\.[a-f0-9]{16}$/.test(arg || "") ? arg : null;
   if (action === "file_page") return /^[a-f0-9]{16}\.\d{1,2}$/.test(arg || "") ? arg : null;
-  if (["input_cancel", "goal_ok", "queue_drop", "queue_page", "queue_confirm", "queue_cancel", "failure_info"].includes(action)) {
+  if (["input_cancel", "goal_ok", "goal_text", "queue_drop", "queue_page", "queue_confirm", "queue_cancel", "failure_info"].includes(action)) {
     return TOKEN.test(arg || "") ? arg : null;
   }
   if (action === "changes" && arg) return /^[a-f0-9]{16}(?:\.\d{1,3}\.\d{1,4})?$/.test(arg) ? arg : null;
@@ -57,18 +59,19 @@ export function taskForm(kind, id, description = "", event = null, engine = "cod
   const [title, note, submit, placeholder] = INPUTS[kind];
   const chatInput = Boolean(event);
   const question = kind === "btw" || kind === "follow";
-  const materials = question || kind === "plan" || kind === "adjust" || kind === "steer";
-  const scope = engine === "claude" ? "可结合已有对话、图片和文本资料。Claude 插问不联网、不调用工具。"
+  const materials = acceptsMaterials(kind);
+  const scope = engine === "claude" ? "可结合图片和资料文字。Claude 插问不联网、不调用工具，无法直接播放音视频或打开仅提供路径的文件。"
     : "可参考已有对话、读文件并按渠道能力联网。仍共用工作区，明确要求修改会影响实际文件。";
   return card(chatInput ? title + " · 等待输入" : title, [
-    ...(description ? [{ tag: "div", text: plain(sliceSafeUtf16(description, 1800)) }] : []),
+    ...(description ? [{ tag: "div", text: plain(sliceSafeUtf16(description, 1800) + (description.length > 1800 ? "…（预览）" : "")) }] : []),
     noteMd(question ? note + scope : note),
-    ...(chatInput ? [noteMd(kind === "answer"
-      ? "也可以在聊天框直接回答这次提问，最多 2000 字。"
+    ...(chatInput ? [noteMd((kind === "answer"
+      ? "可先发图片或文件并核对清单，再直接回答本次提问。\n"
       : (materials ? "有附件？先在飞书底部聊天框单独发图片或文件，在附件清单里核对、移除。图文一起发会直接提交。下方小框只填文字。\n" : "") +
-        "填下方表单（最多 1000 字），或直接发到聊天框（最多 6000 字）。10 分钟内有效，只接收一次文字。")] : []),
+        "10 分钟内有效，只接收一次文字。\n") +
+        "飞书表单最多 1000 字。长文本可直接发到底部聊天框（不限字数）。飞桥不额外限字，实际以飞书和引擎为准。")] : []),
     { tag: "form", name: "cfb_task_form", direction: "vertical", elements: [
-      { tag: "input", name: "text", placeholder: plain(placeholder), required: true, max_length: 1000, width: "fill" },
+      { tag: "input", name: "text", input_type: "multiline_text", placeholder: plain(placeholder), required: true, max_length: 1000, width: "fill" },
       { tag: "button", name: "cfb_task_" + id, text: plain(submit), form_action_type: "submit",
         type: "primary_filled", width: "fill", size: "small" },
     ] },
@@ -83,10 +86,9 @@ function attachmentName(file, index) {
   if (!name || (file.fileKey && name.includes(file.fileKey)) || /^(?:\d+-)?(?:img|file)_v?\d+_/i.test(name)) {
     return (file.type === "image" ? "图片 " : "文件 ") + (index + 1);
   }
-  const clean = safeSummary(name);
-  if (clean.length <= 48) return clean;
-  const suffix = clean.match(/\.[a-z0-9]{1,10}$/i)?.[0] || "";
-  return sliceSafeUtf16(clean, 46 - suffix.length) + "…" + suffix;
+  if (name.length <= 48) return name;
+  const suffix = name.match(/\.[a-z0-9]{1,10}$/i)?.[0] || "";
+  return sliceSafeUtf16(name, 46 - suffix.length) + "…" + suffix;
 }
 
 export function attachmentList(files) {
@@ -129,17 +131,23 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
       noteMd("还没提交。发普通文字会带上暂存附件。移除只取消选用，原消息和文件保留。发 /queue files 可重看。"),
       buttonRow([btn(`移除全部（${ready} 份）`, "file_clear", token + "." + revision)]),
     ] : [
-      noteMd(note + "\n回到上方卡片点「" + INPUTS[kind][2] + "」，或在聊天框发送要求。"),
-      buttonRow([btn("取消输入", "input_cancel", token)]),
+      noteMd(note + "\n接收表示已下载，解析结果以提交后的提示为准。回到上方卡片点「" + INPUTS[kind][2] + "」，或在聊天框发送要求。"),
+      buttonRow([...(rows.length && revision ? [btn("移除全部（" + rows.length + " 份）", "file_clear", token + "." + revision)] : []),
+        btn("取消输入", "input_cancel", token)]),
     ]),
   ]);
 }
 
-export function confirmGoalCard(event, token, text) {
+export function confirmGoalCard(event, token, text, files = []) {
   const btn = buttons(event);
+  const preview = sliceSafeUtf16(text, 1800);
   return card("持续执行 · 待确认", [
-    { tag: "div", text: plain(text) },
-    noteMd("按当前渠道和权限持续执行，可能持续消耗额度。10 分钟内有效。"),
+    { tag: "div", text: plain(preview) },
+    ...(preview !== text ? [noteMd("这里只显示开头预览。确认后将向当前引擎提交完整原文。")] : []),
+    ...(text.trim() !== text ? [noteMd("原生目标命令可能调整首尾空白。若这些字符有意义，请用普通消息或文件。")] : []),
+    ...(files.length ? [noteMd("含 " + files.length + " 份附件。请核对清单，确认时将再次检查文件。"),
+      { tag: "div", text: plain(attachmentList(files)) }] : []),
+    noteMd("按当前渠道和权限持续执行，可能持续消耗额度。确认页不再接收新附件，需修改请先取消。10 分钟内有效。"),
     buttonRow([btn("开始执行", "goal_ok", token, "primary_filled"), btn("取消目标", "input_cancel", token)]),
   ]);
 }
@@ -206,14 +214,20 @@ export function sideFailureCard(title, text) {
 
 export function planCard(event, plan) {
   const btn = buttons(event);
-  return card("计划待确认", [
+  const view = card("计划待确认", [
     markdown(plan.text),
+    ...(plan.fileNotice ? [noteMd(plan.fileNotice)] : []),
     ...(plan.files?.length ? [{ tag: "hr" }, noteMd(`含 ${plan.files.length} 份附件，确认时会再次核对。`),
       { tag: "div", text: plain(attachmentList(plan.files)) }] : []),
     noteMd("确认后按当前权限和渠道执行。30 分钟内有效，切换会话或提交新任务后请重新规划。"),
     buttonRow([btn("确认执行", "plan_ok", plan.id, "primary_filled"),
       btn("调整方案", "plan_edit", plan.id), btn("取消计划", "plan_cancel", plan.id)]),
   ]);
+  if (Buffer.byteLength(JSON.stringify(view), "utf8") > 28000) {
+    view.body.elements[0] = { tag: "div", text: plain(sliceSafeUtf16(plan.text, 1800) +
+      "…\n（计划预览。发送 /plan full 查看全文，确认执行时提交完整方案。）") };
+  }
+  return view;
 }
 
 export function changeCard(event, snapshot, fileIndex, pageIndex) {
@@ -231,7 +245,7 @@ export function changeCard(event, snapshot, fileIndex, pageIndex) {
   if (pageIndex + 1 < file.pages.length) pages.push(link("下一页", fileIndex, pageIndex + 1));
   const details = [btn("通俗解释", "explain_changes", id), btn("代码审查", "check_changes", id)];
   if (!hidden && !partial) details.push(btn("下载补丁", "get_patch", id));
-  const note = [source, hidden ? `已保护 ${hidden} 项` : "", partial ? "部分内容过大或无法解析" : ""].filter(Boolean).join(" · ");
+  const note = [source, omittedChanges(snapshot)].filter(Boolean).join(" · ");
   const added = files.reduce((n, f) => n + f.added, 0);
   const removed = files.reduce((n, f) => n + f.removed, 0);
   const view = card(`代码变化  ·  ${files.length} 项  +${added}  −${removed}`, [

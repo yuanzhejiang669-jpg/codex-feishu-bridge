@@ -1,31 +1,43 @@
 import fs from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { canSkipMessageEnrich } from "../feishu/message-enrich.mjs";
-import { partitionVisionAttachments } from "../attachments/vision-guard.mjs";
-import { safeSummary } from "./changes.mjs";
+import { hasMessageAttachments, isAttachmentOnlyEvent } from "../attachments/intake.mjs";
+import { mediaKindFromFile, partitionVisionAttachments } from "../attachments/vision-guard.mjs";
+import { isUtf8 } from "node:buffer";
+import { documentText } from "../attachments/document-text.mjs";
 
 // File bodies, absolute paths and engine ids never enter a button value.
 // Only an owner's own upload event can create an input reference.
 const LIMIT = 12;
-const PLAIN = /\.(?:txt|md|markdown|csv|tsv|log|js|mjs|cjs|tsx?|jsx|css|html?|py|rs|java|go|xml|ya?ml|json|sql|tex|srt|diff|patch)$/i;
 const fileError = () => Object.assign(new Error("附件已撤回、失效或读取不完整。请重新发送附件和要求。"), { code: "SIDE_INPUT" });
-const accepts = kind => ["plan", "adjust", "btw", "follow", "steer"].includes(kind);
+export const acceptsMaterials = kind => ["plan", "adjust", "btw", "follow", "steer", "goal", "answer"].includes(kind);
+const accepts = acceptsMaterials;
 const reservation = Symbol("owner input uploads");
 const key = () => randomBytes(8).toString("hex");
-const fingerprint = s => [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join("/");
+export const attachmentFingerprint = s => [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join("/");
+const fingerprint = attachmentFingerprint;
 
-export function createSideMaterials(runtime, now) {
+export function materialNotice(notes, engine, kind) {
+  const labels = notes.flatMap(note => {
+    const status = note.warning || (note.extraction ? "已提取文字" : "");
+    return status ? [Array.from(path.basename(note.name)).slice(-36).join("") + " · " + status] : [];
+  });
+  if (!labels.length) return "";
+  if (notes.some(n => n.extraction)) labels.push("文档仅提取文字，未读取内嵌图片或对象。");
+  if (notes.some(n => n.delivery)) labels.push(engine === "claude" && kind === "btw"
+    ? "Claude 插问无法读取仅提供路径的附件。请提供文字、字幕或改用普通消息。"
+    : "未解析的原件已提供路径，是否可读取取决于引擎和工具权限。");
+  return labels.join("\n");
+}
+
+export function createSideMaterials(runtime, now, hasDraft = () => false) {
   const candidates = new Map();
+  const inline = new WeakSet();
   const maxAge = runtime.CONFIG.attachmentPendingTtlMs || 30 * 60_000;
-  const hasFile = event => {
-    if ((event.message_type || event.msg_type) !== "post") return false;
-    const content = typeof event.content === "string" ? event.content : JSON.stringify(event.content || {});
-    return Boolean(runtime.imageKeysFromContent?.(content, "post")?.length ||
-      runtime.fileEntriesFromContent?.(content, "post")?.length || /"(?:image_key|file_key)"\s*:/.test(content));
-  };
+  const hasFile = event => hasMessageAttachments(event, runtime);
+  const onlyFiles = event => runtime.attachmentIntake?.isAttachmentOnlyEvent?.(event) || isAttachmentOnlyEvent(event, runtime);
   const checked = async files => {
-    if (files.length > LIMIT) throw Object.assign(fileError(), { message: "一次最多使用 12 份资料，请减少附件后重新发送。" });
     return Promise.all(files.map(async file => {
       if (!file?.messageId || !path.isAbsolute(file.path || "") ||
           runtime.isMessageRecalled?.(file.messageId) || (file.receivedAt && now() - file.receivedAt > maxAge)) throw fileError();
@@ -34,6 +46,59 @@ export function createSideMaterials(runtime, now) {
       return { ...file, sideStamp: fingerprint(st) };
     }));
   };
+  async function beforeSteer(event, files) {
+    if (event.pendingSteerIncomplete || (!event.synthetic && runtime.attachmentIntake?.failuresForSelection?.(files)?.length)) {
+      throw fileError();
+    }
+    if (files.length) {
+      await warnDemotion(event, files);
+      event.attachments = await checked(files);
+    }
+  }
+  async function warnDemotion(event, files) {
+    const count = partitionVisionAttachments(files).demotedImages.length;
+    if (!count) return;
+    try {
+      await runtime.sendText(event.chat_id, count + " 张图片因格式、数量或大小限制只提供文件路径，未直接传入视觉通道。原文件保留。",
+        "attachment-vision-notice", event.message_id);
+    } catch {
+      runtime.log?.("WARN", "attachment vision notice failed", { messageId: event.message_id, count });
+    }
+  }
+  async function beforeMessage(event, ack = {}) {
+    const files = event.attachments || [];
+    if (!files.length && !event.attachmentFailures?.length && !ack.droppedCount) return true;
+    if (!event.synthetic && event.chat_type === "p2p") {
+      const store = runtime.pendingAttachmentStore;
+      const scope = store?.sessionForChat?.(event.chat_id);
+      const failures = [...new Set([...(event.attachmentFailures || []),
+        ...(runtime.attachmentIntake?.failuresForSelection?.(files) || [])])];
+      const rows = files.length ? await batch(files) : [];
+      const valid = rows.filter(r => r.file && !runtime.isMessageRecalled?.(r.file.messageId)).map(r => r.file);
+      const recalled = runtime.isMessageRecalled?.(event.message_id);
+      const switched = scope && store.sessionForChat(event.chat_id) !== scope;
+      if (recalled || switched || failures.length || ack.droppedCount || valid.length !== files.length) {
+        // Return only valid siblings to the original selection. The next
+        // instruction is a new, explicit submission after the warning.
+        const keep = valid.filter(f => !recalled || f.messageId !== event.message_id);
+        if (keep.length && store) {
+          await store.withAttachmentLock(event.chat_id, () => store.add(event.chat_id, keep, scope));
+          if (!switched && !candidates.has(event.chat_id) && event.sender_id) {
+            candidates.set(event.chat_id, { sender: event.sender_id, ids: [...new Set(keep.map(f => f.messageId))], at: now() });
+          }
+        }
+        const hint = switched ? "会话已切换，请切回原会话核对。" :
+          keep.length && store ? "有效附件已暂存，请用 /queue files 核对后补发缺件并重新发送要求。" : "请重新发送附件和要求。";
+        const detail = failures.length && runtime.formatAttachmentFailureNotice?.(failures);
+        await runtime.sendText(event.chat_id, [detail, "附件不完整或已撤回，本次未提交。" + hint].filter(Boolean).join("\n"),
+          "incomplete-attachments", event.message_id);
+        return false;
+      }
+      event.attachments = valid;
+    }
+    if (files.length) await warnDemotion(event, files);
+    return true;
+  }
   // A single rich message may contain multiple files. Keep good siblings
   // selectable, but do not submit a partial batch without an explicit removal.
   async function batch(files, failures = []) {
@@ -51,13 +116,34 @@ export function createSideMaterials(runtime, now) {
   async function download(event) {
     if (runtime.isMessageRecalled?.(event.message_id)) throw fileError();
     try {
+      const prepared = runtime.preparedGoalAttachments?.(event);
+      if (prepared) {
+        const missing = event.attachmentDownload?.failed || {};
+        if (missing.image || missing.file || prepared.some(file => file.messageId !== event.message_id)) throw fileError();
+        return await batch(prepared, event.attachmentFailures);
+      }
       const source = !runtime.enrichEvent || canSkipMessageEnrich(event, { wasQueued: false }) ? event : await runtime.enrichEvent(event);
-      if (source.recalled || source.chat_id !== event.chat_id || source.sender_id !== event.sender_id ||
+      if (source.recalled || source.sourceMismatch || source.chat_id !== event.chat_id || source.sender_id !== event.sender_id ||
           source.message_id !== event.message_id) throw fileError();
       const files = await runtime.downloadAllAttachments(source);
       if (!Array.isArray(files) || files.some(file => file?.messageId !== event.message_id)) throw fileError();
       return await batch(files, source.attachmentFailures);
     } catch { throw fileError(); }
+  }
+  function preview(event, command) {
+    return command?.name === "/plan" && (!command.rest || command.rest === "full") && hasDraft(event);
+  }
+  function acceptsCommand(event, command) {
+    const rest = command.rest || "";
+    switch (command.name) {
+      case "/btw":
+      case "/side": return rest !== "cancel" && rest !== "clear";
+      case "/plan": return !preview(event, command) && !/^(?:cancel|confirm)(?:\s|$)/.test(rest);
+      case "/goal": return Boolean(rest) && !/^(?:status|view|pause|resume|delete|remove|clear)$/i.test(rest);
+      case "/cron": return /^\s*add(?:\s|$)/i.test(rest);
+      case "/steer": return true;
+      default: return false;
+    }
   }
   // Observe contiguous attachment-only events before they enter ordinary
   // intake. A slash request must never steal a previous queued turn's files.
@@ -66,18 +152,30 @@ export function createSideMaterials(runtime, now) {
     if (event.synthetic) { candidates.delete(chat); return; }
     const previous = candidates.get(chat);
     const ids = previous?.sender === event.sender_id && now() - previous.at <= maxAge ? previous.ids : [];
-    if (!form && runtime.pendingAttachmentStore && runtime.attachmentIntake?.isAttachmentOnlyEvent(event)) {
+    if (!form && runtime.pendingAttachmentStore && onlyFiles(event)) {
       if (candidates.size >= 100) candidates.delete(candidates.keys().next().value);
       const limit = Math.max(LIMIT, Number(runtime.CONFIG.maxPendingAttachments) || 50);
       candidates.set(chat, { sender: event.sender_id, ids: [...new Set([...ids, event.message_id])].slice(-limit - 1), at: now() });
       return;
     }
-    if (command?.name === "/queue" && command.rest === "files") return;
+    if (!command && ids.length && !form && !hasFile(event) &&
+        runtime.userTextFromContent?.(event.content, event.message_type || event.msg_type)?.trim() === "") return;
+    if (["/queue", "/status", "/help", "/list", "/sessions", "/usage", "/actions", "/context", "/now", "/how", "/diff"].includes(command?.name) ||
+        (command?.name === "/resume" && !command.rest) || preview(event, command) ||
+        (command?.name === "/goal" && /^(?:status|view)?$/i.test(command.rest || "")) ||
+        (command?.name === "/cron" && /^(?:list|ls|help|帮助)?$/i.test(command.rest?.trim() || "")) ||
+        (["/model", "/provider", "/effort", "/mode", "/fast"].includes(command?.name) &&
+          /^(?:list|status|view|refresh)?$/i.test(command.rest || ""))) return;
     candidates.delete(chat);
-    if (!["/btw", "/side", "/plan"].includes(command?.name) ||
-        /^(?:cancel|confirm|answer|clear)(?:\s|$)/i.test(command.rest || "")) return;
+    if (!command || !acceptsCommand(event, command)) return;
+    if (command.name === "/cron") {
+      if (!form && ids.length) event[reservation] = { ids };
+      return;
+    }
+    const goal = command?.name === "/goal";
+    if (command.name === "/steer" || (command.name === "/plan" && /^answer(?:\s|$)/.test(command.rest))) return;
     const compatible = form?.sender === event.sender_id && (command.name === "/plan"
-      ? ["plan", "adjust"].includes(form.kind) : ["btw", "follow"].includes(form.kind));
+      ? ["plan", "adjust"].includes(form.kind) : goal ? form.kind === "goal" : ["btw", "follow"].includes(form.kind));
     if (compatible || ids.length) event[reservation] = compatible ? form : { ids };
   }
   function forget(chat, ids) {
@@ -88,7 +186,7 @@ export function createSideMaterials(runtime, now) {
   }
   // Keep a stable handle per upload (or per file in a multi-file message).
   // Neither a delayed download nor a stale click may retarget a neighbour.
-  function track(form, pending, inherited = false, messageCount = 1) {
+  function track(form, pending, inherited = false, messageCount = 1, submitting = false) {
     const part = { id: key(), state: "pending", inherited, messageCount };
     (form.uploads ||= []).push(part);
     const finished = pending.then(entries => {
@@ -98,7 +196,7 @@ export function createSideMaterials(runtime, now) {
     }).catch(() => { part.state = "failed"; });
     part.wait = Promise.race([finished, new Promise(resolve => { part.release = resolve; })]);
     void part.wait.then(() => {
-      if (form.uploads.includes(part)) form.receipt?.refresh();
+      if (!submitting && form.uploads.includes(part)) form.receipt?.refresh();
     });
     return part;
   }
@@ -114,6 +212,14 @@ export function createSideMaterials(runtime, now) {
     if (selected.length > LIMIT) return "最多使用 12 份资料，请移除多余附件。";
     if (selected.some(row => row.state !== "ready")) return "附件接收不完整、已撤回或已过期，请移除相应条目后按需重发。";
     return "";
+  }
+  function revision(form) {
+    return createHash("sha256").update(rows(form).map(row => row.id + ":" + row.state).join(",")).digest("hex").slice(0, 16);
+  }
+  function dropAll(form, expected) {
+    if (!form.uploads?.length || revision(form) !== expected) return false;
+    for (const part of form.uploads.splice(0)) part.release();
+    return true;
   }
   function drop(form, id) {
     const parts = form.uploads || [];
@@ -152,6 +258,8 @@ export function createSideMaterials(runtime, now) {
         }
       }
     }
+    // Bare /plan, /plan adjust and /btw may open a form from a rich post.
+    if (!event.synthetic && hasFile(event)) track(form, download(event));
   }
   async function takeUploads(event, slot) {
     if (!slot?.ids?.length) return [];
@@ -172,25 +280,33 @@ export function createSideMaterials(runtime, now) {
     while (failures.length < Math.max(missing + partial.length, ack?.droppedCount || 0)) failures.push({});
     return batch(files, failures);
   }
-  async function collect(event, form, prior = [], sessionId, guard) {
+  async function collect(event, form, prior = [], sessionId, guard, { directGoal = false } = {}) {
     const slot = form || event[reservation];
     if ((slot?.sessionId && slot.sessionId !== sessionId) || (slot?.guard && slot.guard !== guard)) throw fileError();
     const parts = slot?.uploads || [];
     const [uploaded, , direct] = await Promise.all([
       takeUploads(event, slot), Promise.all(parts.map(part => part.wait)),
-      !event.synthetic && hasFile(event) ? download(event) : [],
+      !event.synthetic && !inline.has(event) && (hasFile(event) || runtime.preparedGoalAttachments?.(event)) ? download(event) : [],
     ]);
     if (parts.some(part => part.state !== "ready")) throw fileError();
     const staged = parts.flatMap(part => part.files);
-    const files = await checked([...(slot?.prior === prior ? [] : prior), ...complete([...uploaded, ...staged, ...direct])]);
-    if (files.length && partitionVisionAttachments(files).demotedImages.length) {
-      throw Object.assign(fileError(), { message: "图片过多、过大或格式不支持。请缩小图片或分批发送，尚未提交。" });
+    const files = [...(slot?.prior === prior ? [] : prior), ...complete([...uploaded, ...staged, ...direct])];
+    // The 12-item selection limit belongs to the interaction list, not to
+    // ordinary messages, retries, native /goal or direct /steer commands.
+    if (!directGoal && files.length > LIMIT) throw Object.assign(fileError(), { message: "一次最多使用 12 份资料，请减少附件后重新发送。" });
+    return checked(files);
+  }
+  function bindInline(event, form) {
+    if (!event.synthetic && accepts(form.kind) && hasFile(event) && !inline.has(event)) {
+      // Keep a mixed submission editable if one item fails. Do not issue
+      // a second download or open a receipt on the normal success path.
+      inline.add(event);
+      track(form, download(event), false, 1, true);
     }
-    return files;
   }
   function stage(event, form, verify, notify) {
     if (!accepts(form?.kind) || !runtime.downloadAllAttachments) return;
-    if (!runtime.attachmentIntake?.isAttachmentOnlyEvent(event) && !(hasFile(event) && !runtime.userTextFromContent?.(event.content, "post"))) return;
+    if (!onlyFiles(event)) return;
     if (!event._alreadyRemembered && runtime.rememberEvent?.(event.event_id || event.message_id, event.message_id)) return async () => {};
     if (rows(form).length >= LIMIT) {
       return async () => { await notify("本次最多 12 份附件。这条没有加入，请移除不需要的附件后再发。"); };
@@ -207,32 +323,60 @@ export function createSideMaterials(runtime, now) {
       if (!form.receipt && part.state === "failed") await notify("附件没有成功加入，请取消本次输入后重发。");
     };
   }
-  return { accepts, observe, forget, reserve, hasFile, stage, collect, checked, rows, problem, drop, clear: () => candidates.clear() };
+  return { limit: LIMIT, accepts, acceptsCommand, observe, forget, reserve, hasFile, stage, bindInline, collect, checked, beforeSteer, beforeMessage, warnDemotion,
+    rows, problem, drop, dropAll, revision,
+    selected: event => Boolean(event[reservation] || hasFile(event) || runtime.preparedGoalAttachments?.(event)),
+    clear: () => candidates.clear() };
+}
+
+// Source files can have arbitrary names, including no extension. Only use
+// a lossless decoder. Do not guess an encoding or insert replacement text.
+function uploadText(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe || bytes[0] === 0xfe && bytes[1] === 0xff) {
+    try {
+      const encoding = bytes[0] === 0xff ? "utf-16le" : "utf-16be";
+      const text = new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes);
+      return text.includes("\0") ? null : text;
+    } catch { return null; }
+  }
+  return !bytes.includes(0) && isUtf8(bytes) ? bytes.toString("utf8") : null;
 }
 
 // An uploaded text file can supply context even in Claude's tool-free /btw.
 // Never follow a path guessed from a question or from untrusted document text.
-export async function sourceNotes(files) {
+export async function sourceNotes(files, signal) {
   const items = [];
-  let remaining = 48_000;
+  const demoted = new Set(partitionVisionAttachments(files).demotedImages.map(row => row.attachment));
   for (const file of files) {
-    if (file.type === "image") continue;
+    if (file.type === "image" && !demoted.has(file)) continue;
+    signal?.throwIfAborted();
     const item = { name: file.fileName || path.basename(file.path), path: file.path };
-    if (PLAIN.test(item.name) && remaining > 0) {
+    const extension = (path.extname(item.name) || path.extname(file.path)).toLowerCase();
+    const document = [".pdf", ".docx", ".xlsx", ".pptx"].includes(extension);
+    const media = ["audio", "video", "media"].includes(file.type) || mediaKindFromFile(item.name);
+    if (!demoted.has(file) && !media) {
       const handle = await fs.open(file.path, "r");
       try {
         const stat = await handle.stat();
         if (fingerprint(stat) !== file.sideStamp) throw fileError();
-        const buf = Buffer.alloc(Math.min(stat.size, remaining * 4));
-        const { bytesRead } = await handle.read(buf);
-        const text = buf.subarray(0, bytesRead).toString("utf8");
-        if (!text.includes("\0") && !text.includes("\ufffd")) {
-          item.text = safeSummary(text.slice(0, remaining));
-          item.partial = bytesRead < stat.size || text.length > remaining;
-          remaining -= Math.min(text.length, remaining);
+        const bytes = await handle.readFile();
+        if (bytes.length !== stat.size || fingerprint(await handle.stat()) !== file.sideStamp) throw fileError();
+        if (document) {
+          const recognizable = extension === ".pdf" ? bytes.subarray(0, 1024).includes("%PDF-") : bytes.subarray(0, 2).toString() === "PK";
+          const parsed = recognizable ? await documentText(bytes, extension, signal) : null;
+          if (parsed?.text) {
+            item.text = parsed.text;
+            item.extraction = "已提取文档文字，不含图片、嵌入对象或宏";
+            if (parsed.empty) item.warning = parsed.empty + " 页没有可提取文字";
+          } else item.warning = "未提取到文档文字";
+        } else {
+          const text = uploadText(bytes);
+          if (text != null) item.text = text;
+          else item.warning = "二进制或不支持的文字编码，未解码";
         }
       } finally { await handle.close(); }
-    }
+    } else item.warning = demoted.has(file) ? "图片未内联" : "音视频未转写";
+    if (item.text == null) item.delivery = "只提供原件路径，读取前不得推断文件内容";
     items.push(item);
   }
   return items;

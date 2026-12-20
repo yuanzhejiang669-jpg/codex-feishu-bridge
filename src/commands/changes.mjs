@@ -3,17 +3,20 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createRequire } from "node:module";
 import { sliceSafeUtf16 } from "../feishu/cards/primitives.mjs";
+import { isSystemKeyFile } from "../config/key-files.mjs";
 
 // Never crawl a workspace at message intake. Only an explicit /diff git reads Git.
 const MAX_BYTES = 384 * 1024;
 const MAX_FILES = 64;
 const require = createRequire(import.meta.url);
 const PAGE = 3600;
-const protectedName = /(?:^|[\\/])(?:\.env(?:\..*)?|\.ssh|\.aws|\.codex|\.claude|\.gemini|\.git|\.npmrc|\.netrc|\.pypirc|\.codex-feishu-attachments|(?:auth|config|bot|credentials?|secrets?|sessions|launch-config|settings\.local)\.(?:json|toml|ya?ml)|id_(?:rsa|ecdsa|ed25519)|[^\\/]*\.(?:key|p12|pfx|pem|kdbx|sqlite|db|bin))(?=$|[\\/])/i;
-const secret = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:Bearer\s+\S{8,}|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{12,})|(?:api[_-]?key|(?:access|refresh|auth)[_-]?token|password|secret|authorization|cookie)["']?\s*[:=]\s*\S|:\/\/[^/\s:]+:[^/\s@]+@/i;
 
-export function safeSummary(value) {
-  return String(value || "").split(/\r?\n/).map(line => secret.test(line) ? "（已隐藏可能含凭据的内容）" : line).join("\n");
+export function omittedChanges(snapshot) {
+  const keys = snapshot.keyFiles || 0;
+  const other = snapshot.hidden - keys;
+  return [keys && ("已跳过 " + keys + " 项系统密钥文件"),
+    other && ("已跳过 " + other + " 项二进制或无法安全显示的差异"),
+    snapshot.partial && "部分内容过大或无法解析"].filter(Boolean).join(" · ");
 }
 
 function pages(text) {
@@ -44,9 +47,13 @@ export function parseChanges(raw, source = "本轮原生变更") {
     const filename = names.at(-1) || head.match(/^diff --git .* b\/(.+)$/m)?.[1]?.trim();
     if (!filename) { snapshot.partial = true; continue; }
     if (snapshot.files.length >= MAX_FILES) { snapshot.partial = true; break; }
-    if (names.concat(filename).some(name => protectedName.test(name) || /\\\d{3}/.test(name))
-        || secret.test(block) || /^(?:GIT binary patch|Binary files )/m.test(block)
+    const paths = names.concat(filename, (head.match(/^(?:rename|copy) (?:from|to) .+$/gm) || [])
+      .map(name => name.replace(/^(?:rename|copy) (?:from|to) /, "").replace(/^"|"$/g, "")));
+    const keyFile = paths.some(isSystemKeyFile);
+    if (keyFile || paths.some(name => /\\\d{3}/.test(name))
+        || /^(?:GIT binary patch|Binary files )/m.test(block)
         || /[\0\u202a-\u202e\u2066-\u2069]/.test(block)) {
+      if (keyFile) snapshot.keyFiles = (snapshot.keyFiles || 0) + 1;
       snapshot.hidden++;
       continue;
     }

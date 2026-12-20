@@ -4,6 +4,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { redactSecrets, registerInjectedSecrets } from '../logging/secret-values.mjs';
 
 export function feishuToolContextPath(stateDir, chatId) {
   if (!stateDir || !chatId) return '';
@@ -52,8 +53,7 @@ export function feishuTools() {
 }
 
 function safeError(error) {
-  return String(error?.message || error).replace(/\bsk-[A-Za-z0-9_-]{16,}/g, '[redacted]')
-    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 1800);
+  return redactSecrets(error?.message || error).replace(/Bearer\s+[^\s"\\]+/gi, 'Bearer [redacted]').slice(0, 1800);
 }
 
 function runCli(tool, args, cwd, options = {}) {
@@ -135,6 +135,7 @@ export async function callFeishuTool(name, input, context, options = {}) {
 }
 
 async function serve() {
+  registerInjectedSecrets(process.env);
   const context = JSON.parse(process.env.CFB_FEISHU_TOOL_CONTEXT || '{}');
   const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of lines) {

@@ -19,8 +19,8 @@ export function createSessionStore({
     const chatState = getChatState(chatId);
     let session = chatState.sessions.find((item) => item.id === chatState.currentSessionId);
     if (!session) {
-      session = chatState.sessions[0] || createSessionData("默认会话");
-      if (!chatState.sessions.includes(session)) chatState.sessions.unshift(session);
+      session = createSessionData("默认会话");
+      chatState.sessions.unshift(session);
       chatState.currentSessionId = session.id;
       saveSessions();
     }
@@ -57,7 +57,6 @@ export function createSessionStore({
         for (const key of Object.keys(item)) if (!(key in normalized)) delete item[key];
         return Object.assign(item, normalized);
       })).slice(0, sessionListLimit());
-      if (!current.currentSessionId && current.sessions[0]) current.currentSessionId = current.sessions[0].id;
       return current;
     }
 

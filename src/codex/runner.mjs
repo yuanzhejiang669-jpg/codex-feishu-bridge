@@ -13,6 +13,7 @@ import {
   truncateCardText,
 } from "../feishu/cards/primitives.mjs";
 import { AppServerClient } from "./app-server-client.mjs";
+import { rejectedFinishedTurn, setGoalWithFiles } from "./goal-input.mjs";
 import openaiAccounts from "./openai-accounts.cjs";
 import {
   prepareThreadContinuation,
@@ -40,7 +41,7 @@ import {
   markModelEvent,
   markRunPhase,
 } from "../runtime/run-activity.mjs";
-import { flushGoalSteersWithGeneration } from "../runtime/steer-generation.mjs";
+import { flushGoalSteersWithGeneration, steerFileHint } from "../runtime/steer-generation.mjs";
 import { normalizeGoal } from "../sessions/normalize.mjs";
 import { resetThreadUsage } from "../sessions/session-status.mjs";
 import {
@@ -56,6 +57,7 @@ import {
   errorText,
   failureDetailText,
   failureShortText,
+  inputReceipt,
   isNoGoalExistsError,
   nativeRetryExhaustedFailure,
   shouldWaitForNativeRetry,
@@ -66,7 +68,6 @@ export function createCodexRunner(deps = {}) {
     CONFIG,
     log,
     outputDir,
-    promptDir,
     activeChildren,
     activeCodexJobs,
     activeGoalRuns,
@@ -692,6 +693,7 @@ export function createCodexRunner(deps = {}) {
   }
 
   async function getGoalRunNativeState(run) {
+    if (run?.settingGoal) await run.settingGoal.catch(() => {});
     if (!run?.client || !run.threadId) return normalizeGoal(run?.goal || run?.session?.lastGoal);
     try {
       const result = await run.client.request("thread/goal/get", { threadId: run.threadId }, 60_000);
@@ -742,9 +744,15 @@ export function createCodexRunner(deps = {}) {
     return goalStatusIsTerminal(normalizeGoal(run.goal || run.session.lastGoal)?.status);
   }
 
+  function goalRunSettled(run) {
+    // The RPC response may reflect a newer state than turn/started and
+    // item/completed notifications already buffered on the same client.
+    return !run.settingGoal && goalRunTerminal(run) && !run.turnActive && !run.client.hasQueuedNotifications?.();
+  }
+
   function previewGoalFromPatch(session, patch) {
     const current = normalizeGoal(session.lastGoal) || {};
-    const objective = String(patch.objective ?? current.objective ?? "").trim();
+    const objective = String(patch.objective ?? current.objective ?? "");
     if (!objective) return null;
     return normalizeGoal({
       ...current,
@@ -835,15 +843,16 @@ export function createCodexRunner(deps = {}) {
   async function startGoalRun(chatId, event, session, goalPatch, options = {}) {
     const existing = await refreshGoalRunForNativeState(chatId, session, activeGoalRunForChat(chatId, session));
     if (existing) {
-      const goal = await updateGoalRunGoal(existing, goalPatch);
+      const goal = await updateGoalRunGoal(existing, goalPatch, event);
       if (options.initialSteer) await queueGoalSteer(existing, options.initialSteer, { quiet: true });
       return { run: existing, goal, started: false };
     }
 
     const messageId = event.message_id || event.id || crypto.randomUUID();
-    const userContent = userTextFromContent(event.content) || goalPatch.objective || session.lastGoal?.objective || "Codex goal";
+    const userContent = userTextFromContent(event.content, event.message_type || event.msg_type) || goalPatch.objective || session.lastGoal?.objective || "Codex goal";
     const state = createRunState(session, event, userContent);
     state.goalMode = true;
+    state.submittedObjective = goalPatch.objective;
     deps.interactionFeatures?.tasks?.prepareRun(state);
     setRunGoalState(state, previewGoalFromPatch(session, goalPatch));
 
@@ -942,23 +951,50 @@ export function createCodexRunner(deps = {}) {
         messageId,
         kind: classifyCodexFailure(error).kind,
       });
-    }).finally(() => {
+    }).finally(async () => {
       clearInterval(heartbeat);
       run.done = true;
       if (activeGoalRuns.get(chatId) === run) activeGoalRuns.delete(chatId);
       if (run.activeRunRecorded) clearActiveRunSafely(messageId, "goal-finally");
+      // A refused turn/start can still be queued when the transport closes.
+      // Keep the original uploads and explicitly account for unsent requests.
+      const waiting = run.pendingSteers.splice(0);
+      if (waiting.length) {
+        for (const steer of waiting) steer.outcome = "failed";
+        const count = waiting.reduce((sum, steer) => sum + (steer.event?.attachments?.length || 0), 0);
+        await sendMarkdown(chatId, "目标跟踪已结束，队列中还有 " + waiting.length + " 条补充要求未提交。" +
+          (count ? "涉及 " + count + " 份附件，原消息和文件保留。" : "") + "请核对原任务后按需重发。",
+        "goal-steer-unsent", messageId).catch(() => log("WARN", "unsent goal steer notice failed", { messageId }));
+      }
     });
 
     await run.ready;
     return { run, goal: run.goal, started: true };
   }
 
-  async function updateGoalRunGoal(run, goalPatch) {
+  async function submitGoal(run, patch, event) {
+    if (run.settingGoal) throw new Error("正在提交上一份目标及附件，本次未提交。");
+    if (!patch.objective || !event?.attachments?.length) {
+      return run.client.request("thread/goal/set", { threadId: run.threadId, ...patch }, 60_000);
+    }
+    run.settingGoal = setGoalWithFiles(run, patch, event, {
+      turnParams: appServerTurnParams, steerParams: appServerSteerParams,
+      validate: files => deps.interactionFeatures.tasks.checkedFiles(files),
+      ensureLive: () => {
+        if (run.done || stoppedJobs.has(run.messageId) || stoppedJobs.has(run.rootMessageId) ||
+            deps.isMessageRecalled?.(event.message_id)) throw new Error("目标已停止或消息已撤回。");
+      },
+    });
+    try { return await run.settingGoal; }
+    finally { run.settingGoal = null; }
+  }
+
+  async function updateGoalRunGoal(run, goalPatch, event) {
     await run.ready.catch(() => {});
     if (!run.client || !run.threadId || run.done) throw new Error("当前 Codex goal runner 不可用。");
     let result = null;
     try {
-      result = await run.client.request("thread/goal/set", { threadId: run.threadId, ...goalPatch }, 60_000);
+      result = await submitGoal(run, goalPatch, event);
     } catch (error) {
       if (!isNoGoalExistsError(error)) throw error;
       applyGoalRunNativeState(run, null);
@@ -987,19 +1023,22 @@ export function createCodexRunner(deps = {}) {
   }
 
   async function queueGoalSteer(run, steer, { quiet = false } = {}) {
-    run.pendingSteers.push({
+    if (run.done || run.goalCleared || run.client?.closed) return "ended";
+    const pending = {
       ...steer,
       capturedGeneration: Number(run.clearGeneration || 0),
-    });
+    };
+    run.pendingSteers.push(pending);
     if (!quiet) {
       await sendText(
         run.chatId,
-        "已收到，作为当前 Codex goal 的补充指令处理。当前 goal 卡片会继续更新。",
+        "飞桥已收到补充要求，正在提交给当前目标。Codex 接收后，卡片上的补充指令数会增加。",
         "goal-steer-ack",
         steer.messageId || steer.event?.message_id || run.messageId,
-      );
+      ).catch(error => log("WARN", "goal steer acknowledgement failed", { messageId: steer.messageId, error: errorText(error).slice(0, 500) }));
     }
     await flushGoalSteers(run);
+    return pending.outcome || (pending.capturedGeneration !== Number(run.clearGeneration || 0) ? "cancelled" : "queued");
   }
 
   async function maybeRouteMessageToGoal(chatId, event, session, userContent, messageId) {
@@ -1050,10 +1089,31 @@ export function createCodexRunner(deps = {}) {
 
   async function submitGoalSteer(run, steer) {
     const event = steer.event;
-    const userContent = steer.userContent ?? userTextFromContent(event.content);
+    const userContent = steer.userContent ?? userTextFromContent(event.content, event.message_type || event.msg_type);
     const messageId = steer.messageId || event.message_id || event.id || crypto.randomUUID();
     let submitted = false;
+    const report = async error => {
+      steer.outcome = "failed";
+      const receipt = inputReceipt("sending", error);
+      await sendMarkdown(run.chatId, [
+        "**Codex goal 补充要求未确认**", receipt, "未自动重发，请先核对原会话。" + steerFileHint(event),
+        truncateCardText(errorText(error), 500),
+      ].join("\n\n"), "goal-steer-error", messageId).catch(() => log("WARN", "goal steer notice failed", { messageId }));
+    };
 
+    if (event.attachments?.length) {
+      try { await deps.interactionFeatures?.tasks?.checkedFiles?.(event.attachments); }
+      catch (error) { await report(error); return true; }
+      if (steer.capturedGeneration != null && steer.capturedGeneration !== Number(run.clearGeneration || 0)) {
+        steer.outcome = "cancelled";
+        return true;
+      }
+    }
+    if (run.done || run.goalCleared || (run.goal?.status && run.goal.status !== "active")) {
+      steer.outcome = "failed";
+      await sendText(run.chatId, "目标已结束，补充要求未发送。" + steerFileHint(event), "goal-steer-ended", messageId).catch(() => {});
+      return true;
+    }
     if (run.turnActive && run.currentTurnId) {
       try {
         const result = await run.client.request(
@@ -1061,14 +1121,21 @@ export function createCodexRunner(deps = {}) {
           appServerSteerParams(run.threadId, run.currentTurnId, event, userContent),
           60_000,
         );
-        run.currentTurnId = result?.turnId || run.currentTurnId;
+        if (!result?.turnId) throw new Error("未收到追加要求的回合标识");
+        run.currentTurnId = result.turnId;
         submitted = true;
       } catch (error) {
+        // A timeout may follow actual acceptance. Only the explicit native
+        // rejection of a steer to a finished turn permits another submission.
+        if (!rejectedFinishedTurn(error)) {
+          await report(error);
+          return true;
+        }
         log("WARN", "goal turn steer failed; falling back to turn/start", {
           messageId,
           threadId: run.threadId,
           turnId: run.currentTurnId,
-          error: String(error.message || error).slice(0, 1000),
+          error: errorText(error).slice(0, 1000),
         });
       }
     }
@@ -1080,16 +1147,18 @@ export function createCodexRunner(deps = {}) {
           appServerTurnParams(run.threadId, event, userContent, run.session),
           60_000,
         );
-        run.currentTurnId = turn?.turn?.id || run.currentTurnId;
+        if (!turn?.turn?.id) throw new Error("未收到补充要求的回合标识");
+        run.currentTurnId = turn.turn.id;
         run.turnActive = Boolean(run.currentTurnId);
         submitted = true;
       } catch (error) {
         if (isNoGoalExistsError(error)) {
           applyGoalRunNativeState(run, null);
           await run.updateCard?.();
-          return false;
+          await report(error);
+          return true;
         }
-        if (!run.turnActive && isActiveTurnRaceError(error)) {
+        if (!run.done && !run.turnActive && error.method === "turn/start" && typeof error.code === "number" && isActiveTurnRaceError(error)) {
           log("INFO", "goal steer deferred until active turn notification", {
             messageId,
             threadId: run.threadId,
@@ -1097,23 +1166,13 @@ export function createCodexRunner(deps = {}) {
           });
           return false;
         }
-        await sendMarkdown(
-          run.chatId,
-          [
-            "**Codex goal 补充指令发送失败**",
-            "",
-            "```",
-            truncateCardText(errorText(error), 1200),
-            "```",
-          ].join("\n"),
-          "goal-steer-error",
-          messageId,
-        );
+        await report(error);
         return true;
       }
     }
 
     if (submitted) {
+      steer.outcome = "accepted";
       run.state.goalSteerCount += 1;
       run.state.footer = "thinking";
       appendHistory(run.session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`);
@@ -1165,7 +1224,6 @@ export function createCodexRunner(deps = {}) {
     });
 
     try {
-      appendHistory(session, "user", `/goal ${goalPatch.objective || run.goal?.objective || ""}`.trim());
       const initialization = await lease.ensureInitialized(initializeAppServerClient);
       if (initialization.warm) await synchronizeAppServerAccount(client);
       const initialized = initialization.result;
@@ -1185,9 +1243,12 @@ export function createCodexRunner(deps = {}) {
       if (stoppedJobs.has(messageId) || stoppedJobs.has(run.rootMessageId)) {
         throw new Error("codex job stopped by user");
       }
-      const result = await client.request("thread/goal/set", { threadId, ...goalPatch }, 60_000);
+      state.inputStage = "sending";
+      const result = await submitGoal(run, goalPatch, run.event);
+      state.inputStage = "accepted";
       watchdog.touch();
       applyGoalRunNativeState(run, result?.goal || previewGoalFromPatch(session, goalPatch));
+      appendHistory(session, "user", "/goal " + (goalPatch.objective || run.goal?.objective || ""));
       log("INFO", "codex goal native state set", {
         chatId,
         messageId,
@@ -1207,19 +1268,18 @@ export function createCodexRunner(deps = {}) {
         const message = await client.nextNotification(1000);
         if (!message) {
           if (client.closed) {
-            if (goalStatusIsActive(normalizeGoal(run.goal || session.lastGoal)?.status)) {
+            if (!goalRunSettled(run)) {
               run.detached = true;
-              log("INFO", "codex goal runner detached while native goal remains active", {
-                chatId,
-                messageId,
-                threadId,
-                status: normalizeGoal(run.goal || session.lastGoal)?.status || "",
+              throw errorFromFailure({
+                kind: "app_server", label: "Codex 目标连接中断", recoverable: false,
+                message: "尚未收到目标的完整收尾结果，进度跟踪已停止。",
+                suggestion: "请用 /goal status 核对原生目标状态，再决定是否继续。",
               });
             }
             break;
           }
           await flushGoalSteers(run);
-          if (goalRunTerminal(run) && !run.turnActive) break;
+          if (goalRunSettled(run)) break;
           continue;
         }
 
@@ -1246,7 +1306,7 @@ export function createCodexRunner(deps = {}) {
           // On resume, Codex can queue the old cleared/paused snapshot before
           // goal/set returns active. Verify terminal notices BEFORE releasing
           // the writer or publishing the old snapshot to the card/session.
-          if (message.method === "thread/goal/cleared" || !goalStatusIsActive(params.goal?.status)) {
+          if (message.method === "thread/goal/cleared" || !goalStatusIsActive(params.goal?.status) || goalRunTerminal(run)) {
             await getGoalRunNativeState(run);
           } else {
             applyGoalRunNativeState(run, params.goal);
@@ -1278,7 +1338,7 @@ export function createCodexRunner(deps = {}) {
         if (stateChanged) await run.updateCard?.();
 
         await flushGoalSteers(run);
-        if (goalRunTerminal(run) && !run.turnActive) break;
+        if (goalRunSettled(run)) break;
       }
 
       if (watchdog.timedOut) {
@@ -1294,25 +1354,34 @@ export function createCodexRunner(deps = {}) {
       deps.interactionFeatures?.tasks?.finishRun(state);
       state.meta.durationMs = Date.now() - startedAt;
       await run.updateCard?.();
-      if (!run.card || !run.finalCardFlushOk) {
-        await sendMarkdown(chatId, goalRunResultMarkdown(run), "goal-done", messageId);
-      } else if (state.cardOverflowText) {
-        await sendMarkdown(chatId, state.cardOverflowText, "goal-overflow", messageId);
-      }
       appendHistory(session, "assistant", finalText);
+      try {
+        if (!run.card || !run.finalCardFlushOk) {
+          await sendMarkdown(chatId, goalRunResultMarkdown(run), "goal-done", messageId);
+        } else if (state.cardOverflowText) {
+          await sendMarkdown(chatId, state.cardOverflowText, "goal-overflow", messageId);
+        }
+      } catch (error) {
+        stats.failed += 1;
+        const receipt = inputReceipt("delivery", error);
+        log("ERROR", "goal answer delivery failed", { messageId, receipt, error: errorText(error).slice(0, 500) });
+        await sendText(chatId, receipt + " 请先用 /goal status 核对，避免重复执行。", "goal-delivery-error", messageId).catch(() => {});
+        return;
+      }
       stats.answered += 1;
     } catch (error) {
       discardClient = true;
-      settleGoalRunReady(run, error);
+      const notifyBeforeReject = ["goal_limit", "goal_input"].includes(classifyCodexFailure(error).kind);
+      if (!notifyBeforeReject) settleGoalRunReady(run, error);
       if (stoppedJobs.has(messageId) || stoppedJobs.has(run.rootMessageId)) {
         markRunInterrupted(state);
         await run.updateCard?.();
         log("INFO", "codex goal stopped by user", { messageId, chatId });
       } else {
         stats.failed += 1;
-        const failure = classifyCodexFailure(error);
-        recordFailureStats(failure);
         markRunError(state, error);
+        const failure = state.failure || classifyCodexFailure(error);
+        recordFailureStats(failure);
         await run.updateCard?.();
         if (!run.card || !run.finalCardFlushOk) {
           await sendMarkdown(
@@ -1330,7 +1399,9 @@ export function createCodexRunner(deps = {}) {
             messageId,
           );
         }
+        if (notifyBeforeReject) error.goalNoticeDelivered = true;
       }
+      settleGoalRunReady(run, error);
     } finally {
       watchdog.clear();
       run.done = true;
@@ -1521,7 +1592,13 @@ export function createCodexRunner(deps = {}) {
     if (sourceThreadIsBusy(session.codexThreadId)) throw new Error("源会话忙，请在任务结束后再分支");
     return withAppServerThread(session, { createIfMissing: false }, async (client, threadId) => {
       const params = deps.appServerResumeParams(session);
-      const fork = await client.request("thread/fork", { ...params, threadId }, 60000);
+      // Serialize durable forks with the locked deletion snapshot across Bots.
+      const fork = await deps.withCodexSidebarLock(async () => {
+        if (deps.isCodexThreadDeletedForBridge(threadId) || !(await loadCodexThreadResumeInfo(threadId)).resumeable) {
+          throw new Error("源会话已变化，未创建分支。");
+        }
+        return client.request("thread/fork", { ...params, threadId }, 60000);
+      });
       const id = fork?.thread?.id;
       if (!id || id === threadId) throw new Error("没有返回独立的原生分支");
       return { codexThreadId: id, codexWorkspace: session.codexWorkspace || CONFIG.workspace,
@@ -1594,7 +1671,7 @@ export function createCodexRunner(deps = {}) {
     const startedAt = Date.now();
     const inputId = event.retryOriginalMessageId || messageId;
     const recoveryAttempt = Number(options.recoveryAttempt || 0);
-    const userContent = userTextFromContent(event.content);
+    const userContent = userTextFromContent(event.content, event.message_type || event.msg_type);
     const liveState = state || createRunState(session, event, userContent);
     const poolWaitStartedAt = Date.now();
     const snapshot = runtimeOptionsForSession(session);
@@ -1689,7 +1766,9 @@ export function createCodexRunner(deps = {}) {
       markNativeInputSubmitting(session, inputId);
       saveSessions();
       activeJob.turnRequestSubmitted = true;
+      liveState.inputStage = "sending";
       const turn = await client.request("turn/start", turnParams, 60_000);
+      liveState.inputStage = "accepted";
       if (pendingHandoff) {
         consumedProviderHandoff = pendingHandoff;
         session.pendingProviderHandoff = null;
@@ -1999,7 +2078,7 @@ export function createCodexRunner(deps = {}) {
     if (CONFIG.engine === 'claude') return claudeBridge.run(event, session, state, onState, undefined, options);
     await providerSwitcher.recover(session);
     const inputId = event.retryOriginalMessageId || event.message_id || event.id;
-    receiveNativeInput(session, inputId, userTextFromContent(event.content), event.attachments || []);
+    receiveNativeInput(session, inputId, userTextFromContent(event.content, event.message_type || event.msg_type), event.attachments || []);
     saveSessions();
     const selectedAccount = effectiveSessionSettings(session).accountAlias;
     if (selectedAccount || CONFIG.runMode === "app-server" || CONFIG.runMode === "auto") {
@@ -2007,11 +2086,11 @@ export function createCodexRunner(deps = {}) {
         return await runCodexAppServer(event, session, state, onState);
       } catch (error) {
         const failure = classifyCodexFailure(error);
-        // A rejected login is terminal for this attempt. Retry uses the original card,
-        // never silently attach its prompt to the next unrelated message.
+        // A rejected login or incomplete fork cannot accept this request.
+        // Never silently attach it to the next unrelated message.
         // An explicit turn/start RPC rejection also returns the input to 'received'.
         // A transport timeout stays 'submitting' because acceptance is unknown.
-        if (failure.kind === "auth" && session.pendingNativeInputs?.some(input =>
+        if (["auth", "fork_history_missing"].includes(failure.kind) && session.pendingNativeInputs?.some(input =>
           input.messageId === inputId && input.state === 'received')) {
           acknowledgeNativeInput(session, inputId);
           saveSessions();
@@ -2023,7 +2102,7 @@ export function createCodexRunner(deps = {}) {
           messageId: event.message_id || event.id,
           sessionId: session.id,
           kind: failure.kind,
-          error: String(error.message || error).slice(0, 1500),
+          error: errorText(error).slice(0, 1500),
         });
         if (state?.terminal === "running") {
           state.blocks.push({
@@ -2032,7 +2111,7 @@ export function createCodexRunner(deps = {}) {
               id: crypto.randomUUID(),
               name: "app_server_fallback",
               input: "codex app-server",
-              output: String(error.message || error).slice(0, 1200),
+              output: errorText(error).slice(0, 1200),
               status: "error",
             },
           });
@@ -2045,8 +2124,7 @@ export function createCodexRunner(deps = {}) {
     const chatId = event.chat_id;
     const messageId = event.message_id || event.id || crypto.randomUUID();
     const outFile = path.join(outputDir, `${Date.now()}-${safeFilePart(messageId)}.txt`);
-    const promptFile = path.join(promptDir, `${Date.now()}-${safeFilePart(messageId)}.md`);
-    fs.writeFileSync(promptFile, buildPrompt(event, session), "utf8");
+    const prompt = buildPrompt(event, session);
     const settings = assertReasoningSupported(effectiveSessionSettings(session));
     const serviceTierPlan = serviceTierPlanForExecSettings(settings);
     const serviceTier = serviceTierPlan.serviceTier;
@@ -2075,13 +2153,14 @@ export function createCodexRunner(deps = {}) {
     if (CONFIG.disableMcp) args.push("-c", "mcp_servers={}");
     else args.push(...codexCloakBrowserArgs(codexProviderConfig.readCodexConfigText(), CONFIG, process.env));
     args.push("--");
-    args.push(`读取这个 UTF-8 任务文件，并完成用户任务。任务文件：${promptFile}`);
+    // codex exec accepts the complete UTF-8 prompt via stdin. Do not put it
+    // in argv, or substitute instructions asking the model to open a file.
+    args.push("-");
 
     const startedAt = Date.now();
     log("INFO", "starting codex", {
       messageId,
       sessionId: session.id,
-      promptFile,
       outFile,
       model: settings.model || "",
       provider: settings.provider || "",
@@ -2096,6 +2175,8 @@ export function createCodexRunner(deps = {}) {
     });
 
     const finalArgs = [...CONFIG.codexCli.argsPrefix, ...args];
+    markNativeInputSubmitting(session, inputId);
+    saveSessions();
     const child = spawn(CONFIG.codexCli.command, finalArgs, {
       cwd: CONFIG.workspace,
       env: {
@@ -2103,8 +2184,16 @@ export function createCodexRunner(deps = {}) {
         CODEX_FEISHU_BRIDGE: "1",
       },
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
+    let inputError, spawnError;
+    child.once("error", error => { spawnError = error; });
+    child.stdin.on("error", error => { inputError = error; });
+    const closePromise = new Promise(resolve => {
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    if (state) state.inputStage = "sending";
+    child.stdin.end(prompt, "utf8");
 
     activeChildren.set(child.pid, { child, label: `${CONFIG.codexCli.command} ${finalArgs.join(" ")}` });
     activeCodexJobs.set(chatId, {
@@ -2156,16 +2245,12 @@ export function createCodexRunner(deps = {}) {
         } catch {
           continue;
         }
+        if (state && parsed.type === "turn.started") state.inputStage = "accepted";
         if (state && reduceCodexJsonEvent(state, parsed)) {
           await flushState();
         }
       }
     })();
-
-    const closePromise = new Promise((resolve, reject) => {
-      child.on("error", reject);
-      child.on("close", (code, signal) => resolve({ code, signal }));
-    });
 
     let closeResult;
     try {
@@ -2179,6 +2264,8 @@ export function createCodexRunner(deps = {}) {
       if (job?.pid === child.pid) activeCodexJobs.delete(chatId);
     }
 
+    if (spawnError) throw spawnError;
+    if (inputError && !timedOut && closeResult.code === 0) throw inputError;
     let finalText = "";
     try {
       finalText = fs.readFileSync(outFile, "utf8").trim();
@@ -2218,11 +2305,10 @@ export function createCodexRunner(deps = {}) {
       state.meta.durationMs = durationMs;
       await flushState();
     }
-    if (session.pendingProviderHandoff) {
-      session.pendingProviderHandoff = null;
-      saveSessions();
-    }
-    await syncCodexSidebarThread({ event, session, promptFile, outFile, stdoutRaw });
+    acknowledgeNativeInput(session, inputId);
+    if (session.pendingProviderHandoff) session.pendingProviderHandoff = null;
+    saveSessions();
+    await syncCodexSidebarThread({ event, session, outFile, stdoutRaw });
     return {
       text: finalText || extractFinalTextFromJsonl(stdoutRaw) || "(Codex 没有返回内容)",
       durationMs,

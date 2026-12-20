@@ -266,6 +266,10 @@ export class AppServerClient {
     this.write(params === undefined ? { method } : { method, params });
   }
 
+  hasQueuedNotifications() {
+    return this.notifications.length > 0;
+  }
+
   nextNotification(timeoutMs = 1000) {
     if (this.notifications.length) return Promise.resolve(this.notifications.shift());
     if (this.closed) return Promise.resolve(null);

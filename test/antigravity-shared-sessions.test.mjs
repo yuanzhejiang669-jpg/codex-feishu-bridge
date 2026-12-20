@@ -35,12 +35,14 @@ function fixture(t) {
 
 test('five-Bot session design shares bindings, preserves original workspace and locks concurrent execution', async (t) => {
   const f = fixture(t); const a = f.make(0); const first = a.getSession('chat');
-  first.antigravitySessionId = 'native-id'; a.saveSessions(); const b = f.make(1); const selected = b.getSession('other-chat');
-  assert.equal(selected.id, first.id); assert.equal(selected.engine, 'antigravity');
+  first.antigravitySessionId = 'native-id'; a.saveSessions(); const b = f.make(1);
   let launched; const client = { runtime: {}, child: { pid: process.pid },
     openSession: async (input) => { assert.equal(input.sessionId, 'native-id'); assert.throws(() => a.shared.acquire(a.getSession('chat')), /使用|运行/); return { sessionId: 'native-id' }; },
     prompt: async () => ({ text: 'OK' }), close: async () => {} };
   const runner = f.bridge(1, b, (input) => { launched = input; return client; });
+  await runner.handleCommand({ chat_id: 'other-chat', chat_type: 'p2p', sender_id: 'ou_owner1' }, { name: '/switch', rest: first.id });
+  const selected = b.getSession('other-chat');
+  assert.equal(selected.id, first.id); assert.equal(selected.engine, 'antigravity');
   const result = await runner.run({ chat_id: 'other-chat', content: 'hello' }, selected);
   assert.equal(result.text, 'OK'); assert.equal(launched.cwd, f.configs[0].workspace);
   const release = a.shared.acquire(a.getSession('chat')); release();
@@ -72,7 +74,8 @@ test('constructor and startup failures release account and shared-session leases
 });
 
 test('shared deletion tombstones prevent stale Bot caches from restoring removed bindings', (t) => {
-  const f = fixture(t); const a = f.make(0); const session = a.getSession('chat'); const b = f.make(1); b.getSession('chat');
+  const f = fixture(t); const a = f.make(0); const session = a.getSession('chat'); const b = f.make(1);
+  assert.ok(b.getChatState('chat').sessions.some(item => item.id === session.id));
   const release = a.shared.acquireMany([session]); a.shared.remove([session.id], f.ownerCtx('chat')); release();
   b.saveSessions(); assert.equal(a.getChatState('chat').sessions.length, 0);
 });

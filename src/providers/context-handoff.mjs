@@ -209,7 +209,7 @@ export function prependProviderHandoff(prompt, handoff) {
   const normalized = normalizePendingProviderHandoff(handoff);
   const raw = prompt === undefined || prompt === null ? '' : String(prompt);
   if (!normalized) return raw;
-  const body = raw.trim();
+  const body = raw;
   if (!body) return normalized.text;
   return `${normalized.text}\n\n${body}`;
 }

@@ -30,13 +30,13 @@ export async function sendAnchorMessage(larkJsonWithData, { receiveIdType, recei
 
 // The returned object looks like a plain-text im.message.receive_v1 event from the owner.
 // `synthetic: true` makes handleEvent skip enrichEvent (which would overwrite content with the anchor text).
-export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, senderUnionId = "", text, eventId = "", replyToMessageId = "", targetRunMessageId = "", retryRunMessageId = "", deletePreviewMessageId = "", sessionGuard = "", queueGuard = "", titleHint = "", planInputId = "" } = {}) {
+export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, senderUnionId = "", text, eventId = "", replyToMessageId = "", targetRunMessageId = "", retryRunMessageId = "", deletePreviewMessageId = "", sessionGuard = "", queueGuard = "", titleHint = "", planInputId = "", literal = false } = {}) {
   if (!SYNTHETIC_SOURCES.includes(source)) throw new Error(`unknown synthetic source: ${source}`);
   if ((!anchor?.messageId || !anchor?.chatId) && !replyToMessageId) throw new Error("synthetic event needs a real anchor message or reply target");
   if (!["p2p", "group"].includes(chatType)) throw new Error(`synthetic chat_type must be p2p or group, got: ${chatType}`);
   const sender = String(senderOpenId || "").trim();
   if (!sender) throw new Error("synthetic event needs the owner's open_id as sender");
-  const content = String(text || "").trim();
+  const content = String(text ?? "");
   if (!content) throw new Error("synthetic event text is empty");
   const messageId = anchor?.messageId || `synthetic_action_${eventId || randomUUID()}`;
   const normalizedEventId = String(eventId || "").trim();
@@ -47,7 +47,9 @@ export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, se
     synthetic: true,
     synthetic_source: source,
     ...(source === "card" && sessionGuard && { sessionGuard }),
+    ...(source === "card" && sessionGuard && chatType === "p2p" && literal && { literalPrompt: true }),
     ...(source === "card" && sessionGuard && planInputId && { planInputId }),
+    ...(source === "cron" && chatType === "p2p" && sessionGuard && planInputId && { sessionGuard, planInputId }),
     ...(source === "card" && sessionGuard && titleHint && { titleHint: String(titleHint).slice(0, 1200) }),
     ...(source === "card" && queueGuard && { queueGuard }),
     ...(source === "card" && targetRunMessageId && { targetRunMessageId }),

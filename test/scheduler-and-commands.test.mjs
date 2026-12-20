@@ -818,7 +818,7 @@ test("SCHED-003 Case 7: Antigravity /steer joins the running native turn out-of-
   // /steer is an out-of-band command: it joins the running native turn and is NEVER queued
   dispatcher.enqueue({ chat_id: "chat-ag", sender_id: "u1", message_id: "st-1", content: "/steer 另外把测试也跑一下" });
   await waitFor(() => replies.some((r) => r.messageId === "st-1"));
-  assert.match(replies.find((r) => r.messageId === "st-1").text, /已将补充指令并入当前 Antigravity 任务/);
+  assert.match(replies.find((r) => r.messageId === "st-1").text, /已将补充指令发往当前 Antigravity 任务.*尚未确认/);
   assert.deepEqual(steered, [[{ type: "text", text: "另外把测试也跑一下" }]]);
   assert.deepEqual(session.messages.map((m) => m.content), ["另外把测试也跑一下"]);
   assert.equal(dispatcher.pendingCount, 0);

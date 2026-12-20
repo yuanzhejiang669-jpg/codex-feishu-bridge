@@ -14,6 +14,7 @@ export const CRON_HELP = [
   "",
   `时间按运行 Bridge 的电脑本地时区计算；每个 Bot 最多 ${CRON_LIMITS.maxJobs} 个任务；只有机器人主人可以使用。`,
   "关机或 Bot 停止期间错过多次时，只补跑最近 6 小时内的最后一次。已发出的任务不会因暂停或删除而中断。",
+  "主人私聊可先发附件，核对后紧接着发 /cron add。每次执行重新核对原消息、当前会话、渠道和本地文件。核对失败会暂停任务。",
 ].join("\n");
 
 function clip(text, max) {
@@ -24,11 +25,12 @@ function clip(text, max) {
 export function formatJobLine(job) {
   const state = job.enabled ? `下次 ${formatLocalTime(job.nextRunAt)}` : (job.schedule?.kind === "once" && job.runCount ? "已执行完毕" : "已暂停");
   const last = job.lastStatus ? ` · 上次：${clip(job.lastStatus, 40)}` : "";
-  return `**#${job.id}** ${job.scheduleText} · ${state}${last}\n> ${clip(job.prompt, 80)}`;
+  const files = job.materials ? " · " + job.materials.references.length + " 份附件" : "";
+  return `**#${job.id}** ${job.scheduleText} · ${state}${files}${last}\n> ${clip(job.prompt, 80)}`;
 }
 
 // Handles every `/cron ...` command. Only the bot owner may use it (read-only owner check).
-export async function handleCronCommand({ event, command, cronJobs, isOwner, fireNow, sendText, sendMarkdown, now = () => Date.now() }) {
+export async function handleCronCommand({ event, command, cronJobs, isOwner, fireNow, sendText, sendMarkdown, captureFiles, now = () => Date.now() }) {
   const chatId = String(event?.chat_id || "");
   const messageId = String(event?.message_id || chatId);
   const reply = (text, suffix) => sendText(chatId, text, `cron-${suffix}`, messageId);
@@ -39,9 +41,10 @@ export async function handleCronCommand({ event, command, cronJobs, isOwner, fir
     return;
   }
 
-  const rest = String(command?.rest || "").trim();
+  const rest = String(command?.rest || "").trimStart();
   const sub = (rest.split(/\s+/)[0] || "list").toLowerCase();
-  const arg = rest ? rest.slice(rest.split(/\s+/)[0].length).trim() : "";
+  const tail = rest.slice(sub.length);
+  const arg = sub === "add" ? tail.trimStart() : tail.trim();
 
   switch (sub) {
     case "help":
@@ -70,6 +73,12 @@ export async function handleCronCommand({ event, command, cronJobs, isOwner, fir
         await reply("没有创建：无法识别当前聊天类型，请在单聊或群聊里重新发送。", "add-chat-type");
         return;
       }
+      let materials;
+      try { materials = await captureFiles?.(event); }
+      catch {
+        await reply("定时附件未能完整核对，任务没有创建。请在主人私聊中重新发送附件并核对清单。", "files-invalid");
+        return;
+      }
       const job = cronJobs.add({
         chatId,
         chatType,
@@ -77,8 +86,10 @@ export async function handleCronCommand({ event, command, cronJobs, isOwner, fir
         creatorUnionId: String(event?.sender_union_id || ""),
         schedule: parsed.schedule,
         prompt: parsed.prompt,
+        ...(materials && { materials }),
       });
-      await reply(`已创建定时任务 #${job.id}：${job.scheduleText}\n下次执行：${formatLocalTime(job.nextRunAt)}\n内容：${clip(job.prompt, 120)}`, "add-ok");
+      const scope = materials ? "\n每次执行携带 " + materials.references.length + " 份附件，仅限当前会话和渠道。请保留原文件。" : "";
+      await reply(`已创建定时任务 #${job.id}：${job.scheduleText}\n下次执行：${formatLocalTime(job.nextRunAt)}\n内容：${clip(job.prompt, 120)}${scope}`, "add-ok");
       return;
     }
     case "del":
@@ -109,7 +120,8 @@ export async function handleCronCommand({ event, command, cronJobs, isOwner, fir
         await reply(`本聊天没有编号为 ${arg || "（空）"} 的定时任务。`, "run-missing");
         return;
       }
-      await fireNow({ ...job, scheduledAt: now() });
+      try { await fireNow({ ...job, scheduledAt: now() }); }
+      catch (error) { if (error?.code !== "CRON_FILES_NOTIFIED") throw error; }
       return;
     }
     default:

@@ -525,15 +525,9 @@ export function createSessionInventory(deps = {}) {
       markSessionResumeFailure(current, resumeInfoByThread?.get(String(current.codexThreadId || "").trim()));
     }
 
-    let fallback = current
-      ? null
-      : chatState.sessions.find((session) => sessionHasRunnableCodexBinding(session, resumeInfoByThread));
-    let createdNew = false;
-    if (!fallback) {
-      fallback = createSessionData(current?.title || "新会话");
-      chatState.sessions.unshift(fallback);
-      createdNew = true;
-    }
+    // A visible historical thread is never an implicit continuation target.
+    const fallback = createSessionData(current?.title || "新会话");
+    chatState.sessions.unshift(fallback);
 
     const previousSessionId = chatState.currentSessionId || "";
     const previousThreadId = String(current?.codexThreadId || "").trim();
@@ -546,9 +540,9 @@ export function createSessionInventory(deps = {}) {
       previousThreadId,
       nextSessionId: fallback.id,
       nextThreadId: fallback.codexThreadId || "",
-      createdNew,
+      createdNew: true,
     });
-    return { changed: true, session: fallback, previous: current, createdNew };
+    return { changed: true, session: fallback, previous: current, createdNew: true };
   }
 
   async function syncChatSessionsWithCodex(chatId, options = {}) {
@@ -571,7 +565,7 @@ export function createSessionInventory(deps = {}) {
     });
 
     if (!chatState.sessions.some((session) => session.id === chatState.currentSessionId)) {
-      chatState.currentSessionId = chatState.sessions[0]?.id || "";
+      chatState.currentSessionId = "";
     }
 
     const runnableCurrent = ensureRunnableCurrent
@@ -719,6 +713,7 @@ export function createSessionInventory(deps = {}) {
 
   function threadListGroup(entry) {
     if (entry?._isCurrent) return "current";
+    if (entry?.lastFailure?.kind === "fork_history_missing") return "broken";
 
     const threadId = String(entry?.codexThreadId || "").trim();
     const flags = threadSourceFlags(entry);
@@ -759,6 +754,9 @@ export function createSessionInventory(deps = {}) {
   }
 
   function threadListStatusText(entry) {
+    if (entry?.lastFailure?.kind === "fork_history_missing") {
+      return (entry._isCurrent ? "当前异常" : "异常") + "：上次续接时缺少分支来源记录";
+    }
     const group = threadListGroup(entry);
     const flags = threadSourceFlags(entry);
     const threadId = String(entry?.codexThreadId || "").trim();
@@ -1495,7 +1493,7 @@ export function createSessionInventory(deps = {}) {
   }
 
   function appendHistory(session, role, content) {
-    const text = String(content || "").slice(0, 4000);
+    const text = role === "user" ? String(content ?? "") : String(content || "").slice(0, 4000);
     if (role === "user" && !session.initialGoal && text.trim()) {
       session.initialGoal = text.trim().slice(0, 1000);
     }

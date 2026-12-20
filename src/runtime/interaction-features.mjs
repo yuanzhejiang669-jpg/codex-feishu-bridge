@@ -4,6 +4,7 @@ import { handleCronCommand as runCronCommand } from "../commands/cron-command.mj
 import { createBotMenuHandler } from "../feishu/bot-menu.mjs";
 import { createCardActionHandler } from "../feishu/card-actions.mjs";
 import { createTaskInteractions } from "../commands/task-interactions.mjs";
+import { attachmentFingerprint } from "../commands/side-materials.mjs";
 import {
   buildDeleteConfirmCard,
   buildModelControlCard,
@@ -57,10 +58,14 @@ export function createInteractionFeatures(runtime) {
   function rememberRunPrompt(messageId, chatId, text, attachments = [], failed = false, originalMessageId = messageId) {
     const id = String(messageId || "").trim();
     const chat = String(chatId || "").trim();
-    const body = String(text || "").trim();
+    const body = String(text ?? "");
     if (!id || !chat || !body) return;
     if (runPrompts.has(id)) runPrompts.delete(id);
-    runPrompts.set(id, { chatId: chat, text: body, failed, originalMessageId, attachments: attachments.map(item => ({ ...item })) });
+    const stamps = attachments.map(item => {
+      try { return item.sideStamp || attachmentFingerprint(fs.lstatSync(item.path)); }
+      catch { return ""; }
+    });
+    runPrompts.set(id, { chatId: chat, text: body, failed, originalMessageId, stamps, attachments: attachments.map(item => ({ ...item })) });
     while (runPrompts.size > MAX_REMEMBERED_RUN_PROMPTS) {
       const oldest = runPrompts.keys().next().value;
       runPrompts.delete(oldest);
@@ -78,11 +83,12 @@ export function createInteractionFeatures(runtime) {
     const entry = runPrompts.get(String(messageId).trim());
     if (entry.failed || runtime.isMessageRecalled?.(entry.originalMessageId)) return null;
     const cutoff = Date.now() - (CONFIG.attachmentPendingTtlMs || 30 * 60_000);
-    for (const item of entry.attachments) {
+    for (const [index, item] of entry.attachments.entries()) {
       if (!item.path || !Number.isFinite(item.receivedAt) || item.receivedAt < cutoff || runtime.isMessageRecalled?.(item.messageId)) return null;
       try {
         const stat = fs.lstatSync(item.path);
-        if (!stat.isFile() || (item.sizeBytes && item.sizeBytes !== stat.size)) return null;
+        if (!stat.isFile() || (item.sizeBytes && item.sizeBytes !== stat.size) ||
+            entry.stamps[index] !== attachmentFingerprint(stat)) return null;
       } catch { return null; }
     }
     return { text, originalMessageId: entry.originalMessageId, attachments: entry.attachments.map(item => ({ ...item })) };
@@ -232,14 +238,23 @@ export function createInteractionFeatures(runtime) {
       cronJobs.setEnabled(job.chatId, job.id, false);
       throw new Error("创建者已不是机器人主人，任务已暂停");
     }
+    let selection;
+    try { selection = await tasks.scheduledInput(job); }
+    catch {
+      cronJobs.setEnabled(job.chatId, job.id, false);
+      const notice = "定时任务 #" + job.id + " 已暂停。附件、原消息或绑定无法核实，本次未提交。请核对原会话、渠道和下载文件。";
+      await runtime.sendText(job.chatId, notice, "cron-files", "cron-" + job.id + "-" + job.scheduledAt);
+      throw Object.assign(new Error(notice), { code: "CRON_FILES_NOTIFIED" });
+    }
     const anchor = await sendAnchor({
       receiveIdType: "chat_id",
       receiveId: job.chatId,
-      text: `⏰ 定时任务 #${job.id}（${job.scheduleText}）开始执行：${clip(job.prompt, 60)}`,
+      text: `⏰ 定时任务 #${job.id}（${job.scheduleText}）准备执行${job.materials ? '，含 ' + job.materials.references.length + ' 份附件' : ''}：${clip(job.prompt, 60)}`,
       dedupeKey: `cron:${job.id}:${job.scheduledAt}`,
     });
+    if (anchor.chatId !== job.chatId) throw new Error("定时任务聊天已变化，未提交。");
     enqueueSynthetic({
-      source: "cron",
+      ...selection, source: "cron",
       anchor,
       chatType: job.chatType,
       senderOpenId: job.creatorOpenId,
@@ -304,7 +319,8 @@ export function createInteractionFeatures(runtime) {
       await runtime.sendText(event.chat_id, "定时任务功能未开启（features.json 中 cronJobs 为 false）。", "cron-disabled", event.message_id);
       return;
     }
-    await runCronCommand({ event, command, cronJobs, isOwner, fireNow: fireCronJob, sendText: runtime.sendText, sendMarkdown: runtime.sendMarkdown });
+    await runCronCommand({ event, command, cronJobs, isOwner, fireNow: fireCronJob, captureFiles: tasks.captureCronFiles,
+      sendText: runtime.sendText, sendMarkdown: runtime.sendMarkdown });
   }
 
   // Called (synchronously) by handleEvent after every successful answer.

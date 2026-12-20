@@ -4,9 +4,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { createCommandRouter } from '../src/commands/router.mjs';
 import { createCodexSidebarSync } from '../src/codex/sidebar-sync.mjs';
+import { createCodexRunner } from '../src/codex/runner.mjs';
+import { deleteCodexThreadRows } from '../src/codex/sqlite-store.mjs';
+import { createSessionInventory } from '../src/sessions/inventory.mjs';
+import { runCardButtonElements } from '../src/feishu/cards/run-card-buttons.mjs';
+import { classifyCodexFailure, failureShortText } from '../src/logging/errors.mjs';
+import { sideFailure, sideNotice } from '../src/commands/side-failure.mjs';
 import { planCodexDeletion } from '../src/codex/deletion-plan.mjs';
 import { appendNativeLineage } from '../src/providers/context-handoff.mjs';
 import { nativeRefs } from '../src/sessions/delete-plan.mjs';
@@ -18,6 +25,10 @@ import { buildSyntheticEvent } from '../src/runtime/synthetic-events.mjs';
 const uuid = () => crypto.randomUUID();
 const json = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const write = (file, data) => fs.writeFileSync(file, JSON.stringify(data));
+function rollout(file, id, extra = {}) {
+  const head = JSON.stringify({ type: 'session_meta', payload: { id, history_mode: 'paginated', ...extra } }) + '\n';
+  fs.writeFileSync(file, file.endsWith('.zst') ? zlib.zstdCompressSync(Buffer.from(head)) : head);
+}
 const handoff = '[跨渠道会话上下文承接]\n本飞书会话刚从渠道 A 切换至 B。';
 const event = { chat_id: 'dm', chat_type: 'p2p', sender_id: 'owner', message_id: 'preview1' };
 const owner = { chatId: 'dm', chatType: 'p2p', senderId: 'owner', primaryOwnerOpenId: 'owner' };
@@ -49,7 +60,7 @@ function fixture(t) {
   const ids = [uuid(), uuid(), uuid()];
   const [previous, current, outside] = ids;
   const logs = ids.map((id, i) => path.join(home, i === 0 ? 'archived_sessions' : 'sessions', 'rollout-fixture-' + id + '.jsonl'));
-  logs.forEach((file) => fs.writeFileSync(file, '{}\n'));
+  logs.forEach((file, i) => rollout(file, ids[i]));
   sql(db, (conn) => {
     conn.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, title TEXT, cwd TEXT, archived INTEGER, rollout_path TEXT); CREATE TABLE thread_read_receipts (thread_id TEXT);");
     ids.forEach((id, i) => {
@@ -167,6 +178,7 @@ test('H72-01 compacted history and desktop catalog are previewed, removed and re
   const d = desktopFixture(f);
   const compressed = f.logs[0] + '.zst';
   fs.renameSync(f.logs[0], compressed);
+  rollout(compressed, f.previous);
   sql(f.db, (cx) => cx.prepare('UPDATE threads SET rollout_path=? WHERE id=?').run(compressed, f.previous));
   const keep = f.logs[1] + '.zst.bak';
   fs.writeFileSync(keep, 'unchanged');
@@ -206,7 +218,7 @@ test('H70-02 a restored desktop entry is residue, a compressed original or pendi
   const ghost = uuid(), original = uuid(), pending = uuid();
   for (const id of [ghost, original, pending]) d.insert(id);
   const archive = path.join(f.home, 'archived_sessions', 'rollout-' + original + '.jsonl.zst');
-  fs.writeFileSync(archive, 'keep');
+  rollout(archive, original);
   write(f.tombstones, { threads: { [ghost]: {}, [original]: {}, [pending]: {} } });
   f.chat.sessions.push({ id: 'pending', pendingProviderHandoff: { sourceNativeId: pending } });
   const plan = await f.deps.deletedCodexResidue();
@@ -272,6 +284,167 @@ test('H70-03 normalize generated previews but leave prompts, native names and cl
   await f.deps.ensureCodexDesktopSidebarIndexed(f.current);
   assert.equal(d.row(f.current).display_title, '手动名称');
   assert.equal(d.revision(), 1);
+});
+
+test('H84-01 native fork outside Bridge bindings blocks parent and history deletion, never the reverse', async t => {
+  const f = fixture(t);
+  const d = desktopFixture(f);
+  rollout(f.logs[2], f.outside, { forked_from_id: f.current, forked_from_ordinal_exclusive: 31 });
+  const text = await f.send('/delete', '1');
+  assert.match(text, /分支/);
+  assert.doesNotMatch(text, /\/confirm delete/);
+  assert.equal(f.deps.pendingDeleteConfirmations.size, 0);
+  await assert.rejects(f.deps.deleteCodexLocalThread(f.current), /分支/);
+  assert.ok(f.logs.every(file => fs.existsSync(file)));
+  assert.equal(d.revision(), 0);
+  assert.ok(d.row(f.current) && d.row(f.previous));
+  assert.equal(fs.existsSync(f.tombstones), false);
+  const child = await f.deps.previewCodexThreadFiles(f.outside);
+  await f.deps.deleteCodexLocalThread(f.outside, child);
+  assert.ok(fs.existsSync(f.logs[1]) && !fs.existsSync(f.logs[2]));
+  assert.match(await f.send('/delete', '1'), /一并删除/);
+});
+
+test('H84-01 optional native fork column protects a parent even before a child writes its file', async t => {
+  const f = fixture(t);
+  sql(f.db, cx => {
+    cx.exec('ALTER TABLE threads ADD COLUMN forked_from_id TEXT');
+    cx.prepare('INSERT INTO threads(id, forked_from_id) VALUES(?,?)').run(uuid(), f.current.toUpperCase());
+  });
+  assert.match(await f.send('/delete', '1'), /分支/);
+  assert.throws(() => deleteCodexThreadRows(f.db, f.current), /分支/);
+  assert.equal(sql(f.db, cx => cx.prepare('SELECT COUNT(*) n FROM thread_read_receipts').get().n), 3);
+});
+
+test('H84-01 S22 a compressed branch appearing after preview protects the entire selection and both indexes', async t => {
+  const f = fixture(t);
+  const d = desktopFixture(f);
+  const before = fs.readFileSync(f.index);
+  assert.match(await f.send('/delete', '1'), /一并删除/);
+  const child = uuid();
+  const file = path.join(f.home, 'archived_sessions', 'rollout-' + child + '.jsonl.zst');
+  rollout(file, child, { history_base: { thread_id: f.current, end_ordinal_exclusive: 4 } });
+  assert.match(await f.send('/confirm', 'delete 1'), /分支/);
+  assert.ok(f.logs.every(p => fs.existsSync(p)) && fs.existsSync(file));
+  assert.deepEqual(fs.readFileSync(f.index), before);
+  assert.equal(d.revision(), 0);
+  assert.equal(fs.existsSync(f.tombstones), false);
+  assert.equal(sql(f.history, cx => cx.prepare('SELECT COUNT(*) n FROM thread_items').get().n), 3);
+  assert.match(await f.send('/confirm', 'delete 1'), /不存在|过期/);
+});
+
+test('H84-01 recheck mirror-only and history dependencies even without a state row', async t => {
+  const f = fixture(t);
+  const mirror = path.join(f.root, 'mirror');
+  const folder = path.join(mirror, 'sessions');
+  fs.mkdirSync(folder, { recursive: true });
+  const api = createCodexSidebarSync({ ...f.deps, CONFIG: { ...f.deps.CONFIG, desktopCodexHome: mirror },
+    shouldMirrorDesktopCodexHome: true });
+  const approved = await api.previewCodexThreadFiles(f.previous);
+  const child = uuid();
+  rollout(path.join(folder, 'rollout-' + child + '.jsonl'), child, { forked_from_id: f.previous });
+  await assert.rejects(api.deleteCodexLocalThread(f.previous, approved), /分支/);
+  assert.ok(f.logs.every(p => fs.existsSync(p)));
+  rollout(f.logs[2], f.outside, { forked_from_id: f.previous });
+  assert.match(await f.send('/delete', '1'), /分支/);
+  assert.equal(fs.existsSync(f.tombstones), false);
+});
+
+test('H84-01 damaged metadata fails closed, ordinary text mentioning a parent is not lineage', async t => {
+  const f = fixture(t);
+  fs.appendFileSync(f.logs[2], JSON.stringify({ type: 'event_msg', payload: { forked_from_id: f.current } }) + '\n');
+  assert.match(await f.send('/delete', '1'), /一并删除/);
+  fs.writeFileSync(f.logs[2], '{"type":"session_meta","payload":');
+  assert.match(await f.send('/confirm', 'delete 1'), /分支/);
+  assert.ok(f.logs.every(p => fs.existsSync(p)));
+  assert.equal(fs.existsSync(f.tombstones), false);
+});
+
+test('H84-01 residue preserves source projections even if the source row and file are already gone', async t => {
+  const f = fixture(t);
+  const parent = uuid();
+  write(f.tombstones, { threads: { [parent]: {} } });
+  sql(f.history, cx => cx.prepare("INSERT INTO thread_items VALUES(?, 'keep')").run(parent));
+  const before = await f.deps.deletedCodexResidue();
+  assert.equal(before.length, 1);
+  rollout(f.logs[2], f.outside, { history_base: { thread_id: parent } });
+  assert.deepEqual(await f.deps.deletedCodexResidue(), []);
+  await assert.rejects(f.deps.deletedCodexResidue(before), /已变化/);
+  assert.equal(sql(f.history, cx => cx.prepare('SELECT COUNT(*) n FROM thread_items WHERE thread_id=?').get(parent).n), 1);
+});
+
+test('H84-01 durable native fork shares the deletion lock and rechecks the source after acquiring it', async t => {
+  const f = fixture(t);
+  const lock = path.join(f.home, '.codex-feishu-sidebar-sync.lock');
+  const child = uuid();
+  f.s.codexThreadProvider = 'openai';
+  let forks = 0, available = true;
+  const client = { child: { pid: 123 }, async request(method) {
+    if (method === 'thread/resume') return { thread: { id: f.current } };
+    assert.equal(method, 'thread/fork');
+    assert.equal(json(lock).pid, process.pid);
+    forks++;
+    return { thread: { id: child } };
+  } };
+  const deps = { ...f.deps, codexSidebarLockPath: lock, CONFIG: { ...f.deps.CONFIG, codexCli: { command: 'fixture' } },
+    effectiveSessionSettings: () => ({ provider: 'openai' }), findCodexProvider: () => ({ id: 'openai' }),
+    codexProviderConfig: { readCodexConfigText: () => '' }, appServerResumeParams: () => ({}), appServerStartParams: () => ({}),
+    loadCodexThreadResumeInfo: async () => ({ resumeable: !fs.existsSync(lock) || available }),
+    appServerPool: { acquire: async () => ({ client, ensureInitialized: async () => ({ result: {} }), release: async () => {} }) },
+  };
+  Object.assign(deps, createCodexSidebarSync(deps));
+  const runner = createCodexRunner(deps);
+  assert.equal((await runner.forkCodexSession(f.s)).codexThreadId, child);
+  assert.equal(fs.existsSync(lock), false);
+  available = false;
+  await assert.rejects(runner.forkCodexSession(f.s), /源会话已变化/);
+  assert.equal(forks, 1);
+  assert.equal(fs.existsSync(lock), false);
+  write(lock, { pid: process.pid, startedAt: Date.now() - 61000 });
+  fs.utimesSync(lock, new Date(1), new Date(1));
+  await assert.rejects(deps.withCodexSidebarLock(() => assert.fail('lock stolen')), /timed out/);
+  assert.equal(json(lock).pid, process.pid);
+});
+
+test('H84-02 missing source rollout preserves the child, reports a distinct failure and never queues a replay', async () => {
+  const parent = uuid(), child = uuid(), requests = [];
+  const session = { codexThreadId: child, codexThreadProvider: 'openai', messages: [{ role: 'user', content: 'keep' }] };
+  const client = { child: { pid: 123 }, drainNotifications: () => 0,
+    async request(method) {
+      requests.push(method);
+      throw Object.assign(new Error('invalid paginated history lineage for ' + parent + ': missing source rollout'), { method, code: -32600 });
+    } };
+  const runner = createCodexRunner({
+    CONFIG: { runMode: 'auto', codexCli: { command: 'fixture' } },
+    userTextFromContent: text => text, saveSessions() {}, providerSwitcher: { recover: async () => {} },
+    effectiveSessionSettings: () => ({ provider: 'openai' }), findCodexProvider: () => ({ id: 'openai' }),
+    codexProviderConfig: { readCodexConfigText: () => '' }, activeCodexJobs: new Map(), stoppedJobs: new Set(),
+    log() {}, assertReasoningSupported: s => s, serviceTierPlanForTurnSettings: () => ({}),
+    appServerStartParams: () => ({}), loadCodexThreadResumeInfo: () => ({ resumeable: true }), markRunError() {},
+    shouldRetryWithoutServiceTier: () => false, shouldRecoverCodexRun: () => false,
+    appServerPool: { stats: () => ({}), acquire: async () => ({ client,
+      ensureInitialized: async () => ({ result: {}, durationMs: 0 }), release: async () => {} }) },
+  });
+  const before = structuredClone(session);
+  await assert.rejects(runner.runCodex({ ...event, content: 'new' }, session, { session, meta: {}, blocks: [] }), error => {
+    const failure = classifyCodexFailure(error);
+    assert.equal(failure.kind, 'fork_history_missing');
+    assert.equal(failure.recoverable, false);
+    assert.match(failureShortText(failure), /保留.*\/fork summary/);
+    assert.doesNotMatch(failureShortText(failure), /\/delete/);
+    assert.equal(sideFailure(error), failure.kind);
+    assert.ok(!sideNotice(failure.kind, '恢复', 'ref').includes(parent));
+    const buttons = JSON.stringify(runCardButtonElements({ event, terminal: 'error', failure, retryable: true }, { features: { cardButtons: true } }));
+    assert.match(buttons, /会话列表/);
+    assert.doesNotMatch(buttons, /重试|继续/);
+    const inventory = createSessionInventory({});
+    assert.match(inventory.threadListStatusText({ ...session, lastFailure: failure }), /缺少分支来源/);
+    return true;
+  });
+  assert.deepEqual(requests, ['thread/resume']);
+  assert.equal(session.codexThreadId, child);
+  assert.deepEqual(session.messages, before.messages);
+  assert.deepEqual(session.pendingNativeInputs, []);
 });
 
 test('H70-01 Codex removes the whole confirmed lineage, projections and hints, keeping unrelated data', async (t) => {
@@ -527,7 +700,7 @@ test('H70-01 approved history is removed in both configured Homes, or neither wh
   const folder = path.join(mirror, 'archived_sessions');
   fs.mkdirSync(folder, { recursive: true });
   const counterpart = path.join(folder, path.basename(f.logs[0]));
-  fs.writeFileSync(counterpart, 'counterpart');
+  rollout(counterpart, f.previous);
   const mirrorApi = createCodexSidebarSync({ ...f.deps, CONFIG: { ...f.deps.CONFIG, desktopCodexHome: mirror },
     shouldMirrorDesktopCodexHome: true });
   const files = await mirrorApi.previewCodexThreadFiles(f.previous);

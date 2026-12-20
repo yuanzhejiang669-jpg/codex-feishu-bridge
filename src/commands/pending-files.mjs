@@ -51,7 +51,7 @@ export function createPendingFiles({ runtime, materials, id, allowed, current, s
     const files = store.cleanup(chat);
     if (!files.length) {
       if (reopen) await reply(event, store.hasInFlightDownloads(chat)
-        ? "正在接收附件，完成后会显示清单。" : "普通聊天没有暂存附件。计划、插问和补充要求的附件请在各自清单中核对。");
+        ? "正在接收附件，完成后会显示清单。" : "普通聊天没有暂存附件。目标、计划、追问、插问和补充要求的附件请在各自清单中核对。");
       return true;
     }
     // An older delayed acknowledgement may have lost its batch to a form.

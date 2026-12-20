@@ -64,7 +64,9 @@ test("v0.10.44 doc comments: only an explicit human @mention is handled", () => 
 
 test("v0.10.44 doc comments: text extraction, comment lookup, prompt and reply formatting", () => {
   const reply = batchQueryResult().data.items[0].reply_list.replies[1];
-  assert.equal(extractReplyText(reply, { botOpenId: "ou_bot" }), "帮我核对并改写得更简洁 @ou_colleague");
+  assert.equal(extractReplyText(reply, { botOpenId: "ou_bot" }), " 帮我核对并改写得更简洁 @ou_colleague");
+  assert.equal(extractReplyText({ content: { elements: [text("@scope/name\n  token: demo\t"), text("\n\ncode  ")] } }),
+    "@scope/name\n  token: demo\t\n\ncode  ");
   assert.equal(extractReplyText({ content: { elements: [{ type: "docs_link", docs_link: { url: "https://x.feishu.cn/docx/a" } }] } }), "https://x.feishu.cn/docx/a");
   assert.equal(extractReplyText(null), "");
   assert.equal(pickComment(batchQueryResult(), "c_1").quote.startsWith("第三季度"), true);
@@ -75,6 +77,9 @@ test("v0.10.44 doc comments: text extraction, comment lookup, prompt and reply f
   assert.match(local, /划词评论/);
   assert.match(local, /「原文片段」/);
   assert.match(local, /- ou_a：早先的回复/);
+  const block = "\t  token: code\r\n\n".repeat(400) + "尾部 \t";
+  const entire = buildDocCommentPrompt({ quote: block, thread: [{ text: block }], request: block });
+  assert.equal(entire.split(block).length, 4);
   assert.match(local, /本次请求：\n改简洁/);
   assert.match(local, /不要自己调用评论接口回帖/);
   const whole = buildDocCommentPrompt({ fileType: "docx", fileToken: "t", quote: "ignored", isWhole: true, request: "" });
@@ -124,7 +129,7 @@ test("v0.10.44 doc comments: owner mention starts one run in the owner's DM", as
   assert.equal(h.synthetic[0].senderOpenId, "ou_owner");
   assert.match(h.synthetic[0].text, /「第三季度营收同比增长 12%，主要来自海外市场。」/);
   assert.match(h.synthetic[0].text, /- ou_colleague：这段数据对吗？/);
-  assert.match(h.synthetic[0].text, /本次请求：\n帮我核对并改写得更简洁 @ou_colleague/);
+  assert.match(h.synthetic[0].text, /本次请求：\n 帮我核对并改写得更简洁 @ou_colleague/);
   assert.equal(h.handler.pendingCount(), 1);
 
   await h.handler.handle({ ...EVENT, event_id: "evt_doc_dup" });

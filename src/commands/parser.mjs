@@ -1,7 +1,6 @@
 export function normalizeUserContent(content) {
-  return String(content || "")
-    .replace(/^@\S+\s*/u, "")
-    .trim();
+  // A leading @, indentation and trailing newlines can be part of the prompt.
+  return String(content ?? "");
 }
 
 const CODEX_BRIDGE_COMMANDS = new Set([
@@ -39,21 +38,24 @@ export function needsEngineQueue(engine, command) {
   return command.name === "/model" && (subcommand === "test" || (engine === "codex" && subcommand === "check"));
 }
 
-export function parseCommand(content, { extractText = null, engine = 'codex' } = {}) {
-  const text = (typeof extractText === "function" ? extractText(content) : "") || normalizeUserContent(content);
+const promptCommands = new Set(["/goal", "/steer", "/plan", "/btw", "/side", "/cron", "/compact"]);
+
+export function parseCommand(content, { extractText = null, engine = 'codex', group = false } = {}) {
+  const raw = typeof extractText === "function" ? extractText(content) : normalizeUserContent(content);
+  // Only group routing has a leading mention. Never interpret an @ in a DM
+  // or an indented code example as a Bridge command.
+  const text = group ? raw.replace(/^@\S+\s+/u, "").trimStart() : raw;
   if (!text.startsWith("/")) return null;
-  const [nameRaw, ...rest] = text.split(/\s+/);
+  const nameRaw = text.match(/^\S+/u)[0];
   const name = nameRaw.toLowerCase();
-  if (INTERACTIVE_COMMANDS.has(name)) {
-    return { name, rest: text.slice(nameRaw.length).trim(), text };
+  if (!INTERACTIVE_COMMANDS.has(name)) {
+    // Anything outside the Bridge grammar stays on the native skill path.
+    if (engine === 'claude' && !CLAUDE_BRIDGE_COMMANDS.has(name)) return null;
+    if (engine === 'antigravity' && !ANTIGRAVITY_BRIDGE_COMMANDS.has(name)) return null;
+    if (engine === 'codex' && !CODEX_BRIDGE_COMMANDS.has(name)) return null;
   }
-  // Native engine skills and slash commands travel through the regular queued turn.
-  if (engine === 'claude' && !CLAUDE_BRIDGE_COMMANDS.has(nameRaw.toLowerCase())) return null;
-  if (engine === 'antigravity' && !ANTIGRAVITY_BRIDGE_COMMANDS.has(nameRaw.toLowerCase())) return null;
-  if (engine === 'codex' && !CODEX_BRIDGE_COMMANDS.has(nameRaw.toLowerCase())) return null;
-  return {
-    name: nameRaw.toLowerCase(),
-    rest: rest.join(" ").trim(),
-    text,
-  };
+  // One separator (including CRLF) belongs to the command. The rest belongs
+  // to the user. Do not split and reconstruct a potentially very long prompt.
+  const rest = text.slice(nameRaw.length).replace(/^(?:\r\n|\s)/u, "");
+  return { name, rest: promptCommands.has(name) ? rest : rest.trim(), text };
 }

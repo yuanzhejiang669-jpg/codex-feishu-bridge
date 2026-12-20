@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { forkProtectionError } from "./fork-lineage.mjs";
 
 function openDb(dbPath, { readOnly = false } = {}) {
   const db = new DatabaseSync(dbPath, { readOnly });
@@ -262,6 +263,10 @@ export function deleteCodexThreadRows(dbPath, threadId) {
 
     db.exec("BEGIN IMMEDIATE;");
     inTx = true;
+    if (columnsOf("threads").has("forked_from_id") &&
+        db.prepare("SELECT 1 FROM threads WHERE forked_from_id = ? COLLATE NOCASE LIMIT 1").get(id)) {
+      throw forkProtectionError();
+    }
     for (const stmt of statements) {
       db.prepare(stmt.sql).run(...stmt.params);
     }

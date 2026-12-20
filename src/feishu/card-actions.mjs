@@ -178,6 +178,7 @@ export function parseRunButtonAction(event) {
   const chatType = String(value.chat_type || "");
   if (!runMessageId || !chatId || !["p2p", "group"].includes(chatType)) return null;
   if (event?.chat_id && String(event.chat_id) !== chatId) return null;
+  if (event.chat_type && event.chat_type !== chatType) return null;
   if (TASK_ACTIONS.has(action) && (chatType !== "p2p" || !event.chat_id || !event.message_id)) return null;
   const operatorUnionId = String(event?.operator_union_id || event?.operator?.union_id || "").trim();
   const chatScoped = value.scope === "chat";
@@ -378,7 +379,7 @@ export function createCardActionHandler({
     if (parsed.action === "retry") {
       const promptText = getRetryInput
         ? getRetryInput(parsed.runMessageId, parsed.chatId)?.text
-        : getRunPrompt?.(parsed.runMessageId, parsed.chatId)?.trim();
+        : getRunPrompt?.(parsed.runMessageId, parsed.chatId);
       if (!promptText) {
         await notify(parsed.chatId, "无法完整读取原消息，请将原文和附件一起重发。", parsed.cardMessageId || parsed.runMessageId);
         return;

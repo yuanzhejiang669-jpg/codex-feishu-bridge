@@ -94,7 +94,7 @@ for (const engine of engines) {
       assert.equal(parseCommand(cmd, { engine }).name, cmd);
     }
     assert.equal(parseCommand("/custom-skill 123", { engine }), null);
-    assert.equal(parseCommand("/btw  a\n   b", { engine }).rest, "a\n   b");
+    assert.equal(parseCommand("/btw  a\n   b", { engine }).rest, " a\n   b");
     assert.ok(LEVEL_A_COMMANDS.has("/btw"));
     assert.equal(needsEngineQueue(engine, { name: "/compact" }), engine !== "antigravity");
     const state = f.start();
@@ -171,6 +171,30 @@ for (const engine of engines) {
     assert.match(JSON.parse(f.queued[0].content).text, /课题/);
   });
 
+  test(engine + " H84-09 repeated plan edits and confirmation keep every literal user block in order", async t => {
+    const f = fixture(t, engine);
+    const inputs = ["original", "revision-1", "revision-2"].map(id =>
+      " \t@" + id + "  token: example\r\n\n" + "    🧩\t# code\n".repeat(750) + id + "\t \r\n");
+    await f.cmd("/plan " + inputs[0]);
+    for (const value of inputs.slice(1)) {
+      await f.click(button(f.cards.at(-1).body.elements, "调整方案"));
+      await f.type(input(f), value);
+      f.advance(3500);
+    }
+    assert.equal(f.queued.length, 0);
+    const last = f.questions.at(-1);
+    await f.click(button(f.cards.at(-1).body.elements, "确认执行"));
+    assert.equal(f.queued.length, 1);
+    for (const text of [last.prompt, last.inheritedPrompt, JSON.parse(f.queued[0].content).text]) {
+      let offset = 0;
+      for (const value of inputs) {
+        const index = text.indexOf(value, offset);
+        assert.ok(index >= offset, "missing or reordered original / revision");
+        offset = index + value.length;
+      }
+    }
+  });
+
   test(engine + " · fork keeps files shared without copying parent delete targets or the goal", async t => {
     const f = fixture(t, engine);
     await f.cmd("/fork 科普版");
@@ -187,6 +211,76 @@ for (const engine of engines) {
     assert.match(f.output.at(-1), /\/resume dedec011/);
   });
 }
+
+for (const engine of engines) {
+  test(engine + " H84-14 oversized side answers are sent once with a usable follow-up and intact context", async t => {
+    const f = fixture(t, engine);
+    const question = "  @前文 \n   token: " + "技术说明".repeat(3200) + "\r\n  ";
+    const answer = "RESULT_BEGIN\n" + "内容🧩\n\t".repeat(4800) + "RESULT_END";
+    f.service = async () => answer;
+    await f.cmd("/btw " + question);
+    assert.deepEqual(f.output, [answer]);
+    const card = f.cards.at(-1);
+    assert.ok(Buffer.byteLength(JSON.stringify(card)) <= 28000);
+    await f.click(button(card.body.elements, "继续插问"));
+    f.service = async () => "OK";
+    await f.type(input(f), "接着说");
+    assert.equal(f.questions.length, 2);
+    for (const literal of [question, answer, "接着说"]) assert.ok(f.questions[1].prompt.includes(literal));
+  });
+}
+
+test("H84-09 huge plans keep actionable previews, full inspection and the exact confirmed text", async t => {
+  const f = fixture(t);
+  const request = "\t@name\r\n    token: " + "example".repeat(5000) + "\n  ";
+  const plan = "PLAN_BEGIN\n" + '中文🧩\n\t"\\'.repeat(10000) + "PLAN_END";
+  f.service = async () => plan;
+  await f.cmd("/plan " + request);
+  const card = f.cards.at(-1);
+  assert.ok(Buffer.byteLength(JSON.stringify(card)) <= 28000);
+  assert.match(JSON.stringify(card), /\/plan full/);
+  await f.cmd("/plan full");
+  assert.ok(f.output.at(-1).includes(plan));
+  assert.equal(f.queued.length, 0);
+  await f.click(button(card.body.elements, "确认执行"));
+  const text = JSON.parse(f.queued[0].content).text;
+  assert.ok(text.includes(request) && text.includes(plan));
+});
+
+test("H84-10 a native length rejection offers a one-shot private send, preserving literal slash text", async t => {
+  const f = fixture(t);
+  const objective = "/delete 1\n" + "🧩".repeat(4500) + "\n    token: 示例\t  ";
+  const state = { event: { ...base }, session: f.session, goalMode: true, submittedObjective: objective,
+    terminal: "error", failure: { kind: "goal_limit" } };
+  f.tasks.prepareRun(state);
+  const view = f.grid(state);
+  assert.ok(!JSON.stringify(view).includes("token: 示例"));
+  assert.equal(f.queued.length, 0);
+  const submit = button(view, "单次发送");
+  assert.ok(submit);
+  await f.click(submit, { operator_id: "ou_other" });
+  assert.equal(f.queued.length, 0);
+  await f.click(submit);
+  assert.equal(f.queued.length, 1);
+  assert.equal(f.queued[0].literalPrompt, true);
+  assert.equal(JSON.parse(f.queued[0].content).text, objective);
+  f.advance(60000);
+  await f.click(submit);
+  assert.equal(f.queued.length, 1);
+});
+
+test("H84-11 explicit model refusal never becomes an executable plan or a Bridge content rejection", async t => {
+  for (const engine of engines) {
+    const f = fixture(t, engine);
+    f.service = async ({ onInputStage }) => { onInputStage("refused"); return "model-response-marker"; };
+    await f.cmd("/plan token: 示例");
+    const display = JSON.stringify([f.output, f.cards]);
+    assert.match(display, /模型明确拒绝/);
+    assert.match(display, /model-response-marker/);
+    assert.doesNotMatch(display, /确认执行/);
+    assert.equal(f.queued.length, 0);
+  }
+});
 
 test("stale plan tokens, changed history, untrusted sender, cross-chat and reset are rejected", async t => {
   const f = fixture(t);
@@ -291,18 +385,66 @@ test("native changes are isolated, page safely, export faithfully and remove tem
   assert.equal(f.tasks.hasChanges(cid, f.session), false);
 });
 
-test("sensitive files, credential-like content and huge patches cannot leak via pagination or download", () => {
-  const s = parseChanges(patch(".env.local") + patch("bot.json") + patch("auth.json") + patch("key.js", "+password = 'not-a-real-value'\n") + patch("clean.js"));
-  assert.equal(s.hidden, 4);
+test("H84-06 configuration examples are visible, system key stores and binary data have explicit omissions", () => {
+  const names = [".env.local", "bot.json", "auth.json", ".codex/config.toml", "settings.local.json", ".ssh/config", ".npmrc",
+    "example.key", "credentials/schema.bin", "credentials/format.json", "antigravity-provider-credentials/readme.md"];
+  const plain = names.map(name => patch(name, "+password = 'not-a-real-value'\n+secret: 示例字段\n")).join("");
+  const config = parseChanges(plain);
+  assert.deepEqual(config.files.map(file => file.name), names);
+  assert.equal(changeText(config), plain);
+  assert.ok(button(changeCard(base, { ...config, id: "1234567890abcdef" }, 0, 0).body.elements, "下载补丁"));
+  const s = parseChanges(patch("lark-secret.bin") + patch("provider-secret.bin") + patch(".codex/auth.json") +
+    patch(".ssh/id_ed25519") + patch("clean.js") + "diff --git a/a.png b/a.png\nBinary files a/a.png and b/a.png differ\n");
+  assert.equal(s.hidden, 5);
   assert.equal(s.files.length, 1);
-  assert.ok(!changeText(s).includes("password"));
+  assert.equal(s.keyFiles, 4);
+  assert.equal(changeText(s), patch("clean.js"));
   const view = changeCard(base, { ...s, id: "1234567890abcdef" }, 0, 0);
+  assert.match(JSON.stringify(view), /已跳过 4 项系统密钥文件.*二进制/);
   assert.equal(button(view.body.elements, "下载补丁"), undefined);
+  for (const dir of ["provider-credentials", "claude-provider-credentials", "antigravity-provider-credentials", "antigravity-account-credentials"]) {
+    assert.equal(parseChanges(patch(dir + "/sample.bin")).keyFiles, 1);
+  }
   assert.equal(parseChanges(patch("x", "x".repeat(450000))).partial, true);
   assert.equal(parseChanges(""), null);
   assert.equal(changeCard(base, s, 1, 1), null);
   const xml = parseChanges(patch("view.md", "+```\n+<at id=all></at>\n"));
   assert.match(changeCard(base, xml, 0, 0).body.elements[3].content, /^`{4}diff/);
+});
+
+for (const engine of ["codex", "claude", "antigravity"]) {
+  test(engine + " H84-05 private plan, side questions and recap keep literal technical text", async t => {
+    const f = fixture(t, engine);
+    const text = "secret: 示例一 token: 示例二 cookie: 示例三";
+    f.source.messages.push({ role: "user", content: text });
+    f.service = async () => "请核对 " + text;
+    await f.cmd("/btw " + text);
+    assert.match(f.questions.at(-1).prompt, /secret: 示例一 token: 示例二 cookie: 示例三/);
+    assert.ok(f.output.at(-1).includes(text));
+    await f.cmd("/recap");
+    assert.ok(f.questions.at(-1).prompt.includes(text));
+    assert.ok(f.output.at(-1).includes(text));
+    await f.cmd("/plan " + text);
+    assert.ok(JSON.stringify(f.cards.at(-1)).includes(text));
+    assert.ok(!JSON.stringify(f.cards).includes("已隐藏可能含凭据的内容"));
+    const confirm = button(f.cards.at(-1).body.elements, "确认执行");
+    assert.ok(!JSON.stringify(confirm).includes(text));
+    await f.click(confirm);
+    assert.ok(JSON.parse(f.queued.at(-1).content).text.includes(text));
+  });
+}
+
+test("H84-06 omitted-only private diff explains the exclusion and group requests cannot retrieve the preview", async t => {
+  const f = fixture(t);
+  const state = f.start();
+  state.captureChange(patch("lark-secret.bin", "+virtual-test-payload\n"));
+  state.terminal = "done";
+  f.tasks.finishRun(state);
+  await f.cmd("/diff");
+  assert.match(f.output.at(-1), /跳过 1 项系统密钥文件/);
+  await f.cmd("/diff download", { chat_type: "group" });
+  assert.equal(f.deliveries.length, 0);
+  assert.doesNotMatch(JSON.stringify([f.output, f.cards]), /virtual-test-payload/);
 });
 
 test("Claude and ACP require completed successful edit evidence, and respect ACP updates without content", () => {
@@ -450,7 +592,7 @@ test("H74-02 all engines can issue a structured choice without tool permission, 
     let count = 0;
     f.service = async ({ prompt }) => {
       if (++count === 1) return JSON.stringify({ question:"准备几页？", choices:["十页","六页"] });
-      assert.match(prompt, /"selection":"六页"/);
+      assert.ok(prompt.includes("用户选择\n六页"));
       return "汇报共六页。";
     };
     const p = f.cmd("/plan 论文汇报");
@@ -515,10 +657,15 @@ test("More is a short 3x3 menu; full panel and native goal submission remain rea
     assert.deepEqual(rows(grid).map(x => x.length), [3, 3, 3]);
     assert.ok(button(buildQuickActionsCard(opts).body.elements,"清空重置"));
     await f.click(button(grid, "持续执行"));
-    await f.type(input(f), "做完所有核对步骤");
+    const goal = "  \t核对示例字段\r\n  secret: 配置说明\n  token: 计数示例\n  cookie: 字段说明\n    ";
+    await f.type(input(f), goal);
     assert.equal(f.queued.length, 0);
+    assert.equal(f.cards.at(-1).body.elements[0].text.content, goal);
     await f.click(button(f.cards.at(-1).body.elements, "开始执行"));
-    assert.equal(JSON.parse(f.queued[0].content).text, "/goal 做完所有核对步骤");
+    const command = JSON.parse(f.queued[0].content).text;
+    assert.equal(command, "/goal " + goal);
+    if (engine === "codex") assert.equal(parseCommand(command, { engine }).rest, goal);
+    else assert.equal(parseCommand(command, { engine }), null);
     assert.ok(f.tasks.matches(f.queued[0], f.session));
   }
 });

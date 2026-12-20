@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
 import vm from "node:vm";
+import { redactSecrets, registerInjectedSecrets } from "../src/logging/secret-values.mjs";
+import { randomUUID } from "node:crypto";
 import { chatIdOf, eventIdOf, messageIdOf } from "../src/feishu/events.mjs";
 import { extractCardContent, isCardEvent, parseEventCommand, prepareCardEvent } from "../src/feishu/card-content.mjs";
 import { parseCommand } from "../src/commands/parser.mjs";
@@ -79,16 +81,21 @@ function handlerHarness(enrich = async (event) => event) {
   const source = fs.readFileSync(new URL("../codex-feishu-bridge.mjs", import.meta.url), "utf8");
   const start = source.indexOf("async function handleEvent(");
   const end = source.indexOf("  await syncChatSessionsWithCodex(", start);
-  const calls = { sent: [], downloads: 0, commands: 0, pendingTaken: 0 };
+  const calls = { sent: [], downloads: 0, commands: 0, pendingTaken: 0, previews: [] };
   const context = {
+    bridgeRuntime: { interactionFeatures: { tasks: { beforeMessage: async () => true } } },
+    redactSecrets,
     messageIdOf, eventIdOf, chatIdOf, prepareCardEvent, parseEventCommand,
     parseCommand: (content) => parseCommand(JSON.parse(content).text),
     userTextFromContent: (content) => JSON.parse(content).text,
     isMessageRecalled: () => false, rememberEvent: () => false,
-    enrichEvent: enrich, attachSenderUnionId: async (event) => event, log: () => {}, stats: { events: 0, commands: 0 },
+    enrichEvent: enrich, attachSenderUnionId: async (event) => event,
+    log: (_level, _name, data) => { if (data?.contentPreview) calls.previews.push(data.contentPreview); },
+    stats: { events: 0, commands: 0 },
     sendText: async (...args) => calls.sent.push(args),
     downloadImageAttachments: async () => { calls.downloads++; return []; },
     downloadFileAttachments: async () => { calls.downloads++; return []; },
+    downloadAllAttachments: async () => { calls.downloads++; return []; },
     takePendingAttachments: () => { calls.pendingTaken++; return []; },
     withAttachmentLock: async (_chatId, fn) => fn(),
     prepareCommandAttachments: async () => {},
@@ -97,6 +104,16 @@ function handlerHarness(enrich = async (event) => event) {
   const handle = vm.runInNewContext(`(${source.slice(start, end)} return { event, userContent };\n})`, context);
   return { handle, calls };
 }
+
+test("H84-07 log preview redacts the exact secret before clipping without changing the actual input", async () => {
+  const key = randomUUID();
+  registerInjectedSecrets({ FEISHU_APP_SECRET: key });
+  const text = "cookie: example " + "a".repeat(90) + key;
+  const harness = handlerHarness();
+  const result = await harness.handle({ message_id: "om_technical", chat_id: "oc_1", message_type: "text", content: JSON.stringify({ text }) });
+  assert.equal(result.userContent, text);
+  assert.deepEqual(harness.calls.previews, [text.replace(key, "[redacted]")]);
+});
 
 test("real message handler accepts enriched forwarded cards and does not download quoted image keys", async () => {
   const harness = handlerHarness(async (event) => ({ ...event, content: '<card title="结果">/stop\n![图](img_quoted_key)</card>' }));

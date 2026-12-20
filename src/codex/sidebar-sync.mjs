@@ -20,6 +20,7 @@ import {
 import { codexRolloutId, nativeRefs, requireSamePlan } from "../sessions/delete-plan.mjs";
 import { discoverCodexHomeRegistry } from "../sessions/codex-home-registry.mjs";
 import { protectedCodexReferences } from "./deletion-plan.mjs";
+import { forkProtectionError, referencedForkSources } from "./fork-lineage.mjs";
 import {
   archiveCatalogSnapshot, desktopCatalogSnapshot, desktopHints, desktopThreadPinned, normalizeDesktopTitle, removeDesktopEntry,
 } from "./desktop-catalog.mjs";
@@ -30,6 +31,7 @@ import {
   writeJsonFileAtomicSync,
 } from "../utils/json.mjs";
 import { safeJson } from "../logging/errors.mjs";
+import { isProcessAlive } from "../runtime/process-runner.mjs";
 
 export function createCodexSidebarSync(deps = {}) {
   const {
@@ -216,7 +218,13 @@ export function createCodexSidebarSync(deps = {}) {
         if (fd !== null || !["EEXIST", "EACCES", "EPERM"].includes(error?.code)) throw error;
         try {
           const stat = fs.statSync(lockPath);
-          if (Date.now() - stat.mtimeMs > 30_000) fs.rmSync(lockPath, { force: true });
+          // A native fork may legitimately take longer than 30 seconds.
+          if (Date.now() - stat.mtimeMs > 30_000) {
+            const owner = readJsonFile(lockPath);
+            if (!isProcessAlive(owner?.pid) && fs.statSync(lockPath).mtimeMs === stat.mtimeMs) {
+              fs.rmSync(lockPath, { force: true });
+            }
+          }
         } catch {}
         await delay(100);
       } finally {
@@ -1009,10 +1017,11 @@ export function createCodexSidebarSync(deps = {}) {
         const dir = stack.pop();
         for (const file of fs.readdirSync(dir, { withFileTypes: true })) {
           const target = path.join(dir, file.name);
+          if (!ids && file.isSymbolicLink()) throw new Error("会话目录包含链接，无法核实分支来源，已拒绝删除。");
           if (file.isDirectory() && !file.isSymbolicLink()) stack.push(target);
           else {
             const id = codexRolloutId(file.name);
-            if (id && ids.has(id)) files.push(resolveSafeCodexRolloutPath(target, id, codexHome));
+            if (id && (!ids || ids.has(id))) files.push(resolveSafeCodexRolloutPath(target, id, codexHome));
           }
         }
       }
@@ -1025,17 +1034,56 @@ export function createCodexSidebarSync(deps = {}) {
     return id ? scanRollouts(codexHome, new Set([id])) : [];
   }
 
-  async function threadFilesInHome(id, home, found) {
-    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) throw new Error("Codex 线程 ID 无效。");
-    const paths = codexHomeResourcePaths(home);
+  function checkDeletionIndexes(paths) {
+    const home = paths.codexHome;
+    if (fs.lstatSync(home, { throwIfNoEntry: false })?.isSymbolicLink()) throw forkProtectionError(true);
     const databases = [paths.stateDbPath, paths.historyDbPath, ...auxiliaryStores.map((name) => path.join(home, name))];
     for (const file of [paths.sessionIndexPath, paths.globalStatePath, paths.deletedThreadsPath,
       ...databases.flatMap((db) => [db, db + "-wal", db + "-shm", db + "-journal"])]) {
       const st = fs.lstatSync(file, { throwIfNoEntry: false });
       if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1)) throw new Error("Codex 索引路径异常，已拒绝删除。");
     }
+  }
+
+  // A cache belongs to one preview only. Confirmation and the locked delete
+  // each take fresh snapshots, including unindexed and archived forks.
+  async function forkSnapshot(paths, cache) {
+    const home = paths.codexHome;
+    checkDeletionIndexes(paths);
+    if (cache?.has(home)) return cache.get(home);
+    const scan = () => scanRollouts(home, null).sort().map(file => {
+      const st = fs.lstatSync(file, { bigint: true });
+      return [file, String(st.dev), String(st.ino), String(st.mtimeNs), String(st.size)];
+    });
+    const stamp = scan();
+    const files = stamp.map(([file]) => file);
+    const parents = await referencedForkSources(files);
+    requireSamePlan(stamp, scan());
+    checkDeletionIndexes(paths);
+    const columns = querySqliteTableColumns(paths.stateDbPath, "threads");
+    if (columns.has("forked_from_id")) {
+      for (const row of sqliteQueryAll(paths.stateDbPath, "SELECT DISTINCT forked_from_id FROM threads WHERE forked_from_id IS NOT NULL")) {
+        parents.add(String(row.forked_from_id).toLowerCase());
+      }
+    }
+    const byId = new Map();
+    for (const file of files) {
+      const id = codexRolloutId(file);
+      if (!byId.has(id)) byId.set(id, []);
+      byId.get(id).push(file);
+    }
+    const snapshot = { byId, parents };
+    cache?.set(home, snapshot);
+    return snapshot;
+  }
+
+  async function threadFilesInHome(id, home, cache) {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) throw new Error("Codex 线程 ID 无效。");
+    const paths = codexHomeResourcePaths(home);
+    const { byId, parents } = await forkSnapshot(paths, cache);
+    if (parents.has(id.toLowerCase())) throw forkProtectionError();
     const row = sqliteQueryAll(paths.stateDbPath, "select * from threads where id = ? limit 1", [id])[0];
-    const files = new Set(found ?? findRolloutFilesForThread(id, home));
+    const files = new Set(byId.get(id));
     if (row?.rollout_path) files.add(resolveSafeCodexRolloutPath(row.rollout_path, id, home));
     if (fs.existsSync(paths.deletedThreadsPath)) {
       const state = JSON.parse(fs.readFileSync(paths.deletedThreadsPath, "utf8").replace(/^\uFEFF/, ""));
@@ -1058,12 +1106,12 @@ export function createCodexSidebarSync(deps = {}) {
     };
   }
 
-  async function previewCodexThreadFiles(id) {
+  async function previewCodexThreadFiles(id, cache) {
     const homes = [path.resolve(CONFIG.codexHome)];
     if (shouldMirrorDesktopCodexHome && CONFIG.desktopCodexHome && !sameResolvedPath(CONFIG.desktopCodexHome, homes[0])) {
       homes.push(path.resolve(CONFIG.desktopCodexHome));
     }
-    return Promise.all(homes.map((home) => threadFilesInHome(id, home)));
+    return Promise.all(homes.map((home) => threadFilesInHome(id, home, cache)));
   }
 
   async function deletedCodexResidue(approved = null) {
@@ -1076,13 +1124,14 @@ export function createCodexSidebarSync(deps = {}) {
         if (approved) requireSamePlan(approved, rows);
         return rows;
       }
-      // One walk for all tombstones. Re-check each target immediately before
+      // One snapshot for all tombstones. Re-check each target immediately before
       // mutation. Any compressed or archived original is out of scope.
-      const originals = new Set(scanRollouts(paths.codexHome, tombstones).map(codexRolloutId));
+      const cache = new Map();
+      const { byId, parents } = await forkSnapshot(paths, cache);
       for (const id of [...tombstones].sort()) {
         if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) continue;
-        if (protectedIds.has(id) || originals.has(id)) continue;
-        const state = await threadFilesInHome(id, paths.codexHome, []);
+        if (protectedIds.has(id) || byId.has(id) || parents.has(id.toLowerCase())) continue;
+        const state = await threadFilesInHome(id, paths.codexHome, cache);
         // No inferred IDs, no live rows, no rollout files, no archived data.
         if (state.row || state.files.length || !(state.desktop || state.desktopHints || state.history || state.related || state.auxiliary.some(Boolean) || state.indexed || state.hints)) continue;
         rows.push(state);
@@ -1175,6 +1224,7 @@ export function createCodexSidebarSync(deps = {}) {
       try {
         return await deleteCodexThreadFromHome(threadId, codexHome, approved);
       } catch (error) {
+        if (error?.code === "CODEX_FORK_PROTECTED" || error?.code === "DELETE_PLAN_CHANGED") throw error;
         lastError = error;
         if (attempt < 3) await delay(attempt * 250);
       }
@@ -1226,6 +1276,7 @@ export function createCodexSidebarSync(deps = {}) {
       try {
         homeResults.push(await deleteCodexThreadFromHomeWithRetry(id, codexHome, files.find((entry) => entry.home === codexHome)));
       } catch (error) {
+        if (error?.code === "CODEX_FORK_PROTECTED" || error?.code === "DELETE_PLAN_CHANGED") throw error;
         failures.push({ codexHome, error: String(error?.message || error) });
       }
     }
@@ -1378,7 +1429,7 @@ export function createCodexSidebarSync(deps = {}) {
     const preview = [
       `feishuSession=${session.id}`,
       `messageId=${event.message_id || event.id || ""}`,
-      `prompt=${promptFile}`,
+      "prompt=" + (promptFile || "stdin"),
       `output=${outFile}`,
     ].join(" | ");
 
@@ -1402,7 +1453,7 @@ export function createCodexSidebarSync(deps = {}) {
     }
 
     try {
-      const patchedRollout = await patchCodexRolloutForSidebar(threadId, promptFile, title);
+      const patchedRollout = promptFile && await patchCodexRolloutForSidebar(threadId, promptFile, title);
       log("INFO", "sidebar rollout patch checked", { threadId, sessionId: session.id, patchedRollout });
     } catch (error) {
       log("WARN", "sidebar rollout patch failed", { threadId, sessionId: session.id, error: String(error?.stack || error) });

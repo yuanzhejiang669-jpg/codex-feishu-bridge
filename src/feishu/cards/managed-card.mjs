@@ -157,7 +157,9 @@ export function createManagedCardClass({
         await this.inFlight.catch(() => {});
       }
       if (this.closed && !allowClosed) return this.lastFlushOk;
-      if (!this.pendingCard) return true;
+      // The previous writer may already have picked up and sent the final
+      // frame while this flush was waiting. Return its actual delivery result.
+      if (!this.pendingCard) return this.lastFlushOk;
 
       const next = this.pendingCard;
       this.pendingCard = null;

@@ -149,9 +149,12 @@ test('all Bots see new sessions while current selection and original native stor
   assert.equal(f.make(0).getSession('chat').id, first.id);
 });
 
-test('stale processes merge changed fields without erasing another Bot rename or local pending progress', (t) => {
+test('stale processes merge changed fields without erasing another Bot rename or local pending progress', async (t) => {
   const f = fixture(t); const a = f.make(0); const first = a.getSession('chat');
-  const b = f.make(1); const other = b.getSession('chat');
+  const b = f.make(1);
+  await f.bridge(1, b).send('/switch', first.id);
+  const other = b.getSession('chat');
+  assert.equal(other.id, first.id);
   first.title = 'new shared title'; a.saveSessions();
   other.reasoningOverride = 'medium';
   assert.equal(b.getSession('chat'), other);
@@ -192,6 +195,7 @@ test('cross-Bot resume uses the original Home and workspace but current Bot tool
       return { result: 'continued' };
     } };
   } });
+  await ui.send('/switch', first.id);
   assert.equal((await ui.b.run({ chat_id: 'chat', content: 'continue' }, b.getSession('chat'), null)).text, 'continued');
   assert.equal(launched.home, f.configs[0].claudeHome);
   assert.equal(launched.cwd, f.configs[0].workspace);
@@ -210,6 +214,7 @@ test('cross-Bot resume uses the original Home and workspace but current Bot tool
 test('busy shared sessions reject switching, reset and deletion until the owner finishes', async (t) => {
   const f = fixture(t); const a = f.make(0); const first = a.getSession('chat');
   const b = f.make(1); const ui = f.bridge(1, b);
+  await ui.send('/switch', first.id);
   const release = a.shared.acquire(first);
   await assert.rejects(ui.send('/switch', first.id), /运行/);
   await assert.rejects(ui.send('/reset'), /使用|运行/);
@@ -225,7 +230,9 @@ test('confirmed shared deletion removes the original record everywhere and canno
   first.claudeSessionId = crypto.randomUUID(); a.saveSessions();
   const project = path.join(f.configs[0].claudeHome, 'projects', 'original-project'); fs.mkdirSync(project, { recursive: true });
   const transcript = path.join(project, first.claudeSessionId + '.jsonl'); fs.writeFileSync(transcript, '{}\n');
-  const b = f.make(1); const stale = b.getSession('chat'); const ui = f.bridge(1, b);
+  const b = f.make(1); const ui = f.bridge(1, b);
+  await ui.send('/switch', first.id);
+  const stale = b.getSession('chat');
   await ui.send('/list'); await ui.send('/delete', first.id);
   assert.match(ui.replies.at(-1), /所有 Claude Bot/);
   assert.ok(fs.existsSync(transcript));
@@ -242,6 +249,7 @@ test('confirmed shared deletion removes the original record everywhere and canno
 test('deletion confirmation rechecks a remote lease and normal run failures always release it', async (t) => {
   const f = fixture(t); const a = f.make(0); const first = a.getSession('chat'); const b = f.make(1);
   const ui = f.bridge(1, b, { createClient: () => ({ run: async () => { throw new Error('fixture failure'); } }) });
+  await ui.send('/switch', first.id);
   await ui.send('/delete', first.id);
   const release = a.shared.acquire(first);
   await ui.send('/confirm', 'delete 1'); assert.match(ui.replies.at(-1), /使用|运行/);

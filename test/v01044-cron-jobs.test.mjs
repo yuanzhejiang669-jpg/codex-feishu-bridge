@@ -50,7 +50,9 @@ test("v0.10.44 cron: parseCronAdd accepts the documented formats", () => {
   assert.deepEqual(parseCronAdd("明天 08:30 提醒我开会", now).schedule, { kind: "once", at: at(2026, 12, 11, 8, 30) });
   assert.deepEqual(parseCronAdd("2026-12-31 20:00 跨年总结", now).schedule, { kind: "once", at: at(2026, 12, 31, 20, 0) });
   assert.equal(parseCronAdd("2026/12/31 20:00 跨年总结", now).schedule.kind, "once");
-  assert.equal(parseCronAdd("每天 09:00   多行\n提示词", now).prompt, "多行\n提示词");
+  assert.equal(parseCronAdd("每天 09:00   多行\n提示词", now).prompt, "  多行\n提示词");
+  const prompt = "\t  " + "长".repeat(12001) + "\r\n  ";
+  assert.equal(parseCronAdd("每天 09:00 " + prompt, now).prompt, prompt);
 });
 
 test("v0.10.44 cron: parseCronAdd rejects invalid input with a Chinese reason", () => {
@@ -62,7 +64,6 @@ test("v0.10.44 cron: parseCronAdd rejects invalid input with a Chinese reason", 
   assert.match(parseCronAdd("每天 09:00", now).error, /无法识别/);
   assert.match(parseCronAdd("随便写写", now).error, /无法识别/);
   assert.match(parseCronAdd("", now).error, /缺少/);
-  assert.match(parseCronAdd(`每天 09:00 ${"长".repeat(CRON_LIMITS.maxPromptChars + 1)}`, now).error, /过长/);
 });
 
 test("v0.10.44 cron: nextRunAfter follows local calendar rules", () => {
@@ -249,7 +250,7 @@ test("v0.10.44 controller: /cron run sends an anchor and enqueues a synthetic ow
   await controller.handleCronCommand(event, { name: "/cron", rest: "run 1", text: "" });
   assert.equal(lark.length, 1);
   assert.equal(lark[0].data.receive_id, "oc_a");
-  assert.match(JSON.parse(lark[0].data.content).text, /^⏰ 定时任务 #1（每 2 小时）开始执行：检查 CI/);
+  assert.match(JSON.parse(lark[0].data.content).text, /^⏰ 定时任务 #1（每 2 小时）准备执行：检查 CI/);
   assert.equal(enqueued.length, 1);
   assert.equal(enqueued[0].synthetic_source, "cron");
   assert.equal(enqueued[0].chat_type, "group");
@@ -263,3 +264,68 @@ test("v0.10.44 controller: disabled cron feature answers instead of silently ign
   await controller.handleCronCommand({ chat_id: "oc_a", message_id: "om" }, { name: "/cron", rest: "list" });
   assert.match(texts.at(-1).text, /定时任务功能未开启/);
 });
+
+for (const engine of ["codex", "claude", "antigravity"]) {
+  test(engine + " H84-15 scheduled owner files survive restart, remain scoped and never silently disappear", async t => {
+    const { runtime, controller, texts, enqueued } = fakeRuntime(t);
+    const root = runtime.attachmentDir = path.join(runtime.CONFIG.stateDir, "downloads");
+    const dir = path.join(root, "2026-12-20", "om_add");
+    fs.mkdirSync(dir, { recursive: true });
+    const event = { chat_id: "oc_test", chat_type: "p2p", message_id: "om_add", sender_id: "ou_owner",
+      message_type: "post", content: JSON.stringify({ file_key: "file_fake" }) };
+    const session = { id: "session-1", engine };
+    const settings = { provider: "default" };
+    const selected = ["photo.png", "study.pdf", "clip.mp4", "sound.mp3", "table.xlsx"].map((fileName, index) => {
+      const file = path.join(dir, "0" + index + "-" + fileName);
+      fs.writeFileSync(file, "synthetic " + index);
+      return { path: file, messageId: "om_add", fileKey: "file_fake_" + index, fileName,
+        type: ["image", "file", "video", "audio", "file"][index], receivedAt: Date.now() };
+    });
+    Object.assign(runtime.CONFIG, { engine, larkProfile: "test_bot" });
+    Object.assign(runtime, { getSession: () => session, effectiveSessionSettings: () => settings,
+      isOwnerDm: (_, e) => e.sender_id === "ou_owner" && e.chat_type === "p2p",
+      downloadAllAttachments: async () => selected, enrichEvent: async () => event });
+    const prompt = "  \t设置\r\n    token: 测试\n ";
+    const command = { name: "/cron", rest: "add 每2小时 " + prompt };
+    for (const pending of [{ cleanup: () => selected }, { hasInFlightDownloads: () => true }]) {
+      runtime.pendingAttachmentStore = pending;
+      await controller.handleCronCommand({ ...event, message_type: "text", content: "" }, command);
+      assert.equal(controller.cronJobs.list().length, 0);
+      assert.match(texts.at(-1).text, /附件.*任务没有创建/);
+    }
+    delete runtime.pendingAttachmentStore;
+    await controller.handleCronCommand({ ...event, chat_type: "group" }, command);
+    assert.equal(controller.cronJobs.list().length, 0);
+    await controller.handleCronCommand(event, command);
+    assert.match(texts.at(-1).text, /5 份附件/);
+    const stored = controller.cronJobs.get(event.chat_id, 1);
+    assert.equal(stored.prompt, prompt);
+    assert.equal(stored.materials.references.length, 5);
+    assert.doesNotMatch(JSON.stringify(stored), /file_fake|synthetic |downloads/);
+    const later = createInteractionFeatures(runtime);
+    t.after(() => later.dispose());
+    const execute = () => later.handleCronCommand({ ...event, message_id: "om_run" }, { name: "/cron", rest: "run 1" });
+    await execute();
+    assert.equal(enqueued.length, 1);
+    const task = enqueued[0];
+    assert.ok(later.tasks.matches(task, session));
+    assert.equal(JSON.parse(task.content).text, prompt);
+    assert.doesNotMatch(JSON.stringify(task), /photo\.png|downloads|file_fake/);
+    assert.equal(await later.tasks.takePlanFiles({ ...task, synthetic_source: "card" }), null);
+    assert.deepEqual((await later.tasks.takePlanFiles(task)).map(x => x.path), selected.map(x => x.path));
+    assert.equal(await later.tasks.takePlanFiles(task), null);
+    for (const fault of ["chat", "recall", "lookup", "provider", "session", "replace"]) {
+      later.cronJobs.setEnabled(event.chat_id, 1, true);
+      runtime.enrichEvent = async () => fault === "lookup" ? {} : { ...event,
+        recalled: fault === "recall", chat_id: fault === "chat" ? "oc_elsewhere" : event.chat_id };
+      settings.provider = fault === "provider" ? "other" : "default";
+      session.id = fault === "session" ? "other" : "session-1";
+      if (fault === "replace") fs.writeFileSync(selected[0].path, "changed");
+      await execute();
+      assert.match(texts.at(-1).text, /已暂停.*未提交/);
+      assert.equal(later.cronJobs.get(event.chat_id, 1).enabled, false);
+      assert.equal(enqueued.length, 1);
+    }
+    assert.ok(selected.every(x => fs.existsSync(x.path)));
+  });
+}

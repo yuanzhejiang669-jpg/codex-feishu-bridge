@@ -25,7 +25,7 @@ function codex({ historyError, answer, failed } = {}) {
           { type: "userMessage", content: [{ type: "text", text: "turn-" + i }, { type: "image", url: "NEVER_IMAGE" }] },
           { type: "commandExecution", command: "NEVER_COMMAND" },
           { type: "agentMessage", text: "NEVER_PRIVATE", phase: "commentary" },
-          { type: "agentMessage", text: "reply-" + i },
+          { type: "agentMessage", text: "reply-" + i + " secret: 示例 cookie: 字段说明" },
         ] })) };
       }
       if (method === "thread/start") return { thread: { id: "temp", ephemeral: true }, modelProvider: "p", model: "m",
@@ -53,6 +53,7 @@ test("H83-04 Codex recap only reads recent text and requests one isolated struct
   assert.equal(turn.outputSchema.properties.summary.maxLength, 700);
   assert.equal(turn.outputSchema.properties.next_action.maxLength, 200);
   assert.match(turn.input[0].text, /turn-7.*reply-7.*turn-0/);
+  assert.match(turn.input[0].text, /secret: 示例 cookie: 字段说明/);
   assert.doesNotMatch(turn.input[0].text, /turn-8|NEVER|fallback/);
   assert.deepEqual(f.routes, ["codex"]);
   assert.ok(f.phases.includes("retry"));

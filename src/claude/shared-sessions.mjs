@@ -222,7 +222,9 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
         && !pool.deleted?.[chat.currentSessionId],
       );
       if (!keepUnverifiedCrossBotSelection) {
-        chat.currentSessionId = chat.sessions[0]?.id || '';
+        // The catalog determines visibility, never the chat's selection.
+        // Only getSession, /new or an explicit switch can bind a new chat.
+        chat.currentSessionId = '';
       }
     }
     return chat;
@@ -245,6 +247,8 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
     }
   });
   for (const [chatId, chat] of Object.entries(local.chats)) {
+    // Older state files stored the bound session itself instead of a list.
+    if (!Array.isArray(chat.sessions) && chat.id && !chat.currentSessionId) chat.currentSessionId = chat.id;
     refresh(chat, readCatalog(), resolveAccessContext(chatId));
   }
 
@@ -288,6 +292,16 @@ export function createSharedClaudeSessionStore({ config, sessionsPath, createSes
   }
   function getSession(chatId, accessCtx = null) {
     const ctx = resolveAccessContext(chatId, accessCtx);
+    // A background lookup without an authenticated event must neither reveal
+    // a cross-Bot selection nor overwrite it with a new conversation.
+    const selected = local.chats[chatId]?.currentSessionId;
+    if (selected && !hasVerifiedCallerScope(ctx)) {
+      const bound = readCatalog().sessions[selected];
+      if (bound && !canAccessSession(bound, ctx)) {
+        throw Object.assign(new Error('请在原聊天中核对身份后继续，已保留当前会话。'),
+          { code: 'SESSION_SCOPE_REQUIRED', userFacing: true });
+      }
+    }
     const chat = getChatState(chatId, ctx);
     let current = chat.sessions.find((s) => s.id === chat.currentSessionId);
     if (!current) {

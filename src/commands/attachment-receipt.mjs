@@ -36,7 +36,7 @@ export function createAttachmentReceipt({ event, form, token, materials, active,
         page = Math.min(page, Math.max(0, Math.ceil(rows.length / ATTACHMENTS_PER_PAGE) - 1));
         const state = page + "|" + rows.map(row => row.id + ":" + row.state).join(",");
         if (state === last && messageId) continue;
-        const view = attachmentCard(event, token, form.kind, rows, page, form.revision);
+        const view = attachmentCard(event, token, form.kind, rows, page, materials.revision?.(form) || form.revision);
         const started = now();
         let updated = false;
         if (messageId) updated = await replace(messageId, view);

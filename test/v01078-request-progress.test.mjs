@@ -221,8 +221,33 @@ test("H78-01 only matching Codex side turn events can describe tools and output"
 });
 
 for (const name of ["/btw", "/plan", "/recap"]) {
+  test("H85-04 " + name + " drains a racing progress PATCH and replaces the original waiting card", async t => {
+    const f = setup(t), slow = deferred(), send = f.runtime.larkJsonWithData;
+    const recalls = [];
+    f.runtime.recallMessage = async msg => { recalls.push(msg); return true; };
+    f.runtime.larkJsonWithData = async (args, data) => {
+      if (args[1] === "PATCH" && data.content.includes("cancel_side")) await slow.promise;
+      return send(args, data);
+    };
+    const work = f.run(name);
+    await turn();
+    await f.tick(1500);
+    f.result.resolve("同一张卡片");
+    await turn();
+    await f.tick(850);
+    assert.equal(f.calls.length, 1);
+    slow.resolve();
+    await work;
+    await f.tick(60000);
+    assert.deepEqual(f.calls.map(c => c.method), ["POST", "PATCH", "PATCH"]);
+    assert.equal(new Set(f.calls.map(c => c.id)).size, 1);
+    assert.match(f.calls.at(-1).body, /同一张卡片/);
+    assert.deepEqual(recalls, []);
+  });
   test("H78-02 " + name + " final answer bypasses an in-flight status write without an out-of-order patch", async t => {
     const f = setup(t);
+    const recalled = [];
+    f.runtime.recallMessage = async id => { recalled.push(id); return true; };
     const slow = deferred();
     const send = f.runtime.larkJsonWithData;
     f.runtime.larkJsonWithData = async (args, data) => {
@@ -234,15 +259,19 @@ for (const name of ["/btw", "/plan", "/recap"]) {
     await f.tick(1500);
     f.result.resolve("独立结果");
     await turn();
+    assert.equal(f.calls.length, 1);
+    await f.tick(1500);
     assert.equal(f.calls.length, 2);
     assert.equal(f.calls[1].method, "POST");
     assert.notEqual(f.calls[1].id, f.calls[0].id);
     assert.match(f.calls[1].body, /独立结果/);
     assert.equal(f.runs.size, 1);
+    assert.deepEqual(recalled, []);
     slow.resolve();
     await waiting;
     assert.equal(f.calls.at(-1).id, f.calls[0].id);
-    assert.doesNotMatch(f.calls.at(-1).body, /cancel_side/);
+    assert.deepEqual(recalled, [f.calls[0].id]);
+    assert.equal(f.calls.some(c => c.title === "独立请求"), false);
     assert.equal(f.calls.filter(c => c.body.includes("独立结果")).length, 1);
     assert.equal(f.runs.size, 0);
   });
@@ -274,6 +303,8 @@ test("H78-02 a brief last delta cannot race the terminal card", async t => {
 
 test("H78-02 a late first POST cannot hold a finished answer hostage or steal its follow-up button", async t => {
   const f = setup(t);
+  const recalled = [];
+  f.runtime.recallMessage = async id => { recalled.push(id); return true; };
   const slow = deferred();
   const send = f.runtime.larkJsonWithData;
   f.runtime.larkJsonWithData = async (args, data) => {
@@ -289,10 +320,28 @@ test("H78-02 a late first POST cannot hold a finished answer hostage or steal it
   assert.match(f.calls[0].body, /follow_btw/);
   slow.resolve();
   await work;
-  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.length, 2);
   assert.notEqual(f.calls[0].id, f.calls.at(-1).id);
-  assert.equal(f.calls[1].id, f.calls.at(-1).id);
-  assert.doesNotMatch(f.calls.at(-1).body, /cancel_side/);
+  assert.deepEqual(recalled, [f.calls[1].id]);
+});
+
+test("H85-04 fallback retires only this request's waiting card, with one safe downgrade on recall failure", async t => {
+  const f = setup(t), send = f.runtime.larkJsonWithData;
+  let rejected = false;
+  const recalls = [];
+  f.runtime.recallMessage = async id => { recalls.push(id); return false; };
+  f.runtime.larkJsonWithData = async (args, data) => {
+    if (!rejected && args[1] === "PATCH") { rejected = true; return { ok: false }; }
+    return send(args, data);
+  };
+  f.result.resolve("收到结果");
+  await f.run();
+  assert.deepEqual(recalls, [f.calls[0].id]);
+  assert.deepEqual(f.calls.map(c => c.method), ["POST", "POST", "PATCH"]);
+  assert.match(f.calls[1].body, /收到结果/);
+  assert.equal(f.calls[2].id, f.calls[0].id);
+  assert.doesNotMatch(f.calls[2].body, /cancel_side|请求已结束，请查看本次回复/);
+  assert.equal(f.runs.size, 0);
 });
 
 test("H78-04 fresh session normalization keeps empty strings equivalent and rejects real changes", () => {
@@ -407,4 +456,45 @@ test("H78-02 a heartbeat never overlaps another or renders after stop", async t 
   await p.drain();
   await tick(60000);
   assert.equal(attempts, 1);
+});
+
+test("H85-04 failed replacement POST and text do not recall an undelivered answer or rerun the model", async t => {
+  const f = setup(t), send = f.runtime.larkJsonWithData;
+  const recalls = [];
+  let rejected = false;
+  f.runtime.recallMessage = async id => { recalls.push(id); return true; };
+  f.runtime.larkJsonWithData = async (args, data) => {
+    if (data.content.includes("无法投递的结果")) {
+      rejected ||= args[1] === "POST";
+      return { ok: false };
+    }
+    return send(args, data);
+  };
+  f.runtime.sendMarkdown = async () => { throw new Error("delivery failed"); };
+  f.result.resolve("无法投递的结果");
+  await f.run();
+  assert.ok(rejected);
+  assert.deepEqual(recalls, []);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1].id, f.calls[0].id);
+  assert.match(f.calls[1].title, /未完成/);
+  assert.equal(f.runs.size, 0);
+});
+
+test("H85-04 even a duplicate result receipt cannot retract the new answer", async t => {
+  const f = setup(t), send = f.runtime.larkJsonWithData;
+  const recalls = [];
+  f.runtime.recallMessage = async id => { recalls.push(id); return true; };
+  f.runtime.larkJsonWithData = async (args, data) => {
+    if (args[1] === "PATCH") return { ok: false };
+    const reply = await send(args, data);
+    reply.data.message_id = f.calls[0].id;
+    return reply;
+  };
+  f.result.resolve("保留唯一答案");
+  await f.run();
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(recalls, []);
+  assert.equal(f.requests.length, 1);
 });

@@ -4,6 +4,11 @@ import { taskHelp } from "../commands/task-context.mjs";
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isSystemKeyFile } from '../config/key-files.mjs';
+import { attachmentFingerprint } from '../commands/side-materials.mjs';
+import { antigravityInputNotice, mayClipAntigravityInput } from './prompt-size.mjs';
+import { inputReceipt } from '../logging/errors.mjs';
 import crypto from 'node:crypto';
 import { AntigravityAcpClient, antigravityContent, antigravityEnvironment } from './acp-client.mjs';
 import { execFile } from 'node:child_process';
@@ -31,6 +36,7 @@ import {
   STEER_CANCELLED_BY_CLEARQUEUE_REPLY,
   ensureSteerEntry,
   hasSteerSelection,
+  steerFileHint,
   isSteerEntryCancelled,
   markSteerEntryDispatched,
   removeSteerEntry,
@@ -233,6 +239,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   interactionFeatures = null,
   createClient = (options) => new AntigravityAcpClient(options) }) {
   const getInteractionFeatures = () => (typeof interactionFeatures === 'function' ? interactionFeatures() : interactionFeatures);
+  async function warnLongInput(event, content) {
+    if (!event?.chat_id || !content.some(item => item.type === 'text' && mayClipAntigravityInput(item.text))) return;
+    try { await sendMarkdown(event.chat_id, antigravityInputNotice, 'antigravity-input-size', event.message_id || event.id); }
+    catch { log?.('WARN', 'Antigravity input-size notice delivery failed', { messageId: event.message_id }); }
+  }
   const withAttachmentLock = (chatId, fn) => (
     pendingAttachments?.withAttachmentLock
       ? pendingAttachments.withAttachmentLock(chatId, fn)
@@ -527,7 +538,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     } finally { clearTimeout(timer); permissions.delete(token); }
   }
 
-  function newClient(session, event, onEvent = () => {}, targetOverride = null, readerDir = '', readRoots = []) {
+  function sideMode(mode) {
+    return mode === 'always-proceed' ? 'default' : mode;
+  }
+
+  function newClient(session, event, onEvent = () => {}, targetOverride = null, readerDir = '', readRoots = [], sidePermission = null) {
     const readOnly = Boolean(readerDir);
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
@@ -543,10 +558,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       appDataDir: target.appDataDir,
       logFile: path.join(config.logDir, 'antigravity-acp.log'),
       provider: { ...provider, apiKey },
-      permissionMode: readOnly ? 'plan' : selected.permissionMode,
-      additionalDirectories: readOnly ? readRoots : [config.antigravityToolsRoot].filter(Boolean),
+      // Native skip-permissions would bypass both the CLI and ACP callback.
+      permissionMode: readOnly ? 'plan' : sidePermission ? sideMode(selected.permissionMode) : selected.permissionMode,
+      additionalDirectories: [...new Set([...(readOnly ? [] : [config.antigravityToolsRoot]), ...readRoots].filter(Boolean))],
       idleTimeoutMs: config.codexIdleTimeoutMs,
-      onPermission: (request) => !readOnly && (selected.permissionMode === 'always-proceed' ? true : requestPermission(event, request)),
+      onPermission: sidePermission || ((request) => !readOnly && (selected.permissionMode === 'always-proceed' ? true : requestPermission(event, request))),
       onEvent,
       onStarted: (child) => { activeChildren.set(child.pid, { child, label: 'Antigravity CLI' }); },
       onClosed: (child) => { activeChildren.delete(child.pid); },
@@ -1116,6 +1132,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       }
       if (item.type === 'tool_call') attemptToolCalls += 1;
       if (activeAttempt && !activeAttempt.settled) {
+        if (state && ['agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(item.type)) state.inputStage = 'accepted';
         if (item.type === 'agent_message_chunk' && update.content?.type === 'text') {
           const chunkText = String(update.content.text || '');
           if (chunkText) {
@@ -1224,13 +1241,13 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             schedule();
           }
         }
-        const baseUserText = contentOverride ?? userText(event.content);
+        const baseUserText = contentOverride ?? userText(event.content, event.message_type || event.msg_type);
         const failurePromptNote = formatAttachmentFailurePromptNote(event.attachmentFailures, config.maxFileAttachmentBytes);
         const pendingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
-        const fullUserText = prependProviderHandoff(
-          [baseUserText, failurePromptNote].filter(Boolean).join('\n\n'),
-          pendingHandoff,
-        );
+        const body = [baseUserText, failurePromptNote].filter(Boolean).join('\n\n');
+        // A native slash command must remain at the start of the ACP text.
+        const fullUserText = pendingHandoff && /^\/[\w:-]+(?:\s|$)/u.test(baseUserText)
+          ? [body, pendingHandoff.text].join('\n\n') : prependProviderHandoff(body, pendingHandoff);
         const promptInput = attempt === 1 && attemptToolCalls > 0 && session.antigravitySessionId
           ? antigravityContent('上一轮因认证凭证刷新中断（HTTP 401），已自动重连。请基于上述已完成的步骤继续回复用户，不要重复执行已完成的操作。', [])
           : antigravityContent(fullUserText, event.attachments);
@@ -1249,6 +1266,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         activeAttempt = attemptCtx;
         let turnResult = null;
         let resultErr = null;
+        if (state) state.inputStage = 'sending';
         const promptPromise = Promise.resolve().then(() => client.prompt(promptInput));
         promptPromise.catch(() => {});
         try {
@@ -1271,7 +1289,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             }
           } else {
             turnResult = raced.value;
-            resultErr = attemptCtx.recoveredAfterError
+            if (state) state.inputStage = turnResult.stopReason === 'refusal' ? 'refused' : 'accepted';
+            await warnLongInput(event, promptInput);
+            if (turnResult.stopReason === 'refusal' && !turnResult.text) throw Object.assign(new Error('模型拒绝回答'), { code: 'MODEL_REFUSAL' });
+            resultErr = turnResult.stopReason === 'refusal' ? null : attemptCtx.recoveredAfterError
               ? detectAntigravityResultError(attemptCtx.segmentText)
               : detectAntigravityResultError(turnResult?.text);
           }
@@ -1328,7 +1349,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         });
       }
       const usage = result.usage || {};
-      const rawPromptText = String(contentOverride ?? userText(event.content) ?? '');
+      const rawPromptText = String(contentOverride ?? userText(event.content, event.message_type || event.msg_type) ?? '');
       const manualCompact = /^\s*\/compact(?:\s|$)/i.test(rawPromptText);
       syncAntigravityCompaction(session, target, state, { fallbackNow: manualCompact });
       session.lastTokenUsage = { total: { inputTokens: usage.inputTokens || 0, outputTokens: usage.outputTokens || 0,
@@ -1405,33 +1426,71 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return entry;
   }
 
-  const SENSITIVE_SIDE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|lark-secret\.bin|auth\.json|bridge-token(?:\.local)?\.js|.*key-pool.*\.json|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|credentials(?:\.json)?|\.netrc)(?:$|[\\/])|(?:^|[\\/])\.(?:ssh|aws|gnupg)(?:[\\/]|$)/i;
-
-  function isSafeSideReadPermission(request) {
-    const tool = request?.toolCall || {};
+  function sideReadDecision(tool, cwd, uploads) {
     const kind = String(tool.kind || '').toLowerCase();
     const name = String(tool.name || '').toLowerCase();
-    if (/^(edit|delete|move|execute|switch_mode)$/.test(kind)) return false;
-    if (kind !== 'read' && kind !== 'search') return false;
-    if (name && !['read_file', 'search_web'].includes(name)) return false;
-    const paths = [];
+    if (name === 'search_web' && kind === 'search') return 'allow';
+    if (name !== 'read_file' || kind !== 'read') return 'deny';
+    const paths = new Set();
     for (const src of [tool.rawInput, tool.args]) {
       if (src && typeof src === 'object') {
         for (const key of ['Path', 'path', 'file_path', 'filePath', 'target']) {
-          if (typeof src[key] === 'string' && src[key]) paths.push(src[key]);
+          if (typeof src[key] === 'string' && src[key].trim()) paths.add(src[key]);
         }
       }
     }
     if (Array.isArray(tool.locations)) {
       for (const loc of tool.locations) {
-        if (typeof loc?.path === 'string' && loc.path) paths.push(loc.path);
+        if (typeof loc?.path === 'string' && loc.path.trim()) paths.add(loc.path);
       }
     }
-    if (paths.some((p) => SENSITIVE_SIDE_READ_RE.test(p))) return false;
-    return true;
+    if (!paths.size) return 'deny';
+    let selected = 0;
+    for (const raw of paths) {
+      try {
+        const file = /^file:/i.test(raw) ? fileURLToPath(raw) : raw;
+        if (/^[\\/]{2}/.test(file) || file.includes('\0')) return 'deny';
+        const exact = path.resolve(cwd, file);
+        if (isSystemKeyFile(exact)) return 'key';
+        if (uploads?.contains(exact)) {
+          if (!uploads.matches(exact)) return 'unselected';
+          selected++;
+        }
+        const real = fs.realpathSync.native(exact);
+        if (isSystemKeyFile(real)) return 'key';
+        if (uploads?.contains(real) && !samePath(real, exact)) return 'unselected';
+      } catch (error) {
+        // A nonexistent target is reported by read_file, not a key-file refusal.
+        if (error?.code !== 'ENOENT') return 'deny';
+      }
+    }
+    if (selected) return selected === paths.size ? 'attachment' : 'unselected';
+    return 'allow';
   }
 
-  async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress }) {
+  function sideUploads(files) {
+    const root = path.resolve(config.workspace, config.attachmentRelDir || '.codex-feishu-attachments');
+    const contains = file => {
+      const rel = path.relative(root, file);
+      return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+    };
+    const selected = files.filter(file => file?.path && path.isAbsolute(file.path) && contains(file.path));
+    const matches = file => {
+      const item = selected.find(entry => samePath(entry.path, file));
+      if (!item || isSystemKeyFile(file)) return false;
+      try {
+        const st = fs.lstatSync(file);
+        return st.isFile() && st.nlink === 1 && samePath(file, fs.realpathSync.native(file)) &&
+          (!item.sideStamp || item.sideStamp === attachmentFingerprint(st));
+      } catch { return false; }
+    };
+    if (selected.some(file => !matches(file.path))) {
+      throw Object.assign(new Error('本次附件已变化或不可读取'), { code: 'SIDE_INPUT' });
+    }
+    return { contains, matches, roots: selected.length ? [root] : [] };
+  }
+
+  async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onInputStage }) {
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
     const native = kind === 'btw' || kind === 'plan';
@@ -1440,6 +1499,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       isOwnerDm?.(ownerEvent.chat_id, ownerEvent) === true;
     const inheritTools = kind === 'btw' && isOwner;
     const allowSideReadPermission = native && isOwner && ['always-proceed', 'auto'].includes(selected.permissionMode);
+    const uploads = native && isOwner ? sideUploads(attachments) : null;
+    const uploadRoots = uploads?.roots || [];
     const selectedTarget = native && sourceId && !session.pendingProviderHandoff &&
       (!session.antigravitySourceId || session.antigravitySourceId === selected.provider)
       ? resolveSessionTarget(session, provider) : null;
@@ -1454,9 +1515,17 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     let client, temporaryId, readerDir;
     let blockedTool = '';
     let deniedPermission = '';
+    let protectedKey = false;
+    const keyError = () => Object.assign(new Error('独立请求跳过了受保护的系统密钥文件'), { code: 'SIDE_KEY_FILE' });
     function report(item) {
       if (!temporaryId || (item.sessionId && item.sessionId !== temporaryId)) return;
       const u = item.update || {};
+      if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(item.type)) onInputStage?.('accepted');
+      if (item.type === 'tool_call' && u.kind === 'read') {
+        const decision = sideReadDecision(u, client.cwd || config.workspace, uploads);
+        if (decision === 'key') { protectedKey = true; return stop(); }
+        if (decision === 'unselected') { blockedTool = 'unselected attachment'; return stop(); }
+      }
       if (item.type === 'agent_message_chunk') return onProgress?.('generating');
       if (item.type === 'agent_thought_chunk') return onProgress?.('working');
       if (!['tool_call', 'tool_call_update'].includes(item.type)) return;
@@ -1473,7 +1542,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
     const stop = () => { client?.interrupt?.(); void client?.close?.(); };
     const sidePermissionHandler = async (request) => {
-      if (allowSideReadPermission && isSafeSideReadPermission(request)) return true;
+      if (native && isOwner) {
+        const decision = sideReadDecision(request?.toolCall || {}, client.cwd || config.workspace, uploads);
+        if (decision === 'attachment' || (allowSideReadPermission && decision === 'allow')) return true;
+        if (decision === 'key') protectedKey = true;
+      }
       deniedPermission = request?.toolCall?.name || request?.toolCall?.kind || 'tool';
       return false;
     };
@@ -1487,12 +1560,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         });
         return JSON.parse(stdout)?.command?.data;
       }
-      // ACP has no /btw RPC. Fork the managed transcript. Like the CLI,
-      // side questions retain the current mode and deny mutating approvals.
+      // Keep the native tool catalog for owner questions. Additional approvals
+      // must go through the same read-only callback as planning.
       const workspace = session.antigravityWorkspace || config.workspace;
       if (inheritTools) {
-        client = newClient(session, ownerEvent, report, target);
-        client.onPermission = sidePermissionHandler;
+        client = newClient(session, ownerEvent, report, target, '', uploadRoots, sidePermissionHandler);
       } else {
         readerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feibridge-reader-'));
         const agents = path.join(readerDir, '.agents', 'agents');
@@ -1511,8 +1583,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             return stop();
           }
           report(item);
-        }, target, readerDir, native ? [workspace].filter(Boolean) : []);
-        client.onPermission = sidePermissionHandler;
+        }, target, readerDir, native ? [workspace, ...uploadRoots] : [], sidePermissionHandler);
       }
       clients.add(client);
       signal.addEventListener('abort', stop, { once: true });
@@ -1521,7 +1592,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const mcpServers = inheritTools && !config.disableMcp ? nativeMcpServers({ ...config, workspace }, ownerEvent) : [];
       onProgress?.(forkFrom ? 'restoring' : 'connecting');
       const opened = await client.openSession({ sessionId: '', forkFrom, mcpServers,
-        mode: inheritTools ? selected.permissionMode : 'plan',
+        mode: inheritTools ? sideMode(selected.permissionMode) : 'plan',
         model: selected.model, effort: selected.reasoning });
       temporaryId = opened.sessionId;
       if (!temporaryId || temporaryId === sourceId || temporaryId === session.antigravitySessionId) throw new Error('未获得独立会话');
@@ -1529,12 +1600,19 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       onProgress?.('waiting');
       let text;
       try {
-        ({ text } = await client.prompt(antigravityContent(forkFrom && inheritedPrompt ? inheritedPrompt : prompt, attachments)));
+        const content = antigravityContent(forkFrom && inheritedPrompt ? inheritedPrompt : prompt, attachments);
+        onInputStage?.('sending');
+        const result = await client.prompt(content);
+        onInputStage?.(result.stopReason === 'refusal' ? 'refused' : 'accepted');
+        await warnLongInput(ownerEvent, content);
+        text = result.text;
       } catch (error) {
+        if (protectedKey && !signal.aborted) throw keyError();
         if (blockedTool) throw new Error('独立请求尝试调用受限工具，已停止', { cause: error });
         if (deniedPermission && !signal.aborted) throw new Error('独立请求需要额外工具权限，已拒绝', { cause: error });
         throw error;
       }
+      if (protectedKey && !signal.aborted) throw keyError();
       if (!String(text || '').trim() && !signal.aborted) {
         if (blockedTool) throw new Error('独立请求尝试调用受限工具，已停止');
         if (deniedPermission) throw new Error('独立请求需要额外工具权限，已拒绝');
@@ -1695,7 +1773,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const messageId = event.message_id || event.id;
       const selected = hasSteerSelection(event);
       const directAttachments = Array.isArray(event.attachments) ? event.attachments : [];
-      const userContent = command.rest.trim();
+      const userContent = command.rest;
       const job = event._steerJob || activeJobs.get(chatId);
       const entry = job ? ensureSteerEntry({ event, job, chatId, messageId }) : null;
       const cleanupDirect = () => {
@@ -1728,9 +1806,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         delete event._steerJob;
         if (!selected && directAttachments.length) await withAttachmentLock(chatId, () => restorePendingForChat(chatId, directAttachments));
         const starting = liveJob && liveJob === job && liveJob.mode === 'antigravity';
-        await reply(starting
+        await reply((starting
           ? '当前 Antigravity 任务还在启动，尚未进入可追加阶段，请几秒后再发 /steer。'
-          : (job && liveJob !== job ? '当前任务已结束，未追加任何内容。' : '当前没有正在运行的 Antigravity 任务；直接发送消息即可开始新一轮。'));
+          : (job && liveJob !== job ? '当前任务已结束，未追加任何内容。' : '当前没有正在运行的 Antigravity 任务；直接发送消息即可开始新一轮。')) + steerFileHint(event));
         return true;
       }
       const previous = liveJob.steerInFlight || Promise.resolve();
@@ -1749,6 +1827,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           ...takePendingForChat(chatId, { maxSeq: event?.enqueueSeq }),
           ...directAttachments,
         ]);
+        await getInteractionFeatures()?.tasks?.beforeSteer?.(event, takenAttachments);
         const payload = antigravityContent(userContent, takenAttachments);
         if (entry && isSteerEntryCancelled(liveJob, entry)) {
           outcome = 'cancelled';
@@ -1764,8 +1843,15 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         }
         // Point of no return: mark dispatched before writing the steer prompt to native agy.
         markSteerEntryDispatched(liveJob, entry);
-        liveJob.client.steer(payload);
+        const result = liveJob.client.steer(payload);
         accepted = true;
+        // The ACP promise settles at turn completion. Do not block the queue
+        // on it or claim acceptance solely because the write succeeded.
+        if (result?.then) void result.catch(error => {
+          if (error?.code === 'USER_STOP') return;
+          return reply('反重力补充要求未确认完成。' + inputReceipt('sending', error)).catch(() => {});
+        });
+        await warnLongInput(event, payload);
         const running = chat.sessions.find((s) => s.id === liveJob.sessionId);
         if (running) {
           running.messages ||= [];
@@ -1777,8 +1863,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       try {
         await current;
         if (outcome === 'cancelled') await reply(STEER_CANCELLED_BY_CLEARQUEUE_REPLY);
-        else if (outcome === 'ended') await reply('当前任务已结束，未追加任何内容。');
-        else await reply('已将补充指令并入当前 Antigravity 任务，它做完手头这一步后就会读取；不会另开会话。');
+        else if (outcome === 'ended') await reply('当前任务已结束，未追加任何内容。' + steerFileHint(event));
+        else await reply('已将补充指令发往当前 Antigravity 任务，尚未确认引擎处理。不会另开会话。');
       } catch (error) {
         if (accepted) {
           log?.('WARN', 'steer sent but confirmation failed', { chatId, messageId });

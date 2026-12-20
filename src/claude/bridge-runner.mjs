@@ -36,6 +36,7 @@ import {
   STEER_CANCELLED_BY_CLEARQUEUE_REPLY,
   ensureSteerEntry,
   hasSteerSelection,
+  steerFileHint,
   isSteerEntryCancelled,
   markSteerEntryDispatched,
   removeSteerEntry,
@@ -91,7 +92,8 @@ export function claudeContent(text, attachments = [], options = {}) {
   const { inlineImages, demotedImages, limits } = partitionVisionAttachments(attachments, options);
   const demotedByPath = new Map(demotedImages.map((entry) => [entry.attachment?.path, entry.reason]));
   const content = [];
-  if (text) content.push({ type: 'text', text });
+  if (options.nativeCommand && options.context) content.push({ type: 'text', text: options.context });
+  if (text && !options.nativeCommand) content.push({ type: 'text', text });
   if (attachments.length) content.push({ type: 'text', text: '[附件信息]\n' + JSON.stringify(attachments.map((item) => {
     const demotedReason = demotedByPath.get(item.path);
     return {
@@ -109,6 +111,10 @@ export function claudeContent(text, attachments = [], options = {}) {
     content.push({ type: 'image', source: { type: 'base64', media_type: mimeType,
       data: fs.readFileSync(attachment.path).toString('base64') } });
   }
+  // Claude Code 2.1.352 dispatches a slash command from the final block.
+  // Appending the attachment metadata/image after /goal silently ran a
+  // normal prompt. The literal command and all selected blocks stay intact.
+  if (text && options.nativeCommand) content.push({ type: 'text', text });
   return content.length ? content : [{ type: 'text', text: '(attachment only)' }];
 }
 
@@ -842,7 +848,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText }) {
+  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText, onInputStage }) {
     const selected = settings(session);
     const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
     const recap = kind === 'recap';
@@ -866,6 +872,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       persistSession: false, disableMcp: true, tools: kind === 'plan' ? 'Read,Glob,Grep,WebSearch' : '', keepAlive: false,
       onPermission: async () => false,
       onEvent: item => {
+        if (['model_progress', 'text_delta', 'tool_start'].includes(item.type)) onInputStage?.('accepted');
         switch (item.type) {
           case 'initialized': onProgress?.('waiting'); break;
           case 'model_progress': onProgress?.('working'); break;
@@ -893,8 +900,11 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
         : claudeContent(source && inheritedPrompt ? inheritedPrompt : prompt, attachments);
       onProgress?.(source ? 'restoring' : 'connecting');
-      const { result } = await (nativeRecap ? client.runTurn(content, { dispatchCommand: true })
+      onInputStage?.('sending');
+      const response = await (nativeRecap ? client.runTurn(content, { dispatchCommand: true })
         : client.runTurn ? client.runTurn(content) : client.run(content));
+      onInputStage?.(response.stop_reason === 'refusal' ? 'refused' : 'accepted');
+      const { result } = response;
       if (nativeRecap && /unknown (?:slash )?command|not available in (?:print|non-interactive) mode/i.test(result)) {
         throw new Error('RECAP_UNSUPPORTED');
       }
@@ -930,7 +940,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const schedule = () => { if (!flushTimer) flushTimer = setTimeout(() => { void flush().catch(() => {}); }, 100); };
     let contextTokens = null;
     const sessionId = session.claudeSessionId || crypto.randomUUID();
-    const text = contentOverride ?? userText(event.content);
+    const text = contentOverride ?? userText(event.content, event.message_type || event.msg_type);
     const nativeHome = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
     const workspace = sharedSessions ? session.claudeWorkspace || config.workspace : config.workspace;
     const sharedMcpFile = config.claudeToolsRoot ? path.join(config.claudeToolsRoot, '.mcp.json') : '';
@@ -959,6 +969,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     };
     const turnOnPermission = (request) => (selected.permissionMode === 'bypassPermissions' ? true : requestPermission(event, request));
     const turnOnEvent = (item) => {
+      if (state && ['model_progress', 'text_delta', 'tool_start'].includes(item.type)) state.inputStage = 'accepted';
       if (item.type === 'tool_end') state?.captureChange?.(item);
       if (item.type === 'rate_limit') state?.captureLimit?.(item.info);
       if (item.type === 'permission_cancelled') {
@@ -1195,10 +1206,15 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const failurePromptNote = formatAttachmentFailurePromptNote(event.attachmentFailures, config.maxFileAttachmentBytes);
       const baseText = [text, failurePromptNote].filter(Boolean).join('\n\n');
       const fullText = prependProviderHandoff(baseText, pendingHandoff);
-      const payload = claudeContent(fullText, event.attachments);
+      const payload = dispatchCommand
+        ? claudeContent(text, event.attachments, { nativeCommand: true, context: prependProviderHandoff(failurePromptNote, pendingHandoff) })
+        : claudeContent(fullText, event.attachments);
+      if (state) state.inputStage = 'sending';
       const result = supportsWarm
         ? await client.runTurn(payload, { dispatchCommand, onEvent: turnOnEvent, onPermission: turnOnPermission, onSession: turnOnSession })
         : await client.run(payload);
+      if (state) state.inputStage = result.stop_reason === 'refusal' ? 'refused' : 'accepted';
+      if (result.stop_reason === 'refusal' && !result.result) throw Object.assign(new Error('模型拒绝回答'), { code: 'MODEL_REFUSAL' });
       if (pendingHandoff) session.pendingProviderHandoff = null;
       session.claudeSessionProvider = selected.provider;
       session.updatedAt = Date.now();
@@ -1439,7 +1455,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     if (command.name === '/steer') {
       const selected = hasSteerSelection(event);
       const directAttachments = Array.isArray(event.attachments) ? event.attachments : [];
-      const userContent = command.rest.trim();
+      const userContent = command.rest;
       const job = event._steerJob || activeJobs.get(chatId);
       const entry = job ? ensureSteerEntry({ event, job, chatId, messageId }) : null;
       const cleanupDirect = () => {
@@ -1476,7 +1492,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         if (!selected && directAttachments.length) {
           await withAttachmentLock(chatId, () => restorePendingForChat(chatId, directAttachments));
         }
-        await reply(job && liveJob !== job ? '当前任务已结束，未追加任何内容。' : '当前没有可追加指令的 Claude 任务。');
+        await reply((job && liveJob !== job ? '当前任务已结束，未追加任何内容。' : '当前没有可追加指令的 Claude 任务。') + steerFileHint(event));
         return true;
       }
       const previous = liveJob.steerInFlight || Promise.resolve();
@@ -1502,6 +1518,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           ...takePendingForChat(chatId, { maxSeq: event?.enqueueSeq }),
           ...directAttachments,
         ]);
+        await getInteractionFeatures()?.tasks?.beforeSteer?.(event, takenAttachments);
         const payload = claudeContent(command.rest, takenAttachments);
         // Re-check right before point of no return
         if (entry && isSteerEntryCancelled(liveJob, entry)) {
@@ -1535,9 +1552,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         if (outcome === 'cancelled') {
           await reply(STEER_CANCELLED_BY_CLEARQUEUE_REPLY);
         } else if (outcome === 'ended') {
-          await reply('当前任务已结束，未追加任何内容。');
+          await reply('当前任务已结束，未追加任何内容。' + steerFileHint(event));
         } else {
-          await reply('已将补充指令发送到当前 Claude 任务，在工具调用结束后读取；不会另开会话。');
+          await reply('已将补充指令发往当前 Claude 任务，尚未确认引擎处理。不会另开会话。');
         }
       } catch (error) {
         if (accepted) {

@@ -36,6 +36,7 @@ import {
   clearQueuedWorkAndAdvanceGeneration,
   ensureSteerEntry,
   hasSteerSelection,
+  steerFileHint,
   formatClearQueueReply,
   isSteerEntryCancelled,
   markSteerEntryDispatched,
@@ -63,6 +64,7 @@ import { readJsonFile } from "../utils/json.mjs";
 import {
   classifyCodexFailure,
   errorText,
+  inputReceipt,
   failureShortText,
   isNoGoalExistsError,
 } from "../logging/errors.mjs";
@@ -244,6 +246,15 @@ export function createCommandRouter(deps = {}) {
     let finishNotice;
     try {
       if (command.name === "/resume") command = { ...command, name: command.rest ? "/switch" : "/list" };
+      if (deps.interactionFeatures?.tasks?.ignoresInlineFiles?.(event, command)) {
+        const required = (command.name === "/plan" && /^confirm(?:\s|$)/.test(command.rest)) ||
+          (command.name === "/goal" && /^resume$/i.test(command.rest));
+        const notice = "这条命令不接收随附文件，附件没有提交，也没有进入普通暂存。";
+        if (required) return await sendText(chatId, notice + "本次没有执行。请先调整计划或重新设置目标。",
+          "command-files-blocked", messageId);
+        void sendText(chatId, notice, "command-files-unused", messageId)
+          .catch(() => log("WARN", "unused command attachment notice failed", { messageId }));
+      }
       if (event.synthetic && event.queueGuard) {
         // No await between checking the exact queue and the synchronous clear.
         if (!deps.interactionFeatures?.tasks?.queue?.accept(event, command.name)) {
@@ -260,7 +271,7 @@ export function createCommandRouter(deps = {}) {
       }
       if (command.name === "/steer" && event.synthetic && event.targetRunMessageId &&
           activeCodexJobs.get(chatId)?.messageId !== event.targetRunMessageId) {
-        await sendText(chatId, "原任务已结束，补充要求没有转交给其他任务。", "expired-steer", messageId);
+        await sendText(chatId, "原任务已结束，补充要求没有转交给其他任务。" + steerFileHint(event), "expired-steer", messageId);
         return;
       }
       if (INTERACTIVE_COMMANDS.has(command.name) && deps.interactionFeatures?.tasks) {
@@ -399,7 +410,7 @@ export function createCommandRouter(deps = {}) {
         command: command?.name || "",
         error: expected ? errorText(error) : String(error?.stack || error),
       });
-      const detail = truncateCardText(errorText(error), 1200);
+      const detail = truncateCardText(errorText(error), 1200) + (command?.name === "/steer" ? steerFileHint(event) : "");
       const replyMd = `**${ENGINE_LABEL} 指令失败（\`${command?.name || "/command"}\`）**\n\n${detail}`;
       try {
         await sendMarkdown(chatId, replyMd, "command-error", messageId);
@@ -735,10 +746,11 @@ export function createCommandRouter(deps = {}) {
       registry: registeredCodexHomeRegistry(), activeJobs: activeCodexJobs,
       ownerDm: Boolean(deps.isOwnerDm?.(chatId, event)) });
     if (deps.previewCodexThreadFiles) {
+      const forkSources = new Map();
       for (const [i, item] of items.entries()) {
         plans[i].files = [];
         for (const id of [...plans[i].history, item.threadId].filter(Boolean)) {
-          plans[i].files.push(await deps.previewCodexThreadFiles(id));
+          plans[i].files.push(await deps.previewCodexThreadFiles(id, forkSources));
         }
       }
     }
@@ -1082,13 +1094,13 @@ export function createCommandRouter(deps = {}) {
   async function handleGoalCommand(chatId, rest, messageId, chatType = "", source = {}) {
     await syncChatSessionsWithCodex(chatId);
     const session = getSession(chatId);
-    const text = String(rest || "").trim();
-    const action = text.toLowerCase();
+    const text = String(rest ?? "");
+    const action = source.synthetic_source === "card" && source.sessionGuard ? "set" : text.toLowerCase();
     let activeRun = await refreshGoalRunForNativeState(chatId, session, activeGoalRunForChat(chatId, session));
     log("INFO", "codex goal command received", {
       chatId,
       sessionId: session.id,
-      action: action || "status",
+      action: ["status", "view", "pause", "resume", "clear", "delete", "remove"].includes(action) ? action : text ? "set" : "status",
       hasActiveRun: Boolean(activeRun),
       textLength: text.length,
     });
@@ -1132,11 +1144,6 @@ export function createCommandRouter(deps = {}) {
         return;
       }
 
-      if (text.length > 4000) {
-        await sendText(chatId, "Goal 目标最长 4000 字。更长说明请放到文件里，再在 goal 里引用文件路径。", "goal-too-long", messageId);
-        return;
-      }
-
       const job = activeCodexJobs.get(chatId);
       if (job && job.mode !== "app-server-goal") {
         await sendText(chatId, "当前 Codex 任务还在运行，等这一轮结束后再设置 goal，或先发送 /stop。", "goal-busy", messageId);
@@ -1144,8 +1151,19 @@ export function createCommandRouter(deps = {}) {
       }
 
       let goal = null;
+      const tasks = deps.interactionFeatures?.tasks;
+      if (tasks?.goalFiles) {
+        let files;
+        try { files = await tasks.goalFiles(source, session); }
+        catch (error) {
+          return await sendText(chatId, (error?.code === "SIDE_INPUT" ? error.message : "附件核对失败。") +
+            "目标未提交，请核对附件后重新发送。", "goal-files-error", messageId);
+        }
+        if (!files) return await sendText(chatId, "目标附件或会话已变化，未执行。请重新核对。", "goal-files-stale", messageId);
+        if (files.length) source = { ...source, attachments: files };
+      }
       if (activeRun) {
-        goal = await updateGoalRunGoal(activeRun, { objective: text, status: "active" });
+        goal = await updateGoalRunGoal(activeRun, { objective: text, status: "active" }, source);
         if (!goal && activeRun.goalCleared) {
           if (activeGoalRuns.get(chatId) === activeRun) activeGoalRuns.delete(chatId);
           activeRun = null;
@@ -1155,7 +1173,11 @@ export function createCommandRouter(deps = {}) {
         goal = (await startGoalRun(chatId, { ...source, chat_id: chatId, ...(chatType ? { chat_type: chatType } : {}), message_id: messageId, id: messageId, content: JSON.stringify({ text: `/goal ${text}` }) }, session, { objective: text, status: "active" })).goal;
       }
       if (activeRun) await sendMarkdown(chatId, goalMarkdown(session, goal, "已更新 Codex goal"), "goal-set", messageId);
+      if (typeof goal?.objective === "string" && goal.objective !== text) {
+        await sendText(chatId, "飞桥已提交原文，Codex 保存的目标与输入有差异。请用 /goal status 核对原生目标。", "goal-native-change", messageId);
+      }
     } catch (error) {
+      if (error?.goalNoticeDelivered) return;
       const failure = classifyCodexFailure(error);
       await sendMarkdown(
         chatId,
@@ -2549,7 +2571,7 @@ export function createCommandRouter(deps = {}) {
 
   async function handleSteerCommand(event, rest, messageId) {
     const chatId = event.chat_id;
-    const userContent = String(rest || "").trim();
+    const userContent = String(rest ?? "");
     const selected = hasSteerSelection(event);
     const directAttachments = Array.isArray(event.attachments) ? event.attachments : [];
     const capturedJob = event._steerJob || activeCodexJobs.get(chatId);
@@ -2604,18 +2626,24 @@ export function createCommandRouter(deps = {}) {
       }
       await sendText(
         chatId,
-        capturedJob && job !== capturedJob
+        (capturedJob && job !== capturedJob
           ? "当前任务已结束，未追加任何内容。"
-          : `当前没有正在运行的 ${ENGINE_LABEL} 任务，未追加任何内容。`,
+          : `当前没有正在运行的 ${ENGINE_LABEL} 任务，未追加任何内容。`) + steerFileHint(event),
         "steer-no-job",
         messageId,
       );
       return;
     }
+    const gapGoal = () => {
+      if (job.mode !== "app-server-goal" || !deps.queueGoalSteer) return null;
+      const run = activeGoalRuns.get(chatId);
+      return run && !run.done && !run.goalCleared && run.client === job.client && run.threadId === job.threadId
+        && (!run.goal?.status || run.goal.status === "active") ? run : null;
+    };
     if (
       !job.client
       || !job.threadId
-      || !job.turnId
+      || (!job.turnId && !gapGoal())
       || !["app-server", "app-server-goal"].includes(job.mode)
     ) {
       if (steerEntry) { steerEntry.state = "failed"; removeSteerEntry(job, steerEntry); }
@@ -2625,7 +2653,7 @@ export function createCommandRouter(deps = {}) {
       await sendText(
         chatId,
         "当前任务尚未进入可追加指令的原生 Codex turn，未追加任何内容。请稍后重试。"
-          + (!selected && directAttachments.length ? " 已下载附件会为下次 /steer 暂存。" : ""),
+          + (!selected && directAttachments.length ? " 已下载附件会为下次 /steer 暂存。" : steerFileHint(event)),
         "steer-not-ready",
         messageId,
       );
@@ -2633,6 +2661,7 @@ export function createCommandRouter(deps = {}) {
     }
 
     let steerAttachments = [];
+    let sending = false;
     let accepted = false;
     let outcome = "sent";
     const previous = job.steerInFlight || Promise.resolve();
@@ -2648,7 +2677,7 @@ export function createCommandRouter(deps = {}) {
         || !job.client
         || job.client.closed
         || !job.threadId
-        || !job.turnId
+        || (!job.turnId && !gapGoal())
       ) {
         outcome = "ended";
         if (!selected && directAttachments.length) {
@@ -2663,6 +2692,7 @@ export function createCommandRouter(deps = {}) {
       ));
       steerAttachments = [...pendingTaken, ...directAttachments];
       event.attachments = steerAttachments;
+      await deps.interactionFeatures?.tasks?.beforeSteer?.(event, steerAttachments);
 
       // Re-check generation right before irreversible dispatch
       if (steerEntry && isSteerEntryCancelled(job, steerEntry)) {
@@ -2675,18 +2705,24 @@ export function createCommandRouter(deps = {}) {
         return;
       }
 
-      if (activeCodexJobs.get(chatId) !== job || !job.client || job.client.closed || !job.turnId) {
+      const betweenTurns = !job.turnId && gapGoal();
+      if (activeCodexJobs.get(chatId) !== job || !job.client || job.client.closed || (!job.turnId && !betweenTurns)) {
         outcome = "ended";
         if (!selected && steerAttachments.length) await withAttachmentLock(chatId, () => addPendingAttachments(chatId, steerAttachments));
         return;
       }
+      if (betweenTurns) {
+        markSteerEntryDispatched(job, steerEntry);
+        sending = true;
+        outcome = await deps.queueGoalSteer(betweenTurns, { event, messageId, userContent }, { quiet: true }) || "queued";
+        accepted = outcome === "accepted";
+        return;
+      }
       // Irreversible point of no return: transition to dispatched synchronously right before RPC
+      const params = appServerSteerParams(job.threadId, job.turnId, event, userContent);
       markSteerEntryDispatched(job, steerEntry);
-      const result = await job.client.request(
-        "turn/steer",
-        appServerSteerParams(job.threadId, job.turnId, event, userContent),
-        60_000,
-      );
+      sending = true;
+      const result = await job.client.request("turn/steer", params, 60_000);
       accepted = true;
       job.turnId = result?.turnId || job.turnId;
 
@@ -2714,7 +2750,11 @@ export function createCommandRouter(deps = {}) {
       if (outcome === "cancelled") {
         await sendText(chatId, STEER_CANCELLED_BY_CLEARQUEUE_REPLY, "steer-cancelled", messageId);
       } else if (outcome === "ended") {
-        await sendText(chatId, `当前 ${ENGINE_LABEL} turn 已结束，未追加任何内容。`, "steer-ended", messageId);
+        await sendText(chatId, `当前 ${ENGINE_LABEL} turn 已结束，未追加任何内容。` + steerFileHint(event), "steer-ended", messageId);
+      } else if (outcome === "queued") {
+        await sendText(chatId, "已进入当前目标的补充队列，尚未确认 Codex 接收。请留意目标卡上的补充计数。", "goal-steer-wait", messageId);
+      } else if (outcome === "failed") {
+        return; // The goal runner already sent the transport receipt.
       } else {
         await sendText(
           chatId,
@@ -2725,6 +2765,10 @@ export function createCommandRouter(deps = {}) {
         );
       }
     } catch (error) {
+      if (outcome === "queued") {
+        log("WARN", "goal steer queued but confirmation failed", { chatId, messageId });
+        return;
+      }
       if (accepted) {
         log("WARN", "steer accepted but confirmation failed", { chatId, messageId });
         await sendText(chatId, "Codex 已接收补充要求，但记录或回执异常，请勿重复提交。", "steer-accepted", messageId).catch(() => {});
@@ -2736,17 +2780,17 @@ export function createCommandRouter(deps = {}) {
       }
       const detail = isActiveTurnRaceError(error)
         ? `当前 ${ENGINE_LABEL} turn 已经结束或正在切换，未追加任何内容。`
-        : `追加指令失败，未创建新任务：${String(error.message || error).slice(0, 500)}`;
+        : inputReceipt(sending ? "sending" : "local", error) + " " + errorText(error).slice(0, 500);
       log("WARN", "explicit turn steer failed", {
         chatId,
         messageId,
         threadId: job.threadId,
         turnId: job.turnId,
-        error: String(error.message || error).slice(0, 1000),
+        error: errorText(error).slice(0, 1000),
       });
       await sendText(
         chatId,
-        detail + (!selected && steerAttachments.length ? " 附件已暂存，可在下一次 /steer 中重试。" : ""),
+        detail + (!selected && steerAttachments.length ? " 附件已暂存，可在下一次 /steer 中重试。" : steerFileHint(event)),
         "steer-error",
         messageId,
       );
@@ -3240,7 +3284,13 @@ export function createCommandRouter(deps = {}) {
     ].filter(Boolean).join("\n");
   }
 
-  async function maybeSendThreadHealthReminder(chatId, messageId, session, result) {
+  async function maybeSendThreadHealthReminder(chatId, messageId, session, result, event, userContent) {
+    if (!event?.synthetic && ["claude", "antigravity"].includes(CONFIG.engine)) {
+      const objective = /^\/goal(?:\r\n|\s)([\s\S]+)$/i.exec(userContent)?.[1];
+      if (objective && objective.trim() !== objective) {
+        await sendText(chatId, "已将原文交给原生 CLI。目标命令可能调整首尾空白，需逐字保留时请用普通消息或文件。", "native-goal-spacing", messageId);
+      }
+    }
     if (!CONFIG.threadHealthReminder || result?.mode !== "app-server") return;
     const threadId = String(result?.threadId || session?.codexThreadId || "").trim();
     const resumeMs = Number(result?.threadResumeMs);

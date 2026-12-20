@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import crypto from "node:crypto";
+import { registerSecret } from "../logging/secret-values.mjs";
 
 export function createCodexProviderConfig({
   codexHome,
@@ -31,6 +32,23 @@ export function createCodexProviderConfig({
     return String(parseToml(text)[key] || "").trim();
   }
 
+  function providerDefinitions() {
+    const text = readCodexConfigText();
+    const definitions = text.trim() ? parseToml(text).model_providers || {} : {};
+    for (const definition of Object.values(definitions)) {
+      const key = String(definition?.env_key || "").trim();
+      if (key) registerSecret(process.env[key]);
+    }
+    return definitions;
+  }
+
+  // Custom env_key names need not end in _API_KEY. Register before the first
+  // command preview, and refresh on catalog reads after a settings change.
+  if (codexHome) {
+    try { providerDefinitions(); }
+    catch { /* Normal config lookups still surface invalid TOML. */ }
+  }
+
   function listCodexProviders() {
     const providers = new Map();
     const add = (info) => {
@@ -42,9 +60,7 @@ export function createCodexProviderConfig({
     add({ id: "lmstudio", name: "LM Studio", builtIn: true });
     add({ id: "amazon-bedrock", name: "Amazon Bedrock", builtIn: true });
 
-    const text = readCodexConfigText();
-    const definitions = text.trim() ? parseToml(text).model_providers || {} : {};
-    for (const [id, body] of Object.entries(definitions)) {
+    for (const [id, body] of Object.entries(providerDefinitions())) {
       if (!body || typeof body !== "object" || !body.base_url && !body.name) continue;
       add({
         id,

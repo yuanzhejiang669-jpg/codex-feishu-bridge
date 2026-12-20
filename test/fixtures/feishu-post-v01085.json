@@ -1,0 +1,146 @@
+[
+  {
+    "cli": {
+      "message_id": "om_example_1",
+      "chat_id": "oc_test",
+      "msg_type": "post",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "content": "[Rich text message]\n<file key=\"file_v3_demo_1\" name=\"测试中文.pdf\"/>\n<file key=\"file_v3_demo_2\" name=\"测试中文.pdf\"/>\n<file key=\"file_v3_demo_3\" name=\"测试中文.pdf\"/>"
+    },
+    "direct": {
+      "message_id": "om_example_1",
+      "chat_id": "oc_test",
+      "msg_type": "post",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "body": {
+        "content": "{\"title\":\"\",\"content\":[[]],\"content_v2\":[[]],\"files\":[{\"file_key\":\"file_v3_demo_1\",\"file_name\":\"测试中文.pdf\",\"is_folder\":false},{\"file_key\":\"file_v3_demo_2\",\"file_name\":\"测试中文.pdf\",\"is_folder\":false},{\"file_key\":\"file_v3_demo_3\",\"file_name\":\"测试中文.pdf\",\"is_folder\":false}]}"
+      }
+    }
+  },
+  {
+    "cli": {
+      "message_id": "om_example_2",
+      "chat_id": "oc_test",
+      "msg_type": "file",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "content": "<file key=\"file_v3_demo_4\" name=\"测试中文.pdf\"/>"
+    },
+    "direct": {
+      "message_id": "om_example_2",
+      "chat_id": "oc_test",
+      "msg_type": "file",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "body": {
+        "content": "{\"file_key\":\"file_v3_demo_4\",\"file_name\":\"测试中文.pdf\"}"
+      }
+    }
+  },
+  {
+    "cli": {
+      "message_id": "om_example_3",
+      "chat_id": "oc_test",
+      "msg_type": "image",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "content": "[Image: img_v3_demo_5]"
+    },
+    "direct": {
+      "message_id": "om_example_3",
+      "chat_id": "oc_test",
+      "msg_type": "image",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "body": {
+        "content": "{\"image_key\":\"img_v3_demo_5\"}"
+      }
+    }
+  },
+  {
+    "cli": {
+      "message_id": "om_example_4",
+      "chat_id": "oc_test",
+      "msg_type": "post",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "content": "![Image](img_v3_demo_6)\n示例问题"
+    },
+    "direct": {
+      "message_id": "om_example_4",
+      "chat_id": "oc_test",
+      "msg_type": "post",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "body": {
+        "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"img\",\"image_key\":\"img_v3_demo_6\",\"width\":20,\"height\":20}],[{\"tag\":\"text\",\"text\":\"示例问题\",\"style\":[]}]],\"content_v2\":[[{\"tag\":\"img\",\"image_key\":\"img_v3_demo_6\",\"width\":20,\"height\":20}],[{\"tag\":\"text\",\"text\":\"示例问题\",\"style\":[]}]]}"
+      }
+    }
+  },
+  {
+    "cli": {
+      "message_id": "om_example_5",
+      "chat_id": "oc_test",
+      "msg_type": "image",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "content": "[Image: img_v3_demo_7]"
+    },
+    "direct": {
+      "message_id": "om_example_5",
+      "chat_id": "oc_test",
+      "msg_type": "image",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "body": {
+        "content": "{\"image_key\":\"img_v3_demo_7\"}"
+      }
+    }
+  },
+  {
+    "cli": {
+      "message_id": "om_example_6",
+      "chat_id": "oc_test",
+      "msg_type": "post",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "content": "![Image](img_v3_demo_8)\n![Image](img_v3_demo_9)"
+    },
+    "direct": {
+      "message_id": "om_example_6",
+      "chat_id": "oc_test",
+      "msg_type": "post",
+      "sender": {
+        "id": "ou_test"
+      },
+      "deleted": false,
+      "body": {
+        "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"img\",\"image_key\":\"img_v3_demo_8\",\"width\":20,\"height\":20}],[{\"tag\":\"img\",\"image_key\":\"img_v3_demo_9\",\"width\":20,\"height\":20}]],\"content_v2\":[[{\"tag\":\"img\",\"image_key\":\"img_v3_demo_8\",\"width\":20,\"height\":20}],[{\"tag\":\"img\",\"image_key\":\"img_v3_demo_9\",\"width\":20,\"height\":20}]]}"
+      }
+    }
+  }
+]

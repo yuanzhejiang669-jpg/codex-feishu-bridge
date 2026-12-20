@@ -42,9 +42,8 @@ function duration(ms) {
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
 }
 
-// One writer per waiting message. A very slow status PATCH never has to be
-// awaited before delivering an answer: the caller can send a fresh result
-// and close the old message after this writer drains.
+// One writer per waiting message. Give a racing status PATCH time to finish
+// before replacing the message, without blocking the answer on a hung write.
 export function createRequestProgress({ engine, kind, now, active, render, log, delay = 0 }) {
   const name = { codex: "Codex", claude: "Claude", antigravity: "Antigravity" }[engine] || "引擎";
   const start = now();
@@ -74,6 +73,21 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
     closed = true;
     clearTimeout(timer);
     return Boolean(pending);
+  }
+  async function finish(opening, budgetMs = 1500) {
+    stop();
+    if (!opening && !pending) return true;
+    if (budgetMs <= 0) return false;
+    let deadline;
+    try {
+      return await Promise.race([
+        Promise.all([opening, pending]).then(() => true),
+        new Promise(resolve => {
+          deadline = setTimeout(() => resolve(false), budgetMs);
+          deadline.unref?.();
+        }),
+      ]);
+    } finally { clearTimeout(deadline); }
   }
   function update(next) {
     if (closed || !Object.hasOwn(PHASES, next)) return;
@@ -112,5 +126,5 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
     });
   }
   schedule(delay || heartbeat());
-  return { describe, update, stop, drain: () => pending, get phase() { return phase; } };
+  return { describe, update, stop, finish, drain: () => pending, get phase() { return phase; } };
 }

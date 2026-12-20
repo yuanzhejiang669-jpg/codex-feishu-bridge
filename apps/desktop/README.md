@@ -4,6 +4,10 @@
 
 Follow the [seven maintenance principles](../../docs/audit-and-upgrade-checklist.md#core-principles) when changing a control. Check the target session, permissions and attachments before comparing speed. [Measure delivery](../../docs/audit-and-upgrade-checklist.md#latency-checks) through the moment text appears on the device. An API acknowledgement alone cannot establish that time.
 
+The **[v0.10.85 release notes](docs/release-0.10.85.md)** explain how file-only messages wait for a question and mixed posts submit the selected pictures, documents and text together. Side requests prefer to update their original progress card. This release includes the v0.10.84 local preview changes.
+
+The **[v0.10.84 release notes](docs/release-0.10.84.md)** cover independent first sessions across all three engines, protection for Codex fork history, verbatim private owner prompts, attachment selection for goals and follow-ups, local document text extraction, scheduling with verified files and delivery receipts. Use the chat composer for text longer than the 1,000-character Feishu card limit. See [input limits and delivery status](../../docs/configuration-and-security.md#输入长度与送达状态) for native CLI behavior.
+
 The **[v0.10.83 release notes](docs/release-0.10.83.md)** cover continuous `/goal` live progress cards, structured failure diagnostics and native `/recap`, Antigravity `/plan` read-only permission fixes, and card/event-bus resilience improvements.
 
 The **[v0.10.82 release notes](docs/release-0.10.82.md)** cover early clicks on attachment lists and follow-ups. When a card is visible before its delivery acknowledgement returns, the client briefly waits for the matching receipt. A failed or stale selection cannot authorize a concurrent form submission.
@@ -36,7 +40,7 @@ The **[v0.10.70 release notes](docs/release-0.10.70.md)** cover deletion across 
 
 See also the release notes for [v0.10.68](docs/release-0.10.68.md), [v0.10.67](docs/release-0.10.67.md), [v0.10.66](docs/release-0.10.66.md), [v0.10.65](docs/release-0.10.65.md), [v0.10.64](docs/release-0.10.64.md), [v0.10.63](docs/release-0.10.63.md), [v0.10.62](docs/release-0.10.62.md), [v0.10.61](docs/release-0.10.61.md), [v0.10.60](docs/release-0.10.60.md), [v0.10.59](docs/release-0.10.59.md), and [v0.10.50–v0.10.58](docs/release-0.10.58.md).
 
-The v0.10.83 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
+The v0.10.85 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
 
 ## User workflow
 

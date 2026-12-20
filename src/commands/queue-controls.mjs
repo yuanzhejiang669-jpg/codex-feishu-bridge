@@ -1,6 +1,5 @@
 import { confirmQueueCard, queueCard, resultCard } from "../feishu/cards/task-controls.mjs";
 import { sliceSafeUtf16 } from "../feishu/cards/primitives.mjs";
-import { safeSummary } from "./changes.mjs";
 import { liveSessionCheck } from "./task-context.mjs";
 
 const pageSize = 5;
@@ -37,7 +36,8 @@ export function createQueueControls({ runtime, tickets, id, stamp, allowed, curr
     const entries = all.slice(offset, offset + pageSize).map((item, i) => {
       const text = item.synthetic ? "卡片或定时任务" : item.message_type === "text"
         ? runtime.userTextFromContent?.(item.content, "text") : "";
-      const preview = sliceSafeUtf16(safeSummary(text).replace(/\s+/g, " ").trim(), 40) || "附件或其他消息";
+      const short = sliceSafeUtf16(String(text || ""), 40);
+      const preview = short ? short + (short.length < text.length ? "…" : "") : "附件或其他消息";
       return { index: offset + i + 1, preview, token: make({ kind: "drop", seq: item.enqueueSeq, offset }) };
     });
     const view = queueCard(event, { entries, count: all.length, removed,

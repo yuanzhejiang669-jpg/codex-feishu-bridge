@@ -4,6 +4,12 @@ export function hasSteerSelection(event) {
   return Boolean(event?.synthetic && event.synthetic_source === "card" && event.targetRunMessageId);
 }
 
+export function steerFileHint(event) {
+  return hasSteerSelection(event) && event.attachments?.length
+    ? " 本次选择的 " + event.attachments.length + " 份附件未转入普通暂存，原消息和文件保留。请核对任务后重发附件及补充要求。"
+    : "";
+}
+
 export const STEER_CANCELLED_BY_CLEARQUEUE_REPLY =
   "本次补充指令在发送前已被 /clearqueue 取消，未追加到当前任务。";
 

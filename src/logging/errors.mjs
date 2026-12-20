@@ -1,3 +1,5 @@
+import { redactSecrets } from "./secret-values.mjs";
+
 export function safeJson(value) {
   try {
     return JSON.stringify(value);
@@ -7,6 +9,10 @@ export function safeJson(value) {
 }
 
 export function errorText(value, fallback = "Codex 运行失败") {
+  return redactSecrets(formatError(value, fallback));
+}
+
+function formatError(value, fallback) {
   if (value instanceof Error) {
     return [value.message || fallback, value.data ? safeJson(value.data) : ""].filter(Boolean).join("\n");
   }
@@ -38,11 +44,11 @@ export function normalizeFailure(value) {
   if (!kind) return null;
   return {
     kind,
-    label: String(value.label || kind),
+    label: redactSecrets(value.label || kind),
     recoverable: Boolean(value.recoverable),
-    message: String(value.message || ""),
-    suggestion: String(value.suggestion || ""),
-    detail: String(value.detail || ""),
+    message: redactSecrets(value.message),
+    suggestion: redactSecrets(value.suggestion),
+    detail: redactSecrets(value.detail),
     at: Number(value.at) || Date.now(),
   };
 }
@@ -93,6 +99,35 @@ export function httpStatusFromText(text) {
   return match ? Number(match[1]) : null;
 }
 
+// Stages come from the transport, never from a user's prompt or from guessing
+// whether the model's prose looks like a refusal. Writes alone are not ACKs.
+export function inputReceipt(stage, error) {
+  const cause = error?.cause || error;
+  const code = error?.code || cause?.code;
+  if (stage === "refused" || code === "MODEL_REFUSAL") return "原生引擎已收到输入，模型明确拒绝了本次请求。";
+  if (stage === "delivery") {
+    const msg = errorText(error, "");
+    if (Number(code) === 230025 || /\b230025\b/.test(msg)) return "引擎已返回结果，飞书拒绝了超出大小限制的回复。";
+    if (Number(code) === 230022 || /\b230022\b/.test(msg)) return "引擎已返回结果，飞书平台拒绝了这条回复。";
+    return "引擎已返回结果，飞书未确认回复送达。";
+  }
+  if (stage === "local" || code === "SIDE_INPUT" || (stage === "sending" && ["ENOENT", "EACCES"].includes(code))) {
+    return "飞桥在提交前停止，本次输入未发送到原生引擎。";
+  }
+  if (!stage) return "";
+  const status = Number(error?.statusCode || cause?.statusCode || error?.status || cause?.status ||
+    httpStatusFromText(error?.codexFailure?.detail || errorText(error, "")) || httpStatusFromText(errorText(cause, "")));
+  if (status >= 400 && status < 600) {
+    return "原生引擎已收到输入，上游 API " + (status < 500 ? "拒绝请求" : "返回错误") + "（HTTP " + status + "）。";
+  }
+  if (stage === "sending" && (error?.name === "AppServerRpcError" || [-32600, -32601, -32602].includes(error?.rpcCode ?? code) ||
+      code === "ANTIGRAVITY_RPC_ERROR" || code === "CLAUDE_INPUT_REJECTED")) {
+    return "原生 CLI 已收到提交并返回错误，未确认模型处理。";
+  }
+  if (stage === "accepted") return "原生引擎已受理输入，未确认本轮完成。";
+  return "飞桥已尝试提交，尚未确认原生引擎是否收到，请先核对会话。";
+}
+
 export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
   if (value?.codexFailure) return normalizeFailure(value.codexFailure);
 
@@ -109,6 +144,21 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     detail,
     at: Date.now(),
   };
+
+  if (errorCode === "GOAL_INPUT_INCOMPLETE") {
+    return { ...base, kind: "goal_input", label: "目标附件提交未完成", message: detail,
+      suggestion: "请先用 /goal status 核对目标，并查看原生会话。核对前请勿重试或直接恢复目标。", detail: "" };
+  }
+  const goalLimit = /goal objective must be at most (\d+) characters/i.exec(detail);
+  if (goalLimit && value?.method === "thread/goal/set" && [-32600, -32602].includes(value.code)) {
+    return { ...base, kind: "goal_limit", label: "Codex 原生目标长度限制",
+      message: "Codex CLI 已收到全文，但拒绝了这次目标设置。原生上限为 " + goalLimit[1] + " 个字符，本次目标未生效。",
+      suggestion: "可按普通消息单次发送全文，或将全文保存到文件，再用较短的目标引用文件。飞桥不会自动重发。" };
+  }
+  if (errorCode === "MODEL_REFUSAL") {
+    return { ...base, kind: "model_refusal", label: "模型拒绝回答",
+      message: inputReceipt("refused"), suggestion: "", detail: "" };
+  }
 
   if (errorCode === "OPENAI_ACCOUNT_AUTH" || /账号[^\n]*刷新失败|没有可保存的 ChatGPT 登录|无法确认 ChatGPT 账号身份|账号不存在或已移除|账号登录已变化|OpenAI 当前账号模型目录查询失败：HTTP 401/.test(detail)) {
     return { ...base, kind: "auth", label: "OpenAI 账号验证失败",
@@ -214,6 +264,17 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
   if (errorCode === "PROVIDER_HANDOFF_UNCERTAIN") {
     return { ...base, kind: "provider_handoff_pending", label: "Provider 接续状态待核实",
       message: "接续请求未返回确定结果，原绑定仍然保留。", suggestion: "再次发送相同切换命令会核对已有分支，不会盲目创建新分支。" };
+  }
+
+  if (lower.includes("invalid paginated history lineage") || lower.includes("missing source rollout")) {
+    return {
+      ...base,
+      kind: "fork_history_missing",
+      label: "Codex 分支缺少来源记录",
+      message: "原生分支依赖的历史记录缺失或不完整，当前分支无法续接。",
+      suggestion: "请保留分支原件。可从备份恢复源会话，或在该分支发送 /fork summary 标题，仅用近期文字新建会话。",
+      detail: "Codex 未能读取分支依赖的历史记录。",
+    };
   }
 
   if (lower.includes("no rollout found for thread id")) {
