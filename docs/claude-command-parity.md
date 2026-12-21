@@ -32,8 +32,8 @@ temporary model selection. Configured compaction window is displayed separately
 from the model's unreported context capacity.
 
 Since v0.10.74, Claude Code handles `/goal` in its stream-json session. Send `/stop`
-to interrupt a running turn and `/goal clear` to clear the native goal. The
-Codex-specific `/fast` service tier remains unavailable through this adapter.
+to interrupt a running turn and `/goal clear` to clear the native goal.
+In owner DMs, `/fast` also goes to Claude Code. In an isolated 2.1.352 stream-json probe, `off` was accepted while `on` returned an Agent SDK availability error. The native reply determines whether the command took effect. No Codex service tier is applied.
 
 The [task controls](../apps/desktop/docs/release-0.10.74.md) include `/plan`,
 `/btw`, `/diff` and `/usage`. The first prompt in a new Claude branch uses
@@ -48,7 +48,9 @@ that first turn succeeds. Changes to files in the shared workspace affect both.
 
 **Feishu integration.** The current `stream-json` interface does not expose the interactive terminal overlay. The [Claude runner](../src/claude/bridge-runner.mjs) starts a separate request with the selected model and provider. When a compatible native record is available, the [CLI client](../src/claude/cli-client.mjs) uses [`--resume <source> --fork-session --no-session-persistence`](https://code.claude.com/docs/en/cli-reference). Otherwise, Bridge can supply recent conversation text. It passes `--tools ""` and an empty, strict MCP configuration to preserve the tool boundary.
 
-**Follow-ups.** Bridge can supply images and text with the question and reuse up to 20 recent question and answer pairs for up to 30 minutes. `/btw clear` clears this session’s Bridge memory for side questions. The main conversation stays selected. Bridge supplies UTF-8 source text and extracts available text from PDF, DOCX, XLSX and PPTX locally. It reports files supplied only by path, such as untranscribed media. Send a transcript or ask the main session to open these files. See [attachment handling](configuration-and-security.md#附件选择和会话边界v01084).
+**Concurrent requests.** Each question uses a separate transient client. Siblings can finish in either order. Follow a particular answer from its own card. With several active questions, `/btw cancel` lists their IDs and `/btw cancel <id>` stops only the selected one. Each request counts toward the active provider’s usage.
+
+**Follow-ups.** Bridge can supply verified owner PDF documents, images and text with the question and reuse up to 20 recent question and answer pairs for up to 30 minutes. `/btw clear` clears this session’s Bridge memory for side questions. The main conversation stays selected. Bridge supplies UTF-8 source text and extracts available text from PDF, DOCX, XLSX and PPTX locally. The original PDF bytes also travel in a [native document block](https://platform.claude.com/docs/en/build-with-claude/pdf-support). It reports files supplied only by path, such as untranscribed media. Send a transcript or ask the main session to open these files. See [attachment handling](configuration-and-security.md#附件选择和会话边界v01084).
 
 In v0.10.85 a batch of attachments without a question stays in the open input form or the ordinary chat selection. A mixed post submits its text and selected files together. Claude receives supported pictures as image blocks. The Bridge keeps the existing tool policy for each mode.
 

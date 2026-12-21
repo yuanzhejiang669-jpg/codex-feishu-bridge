@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { bindOwnerUpload } from "../attachments/native-upload.mjs";
 
 // A scheduled attachment is a reference to an existing managed download.
 // Do not copy its bytes or accept arbitrary paths from the persisted job.
@@ -52,7 +53,7 @@ export function createCronMaterials({ runtime, materials, current, allowed }) {
   async function resolveScheduledFiles(job) {
     const { scope: expected, references } = job.materials;
     const event = { chat_id: job.chatId, chat_type: job.chatType, sender_id: job.creatorOpenId, sender_union_id: job.creatorUnionId };
-    if (!allowed(event) || !Array.isArray(references) || !references.length || references.length > materials.limit ||
+    if (!allowed(event) || !Array.isArray(references) || !references.length ||
         scope(event, current(event)) !== expected) throw invalid();
     // A recall may have occurred while the Bot was offline. A lookup which
     // returns only its fallback argument cannot establish ownership.
@@ -70,7 +71,7 @@ export function createCronMaterials({ runtime, materials, current, allowed }) {
     const verified = await materials.checked(files);
     const session = current(event);
     if (scope(event, session) !== expected) throw invalid();
-    return { files: verified, session };
+    return { files: verified.map(file => bindOwnerUpload(file, runtime.attachmentDir)), session };
   }
   return { capture, resolveScheduledFiles };
 }

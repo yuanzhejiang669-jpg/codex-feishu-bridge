@@ -10,7 +10,7 @@ import { attachmentFingerprint } from '../commands/side-materials.mjs';
 import { antigravityInputNotice, mayClipAntigravityInput } from './prompt-size.mjs';
 import { inputReceipt } from '../logging/errors.mjs';
 import crypto from 'node:crypto';
-import { AntigravityAcpClient, antigravityContent, antigravityEnvironment } from './acp-client.mjs';
+import { AntigravityAcpClient, acpPromptCapabilities, antigravityContent, antigravityEnvironment } from './acp-client.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
@@ -1250,7 +1250,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           ? [body, pendingHandoff.text].join('\n\n') : prependProviderHandoff(body, pendingHandoff);
         const promptInput = attempt === 1 && attemptToolCalls > 0 && session.antigravitySessionId
           ? antigravityContent('上一轮因认证凭证刷新中断（HTTP 401），已自动重连。请基于上述已完成的步骤继续回复用户，不要重复执行已完成的操作。', [])
-          : antigravityContent(fullUserText, event.attachments);
+          : antigravityContent(fullUserText, event.attachments, { promptCapabilities: acpPromptCapabilities(client) });
         let triggerStall = null;
         const stallPromise = new Promise((resolve) => { triggerStall = resolve; });
         const attemptCtx = {
@@ -1600,7 +1600,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       onProgress?.('waiting');
       let text;
       try {
-        const content = antigravityContent(forkFrom && inheritedPrompt ? inheritedPrompt : prompt, attachments);
+        const content = antigravityContent(forkFrom && inheritedPrompt ? inheritedPrompt : prompt, attachments,
+          { promptCapabilities: acpPromptCapabilities(client) });
         onInputStage?.('sending');
         const result = await client.prompt(content);
         onInputStage?.(result.stopReason === 'refusal' ? 'refused' : 'accepted');
@@ -1828,7 +1829,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           ...directAttachments,
         ]);
         await getInteractionFeatures()?.tasks?.beforeSteer?.(event, takenAttachments);
-        const payload = antigravityContent(userContent, takenAttachments);
+        const payload = antigravityContent(userContent, takenAttachments, { promptCapabilities: acpPromptCapabilities(liveJob.client) });
         if (entry && isSteerEntryCancelled(liveJob, entry)) {
           outcome = 'cancelled';
           const pendingOnly = takenAttachments.filter((item) => !directAttachments.includes(item));

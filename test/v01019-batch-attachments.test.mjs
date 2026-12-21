@@ -227,8 +227,8 @@ test("v0.10.19: vision guardrail gracefully demotes >10 images, >totalBytes, or 
     assert.equal(clBlocks.filter((b) => b.type === "image").length, 10);
     assert.ok(clBlocks.some((b) => b.type === "text" && b.text.includes("图片附件降级保留")));
 
-    // A full twelve-item selection fits the default cap. The thirteenth
-    // and explicit lower limits still exercise the demotion notice.
+    // A thirteenth small image is not demoted merely because of its index.
+    // The explicit count and byte budgets are checked above.
     const proto = createAppServerProtocol({
       config: { workspace: dir, codexSandbox: "danger-full-access", maxFileAttachmentBytes: 50 * 1024 * 1024 },
       applySessionThreadOverrides: (p) => p,
@@ -240,8 +240,8 @@ test("v0.10.19: vision guardrail gracefully demotes >10 images, >totalBytes, or 
     assert.equal(input.filter((i) => i.type === "localImage").length, 12);
     assert.doesNotMatch(input[0].text, /图片附件降级保留/);
     const overflow = proto.inputItems({ attachments: [...files, { ...files[0], path: hugeFp, sizeBytes: 5000 }] }, "看图");
-    assert.equal(overflow.filter(i => i.type === "localImage").length, 12);
-    assert.match(overflow[0].text, /图片附件降级保留/);
+    assert.equal(overflow.filter(i => i.type === "localImage").length, 13);
+    assert.doesNotMatch(overflow[0].text, /图片附件降级保留/);
     assert.match(input[0].text, /miss\.pdf/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

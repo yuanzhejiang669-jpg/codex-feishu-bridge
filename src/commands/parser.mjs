@@ -38,7 +38,7 @@ export function needsEngineQueue(engine, command) {
   return command.name === "/model" && (subcommand === "test" || (engine === "codex" && subcommand === "check"));
 }
 
-const promptCommands = new Set(["/goal", "/steer", "/plan", "/btw", "/side", "/cron", "/compact"]);
+const promptCommands = new Set(["/goal", "/steer", "/plan", "/btw", "/side", "/cron", "/compact", "/review"]);
 
 export function parseCommand(content, { extractText = null, engine = 'codex', group = false } = {}) {
   const raw = typeof extractText === "function" ? extractText(content) : normalizeUserContent(content);
@@ -48,6 +48,9 @@ export function parseCommand(content, { extractText = null, engine = 'codex', gr
   if (!text.startsWith("/")) return null;
   const nameRaw = text.match(/^\S+/u)[0];
   const name = nameRaw.toLowerCase();
+  // Claude owns its own /fast command. Leave the exact message on the
+  // native input path. Group routing still handles the reserved name locally.
+  if (engine === "claude" && name === "/fast" && !group) return null;
   if (!INTERACTIVE_COMMANDS.has(name)) {
     // Anything outside the Bridge grammar stays on the native skill path.
     if (engine === 'claude' && !CLAUDE_BRIDGE_COMMANDS.has(name)) return null;

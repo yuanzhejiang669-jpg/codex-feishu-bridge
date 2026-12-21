@@ -3,6 +3,7 @@ import { classifyCodexFailure, errorText } from "../logging/errors.mjs";
 // Only these fixed labels cross into a card or log. Provider errors may
 // contain requests, document names, tool arguments, credentials or URLs.
 const reasons = {
+  transport_size: "附件编码后超过本机原生消息通道可构建的单条消息容量。未提交，请分批发送原件。",
   auth: "当前渠道的身份验证失败。请在客户端核对登录或渠道凭据。",
   denied: "引擎或渠道拒绝了这次操作。请核对当前账号的模型和工具权限。",
   key_file: "本次请求涉及受保护的系统密钥文件，已停止查阅。可提供去掉真实凭据的配置示例继续排查。",
@@ -30,6 +31,7 @@ export function sideFailure(error, { expired, publishing } = {}) {
   if (expired) return "timeout";
   if (publishing) return "delivery";
   if (error?.code === "SIDE_INPUT") return "attachment";
+  if (error?.code === "ATTACHMENT_TRANSPORT_SIZE") return "transport_size";
   if (error?.code === "SIDE_KEY_FILE") return "key_file";
   const detail = error?.cause || error;
   const known = classifyCodexFailure(detail).kind;

@@ -6,10 +6,12 @@ import path from 'node:path';
 import { ClaudeCliClient, probeClaudeCapabilities } from './cli-client.mjs';
 import claudeAccounts from './accounts.cjs';
 import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
+import { binaryEncoder } from '../attachments/native-upload.mjs';
 import {
   formatAttachmentFailurePromptNote,
   formatDemotedVisionNotice,
   partitionVisionAttachments,
+  verifiedBinaryFormat,
 } from '../attachments/vision-guard.mjs';
 import { writeJsonFileAtomicSync } from '../utils/json.mjs';
 import { feishuMcpConfiguration, updateFeishuToolContext } from './feishu-tools.mjs';
@@ -107,9 +109,14 @@ export function claudeContent(text, attachments = [], options = {}) {
   }), null, 2) });
   const demotedNotice = formatDemotedVisionNotice(demotedImages, limits);
   if (demotedNotice) content.push({ type: 'text', text: demotedNotice });
+  const encode = binaryEncoder();
+  for (const file of attachments) {
+    if (verifiedBinaryFormat(file)?.mimeType !== 'application/pdf') continue;
+    content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: encode(file) } });
+  }
   for (const { attachment, mimeType } of inlineImages) {
     content.push({ type: 'image', source: { type: 'base64', media_type: mimeType,
-      data: fs.readFileSync(attachment.path).toString('base64') } });
+      data: encode(attachment) } });
   }
   // Claude Code 2.1.352 dispatches a slash command from the final block.
   // Appending the attachment metadata/image after /goal silently ran a
@@ -870,6 +877,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       toolHome: config.claudeHome, provider, sessionId: crypto.randomUUID(), resume: false, forkFrom: source,
       model: selected.model, effort: selected.reasoning, permissionMode: 'plan',
       persistSession: false, disableMcp: true, tools: kind === 'plan' ? 'Read,Glob,Grep,WebSearch' : '', keepAlive: false,
+      idleTimeoutMs: config.codexIdleTimeoutMs,
       onPermission: async () => false,
       onEvent: item => {
         if (['model_progress', 'text_delta', 'tool_start'].includes(item.type)) onInputStage?.('accepted');
@@ -1580,7 +1588,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     if (['/goal', '/fast'].includes(command.name)) {
       await reply(command.name === '/goal'
         ? '请通过普通消息发送 /goal 完成条件，由 Claude Code 原生处理。'
-        : 'Codex Fast 是 Codex 专属服务档位，不能直接应用于 Claude 渠道。当前 Claude 模型和思考强度保持原设置。'); return true;
+        : '请在主人私聊中把 /fast 交给 Claude Code 处理。此处未切换模型或服务档位。'); return true;
     }
     return false;
   }

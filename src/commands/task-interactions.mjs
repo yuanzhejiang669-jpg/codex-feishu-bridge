@@ -10,7 +10,7 @@ import { createPendingFiles } from "./pending-files.mjs";
 import { createRequestProgress, slowCommand } from "./request-progress.mjs";
 import { createChatInput } from "./chat-input.mjs";
 import { createCronMaterials } from "./cron-materials.mjs";
-import { createSideMaterials, materialNotice, sourceNotes } from "./side-materials.mjs";
+import { cancelBtw, createSideMaterials, materialNotice, sourceNotes } from "./side-materials.mjs";
 import { createQueueControls } from "./queue-controls.mjs";
 import { sliceSafeUtf16, wrapCodeBlock } from "../feishu/cards/primitives.mjs";
 import { createChangeCollector, parseChanges, gitChanges, changeText, omittedChanges } from "./changes.mjs";
@@ -27,8 +27,25 @@ const inputHint = { steer: "/steer 补充要求", plan: "/plan 目标", btw: "/b
 
 function timedMap(capacity, ttl, now) {
   const data = new Map();
+  let expiry;
   function prune() {
-    for (const [key, record] of data) if (record.until <= now()) data.delete(key);
+    const at = now();
+    for (const [key, record] of data) {
+      if (record.until > at) break;
+      data.delete(key);
+    }
+  }
+  // Entries are inserted in expiry order. A history with no count ceiling
+  // needs to release its oldest data even when the chat goes quiet.
+  function scheduleExpiry() {
+    if (capacity !== Infinity || expiry || !data.size) return;
+    const until = data.values().next().value.until;
+    expiry = setTimeout(() => {
+      expiry = undefined;
+      prune();
+      scheduleExpiry();
+    }, Math.max(1, until - now()));
+    expiry.unref?.();
   }
   return {
     set(key, value) {
@@ -36,11 +53,12 @@ function timedMap(capacity, ttl, now) {
       data.delete(key);
       if (data.size >= capacity) data.delete(data.keys().next().value);
       data.set(key, { until: now() + ttl, value });
+      scheduleExpiry();
     },
     get(key) { prune(); return data.get(key)?.value; },
     delete: key => data.delete(key),
     values() { prune(); return Array.from(data.values(), entry => entry.value).reverse(); },
-    clear: () => data.clear(),
+    clear() { clearTimeout(expiry); expiry = undefined; data.clear(); },
   };
 }
 
@@ -50,7 +68,21 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   const engine = config?.engine || "codex";
   const service = engine === "claude" ? runtime.claudeBridge : engine === "antigravity" ? runtime.antigravityBridge : runtime;
   const drafts = timedMap(32, 30 * MIN, now);
-  const sideAnswers = timedMap(64, 30 * MIN, now);
+  // A burst of unrelated answers must not invalidate a still-live follow-up.
+  // Store each exchange once. Branches share the immutable chain of older turns.
+  const sideAnswers = timedMap(Infinity, 30 * MIN, now);
+  function rememberExchange(previous, question, answer) {
+    // Claude's native /btw overlay uses its last 20 completed exchanges.
+    // Avoid keeping an unreachable older history via a linked-list tail.
+    if (engine === "claude") return [...(previous || []), { question, answer }].slice(-20);
+    return { question, answer, previous };
+  }
+  function sideHistory(tail) {
+    if (engine === "claude") return tail || [];
+    const turns = [];
+    for (let turn = tail; turn; turn = turn.previous) turns.push(turn);
+    return turns.reverse();
+  }
   const approvedFiles = timedMap(32, 30 * MIN, now);
   const materials = createSideMaterials(runtime, now, event => {
     const plan = drafts.get(event.chat_id);
@@ -63,7 +95,14 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   const latest = timedMap(200, Number.POSITIVE_INFINITY, now);
   const changes = timedMap(8, 30 * MIN, now);
   const allowances = timedMap(40, 30 * MIN, now);
+  // A chat owns one draft and one unaddressed input slot, not a single
+  // in-flight request. A sibling must never replace another request's key.
   const running = new Map();
+  const inChat = (chat, kind) => [...running.values()].filter(job =>
+    job.chat === chat && (!kind || job.kind === kind));
+  const planIn = chat => inChat(chat, "plan")[0];
+  const owns = (job, event, session) => job && job.chat === event.chat_id &&
+    job.sender === event.sender_id && job.sessionId === session.id;
   const notices = new Set();
   const creating = new Set();
   const stamp = (s, progress = true) => sessionStamp(s, runtime.effectiveSessionSettings(s), { progress });
@@ -256,21 +295,23 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   }
   function conflict(chat, kind) {
     if (["plan", "goal", "adjust"].includes(kind) && busy(chat)) return BUSY;
-    const job = running.get(chat);
-    if (job?.question) return "请先回答或取消当前规划问题。";
-    if (kind === "steer" || kind === "goal") return "";
-    if (!job) return running.size >= 3 ? "独立请求已满，请稍后重试。" : "";
-    const label = { btw: "临时插问", plan: "规划", recap: "进度回顾", explain: "变化说明", review: "代码审查" }[job.kind];
-    if (job.finishing || job.abort.signal.aborted) return "上一条" + label + "正在收尾，请稍后重试。";
-    return "已有" + label + "正在处理，请等待回复或在对应卡片上取消。";
+    if (kind !== "plan" && kind !== "adjust") return "";
+    const plan = planIn(chat);
+    if (!plan) return "";
+    if (plan.question) return "请先回答或取消当前规划问题。";
+    return plan.finishing || plan.abort.signal.aborted ? "上一条规划正在收尾，请稍后重试。"
+      : "已有规划正在处理，请等待回复或在对应卡片上取消。";
   }
   async function openForm(event, session, kind, extra = {}) {
-    const priorJob = running.get(event.chat_id);
+    // Only a follow-up to THIS answer depends on its delivery acknowledgement.
+    const priorJob = extra.answerId ? running.get(extra.answerId)
+      : ["plan", "adjust"].includes(kind) ? planIn(event.chat_id) : null;
     if (priorJob?.publishing && kind !== "steer" && kind !== "goal" && !priorJob.abort.signal.aborted) {
       const guard = stamp(session, false);
       const slot = pending.get(event.chat_id);
       await waitForDelivery(priorJob.publishing);
       session = current(event);
+      if (running.get(priorJob.id) === priorJob) return reply(event, "上一条回复正在收尾，本次未打开新输入。请稍后重试。");
       if (!allowed(event) || !session || guard !== stamp(session, false) || slot !== pending.get(event.chat_id)
           || priorJob.abort.signal.aborted || (extra.planId && drafts.get(event.chat_id)?.id !== extra.planId)
           || (extra.answerId && !sideAnswers.get(extra.answerId))) return reply(event, EXPIRED);
@@ -279,6 +320,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (reason) return reply(event, reason + "本次未打开新输入。");
     const previous = forms.get(pending.get(event.chat_id)?.token);
     if (previous && validForm(previous, session)) {
+      if (previous.kind === "answer") return reply(event, "输入框正在等待规划答复。可直接发 /btw 加问题并行插问。");
       if (previous.submitting) return reply(event, "正在核对上一条输入，请稍后重试。");
       if (previous.kind === kind && previous.answerId === extra.answerId && previous.planId === extra.planId) {
         previous.receipt?.refresh();
@@ -318,6 +360,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
 
   function clearQuestion(job) {
     if (job.question) {
+      clearTimeout(job.question.expiry);
       if (job.question.chat) inbox.finish(job.question.chat, job.question.ids[0], "这次提问已结束。");
       for (const key of job.question.ids) forms.delete(key);
       job.question.resolve(null);
@@ -325,26 +368,36 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     }
   }
   async function askQuestions(event, session, job, questions, native = true) {
-    if (!Array.isArray(questions) || !questions.length || questions.length > 5 || job.question) throw new Error("invalid questions");
+    if (!Array.isArray(questions) || !questions.length || job.question) throw new Error("invalid questions");
     const answers = Object.create(null);
     for (const question of questions) {
       if (!question?.id || question.isSecret || !question.question || job.abort.signal.aborted) throw new Error("invalid question");
+      if (!allowed(event) || !job.matches(current(event)) || running.get(job.id) !== job) throw new Error("expired");
       const remember = value => rememberForm(event, session, "answer", { question: job.id, guard: stamp(session), value });
       const token = remember("");
-      const choices = (Array.isArray(question.options) ? question.options : []).slice(0, 6)
-        .filter(c => typeof c?.label === "string" && c.label && c.label.length <= 160)
-        .map(c => ({ label: c.label, description: sliceSafeUtf16(String(c.description || ""), 75), token: remember(c.label) }));
+      const options = (Array.isArray(question.options) ? question.options : []).filter(c => typeof c?.label === "string" && c.label);
+      const choices = options.slice(0, 6).map(c => ({ label: sliceSafeUtf16(c.label, 160),
+        description: sliceSafeUtf16(String(c.description || ""), 75), token: remember(c.label) }));
+      const full = [question.question, ...options.map((c, i) => (i + 1) + ". " + c.label + "  " + (c.description || ""))].join("\n");
+      const more = options.length > choices.length || full.length > 1800 ||
+        options.some(c => c.label.length > 160 || String(c.description || "").length > 75);
       const wait = new Promise(resolve => { job.question = { resolve, native, chat: event.chat_id, ids: [token, ...choices.map(c => c.token)] }; });
       try {
         job.progress.update("choice");
         const form = forms.get(token);
-        const acceptText = job.kind === "plan";
+        // A plan may ask a question after the user has already opened another
+        // form. Do not discard that form or its files to steal the chat slot.
+        const acceptText = job.kind === "plan" && !pending.get(event.chat_id);
         if (acceptText) {
           inbox.start(event.chat_id, token, form, () => abortJob(job));
           openReceipt(event, token, form);
+        } else {
+          job.question.expiry = setTimeout(() => abortJob(job), 10 * MIN);
+          job.question.expiry.unref?.();
         }
-        if (!await show(event, choiceCard(event, question, token, choices, acceptText), "choice-" + token, msg => { form.messageId = msg; })) {
-          await reply(event, question.question + "\n/plan answer " + token + " 你的答复", "question-" + token);
+        const sent = await show(event, choiceCard(event, question, token, choices, acceptText, more), "choice-" + token, msg => { form.messageId = msg; });
+        if (more || !sent) {
+          await answer(event, full + "\n\n也可发 `/plan answer " + token + " 你的答复`，请填写所选内容。", "question-" + token);
         }
         const value = await wait;
         if (!value) throw new Error("cancelled");
@@ -357,8 +410,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   }
 
   async function submitAnswer(event, session, token, input) {
-    const job = running.get(event.chat_id);
     const form = forms.get(token);
+    const job = running.get(form?.question);
     if (!job?.question?.ids.includes(token) || form?.chat !== event.chat_id || form.question !== job.id
       || form.sender !== event.sender_id || form.sessionId !== session.id) {
       return reply(event, EXPIRED);
@@ -377,7 +430,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         materials.bindInline(event, primary);
         if (primary.verifyingEdits && !(await Promise.all([...primary.verifyingEdits])).every(Boolean)) throw new Error("stale");
         const files = await materials.collect(event, primary, job.files, session.id, primary.guard);
-        const notes = await sourceNotes(files, job.abort.signal);
+        const notes = await sourceNotes(files, job.abort.signal, engine);
         if (job.question !== question || job.abort.signal.aborted || !validForm(primary, current(event)) ||
             forms.get(question.ids[0]) !== primary || !allowed(event)) return reply(event, EXPIRED);
         // The native question protocol takes string answers only. Keep the
@@ -407,7 +460,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const request = async data => {
       job.abort.signal.throwIfAborted();
       if (!allowed(event) || !job.matches(current(event))) throw new Error("expired");
-      const options = { engine, previous: job.previous, notes: job.notes };
+      const options = { engine, previous: sideHistory(job.previous), notes: job.notes };
       if (job.notes.some(note => note.delivery) && job.notified !== job.notes) {
         job.notified = job.notes;
         await reply(event, materialNotice(job.notes, engine, job.kind), "materials-" + job.id + "-" + job.answers.length);
@@ -453,27 +506,43 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     return request({ ...input, question: question.question, selection: result.selection.answers[0] });
   }
 
-  async function side(event, session, kind, input, { form, files = [], previous = [] } = {}) {
+  async function side(event, session, kind, input, { form, files = [], previous } = {}) {
     const chat = event.chat_id;
     const reason = conflict(chat, kind);
     if (reason) return reply(event, reason + "本次没有提交。");
     const guard = stamp(session, kind === "plan");
-    const job = { id: id(), kind, inputStage: "local", abort: new AbortController(), previous, files: [], notes: [], answers: [], clients: [],
+    const job = { id: id(), chat, sender: event.sender_id, sessionId: session.id, kind,
+      inputStage: "local", abort: new AbortController(), previous, files: [], notes: [], answers: [], clients: [],
       matches: kind === "btw" || kind === "recap" ? liveSessionCheck(runtime, chat, session, stamp) : s => guard === stamp(s, kind === "plan") };
-    running.set(chat, job);
+    running.set(job.id, job);
     if (kind === "plan") retirePlan(chat, "正在重新规划 · 旧方案已失效");
-    const timeout = kind === "btw" && engine !== "claude" ? null
-      : setTimeout(() => { job.expired = true; abortJob(job); }, kind === "plan" ? 10 * MIN : 3 * MIN);
-    timeout?.unref?.();
+    // Count actual engine progress only. Card refreshes and "still waiting"
+    // notices cannot keep a silent request alive. Zero explicitly disables it.
+    const idleMs = Number(config.codexIdleTimeoutMs ?? 60 * MIN);
+    let timeout, lastActivity = now();
+    function checkIdle() {
+      if (job.finishing || job.abort.signal.aborted) return;
+      const remaining = idleMs - (now() - lastActivity);
+      if (remaining <= 0 && !job.question) { job.expired = true; abortJob(job); return; }
+      timeout = setTimeout(checkIdle, job.question ? idleMs : remaining);
+      timeout.unref?.();
+    }
+    if (idleMs > 0) checkIdle();
     const key = "side_" + job.id;
     const recorded = runtime.recordActiveRunSafely?.({ chatId: chat, messageId: key, sessionId: session.id,
       startedAt: now(), cardId: "", cardMessageId: "" }, "independent-start");
     const label = { plan: "正在规划", btw: "正在回答插问", recap: "正在回顾进度", review: "正在审查代码", explain: "正在解释变化" }[kind];
-    const viewFor = status => waitingCard(event, job.id, label, status);
+    const viewFor = status => waitingCard(event, job.id, label, kind === "btw"
+      ? { ...status, note: status.note + "\n插问编号 " + job.id } : status);
     const progress = job.progress = createRequestProgress({ engine, kind, now, log,
-      active: () => running.get(chat) === job && allowed(event) && job.matches(current(event)),
+      active: () => running.get(job.id) === job && allowed(event) && job.matches(current(event)),
       render: async status => (await waiting) && !!job.messageId && !job.finishing && !job.abort.signal.aborted
         && replace(job.messageId, viewFor(status)) });
+    const update = progress.update;
+    progress.update = phase => {
+      if (phase !== "silent") lastActivity = now();
+      return update(phase);
+    };
     const openedAt = now();
     let opening = true;
     const waiting = show(event, viewFor(progress.describe()), key, value => { job.messageId = value; })
@@ -509,7 +578,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         job.files = await materials.collect(event, form, files, session.id, form?.guard || guard);
         if (job.files.length) {
           progress.update("reading");
-          job.notes = await sourceNotes(job.files, job.abort.signal);
+          job.notes = await sourceNotes(job.files, job.abort.signal, engine);
           job.files = await materials.checked(job.files);
         }
         if (!job.matches(current(event)) || (kind === "plan" && busy(chat))) return reply(event, EXPIRED);
@@ -550,7 +619,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         let resultView = resultCard(name, display, follow ? event : null, job.id, job.searched);
         if (follow) {
           sideAnswers.set(job.id, { id: job.id, guard: stamp(current(event), false), chat, sender: event.sender_id, sessionId: session.id, files: job.files,
-            history: [...previous, { question: input, answer: text }].slice(-20) });
+            tail: rememberExchange(previous, input, text) });
         }
         job.publishing = Promise.withResolvers();
         putAt = now();
@@ -598,7 +667,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         job.failureTitle = title;
         if (error?.code === "SIDE_INPUT") {
           job.failureTitle = title.replace(/未完成$/, "未提交");
-          await reply(event, "附件已撤回、失效或读取不完整。本次未提交，请重新发送附件和要求。", "side-input");
+          await reply(event, error.platformLimit ? "本次未提交。" + error.message
+            : "附件已撤回、失效或读取不完整。本次未提交，请重新发送附件和要求。", "side-input");
           return;
         }
         // A late status PATCH cannot be allowed to overwrite the error.
@@ -612,7 +682,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       progress.stop();
       clearTimeout(timeout);
       clearQuestion(job);
-      running.delete(chat);
+      running.delete(job.id);
       job.publishing?.resolve();
       await waiting;
       await progress.drain();
@@ -668,7 +738,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (!event.planInputId && !materials.selected(event)) return [];
     if (!allowed(event)) return null;
     const guard = stamp(session);
-    const files = event.synthetic ? await takePlanFiles(event) : await materials.collect(event, null, [], session.id, guard, { directGoal: true });
+    const files = event.synthetic ? await takePlanFiles(event) : await materials.collect(event, null, [], session.id, guard);
     if (files?.length) await materials.warnDemotion(event, files);
     return guard === stamp(current(event)) && !runtime.isMessageRecalled?.(event.message_id) ? files : null;
   }
@@ -706,7 +776,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
 
   async function fork(event, session, title, ctx) {
     const chat = event.chat_id;
-    if (busy(chat) || creating.has(chat) || running.has(chat)) return reply(event, BUSY);
+    if (busy(chat) || creating.has(chat) || inChat(chat).length) return reply(event, BUSY);
     const summary = /^summary(?:\s|$)/i.test(title);
     const guard = stamp(session);
     const clean = title.replace(/^summary(?:\s|$)/i, "").trim();
@@ -749,7 +819,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     }
   }
 
-  async function diff(event, session, op = "", token = "") {
+  async function diff(event, session, op = "", token = "", instructions = "") {
     const chat = event.chat_id;
     let [key, file = 0, page = 0] = token.split(".");
     let value;
@@ -768,7 +838,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       const text = changeText(value);
       const partial = Boolean(value.partial || value.hidden);
       if (partial) await reply(event, "本次只分析可展示的差异，未覆盖全部改动。" + omittedChanges(value), "partial-diff");
-      return side(event, session, op, { source: value.source, partial, patch: text });
+      return side(event, session, op, { source: value.source, partial, patch: text, instructions });
     }
     if (op && op !== "git") {
       const match = /^(\d{1,3})(?:\s+(\d{1,4}))?$/.exec(op);
@@ -988,7 +1058,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
           const form = forms.get(arg);
           if (!form || form.chat !== chat || form.sender !== event.sender_id || form.sessionId !== session.id) return reply(event, EXPIRED);
           if (form.kind === "answer") {
-            const job = running.get(chat);
+            const job = running.get(form.question);
             if (action !== "input_cancel" || job?.kind !== "plan" || !job.question?.ids.includes(arg)) return reply(event, EXPIRED);
             abortJob(job);
             return await reply(event, "已取消规划，主任务不受影响。");
@@ -1016,8 +1086,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         case "task_input":
         case "reply_choice": return await input(event, session, arg, parsed.input);
         case "cancel_side": {
-          const job = running.get(chat);
-          if (job?.id !== arg || job.finishing || job.abort.signal.aborted) return await reply(event, "这次请求已经结束。");
+          const job = running.get(arg);
+          if (!owns(job, event, session) || job.finishing || job.abort.signal.aborted) return await reply(event, "这次请求已经结束。");
           abortJob(job);
           return await reply(event, "独立请求已取消，主任务不受影响。");
         }
@@ -1040,7 +1110,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const entry = form?.answerId ? sideAnswers.get(form.answerId)
       : engine === "claude" ? sideAnswers.values().find(matches) : null;
     if (form?.answerId && !matches(entry)) return reply(event, EXPIRED);
-    return side(event, session, "btw", text, { form, previous: entry?.history, files: form?.answerId ? entry.files : [] });
+    return side(event, session, "btw", text, { form, previous: entry?.tail, files: form?.answerId ? entry.files : [] });
   }
 
   function recap(event, session) {
@@ -1059,8 +1129,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const chat = event.chat_id;
     const session = runtime.getSession(chat, ctx);
     const rest = cmd.rest || "";
-    const active = running.get(chat);
-    const job = active?.finishing || active?.abort.signal.aborted ? undefined : active;
+    const active = planIn(chat);
+    const job = owns(active, event, session) && !active.finishing && !active.abort.signal.aborted ? active : undefined;
     switch (cmd.name) {
       case "/actions":
         if (!await sendQuickActionsPanel({ chatId: chat, chatType: event.chat_type, runMessageId: event.message_id, eventId: event.event_id })) {
@@ -1070,16 +1140,25 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       case "/usage": await usage(event, session); break;
       case "/recap": await recap(event, session); break;
       case "/diff": await diff(event, session, rest); break;
-      case "/review": await diff(event, session, "review"); break;
+      case "/review": await diff(event, session, "review", "", rest); break;
       case "/branch":
       case "/fork": await fork(event, session, rest, ctx); break;
       case "/side":
-      case "/btw":
-        if (rest === "cancel") {
-          if (job?.kind !== "btw") await reply(event, "当前没有正在回答的插问。");
-          else { abortJob(job); await reply(event, "插问已取消，主任务继续。"); }
+      case "/btw": {
+        const questions = inChat(chat, "btw").filter(q => owns(q, event, session) && !q.abort.signal.aborted);
+        const cancel = cancelBtw.exec(rest);
+        if (cancel) {
+          const live = questions.filter(q => !q.finishing);
+          if (!cancel[1] && live.length > 1) {
+            await answer(event, "有 " + live.length + " 条插问在运行，本次没有停止任何请求。请点对应卡片的「取消」，或按发起顺序选择一条命令。\n\n" +
+              live.map(q => "`/btw cancel " + q.id + "`").join("\n"), "btw-cancel-list");
+            break;
+          }
+          const target = cancel[1] ? live.find(q => q.id === cancel[1]) : live[0];
+          if (!target) await reply(event, "当前没有匹配的正在回答的插问。");
+          else { abortJob(target); await reply(event, "插问已取消，其他插问和主任务继续。"); }
         } else if (rest === "clear") {
-          if (job?.kind === "btw") { await reply(event, "请等待本次插问结束，或先发 /btw cancel。"); break; }
+          if (questions.length) { await reply(event, "请等待插问结束，或在对应卡片上取消后再清除记忆。"); break; }
           for (const item of sideAnswers.values()) {
             if (item.chat === chat && item.sender === event.sender_id && item.sessionId === session.id) sideAnswers.delete(item.id);
           }
@@ -1087,6 +1166,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         } else if (rest) await askBtw(event, session, rest);
         else await openForm(event, session, "btw");
         break;
+      }
       case "/plan": {
         const plan = drafts.get(chat);
         const arg = /^(confirm|adjust|answer|cancel)(?:(?:\r\n|\s)([\s\S]*))?$/.exec(rest);

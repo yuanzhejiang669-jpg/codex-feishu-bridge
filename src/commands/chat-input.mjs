@@ -1,5 +1,7 @@
 // One prompt per private chat. A form and a chat reply share the same single-use
 // capability. Nothing is written to sessions, command history or callback values.
+import { isBtwControl } from "./side-materials.mjs";
+
 export function createChatInput({ runtime, pending, forms, allowed, current, validForm, input, reply, replace, receipt, materials }) {
   const expiryTimers = new Map();
   const confirmations = new Map();
@@ -33,6 +35,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, val
       for (const part of form.uploads || []) part.release();
       form.receipt?.close("本次输入已过期。");
       if (form.messageId) void replace(form.messageId, receipt("输入已过期", "已恢复普通聊天。需要时请重新打开。"));
+      onCancel?.();
     }, 10 * 60_000);
     timer.unref?.();
     expiryTimers.set(token, timer);
@@ -59,8 +62,21 @@ export function createChatInput({ runtime, pending, forms, allowed, current, val
         return () => reply(event, "目标正在等待确认。本条附件没有加入目标，也没有转入普通暂存。请取消目标，重新选好附件再确认。");
       }
     }
+    // A second addressed question arriving during verification is its own
+    // submission. The first one already owns the form and its downloads.
+    if ((slot?.claimed || active?.submitting) && slot?.sender === event.sender_id &&
+        ["/btw", "/side"].includes(command?.name) && command.rest && !isBtwControl(command)) {
+      materials?.observe(event, command);
+      return;
+    }
     materials?.observe(event, command, active);
     if (!slot || slot.sender !== event.sender_id) return;
+    // Addressed controls and explicit questions must not close a different
+    // input card, consume a pending plan answer, or inherit that card's files.
+    if (isBtwControl(command) || (["/btw", "/side"].includes(command?.name) &&
+        !["btw", "follow"].includes(active?.kind))) return;
+    if (command?.name === "/plan" && !["plan", "answer", "adjust"].includes(active?.kind) &&
+        /^(?:cancel|answer)(?:\s|$)/.test(command.rest || "")) return;
     // Reuse the exact selection on the open card, including removals from a
     // follow-up or a revision. A matching slash command is another submit.
     // /goal is a native slash command on Claude and Antigravity. It still

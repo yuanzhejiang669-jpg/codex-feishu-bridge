@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import configuration from './configuration.cjs';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
 import { redactSecrets } from '../logging/secret-values.mjs';
-import { formatDemotedVisionNotice, mediaMimeType, partitionVisionAttachments } from '../attachments/vision-guard.mjs';
+import { formatDemotedVisionNotice, mediaMimeType, partitionVisionAttachments, verifiedBinaryFormat } from '../attachments/vision-guard.mjs';
+import { binaryEncoder } from '../attachments/native-upload.mjs';
 
 export const DEFAULT_MAX_LINE_BYTES = 128 * 1024 * 1024;
 export const MAX_ALLOWED_LINE_BYTES = 450 * 1024 * 1024;
@@ -53,9 +53,14 @@ function formatAntigravityMediaNotice(files = []) {
     return `${index + 1}. ${filename}: ${attachment.path}${meta ? ` (${meta})` : ''}`;
   });
   return [
-    '[本地媒体附件] 以下视频/音频已完整下载到本地，可直接调用 read_file 读取其内容：',
+    '[本地媒体附件] 下列路径对应已下载的原件。缺少内嵌内容且权限允许时可尝试 read_file。请以实际读取结果为准，不要从路径推测内容。',
     ...lines,
   ].join('\n');
+}
+
+export function acpPromptCapabilities(client) {
+  const caps = client?.runtime?.agentCapabilities || client?.runtime?.agent_capabilities;
+  return caps?.promptCapabilities || caps?.prompt_capabilities || {};
 }
 
 export function antigravityContent(text, attachments = [], options = {}) {
@@ -64,12 +69,25 @@ export function antigravityContent(text, attachments = [], options = {}) {
   const mediaNotice = formatAntigravityMediaNotice(files);
   const combinedText = [text, mediaNotice, demotedNotice].filter(Boolean).join('\n\n');
   const content = combinedText ? [{ type: 'text', text: combinedText }] : [];
+  const encode = binaryEncoder();
+  const capabilities = options.promptCapabilities || {};
   for (const { attachment, mimeType } of inlineImages) {
-    content.push({ type: 'image', mimeType, data: fs.readFileSync(attachment.path).toString('base64') });
+    content.push({ type: 'image', mimeType, data: encode(attachment) });
   }
   for (const { attachment } of files) {
     const filename = attachment.fileName || attachment.name || path.basename(attachment.path);
     const mimeType = attachment.mimeType || mediaMimeType(attachment.path) || mediaMimeType(filename);
+    const binary = verifiedBinaryFormat(attachment);
+    if (binary?.kind === 'audio' && capabilities.audio === true) {
+      content.push({ type: 'audio', mimeType: binary.mimeType, data: encode(attachment) });
+      continue;
+    }
+    if (binary && ['application/pdf', 'video/mp4'].includes(binary.mimeType) &&
+        (capabilities.embeddedContext === true || capabilities.embedded_context === true)) {
+      content.push({ type: 'resource', resource: { uri: pathToFileURL(path.resolve(attachment.path)).href,
+        mimeType: binary.mimeType, blob: encode(attachment) } });
+      continue;
+    }
     content.push({
       type: 'resource_link',
       uri: pathToFileURL(path.resolve(attachment.path)).href,

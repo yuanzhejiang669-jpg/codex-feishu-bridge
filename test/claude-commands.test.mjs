@@ -167,8 +167,12 @@ test('help lists shared operations and Codex-only commands never fall through to
   assert.equal(parseCommand('/goal until done', { engine: 'claude' }), null);
   assert.equal(parseCommand('/goal clear', { engine: 'claude' }), null);
   assert.match(claudeHelpMarkdown(), /\/goal clear/);
+  for (const text of ['/fast', '/fast off', '/fast on', '/fast  status']) {
+    assert.equal(parseCommand(text, { engine: 'claude' }), null);
+  }
+  assert.equal(parseCommand('@bot /fast on', { engine: 'claude', group: true }).name, '/fast');
   assert.equal(await f.send('/fast'), true);
-  assert.match(f.replies.at(-1), /Codex 专属/);
+  assert.match(f.replies.at(-1), /主人私聊/);
   for (const name of ['/stop', '/stopall', '/queue', '/clearqueue', '/clearqueueall']) {
     assert.equal(await f.send(name), false, `${name} must use the shared queue controller`);
   }

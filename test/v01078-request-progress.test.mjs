@@ -98,6 +98,7 @@ test("H83-03 delayed status write cannot overwrite a failure or hold the explana
 
 test("H83-03 recap and timeout each finish once and never auto-replay", async t => {
   const f = setup(t);
+  f.runtime.CONFIG.codexIdleTimeoutMs = 180000;
   const work = f.run("/recap");
   await turn();
   await f.tick(181000);

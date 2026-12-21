@@ -6,11 +6,13 @@ import { messageIdOf, messageTypeOf } from "./events.mjs";
 import { extractCardContent } from "./card-content.mjs";
 import { formatRecentHistory } from "../codex/prompt.mjs";
 import { parseJsonLoose } from "../utils/json.mjs";
+import { bindOwnerUpload } from "../attachments/native-upload.mjs";
 import {
   detectAttachmentFormatFromFile,
   detectImageFormatFromFile,
   formatAttachmentFailurePromptNote,
   attachmentFailureReason,
+  feishuDownloadLimit,
   isPromotableImageFile,
   mediaKindFromFile,
   mediaMimeType,
@@ -60,6 +62,16 @@ export function createAttachmentManager(deps = {}) {
     runLark,
     safeFilePart,
   } = deps;
+
+  function ownerUpload(event) {
+    return event.chat_type === "p2p" && Boolean(event.chat_id && event.sender_id)
+      && deps.isOwnerDm?.(event.chat_id, event) === true;
+  }
+
+  function downloaded(file, owner) {
+    if (!owner) return file;
+    return bindOwnerUpload(file, path.resolve(CONFIG.workspace, CONFIG.attachmentRelDir));
+  }
 
   function larkTextIndicatesRecalled(text) {
     return /recalled|message\s+is\s+recalled|230011|撤回|已撤回/i.test(String(text || ""));
@@ -309,6 +321,7 @@ export function createAttachmentManager(deps = {}) {
       ? [...new Set(options.keys.map((key) => String(key || "").trim()).filter((key) => /^img_[A-Za-z0-9_:-]+$/.test(key)))]
       : imageKeysFromContent(event.content, msgType);
     if (!messageId || !keys.length) return [];
+    const owner = ownerUpload(event);
     if (event && typeof event === "object" && !Array.isArray(event.attachmentFailures)) {
       event.attachmentFailures = [];
     }
@@ -382,7 +395,7 @@ export function createAttachmentManager(deps = {}) {
           sizeBytes = 0;
         }
       }
-      return {
+      return downloaded({
         type: "image",
         sourceKind: "image",
         fileKey,
@@ -392,7 +405,7 @@ export function createAttachmentManager(deps = {}) {
         sizeBytes,
         receivedAt: Date.now(),
         ...(enqueueSeq > 0 ? { enqueueSeq } : {}),
-      };
+      }, owner);
     }, fileKey => recordAttachmentFailure(event, { kind: "image", fileKey, fileName: fileKey, reason: "download_failed" }));
 
     const attachments = settled.filter(Boolean);
@@ -406,14 +419,16 @@ export function createAttachmentManager(deps = {}) {
     return attachments;
   }
 
-  function maxBytesForEntry(entry, savedPath = "") {
+  function maxBytesForEntry(entry, savedPath = "", owner = false) {
     const mediaKind = entry?.mediaKind || mediaKindFromFile(savedPath) || mediaKindFromFile(entry?.fileName);
     if (mediaKind) {
       const configuredMedia = Number(CONFIG?.maxMediaAttachmentBytes);
       if (Number.isFinite(configuredMedia) && configuredMedia > 0) return configuredMedia;
+      if (owner) return Infinity;
       return Math.max(Number(CONFIG?.maxFileAttachmentBytes || 0), DEFAULT_MAX_MEDIA_ATTACHMENT_BYTES);
     }
-    return Number(CONFIG?.maxFileAttachmentBytes || 50 * 1024 * 1024);
+    const configuredFile = Number(CONFIG?.maxFileAttachmentBytes);
+    return Number.isFinite(configuredFile) && configuredFile > 0 ? configuredFile : owner ? Infinity : 50 * 1024 * 1024;
   }
 
   async function downloadFileAttachments(event) {
@@ -422,6 +437,7 @@ export function createAttachmentManager(deps = {}) {
     const enqueueSeq = Number(event?.enqueueSeq || 0);
     const entries = fileEntriesFromContent(event.content, msgType);
     if (!messageId || !entries.length) return [];
+    const owner = ownerUpload(event);
 
     const limiter = limiterForEvent(event);
     const settled = await mapWithLimiter(entries, limiter, async (entry, index) => {
@@ -508,7 +524,7 @@ export function createAttachmentManager(deps = {}) {
         }
       }
       const effectiveMediaKind = entry.mediaKind || mediaKindFromFile(savedPath) || mediaKindFromFile(entry.fileName) || "";
-      const limitBytes = maxBytesForEntry(entry, savedPath);
+      const limitBytes = maxBytesForEntry(entry, savedPath, owner);
       if (sizeBytes > limitBytes) {
         try {
           fs.rmSync(savedPath, { force: true });
@@ -533,10 +549,11 @@ export function createAttachmentManager(deps = {}) {
       }
 
       const detectedImage = !effectiveMediaKind ? detectImageFormatFromFile(savedPath) : null;
+      const promotionLimit = owner ? Infinity : undefined;
       const promotedImage = !effectiveMediaKind && (
-        isPromotableImageFile(savedPath, sizeBytes)
-        || isPromotableImageFile(entry.fileName, sizeBytes)
-        || (Boolean(detectedImage) && isPromotableImageFile(`file${detectedImage.ext}`, sizeBytes))
+        isPromotableImageFile(savedPath, sizeBytes, promotionLimit)
+        || isPromotableImageFile(entry.fileName, sizeBytes, promotionLimit)
+        || (Boolean(detectedImage) && isPromotableImageFile(`file${detectedImage.ext}`, sizeBytes, promotionLimit))
       );
       let finalMediaKind = effectiveMediaKind;
       let finalMimeType = finalMediaKind
@@ -555,7 +572,7 @@ export function createAttachmentManager(deps = {}) {
         }
       }
       const effectiveMimeType = finalMimeType;
-      return {
+      return downloaded({
         type: promotedImage ? "image" : (finalMediaKind || "file"),
         sourceKind: entry.sourceKind || "file",
         ...(promotedImage ? { promotedFromFile: true } : {}),
@@ -569,7 +586,7 @@ export function createAttachmentManager(deps = {}) {
         sizeBytes,
         receivedAt: Date.now(),
         ...(enqueueSeq > 0 ? { enqueueSeq } : {}),
-      };
+      }, owner);
     }, entry => recordAttachmentFailure(event, { kind: entry.mediaKind || "file", fileKey: entry.fileKey,
       fileName: entry.fileName, reason: "download_failed" }));
 
@@ -604,7 +621,7 @@ export function createAttachmentManager(deps = {}) {
     // revalidates and supplies the original local files immediately before use.
     if (event.synthetic && event.retryRunMessageId) return [];
     if (messageTypeOf(event) === "interactive") {
-      const keys = event.cardImageKeys || extractCardContent(event.content).imageKeys || [];
+      const keys = event.cardImageKeys || extractCardContent(event.content, ownerUpload(event) ? { maxImages: Infinity } : undefined).imageKeys || [];
       return downloadImageAttachments(event, { keys });
     }
     const sharedLimiter = createConcurrencyLimiter(downloadConcurrency());
@@ -701,7 +718,8 @@ export function createAttachmentManager(deps = {}) {
       }
     }
     for (const [reason, group] of byReason) {
-      reasons.push(group.length + " 个" + reason + "（" + previewNames(group) + "，请检查原消息后重发）");
+      const hint = feishuDownloadLimit(group[0]) ? "请拆分原件或提供可信工作区路径" : "请检查原消息后重发";
+      reasons.push(group.length + " 个" + reason + "（" + previewNames(group) + "，" + hint + "）");
     }
 
     const prefix = partial

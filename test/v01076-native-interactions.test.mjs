@@ -809,6 +809,9 @@ test("H76-05 Codex inherits the selected channel and tools only for the authoriz
     assert.equal(fork.model, "picked");
     assert.equal(fork.approvalPolicy, "never");
     assert.equal(fork.config.web_search, "live");
+    assert.equal(Object.hasOwn(fork.config.features, "multi_agent"), kind === "plan");
+    if (kind === "plan") assert.equal(fork.config.features.multi_agent, false);
+    else assert.match(fork.developerInstructions, /Only delegate if explicitly requested/);
     assert.equal(fork.sandbox, kind === "plan" ? "read-only" : "danger-full-access");
     assert.equal(turn.collaborationMode?.mode, kind === "plan" ? "plan" : undefined);
     assert.equal(turn.threadId, "temporary");

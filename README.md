@@ -6,6 +6,8 @@
 
 **原生能力优先。** 同一个按钮在不同引擎上能做什么，取决于该引擎的原生接口和当前授权。比如 Claude 的「临时插问」能解释已有测试输出，重新跑测试请用主会话。详见[能力来源与接入边界](docs/architecture.md#native-integration)和[七项维护原则](docs/audit-and-upgrade-checklist.md#core-principles)。
 
+[三引擎原生能力与限制对照表](docs/native-capability-matrix.md)列出 42 个命令在三种引擎上的路由、同名操作差异及验证范围。主人私聊按已授权的原生能力传递。飞书送达、CLI 接受、上游收到和模型理解分别核对。
+
 > 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
 >
 > **🤖 如果你是 AI Agent（如 WorkBuddy / Cursor / Codex / Claude Code / Antigravity）被用户指派来部署本项目：**
@@ -96,6 +98,8 @@
 
 ## 飞书侧常用命令
 
+**[v0.10.86 并行插问与原生能力核对](apps/desktop/docs/release-0.10.86.md)**。同一主人私聊可连续发多条 `/btw` 或 `/side`，分别取消、追问和选取附件。引擎空闲超时由桌面配置决定。每条请求独立消耗额度。 已核验的私聊文件可按协议直传，Claude Code 支持 PDF，Antigravity 按能力附带 PDF、音频和 MP4。
+
 **[v0.10.85 批量附件等待输入，混发一次提交](apps/desktop/docs/release-0.10.85.md)**。先发多张图或多份文件，飞桥会在普通聊天或当前输入卡列出附件并等你提问。图片和文字放在同一条消息里时，不用换行，整批资料会与之前的选择一起提交。空白表单保留选择。独立请求优先把结果写回原等待卡。见[附件选择和会话边界](docs/configuration-and-security.md#附件选择和会话边界v01084)。
 
 **[v0.10.84 目标附件、私聊原文与分支保护](apps/desktop/docs/release-0.10.84.md)**。Codex 分支依赖父会话时，飞桥会阻止删除源记录。三引擎主人私聊保留正文、首尾空白、缩进、@ 和技术配置示例。飞书表单最多 1000 字，长文请用底部聊天框。原生目标受限、模型拒绝或飞书投递失败时，按[回执说明](docs/configuration-and-security.md#输入长度与送达状态)核对实际状态。工具审批、群聊和跨 Bot 隔离仍生效。
@@ -118,7 +122,7 @@
 
 有附件时，可先发图或文件再开卡，或在「等待输入」后分批发文件，再发需求。「持续执行」会先列出目标和所选附件。直接 `/goal` 可带上之前暂存或图文混发的附件。计划、插问可利用 PDF 文字层和现代 Office 文件中的文本，音视频未转写时会说明。详见[附件使用与限制](docs/configuration-and-security.md#附件选择和会话边界v01084)。
 
-临时插问可以与主任务并行。Codex 和反重力按已有权限查阅资料和使用工具，Claude 插问只使用已有内容和本次提供的资料。按钮不会更改当前会话的权限。详见 [v0.10.76 三引擎对照表与示例](apps/desktop/docs/release-0.10.76.md)。
+临时插问可与主任务、其他插问及回顾并行。聊天框只接收一张等待输入卡的资料，已提交的请求各自运行。Codex 和反重力按已有权限查阅资料和使用工具，Claude 插问只使用已有内容和本次提供的资料。按钮不会更改当前会话的权限。详见 [v0.10.76 三引擎对照表与示例](apps/desktop/docs/release-0.10.76.md)。
 
 任务运行时有排队消息才显示第二排按钮。点「查看队列」可移除一条，点「只清队列」会保留运行中的任务。确认前若队列变化，请重新查看。详见 [v0.10.75 操作示例](apps/desktop/docs/release-0.10.75.md)。
 
@@ -139,7 +143,8 @@
 /steer <补充说明>          # 对正在运行的任务补充要求
 /btw <问题>                # 独立插问，不排在当前任务后面
 /side <问题>               # 同 /btw
-/btw cancel                # 仅停止当前插问
+/btw cancel                # 一条运行时停止它，多条时仅列出可取消的编号
+/btw cancel <编号>          # 只停止指定插问，也可在对应进度卡上点取消
 /btw clear                 # 清除当前会话的飞桥临时插问记忆
 /plan <任务>               # 只规划一次，核对方案再执行
 /plan adjust <修改意见>    # 调整最新预览，旧确认失效
@@ -220,6 +225,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.86 更新说明（并行插问、原生能力与附件边界）](apps/desktop/docs/release-0.10.86.md)**
 - **[v0.10.85 更新说明（批量附件、图文混发与等待卡）](apps/desktop/docs/release-0.10.85.md)**
 - **[v0.10.84 更新说明（目标附件、私聊原文与分支保护）](apps/desktop/docs/release-0.10.84.md)**
 - **[v0.10.83 更新说明（持续目标实时进度、独立请求诊断与 Antigravity 规划修复）](apps/desktop/docs/release-0.10.83.md)**

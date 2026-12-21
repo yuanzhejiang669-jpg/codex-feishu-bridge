@@ -231,12 +231,12 @@ test("H82-01 reopening from an answer waits for delivery but never issues a seco
   assert.equal(f.calls.length, 1);
 });
 
-test("H82-01 a changed session cannot receive a delayed prompt from an older answer", async t => {
+test("H82-01 a changed session cannot receive a delayed follow-up from an older answer", async t => {
   const f = fixture(t);
   const ack = holdReceipt(t, f, /^临时插问$/, "PATCH");
   const sending = f.text("/btw 第一条");
-  await ack.visible;
-  const reopening = f.click("ask_btw");
+  const answer = await ack.visible;
+  const reopening = f.press(answer, "follow_btw");
   await tick();
   f.session.id = "b12bb444";
   ack.release();
@@ -283,13 +283,13 @@ test("H82-01 a receipt that never returns cannot stall another chat or alter a s
   assert.equal(f.items().length, 4);
 });
 
-test("H82-01 an opener times out without replacing the current answer or consuming later attachments", async t => {
+test("H82-01 a follow-up times out without replacing the current answer or consuming later attachments", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1700000000000 });
   const f = fixture(t);
   const ack = holdReceipt(t, f, /^临时插问$/, "PATCH");
   const running = f.text("/btw 第一条");
-  await ack.visible;
-  const reopening = f.click("ask_btw");
+  const answer = await ack.visible;
+  const reopening = f.press(answer, "follow_btw");
   await tick();
   assert.deepEqual(f.sent, []);
   t.mock.timers.tick(1801);
@@ -395,23 +395,23 @@ test("H79-01 localized rich posts distinguish file labels from instructions and 
 });
 
 for (const engine of ["codex", "claude", "antigravity"]) {
-  test(engine + " H79-01 busy question does not open or consume a second prompt, four files can be recovered", async t => {
+  test(engine + " H79-01 a second question can select four files while its sibling runs", async t => {
     const f = fixture(t, engine);
     f.hold = pause();
     const first = f.text("/btw 第一条");
     await tick();
     await f.click("ask_btw");
-    assert.match(f.sent.at(-1), /已有临时插问.*未打开/);
-    assert.equal(f.cards.some(c => c.title.includes("等待输入")), false);
+    assert.equal(f.cards.some(c => c.title.includes("等待输入")), true);
     await f.upload();
-    assert.match(f.list().title, /普通聊天.*4 份/);
+    assert.match(f.list().title, /临时插问.*4 份/);
     assert.equal(f.calls.length, 1);
     await f.press(f.list(), "file_drop", 1);
-    assert.deepEqual(f.items().map(f => f.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+    assert.equal(f.items().length, 0);
+    const second = f.text("只看选中的三份");
+    await tick();
     f.hold.done();
-    await first;
-    await f.click("ask_btw");
-    await f.text("只看选中的三份");
+    await Promise.all([first, second]);
+    assert.equal(f.calls[0].attachments.length, 0);
     assert.deepEqual(f.calls[1].attachments.map(f => f.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
     assert.equal(f.downloads.length, 1);
     assert.equal(f.items().length, 0);
@@ -656,15 +656,36 @@ test("H79-02 repeated open, switching with files and busy submit keep the origin
   await f.click("ask_btw");
   assert.match(f.sent.at(-1), /没有切换/);
   await f.text("/btw 另一件事");
-  assert.match(f.sent.at(-1), /原输入.*没有执行/);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].kind, "btw");
+  assert.equal(f.calls[0].attachments.length, 0);
   assert.equal(f.cards.filter(c => c.title.includes("等待输入")).length, 1);
   f.runtime.activeCodexJobs.set(owner.chat_id, { messageId: "om_other" });
   await f.text("等待主任务");
-  assert.equal(f.calls.length, 0);
+  assert.equal(f.calls.length, 1);
   assert.match(f.sent.at(-1), /保留/);
   f.runtime.activeCodexJobs.clear();
   await f.text("新计划");
-  assert.equal(f.calls[0].attachments.length, 4);
+  assert.equal(f.calls[1].kind, "plan");
+  assert.equal(f.calls[1].attachments.length, 4);
+});
+
+test("H86-01 a second slash question during a slow form claim cannot steal its files", async t => {
+  const f = fixture(t);
+  f.slow = pause();
+  await f.click("ask_btw");
+  const upload = f.upload();
+  const first = f.text("带上四份附件");
+  await tick();
+  await f.text("/side 不用资料");
+  assert.equal(f.calls.length, 1);
+  assert.match(f.calls[0].prompt, /不用资料/);
+  assert.equal(f.calls[0].attachments.length, 0);
+  f.slow.done();
+  await Promise.all([upload, first]);
+  assert.equal(f.calls[1].attachments.length, 4);
+  assert.match(f.calls[1].prompt, /带上四份附件/);
+  assert.equal(f.items().length, 0);
 });
 
 test("H79-02 cancelling during download beats both form and chat submission", async t => {
@@ -709,16 +730,17 @@ test("H79-02 removing a slow upload releases an existing submit without waiting 
   assert.equal(f.calls.length, 1);
 });
 
-test("H79-02 a post exceeding the selection limit stays editable and cannot run silently truncated", async t => {
+test("H79-02 the thirteenth file and later batches stay editable and reach the plan", async t => {
   const f = fixture(t);
   await f.click("ask_plan");
   await f.upload(post(Array.from({ length: 13 }, (_, i) => i)));
-  await f.text("全部");
-  assert.match(f.sent.at(-1), /12 份/);
+  await f.upload(post([13, 14]));
+  assert.match(f.list().title, /15 份/);
+  assert.doesNotMatch(JSON.stringify(f.list()), /超过 12 份/);
   assert.equal(f.calls.length, 0);
   await f.press(f.list(), "file_drop");
   await f.text("剩下的");
-  assert.equal(f.calls[0].attachments.length, 12);
+  assert.deepEqual(f.calls[0].attachments.map(x => x.fileName), Array.from({ length: 14 }, (_, i) => (i + 1) + "年.pdf"));
 });
 
 test("H79-02 cancelled or stale selections never attach to an unrelated main conversation", async t => {
@@ -904,6 +926,22 @@ function steerHarness(t, engine) {
 }
 
 for (const engine of ["codex", "claude", "antigravity"]) {
+  test(engine + " H86-01 repeated steer submissions preserve each selection and the main job", async t => {
+    const f = steerHarness(t, engine);
+    const job = f.runtime.activeCodexJobs.get(owner.chat_id);
+    const selected = Array.from({ length: 24 }, (_, index) => ({
+      ...f.chosen, messageId: "om_seq_" + index, fileName: "s-" + index + ".pdf",
+    }));
+    await Promise.all(selected.map(file => f.submit(true, [file])));
+    assert.equal(f.delivered.length, selected.length);
+    for (const [i, message] of f.delivered.entries()) {
+      assert.ok(message.includes(selected[i].fileName));
+      assert.doesNotMatch(message, /ordinary/);
+    }
+    assert.equal(f.runtime.activeCodexJobs.get(owner.chat_id), job);
+    assert.equal(job.pendingSteerEntries.length, 0);
+    assert.deepEqual(f.items(), [f.ordinary]);
+  });
   test(engine + " H79-03 native steer only sees the selection, slash keeps the normal pending behavior", async t => {
     const f = steerHarness(t, engine);
     await f.submit(true, [f.chosen]);

@@ -25,20 +25,21 @@ const VALID_CARD_IMAGE_KEY = /^img_[A-Za-z0-9_:-]+$/;
 // ordinary card paragraph can be a quoted example, never an upload request.
 const CARD_IMAGE = /\(\s*img_key\s*:\s*(img_[\w:-]+)\s*\)|<img\b[^>]*\b(?:key|img_key|image_key)\s*=\s*["'](img_[\w:-]+)["'][^>]*>/gi;
 
-function extractEnvelopeImageKeys(body, maxImages = 24) {
+function extractEnvelopeImageKeys(body, limit) {
   const keys = [];
   const seen = new Set();
-  const limit = Math.max(0, Number(maxImages || 24));
+  let truncated = false;
   const addKey = (candidate) => {
     const key = String(candidate || "").trim();
-    if (!key || seen.has(key) || keys.length >= limit || !VALID_CARD_IMAGE_KEY.test(key)) return;
+    if (!key || seen.has(key) || !VALID_CARD_IMAGE_KEY.test(key)) return;
+    if (keys.length >= limit) { truncated = true; return; }
     seen.add(key);
     keys.push(key);
   };
   for (const match of String(body || "").matchAll(CARD_IMAGE)) {
     addKey(match[1] || match[2]);
   }
-  return keys;
+  return { keys, truncated };
 }
 
 export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10000, maxDepth = 32, maxImages = 24 } = {}) {
@@ -50,10 +51,11 @@ export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10
   const parts = [];
   const imageKeys = [];
   const seenImageKeys = new Set();
-  const imageLimit = Math.max(0, Number(maxImages || 24));
+  const imageLimit = Math.max(0, Number(maxImages));
   const addImageKey = (candidate) => {
     const key = String(candidate || "").trim();
-    if (!key || seenImageKeys.has(key) || imageKeys.length >= imageLimit || !VALID_CARD_IMAGE_KEY.test(key)) return false;
+    if (!key || seenImageKeys.has(key) || !VALID_CARD_IMAGE_KEY.test(key)) return false;
+    if (imageKeys.length >= imageLimit) { truncated = true; return false; }
     seenImageKeys.add(key);
     imageKeys.push(key);
     return true;
@@ -141,10 +143,9 @@ export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10
       if (title) add(decodeEntities(title[1] ?? title[2]));
       const body = decodeEntities(envelope[2].replace(/^\r?\n|\r?\n$/g, ""));
       add(body);
-      const keys = extractEnvelopeImageKeys(body, imageLimit);
-      const onlyImages = keys.length && body.split(/\r?\n/).every(line =>
-        !line.trim() || /^\s*(?:🖼️?[^()]*\(img_key:img_[\w:-]+\)|<img\b[^>]*>)\s*$/u.test(line));
-      return { text: parts.join("\n"), truncated, imageKeys: keys, ...(onlyImages ? { imageOnly: true } : {}) };
+      const { keys, truncated: missingImages } = extractEnvelopeImageKeys(body, imageLimit);
+      const onlyImages = keys.length && !body.replace(/🖼️?[^()\r\n]*\(img_key:img_[\w:-]+\)|<img\b[^>]*>/gu, "").trim();
+      return { text: parts.join("\n"), truncated: truncated || missingImages, imageKeys: keys, ...(onlyImages ? { imageOnly: true } : {}) };
     }
     try { parsed = JSON.parse(raw); } catch { return { text: "", truncated: false, imageKeys: [] }; }
   }
@@ -154,11 +155,13 @@ export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10
     ...(imageKeys.length && pictureParts === bodyParts ? { imageOnly: true } : {}) };
 }
 
-export function prepareCardEvent(event) {
+export function prepareCardEvent(event, isOwnerDm) {
   if (!isCardEvent(event)) return event;
   const message = event?.event?.message || event?.message || event;
-  let extracted = extractCardContent(event.content ?? message.content);
-  if (!extracted.text && message !== event) extracted = extractCardContent(message.content);
+  const options = event.chat_type === "p2p" && isOwnerDm?.(event.chat_id, event) === true
+    ? { maxImages: Infinity } : undefined;
+  let extracted = extractCardContent(event.content ?? message.content, options);
+  if (!extracted.text && message !== event) extracted = extractCardContent(message.content, options);
   const cardImageKeys = Array.isArray(extracted.imageKeys) ? extracted.imageKeys : [];
   const reference = cardImageKeys.length ? extracted.text.replace(CARD_IMAGE, (label, key, xmlKey) =>
     cardImageKeys.includes(key || xmlKey) ? (xmlKey ? "[卡片图片]" : "") : label) : extracted.text;

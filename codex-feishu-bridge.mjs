@@ -202,9 +202,10 @@ const CONFIG = {
     ".codex-feishu-attachments",
   ),
   attachmentPendingTtlMs: Number(process.env.CODEX_FEISHU_ATTACHMENT_PENDING_TTL_MS || `${30 * 60_000}`),
-  maxPendingAttachments: Number(process.env.CODEX_FEISHU_MAX_PENDING_ATTACHMENTS || "50"),
-  maxFileAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_FILE_ATTACHMENT_BYTES || `${50 * 1024 * 1024}`),
-  maxMediaAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_MEDIA_ATTACHMENT_BYTES || `${100 * 1024 * 1024}`),
+  // Distinguish explicit operator limits from defaults for unverified input.
+  maxPendingAttachments: Number(process.env.CODEX_FEISHU_MAX_PENDING_ATTACHMENTS) || undefined,
+  maxFileAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_FILE_ATTACHMENT_BYTES) || undefined,
+  maxMediaAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_MEDIA_ATTACHMENT_BYTES) || undefined,
   attachmentAckDebounceMs: Number(process.env.CODEX_FEISHU_ATTACHMENT_ACK_DEBOUNCE_MS || "1500"),
   attachmentAckConfigured: Boolean(process.env.CODEX_FEISHU_ATTACHMENT_ACK_DEBOUNCE_MS),
   attachmentDownloadConcurrency: Number(process.env.CODEX_FEISHU_ATTACHMENT_DOWNLOAD_CONCURRENCY || "6"),
@@ -1008,7 +1009,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   // Reuse complete events and already verified intake fallbacks.
   const canSkipEnrich = rawEvent?.synthetic === true || !dispatchControl.wasQueued
     && (dispatchControl.enriched || (typeof canSkipMessageEnrich === "function" && canSkipMessageEnrich(rawEvent, { wasQueued: false })));
-  let event = prepareCardEvent(canSkipEnrich ? rawEvent : await enrichEvent(rawEvent));
+  let event = prepareCardEvent(canSkipEnrich ? rawEvent : await enrichEvent(rawEvent), bridgeRuntime.isOwnerDm);
   if (event.sourceMismatch) {
     if (event.chat_id) await sendText(event.chat_id, "无法核对原消息来源，本次未提交。请在本聊天重新发送。", "message-source", messageId);
     return;

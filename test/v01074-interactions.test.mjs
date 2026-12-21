@@ -340,12 +340,22 @@ test("cancelling a side request never touches the primary run or another chat", 
   f.service = ({ signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("cancelled"))));
   const waiting = f.cmd("/btw 随便问一下");
   await new Promise(r => setImmediate(r));
-  await f.cmd("/btw 另一个问题");
-  assert.match(f.output.at(-1), /已有/);
+  const sibling = f.cmd("/btw 另一个问题");
+  await new Promise(r => setImmediate(r));
+  assert.equal(f.questions.length, 2);
   await f.cmd("/btw cancel");
+  assert.match(f.output.at(-1), /2 条插问.*没有停止/);
+  assert.ok(f.questions.every(q => !q.signal.aborted));
+  const targets = [...f.output.at(-1).matchAll(/cancel ([a-f0-9]{16})/g)];
+  assert.equal(targets.length, 2);
+  await f.cmd("/btw cancel " + targets[0][1]);
   await waiting;
+  assert.equal(f.questions[0].signal.aborted, true);
+  assert.equal(f.questions[1].signal.aborted, false);
+  await f.cmd("/btw cancel");
+  await sibling;
   assert.equal(f.jobs.get(cid), main);
-  assert.equal(f.questions.length, 1);
+  assert.equal(f.questions.length, 2);
   assert.match(f.output.at(-1), /已取消/);
 });
 

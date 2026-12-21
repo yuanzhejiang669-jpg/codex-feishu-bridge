@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isOwnerUpload } from "./native-upload.mjs";
 
 export const VISION_IMAGE_MIME_TYPES = Object.freeze({
   ".png": "image/png",
@@ -30,9 +31,9 @@ export const MEDIA_AUDIO_MIME_TYPES = Object.freeze({
   ".amr": "audio/amr",
 });
 
-// One full interaction selection can contain twelve images. The independent
-// per-image and aggregate byte budgets still apply to the encoded resources.
-export const DEFAULT_MAX_INLINE_VISION_IMAGES = 12;
+// An operator may opt into a count limit. Byte defaults apply only outside
+// verified owner uploads. Individual transports enforce their actual bounds.
+export const DEFAULT_MAX_INLINE_VISION_IMAGES = Number.POSITIVE_INFINITY;
 export const DEFAULT_MAX_SINGLE_VISION_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_MAX_TOTAL_VISION_IMAGE_BYTES = 20 * 1024 * 1024;
 
@@ -189,6 +190,16 @@ export function resolveVisionImageMimeType(filePath = "", fileName = "") {
   return visionImageMimeType(filePath) || visionImageMimeType(fileName);
 }
 
+// Client protocols differ. A path, label or filename alone is insufficient
+// to start uploading file bytes to a provider.
+export function verifiedBinaryFormat(file) {
+  if (!isOwnerUpload(file) || file.type === "image") return null;
+  const detected = detectAttachmentFormatFromFile(file.path, { expectedMediaKind: file.mediaKind || file.type });
+  if (detected?.mimeType === "application/pdf" || detected?.kind === "audio" ||
+      detected?.mimeType === "video/mp4") return detected;
+  return null;
+}
+
 export function mediaMimeType(filePathOrName = "") {
   const ext = path.extname(String(filePathOrName || "")).toLowerCase();
   return MEDIA_VIDEO_MIME_TYPES[ext] || MEDIA_AUDIO_MIME_TYPES[ext] || "";
@@ -209,15 +220,18 @@ export function isPromotableImageFile(filePathOrName = "", sizeBytes = 0, maxByt
 }
 
 export function partitionVisionAttachments(attachments = [], options = {}) {
+  const privateBatch = Array.isArray(attachments) && attachments.length && attachments.every(isOwnerUpload);
+  const singleDefault = privateBatch ? Infinity : DEFAULT_MAX_SINGLE_VISION_IMAGE_BYTES;
+  const totalDefault = privateBatch ? Infinity : DEFAULT_MAX_TOTAL_VISION_IMAGE_BYTES;
   const maxImages = options.maxImages != null
     ? positiveInt(options.maxImages, DEFAULT_MAX_INLINE_VISION_IMAGES)
     : positiveInt(process.env.CODEX_FEISHU_MAX_INLINE_VISION_IMAGES, DEFAULT_MAX_INLINE_VISION_IMAGES);
   const maxSingleBytes = options.maxSingleBytes != null
-    ? positiveInt(options.maxSingleBytes, DEFAULT_MAX_SINGLE_VISION_IMAGE_BYTES)
-    : positiveInt(process.env.CODEX_FEISHU_MAX_SINGLE_VISION_IMAGE_BYTES, DEFAULT_MAX_SINGLE_VISION_IMAGE_BYTES);
+    ? positiveInt(options.maxSingleBytes, singleDefault)
+    : positiveInt(process.env.CODEX_FEISHU_MAX_SINGLE_VISION_IMAGE_BYTES, singleDefault);
   const maxTotalBytes = options.maxTotalBytes != null
-    ? positiveInt(options.maxTotalBytes, DEFAULT_MAX_TOTAL_VISION_IMAGE_BYTES)
-    : positiveInt(process.env.CODEX_FEISHU_MAX_TOTAL_VISION_IMAGE_BYTES, DEFAULT_MAX_TOTAL_VISION_IMAGE_BYTES);
+    ? positiveInt(options.maxTotalBytes, totalDefault)
+    : positiveInt(process.env.CODEX_FEISHU_MAX_TOTAL_VISION_IMAGE_BYTES, totalDefault);
 
   const inlineImages = [];
   const demotedImages = [];
@@ -291,8 +305,12 @@ export function formatDemotedVisionNotice(demotedImages = [], limits = {}) {
   ].join("\n");
 }
 
+export const feishuDownloadLimit = item => /\b234037\b/.test(String(item?.detail || ""));
+export const downloadLimitNotice = "超过飞书消息资源下载上限（100 MB，234037），尚未取得原件";
+
 export function attachmentFailureReason(item = {}) {
   const detail = String(item.detail || "");
+  if (feishuDownloadLimit(item)) return downloadLimitNotice;
   if (item.reason === "missing_file") return "下载后未落盘";
   if (/\b234003\b|file not in (?:msg|message)/i.test(detail)) return "附件与原消息不匹配";
   if (/\b(?:401|403|unauthorized|forbidden)\b|permission denied|无权限/i.test(detail)) return "无权读取附件";

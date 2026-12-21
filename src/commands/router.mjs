@@ -334,6 +334,10 @@ export function createCommandRouter(deps = {}) {
         await handleFastCommand(chatId, command.rest, messageId);
         return;
       case "/compact":
+        if (CONFIG.engine === "codex" && command.rest?.trim()) {
+          await sendText(chatId, "当前 Codex 原生压缩接口只接受线程编号，不能接收附加要求。未压缩，附加文字也未提交。可先在普通消息中发送要求，再单独发 /compact。", "compact-arguments", messageId);
+          return;
+        }
         await handleCompactCommand(chatId, messageId);
         return;
       case "/steer":

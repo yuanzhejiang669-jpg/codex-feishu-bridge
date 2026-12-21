@@ -45,7 +45,7 @@ const forms = { btw: "ask_btw", follow: "follow_btw", plan: "ask_plan", adjust: 
 const commands = { btw: "/btw ", follow: "/side ", plan: "/plan ", adjust: "/plan adjust ",
   goal: "/goal ", steer: "/steer ", cron: "/cron add 每30分钟 ", ordinary: "" };
 
-function fixture(t, engine) {
+function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "cfb85-modes-"));
   const session = { id:"s85", engine, messages: [] };
   const state = { sessions:[session], current:session.id };
@@ -91,7 +91,7 @@ function fixture(t, engine) {
       if(key==="file_broken")return {code:1, stderr:"fixture missing"};
       const dest=path.join(workspace,get("--output"));
       fs.mkdirSync(path.dirname(dest),{recursive:true});
-      fs.writeFileSync(dest,key.startsWith("img_")?image:Buffer.from("fixture "+key));
+      fs.writeFileSync(dest,nativeFiles?.get(key) || (key.startsWith("img_")?image:Buffer.from("fixture "+key)));
       return {code:0, stdout:JSON.stringify({ok:true,data:{saved_path:dest}})};
     },
   };
@@ -99,7 +99,7 @@ function fixture(t, engine) {
   const protocol=createAppServerProtocol({...rt,config:cfg,applySessionTurnOverrides:p=>p});
   function capture(text,files,wire) {
     const blocks=wire || (engine==="codex"?protocol.inputItems({attachments:files},text):
-      engine==="claude"?claudeContent(text,files):antigravityContent(text,files));
+      engine==="claude"?claudeContent(text,files):antigravityContent(text,files,{promptCapabilities}));
     calls.push({text,files,blocks});
   }
   const bridgeArgs={...rt,config:cfg,activeJobs:rt.activeCodexJobs,pendingAttachments:store,
@@ -171,7 +171,7 @@ function fixture(t, engine) {
   const idle=(count=0)=>until(()=>dispatcher.activeJobs===0 && dispatcher.independentJobs===count && dispatcher.pendingCount===0);
   async function open(mode,slash=false) {
     if(mode==="steer"){
-      const client={steer:wire=>capture(wire[0].text,steerFiles,wire),request:async (method,p)=>{
+      const client={runtime:{agentCapabilities:{promptCapabilities}},steer:wire=>capture(wire[0].text,steerFiles,wire),request:async (method,p)=>{
         assert.equal(method,"turn/steer");capture(p.input[0].text,steerFiles,p.input);return {turnId:"active"};}};
       rt.activeCodexJobs.set(chat,{mode:engine==="codex"?"app-server":engine,client,messageId:"om_run",threadId:"tid",turnId:"active",sessionId:session.id});
     }
@@ -210,6 +210,44 @@ function fixture(t, engine) {
 
 for(const engine of ["codex","claude","antigravity"]) {
   for(const mode of ["ordinary","btw","follow","plan","adjust","answer","goal","steer","cron"]) {
+    test("H86-09 " + engine + " / " + mode + " preserves verified PDF, audio and video through selection", async t => {
+      // These are protocol markers, not samples for a model quality test.
+      const nativeFiles = new Map([["file_report", Buffer.from("%PDF-1.4\n%fixture\0")],
+        ["file_voice", Buffer.from("OggS\0voice")], ["file_clip", Buffer.from("0000ftypisomclip")]]);
+      const f = fixture(t, engine, { nativeFiles, promptCapabilities: { audio: true, embeddedContext: true } });
+      await f.open(mode);
+      f.emit('<file key="file_report" name="文档.bin"/><audio key="file_voice" name="录音.ogg"/>');
+      await f.idle(mode === "answer" ? 1 : 0);
+      assert.equal(f.calls.length, 0);
+      f.emit((mode === "cron" ? f.command(mode) : "") + question + '<video key="file_clip" name="影像.mp4"/>');
+      await f.finish(mode, false);
+      assert.equal(f.calls.length, 1, f.sent.join("|"));
+      const [{ text, files, blocks }] = f.calls;
+      assert.ok(text.includes(question));
+      assert.deepEqual(Array.from(files, file => fs.readFileSync(file.path)), [...nativeFiles.values()]);
+      const raw = blocks.filter(b => ["audio", "resource", "document"].includes(b.type))
+        .map(b => Buffer.from(b.source?.data || b.resource?.blob || b.data, "base64"));
+      assert.deepEqual(raw, [...nativeFiles.values()].slice(0, { codex: 0, claude: 1, antigravity: 3 }[engine]));
+      assert.equal(f.store.cleanup(chat).length, 0);
+    });
+    test("H86-05 " + engine + " / " + mode + " passes the thirteenth inline image with the first twelve", async t => {
+      const f = fixture(t, engine);
+      await f.open(mode);
+      const images = Array.from({ length: 13 }, (_, i) => "![Image](img_v3_native_" + i + ")");
+      f.emit(images.slice(0, 12).join(" \t"));
+      await f.idle(mode === "answer" ? 1 : 0);
+      assert.equal(f.calls.length, 0);
+      f.emit((mode === "cron" ? f.command(mode) : "") + question + images[12]);
+      await f.finish(mode, false);
+      assert.equal(f.calls.length, 1, f.sent.join("|"));
+      assert.equal(f.downloads.length, 13);
+      const [{ text, files, blocks }] = f.calls;
+      assert.ok(text.includes(question));
+      assert.doesNotMatch(text, /!\[Image\]\(img_|图片附件降级保留/);
+      assert.equal(new Set(files.map(file => file.path)).size, 13);
+      assert.equal(blocks.filter(b => ["image", "localImage"].includes(b.type)).length, 13);
+      assert.equal(f.store.cleanup(chat).length, 0);
+    });
     for(const route of ["batch","mixed","earlier","slash"]) {
       test("H85-05 "+[engine,mode,route].join(" / "), {timeout:10000}, async t=>{
         const f=fixture(t,engine);

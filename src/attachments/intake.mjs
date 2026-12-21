@@ -74,7 +74,6 @@ export function createAttachmentIntake(deps = {}) {
     userTextFromContent,
     formatAttachmentCounts,
     formatAttachmentFailureNotice,
-    formatBytes,
     sendText,
     rememberEvent = () => false,
     isMessageRecalled = () => false,
@@ -167,18 +166,9 @@ export function createAttachmentIntake(deps = {}) {
 
   function defaultEmptyFailureText(msgType) {
     if (msgType === "image") return "收到图片消息，但图片下载失败；我还拿不到图片本体。";
-    if (msgType === "media") {
-      const limit = formatBytes?.(CONFIG?.maxMediaAttachmentBytes || 100 * 1024 * 1024) || "100.0 MB";
-      return `收到视频消息，但视频下载失败或超过 ${limit} 限制；我还拿不到视频本体。`;
-    }
-    if (msgType === "audio") {
-      const limit = formatBytes?.(CONFIG?.maxMediaAttachmentBytes || 100 * 1024 * 1024) || "100.0 MB";
-      return `收到语音消息，但语音下载失败或超过 ${limit} 限制；我还拿不到语音本体。`;
-    }
-    if (msgType === "file") {
-      const limit = formatBytes?.(CONFIG?.maxFileAttachmentBytes || 50 * 1024 * 1024) || "50.0 MB";
-      return `收到文件消息，但文件下载失败或超过 ${limit} 限制；我还拿不到文件本体。`;
-    }
+    if (msgType === "media") return "视频未能下载，尚未取得原件。请核对原消息后重发。";
+    if (msgType === "audio") return "语音未能下载，尚未取得原件。请核对原消息后重发。";
+    if (msgType === "file") return "文件未能下载，尚未取得原件。请核对原消息后重发。";
     return "收到附件消息，但附件下载失败；请稍后重发。";
   }
 

@@ -26,7 +26,10 @@ export function parseTaskSubmit(event) {
 
 export function taskArg(action, arg) {
   if (action === "file_drop" || action === "file_clear") return /^[a-f0-9]{16}\.[a-f0-9]{16}$/.test(arg || "") ? arg : null;
-  if (action === "file_page") return /^[a-f0-9]{16}\.\d{1,2}$/.test(arg || "") ? arg : null;
+  if (action === "file_page") {
+    const page = /^[a-f0-9]{16}\.(0|[1-9]\d*)$/.exec(arg || "")?.[1];
+    return Number.isSafeInteger(Number(page)) ? arg : null;
+  }
   if (["input_cancel", "goal_ok", "goal_text", "queue_drop", "queue_page", "queue_confirm", "queue_cancel", "failure_info"].includes(action)) {
     return TOKEN.test(arg || "") ? arg : null;
   }
@@ -95,6 +98,12 @@ export function attachmentList(files) {
   return (files || []).map((file, i) => `${i + 1}. ${attachmentName(file, i)}`).join("\n");
 }
 
+function attachmentPreview(files) {
+  const names = attachmentList(files);
+  const preview = sliceSafeUtf16(names, 1800);
+  return preview === names ? names : preview + "…\n仅预览部分文件名，仍会提交全部 " + files.length + " 份附件。";
+}
+
 export const ATTACHMENTS_PER_PAGE = 4;
 export function attachmentCard(event, token, kind, rows, page = 0, revision = "") {
   const btn = buttons(event);
@@ -108,8 +117,7 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
   const failed = rows.some(row => ["failed", "recalled", "expired"].includes(row.state));
   const title = ordinary ? `普通聊天 · 已暂存 ${ready} 份附件`
     : INPUTS[kind][0] + " · " + (rows.length ? `已接收 ${ready} 份附件` : "未选附件");
-  const note = rows.length > 12 ? "超过 12 份，请先移除多余附件。"
-    : failed ? "有附件无法使用，请移除后按需重发。"
+  const note = failed ? "有附件无法使用，请移除后按需重发。"
     : ready < rows.length ? "正在接收，完成后自动更新。"
     : rows.length ? "可继续发文件。移除只影响本次输入，原文件保留。" : "可以重新发文件，也可以直接提交文字。";
   return card(title, [
@@ -146,7 +154,7 @@ export function confirmGoalCard(event, token, text, files = []) {
     ...(preview !== text ? [noteMd("这里只显示开头预览。确认后将向当前引擎提交完整原文。")] : []),
     ...(text.trim() !== text ? [noteMd("原生目标命令可能调整首尾空白。若这些字符有意义，请用普通消息或文件。")] : []),
     ...(files.length ? [noteMd("含 " + files.length + " 份附件。请核对清单，确认时将再次检查文件。"),
-      { tag: "div", text: plain(attachmentList(files)) }] : []),
+      { tag: "div", text: plain(attachmentPreview(files)) }] : []),
     noteMd("按当前渠道和权限持续执行，可能持续消耗额度。确认页不再接收新附件，需修改请先取消。10 分钟内有效。"),
     buttonRow([btn("开始执行", "goal_ok", token, "primary_filled"), btn("取消目标", "input_cancel", token)]),
   ]);
@@ -179,11 +187,13 @@ export function confirmQueueCard(event, token, count, stop) {
   ]);
 }
 
-export function choiceCard(event, question, formId, choices, acceptText = false) {
+export function choiceCard(event, question, formId, choices, acceptText = false, more = false) {
   const btn = buttons(event);
   const text = [question.question, ...choices.map((c, i) => `${i + 1}. ${c.label}  ${c.description || ""}`)].join("\n");
   const view = taskForm("answer", formId, text, acceptText ? event : null);
   const rows = [];
+  if (more) rows.push(noteMd("卡片只预览部分选项。请核对另发的完整问题，在本卡填写所选内容。"));
+  if (!acceptText) rows.push(noteMd("请在本卡回答，或发 `/plan answer " + formId + " 你的答复`。聊天框仍对应原来打开的输入。"));
   for (let n = 0; n < choices.length; n += 3) {
     rows.push(buttonRow(choices.slice(n, n + 3).map((c, i) =>
       btn(`选项 ${n + i + 1}`, "reply_choice", c.token))));
@@ -216,9 +226,10 @@ export function planCard(event, plan) {
   const btn = buttons(event);
   const view = card("计划待确认", [
     markdown(plan.text),
-    ...(plan.fileNotice ? [noteMd(plan.fileNotice)] : []),
+    ...(plan.fileNotice ? [noteMd(plan.fileNotice.length > 900 ? sliceSafeUtf16(plan.fileNotice, 900) +
+      "…（发送 /plan full 查看完整附件说明）" : plan.fileNotice)] : []),
     ...(plan.files?.length ? [{ tag: "hr" }, noteMd(`含 ${plan.files.length} 份附件，确认时会再次核对。`),
-      { tag: "div", text: plain(attachmentList(plan.files)) }] : []),
+      { tag: "div", text: plain(attachmentPreview(plan.files)) }] : []),
     noteMd("确认后按当前权限和渠道执行。30 分钟内有效，切换会话或提交新任务后请重新规划。"),
     buttonRow([btn("确认执行", "plan_ok", plan.id, "primary_filled"),
       btn("调整方案", "plan_edit", plan.id), btn("取消计划", "plan_cancel", plan.id)]),

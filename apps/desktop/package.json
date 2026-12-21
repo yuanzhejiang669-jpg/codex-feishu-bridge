@@ -1,6 +1,6 @@
 {
   "name": "codex-feishu-bridge-desktop",
-  "version": "0.10.85",
+  "version": "0.10.86",
   "private": true,
   "description": "FeiBridge desktop console for local Codex, Claude and Antigravity assistants in Feishu",
   "desktopName": "codex-feishu-bridge.desktop",

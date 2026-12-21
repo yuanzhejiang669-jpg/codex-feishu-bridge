@@ -1,5 +1,7 @@
+import { isOwnerUpload } from "./native-upload.mjs";
+
 export function createPendingAttachmentStore({
-  maxPendingAttachments = 50,
+  maxPendingAttachments,
   pendingTtlMs = 30 * 60_000,
   sessionForChat = () => "",
 } = {}) {
@@ -75,9 +77,11 @@ export function createPendingAttachmentStore({
         if (a.messageId && a.messageId === b.messageId) return 0;
         return Number(a?.receivedAt || 0) - Number(b?.receivedAt || 0);
       });
-    const droppedCount = Math.max(0, sorted.length - maxPendingAttachments);
+    const cap = Number.isSafeInteger(maxPendingAttachments) && maxPendingAttachments > 0
+      ? maxPendingAttachments : sorted.every(isOwnerUpload) ? Infinity : 50;
+    const droppedCount = Math.max(0, sorted.length - cap);
     const droppedItems = droppedCount > 0 ? sorted.slice(0, droppedCount) : [];
-    const next = droppedCount > 0 ? sorted.slice(-maxPendingAttachments) : sorted;
+    const next = droppedCount > 0 ? sorted.slice(-cap) : sorted;
     pendingAttachmentsByChat.set(chatId, next);
     notify(chatId);
     return { total: visible(chatId, next), droppedCount, droppedItems };
