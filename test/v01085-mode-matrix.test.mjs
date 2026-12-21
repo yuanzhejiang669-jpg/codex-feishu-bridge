@@ -98,7 +98,7 @@ function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
   Object.assign(rt,createAttachmentManager(rt));
   const protocol=createAppServerProtocol({...rt,config:cfg,applySessionTurnOverrides:p=>p});
   function capture(text,files,wire) {
-    const blocks=wire || (engine==="codex"?protocol.inputItems({attachments:files},text):
+    const blocks=wire || (engine==="codex"?protocol.inputItems({attachments:files},text,{audio:promptCapabilities?.audio}):
       engine==="claude"?claudeContent(text,files):antigravityContent(text,files,{promptCapabilities}));
     calls.push({text,files,blocks});
   }
@@ -111,7 +111,7 @@ function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
     capture(opts.prompt,opts.attachments);
     return "已核对";
   };
-  rt.appServerSteerParams=(thread,turn,e,text)=>protocol.steerParams(thread,turn,e,text);
+  rt.appServerSteerParams=protocol.steerParams;
   rt.attachmentIntake=createAttachmentIntake({...rt,ackDebounceMs:60000});
   const interaction=rt.interactionFeatures=createInteractionFeatures(rt);
   const tasks=interaction.tasks;
@@ -172,8 +172,9 @@ function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
   async function open(mode,slash=false) {
     if(mode==="steer"){
       const client={runtime:{agentCapabilities:{promptCapabilities}},steer:wire=>capture(wire[0].text,steerFiles,wire),request:async (method,p)=>{
+        if(method==="model/list")return {data:[{id:"test-model",inputModalities:promptCapabilities?.audio?["text","audio"]:["text"]}]};
         assert.equal(method,"turn/steer");capture(p.input[0].text,steerFiles,p.input);return {turnId:"active"};}};
-      rt.activeCodexJobs.set(chat,{mode:engine==="codex"?"app-server":engine,client,messageId:"om_run",threadId:"tid",turnId:"active",sessionId:session.id});
+      rt.activeCodexJobs.set(chat,{model:"test-model",mode:engine==="codex"?"app-server":engine,client,messageId:"om_run",threadId:"tid",turnId:"active",sessionId:session.id});
     }
     if(mode==="answer"){
       ask=true;emit("/plan prior","text");
@@ -226,8 +227,9 @@ for(const engine of ["codex","claude","antigravity"]) {
       assert.ok(text.includes(question));
       assert.deepEqual(Array.from(files, file => fs.readFileSync(file.path)), [...nativeFiles.values()]);
       const raw = blocks.filter(b => ["audio", "resource", "document"].includes(b.type))
-        .map(b => Buffer.from(b.source?.data || b.resource?.blob || b.data, "base64"));
-      assert.deepEqual(raw, [...nativeFiles.values()].slice(0, { codex: 0, claude: 1, antigravity: 3 }[engine]));
+        .map(b => Buffer.from(b.source?.data || b.resource?.blob || b.data || b.url.split(",")[1], "base64"));
+      assert.deepEqual(raw, engine === "codex" ? [nativeFiles.get("file_voice")] :
+        [...nativeFiles.values()].slice(0, engine === "claude" ? 1 : 3));
       assert.equal(f.store.cleanup(chat).length, 0);
     });
     test("H86-05 " + engine + " / " + mode + " passes the thirteenth inline image with the first twelve", async t => {

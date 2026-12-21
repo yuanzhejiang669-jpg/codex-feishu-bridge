@@ -1,9 +1,10 @@
+import { codexAudioOptions } from "./audio-input.mjs";
 import { recapInput, recapSchema, recapText } from "./recap.mjs";
 
 // Fork the persisted transcript without ever resuming the parent's writer.
 // A native side request has its own client, so it cannot steal turn notifications.
 export async function askCodexSide(client, { provider, model, reasoning, cwd, kind, prompt, onQuestion,
-  native = false, sourceId = "", inheritedPrompt, webSearch, protocol, attachments = [], signal, onFallback, onInputStage,
+  native = false, sourceId = "", inheritedPrompt, webSearch, protocol, attachments = [], signal, onFallback, onInputStage, onAttachments, notes,
   inheritTools = false, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress, onRecap, hasRecentText }) {
   const planning = kind === "plan";
   const review = kind === "review";
@@ -72,6 +73,8 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
   const textInput = forked && inheritedPrompt ? inheritedPrompt : prompt;
   if (attachments.length && !protocol?.inputItems) throw new Error("附件输入不可用");
   signal?.throwIfAborted();
+  const inputOptions = attachments.length ? await codexAudioOptions(client, started.model, attachments, started.thread.id) : {};
+  signal?.throwIfAborted();
   let turn, nativeReview = false;
   onInputStage?.("sending");
   if (review) {
@@ -98,7 +101,7 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
     ...(planning && { collaborationMode: { mode: "plan", settings: {
       model: started.model, reasoning_effort: reasoning || null, developer_instructions: null,
     } } }),
-    input: attachments.length ? protocol.inputItems({ attachments }, textInput)
+    input: attachments.length ? protocol.inputItems({ attachments }, textInput, { ...inputOptions, onAttachments, notes })
       : [{ type: "text", text: textInput, text_elements: [] }],
   }, 30000);
   onInputStage?.("accepted");

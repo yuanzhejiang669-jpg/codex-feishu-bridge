@@ -599,6 +599,7 @@ export function createRunCardRenderer(deps = {}) {
       elements.push(markdown(goalRunHeaderMarkdown(state, goal, elapsed)));
     }
 
+    if (state.attachmentDelivery) elements.push(noteMd(state.attachmentDelivery));
     if (state.blocks.length === 0 && state.terminal === "running") {
       elements.push(markdown(state.goalMode
         ? "**正在推进目标**\n\nCodex goal 已进入运行态，后续普通消息会作为当前目标的补充指令处理。"

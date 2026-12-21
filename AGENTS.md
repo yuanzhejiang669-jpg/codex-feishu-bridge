@@ -6,6 +6,8 @@ For an authenticated owner in a private chat, preserve the capabilities and inpu
 
 Before changing routing or supported inputs, compare the [native capability matrix](docs/native-capability-matrix.md) with the installed clients. Update it and its regression tests when behavior changes. Report command routing, native payloads, live provider results and device tests separately. A complete command inventory does not prove complete feature parity.
 
+For each selected attachment, preserve the best input supported by the active client, interface, model and provider within the user's authorization. Follow the [attachment delivery checks](docs/audit-and-upgrade-checklist.md#attachment-delivery). Distinguish original bytes, converted media, extracted text and path references. A successful turn alone cannot prove that the model received or understood any file. Recheck delivery when routing or model capabilities change.
+
 ## Global Audit And Upgrade Checklist
 
 Whenever the user asks to inspect/audit this client for bugs, check stability, or plan/execute an upgrade, **read and follow [`docs/audit-and-upgrade-checklist.md`](docs/audit-and-upgrade-checklist.md)** layer by layer (`L0` Red Lines -> `L1` Feishu Core Chat -> `L2` Desktop & Cross-Layer Contracts -> `L3` UX/Compatibility/Docs -> `L4` Static Checks, Build, Safe Silent Upgrade & GitHub Sync -> `L5` End-to-End Testing, Long-Term Monitoring, Recovery Drills & Reporting).

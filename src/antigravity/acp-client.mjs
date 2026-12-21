@@ -6,6 +6,7 @@ import { terminateProcessTree } from '../runtime/process-runner.mjs';
 import { redactSecrets } from '../logging/secret-values.mjs';
 import { formatDemotedVisionNotice, mediaMimeType, partitionVisionAttachments, verifiedBinaryFormat } from '../attachments/vision-guard.mjs';
 import { binaryEncoder } from '../attachments/native-upload.mjs';
+import { attachmentSummary } from '../attachments/delivery.mjs';
 
 export const DEFAULT_MAX_LINE_BYTES = 128 * 1024 * 1024;
 export const MAX_ALLOWED_LINE_BYTES = 450 * 1024 * 1024;
@@ -64,14 +65,17 @@ export function acpPromptCapabilities(client) {
 }
 
 export function antigravityContent(text, attachments = [], options = {}) {
-  const { inlineImages, demotedImages, files, limits } = partitionVisionAttachments(attachments, options);
+  const capabilities = options.promptCapabilities || {};
+  const { inlineImages, demotedImages, files, limits } = partitionVisionAttachments(attachments,
+    { ...options, engine: 'antigravity', imagesSupported: capabilities.image !== false });
+  const modes = new Map();
   const demotedNotice = formatDemotedVisionNotice(demotedImages, limits);
   const mediaNotice = formatAntigravityMediaNotice(files);
   const combinedText = [text, mediaNotice, demotedNotice].filter(Boolean).join('\n\n');
   const content = combinedText ? [{ type: 'text', text: combinedText }] : [];
   const encode = binaryEncoder();
-  const capabilities = options.promptCapabilities || {};
   for (const { attachment, mimeType } of inlineImages) {
+    modes.set(attachment, '原生图片');
     content.push({ type: 'image', mimeType, data: encode(attachment) });
   }
   for (const { attachment } of files) {
@@ -79,13 +83,16 @@ export function antigravityContent(text, attachments = [], options = {}) {
     const mimeType = attachment.mimeType || mediaMimeType(attachment.path) || mediaMimeType(filename);
     const binary = verifiedBinaryFormat(attachment);
     if (binary?.kind === 'audio' && capabilities.audio === true) {
+      modes.set(attachment, '原生音频');
       content.push({ type: 'audio', mimeType: binary.mimeType, data: encode(attachment) });
       continue;
     }
-    if (binary && ['application/pdf', 'video/mp4'].includes(binary.mimeType) &&
+    if (binary && (binary.mimeType === 'application/pdf' || binary.kind === 'video') &&
         (capabilities.embeddedContext === true || capabilities.embedded_context === true)) {
+      const nativeMime = ({ 'video/quicktime': 'video/mov', 'video/x-msvideo': 'video/avi' })[binary.mimeType] || binary.mimeType;
+      modes.set(attachment, binary.kind === 'video' ? '原生视频' : '原生文档');
       content.push({ type: 'resource', resource: { uri: pathToFileURL(path.resolve(attachment.path)).href,
-        mimeType: binary.mimeType, blob: encode(attachment) } });
+        mimeType: nativeMime, blob: encode(attachment) } });
       continue;
     }
     content.push({
@@ -95,6 +102,7 @@ export function antigravityContent(text, attachments = [], options = {}) {
       ...(mimeType ? { mimeType } : {}),
     });
   }
+  options.onAttachments?.(attachmentSummary(attachments, modes, options));
   return content.length ? content : [{ type: 'text', text: '(attachment only)' }];
 }
 

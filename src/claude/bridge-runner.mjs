@@ -6,7 +6,8 @@ import path from 'node:path';
 import { ClaudeCliClient, probeClaudeCapabilities } from './cli-client.mjs';
 import claudeAccounts from './accounts.cjs';
 import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
-import { binaryEncoder } from '../attachments/native-upload.mjs';
+import { binaryEncoder, checkOwnerUpload } from '../attachments/native-upload.mjs';
+import { attachmentSummary } from '../attachments/delivery.mjs';
 import {
   formatAttachmentFailurePromptNote,
   formatDemotedVisionNotice,
@@ -90,6 +91,25 @@ export function extractClaudeContextWindow(result, activeModel = '') {
   return null;
 }
 
+// Let Claude Code handle explicit references under its own settings, including
+// file mention opt-out, ignored paths and context budget. Never generate a
+// mention from arbitrary prompt text or from a serialized attachment object.
+function textMention(file) {
+  if (!checkOwnerUpload(file) || /["\r\n#\0]/.test(file.path) ||
+      /^(?:1|true|yes|on)$/i.test(process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS || "")) return "";
+  if (["image", "audio", "video", "media"].includes(file.type)) return "";
+  const fd = fs.openSync(file.path, "r");
+  try {
+    const buf = Buffer.allocUnsafe(4096);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const bytes = buf.subarray(0, n);
+    if (!n || bytes.includes(0) || bytes.subarray(0, 5).toString() === "%PDF-") return "";
+    try { new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: n === buf.length }); }
+    catch { return ""; }
+    return '@"' + file.path + '"';
+  } finally { fs.closeSync(fd); }
+}
+
 export function claudeContent(text, attachments = [], options = {}) {
   const { inlineImages, demotedImages, limits } = partitionVisionAttachments(attachments, options);
   const demotedByPath = new Map(demotedImages.map((entry) => [entry.attachment?.path, entry.reason]));
@@ -110,14 +130,26 @@ export function claudeContent(text, attachments = [], options = {}) {
   const demotedNotice = formatDemotedVisionNotice(demotedImages, limits);
   if (demotedNotice) content.push({ type: 'text', text: demotedNotice });
   const encode = binaryEncoder();
+  const modes = new Map();
+  const mentions = [];
   for (const file of attachments) {
-    if (verifiedBinaryFormat(file)?.mimeType !== 'application/pdf') continue;
+    if (verifiedBinaryFormat(file)?.mimeType !== 'application/pdf') {
+      if (!options.notes && !demotedByPath.has(file.path)) {
+        const ref = textMention(file);
+        if (ref) { mentions.push(ref); modes.set(file, "原生引用"); }
+      }
+      continue;
+    }
+    modes.set(file, "原生文档");
     content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: encode(file) } });
   }
+  if (mentions.length) content.push({ type: 'text', text: mentions.join('\n') });
   for (const { attachment, mimeType } of inlineImages) {
+    modes.set(attachment, "原生图片");
     content.push({ type: 'image', source: { type: 'base64', media_type: mimeType,
       data: encode(attachment) } });
   }
+  options.onAttachments?.(attachmentSummary(attachments, modes, options));
   // Claude Code 2.1.352 dispatches a slash command from the final block.
   // Appending the attachment metadata/image after /goal silently ran a
   // normal prompt. The literal command and all selected blocks stay intact.
@@ -855,7 +887,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText, onInputStage }) {
+  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText, onInputStage, notes, onAttachments }) {
     const selected = settings(session);
     const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
     const recap = kind === 'recap';
@@ -906,7 +938,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     try {
       signal.throwIfAborted();
       const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
-        : claudeContent(source && inheritedPrompt ? inheritedPrompt : prompt, attachments);
+        : claudeContent(source && inheritedPrompt ? inheritedPrompt : prompt, attachments, { notes, onAttachments });
       onProgress?.(source ? 'restoring' : 'connecting');
       onInputStage?.('sending');
       const response = await (nativeRecap ? client.runTurn(content, { dispatchCommand: true })
@@ -1214,9 +1246,10 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const failurePromptNote = formatAttachmentFailurePromptNote(event.attachmentFailures, config.maxFileAttachmentBytes);
       const baseText = [text, failurePromptNote].filter(Boolean).join('\n\n');
       const fullText = prependProviderHandoff(baseText, pendingHandoff);
+      const onAttachments = label => { if (state) state.attachmentDelivery = label; };
       const payload = dispatchCommand
-        ? claudeContent(text, event.attachments, { nativeCommand: true, context: prependProviderHandoff(failurePromptNote, pendingHandoff) })
-        : claudeContent(fullText, event.attachments);
+        ? claudeContent(text, event.attachments, { nativeCommand: true, context: prependProviderHandoff(failurePromptNote, pendingHandoff), onAttachments })
+        : claudeContent(fullText, event.attachments, { onAttachments });
       if (state) state.inputStage = 'sending';
       const result = supportsWarm
         ? await client.runTurn(payload, { dispatchCommand, onEvent: turnOnEvent, onPermission: turnOnPermission, onSession: turnOnSession })
@@ -1506,6 +1539,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const previous = liveJob.steerInFlight || Promise.resolve();
       let outcome = 'sent';
       let accepted = false;
+      let delivery = "";
       let takenAttachments = [];
       const current = previous.catch(() => {}).then(async () => {
         // Checkpoint 2: inside serial steerInFlight slot, before touching pending attachments or stdin
@@ -1527,7 +1561,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           ...directAttachments,
         ]);
         await getInteractionFeatures()?.tasks?.beforeSteer?.(event, takenAttachments);
-        const payload = claudeContent(command.rest, takenAttachments);
+        const payload = claudeContent(command.rest, takenAttachments, { onAttachments: label => { delivery = label; } });
         // Re-check right before point of no return
         if (entry && isSteerEntryCancelled(liveJob, entry)) {
           outcome = 'cancelled';
@@ -1562,7 +1596,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         } else if (outcome === 'ended') {
           await reply('当前任务已结束，未追加任何内容。' + steerFileHint(event));
         } else {
-          await reply('已将补充指令发往当前 Claude 任务，尚未确认引擎处理。不会另开会话。');
+          await reply('已将补充指令发往当前 Claude 任务，尚未确认引擎处理。不会另开会话。' + (delivery ? '\n' + delivery : ''));
         }
       } catch (error) {
         if (accepted) {

@@ -4,9 +4,11 @@
 
 Follow the [seven maintenance principles](../../docs/audit-and-upgrade-checklist.md#core-principles) when changing a control. Check the target session, permissions and attachments before comparing speed. [Measure delivery](../../docs/audit-and-upgrade-checklist.md#latency-checks) through the moment text appears on the device. An API acknowledgement alone cannot establish that time.
 
+The **[v0.10.87 release notes](docs/release-0.10.87.md)** explain how Codex uses audio-capable models, how Claude Code handles quoted text-file references, and how Antigravity distinguishes pictures from audio and video containers. The attachment summary shows what Bridge handed to the native client. Check the task status separately.
+
 The **[v0.10.86 release notes](docs/release-0.10.86.md)** cover concurrent side questions in an owner's private chat. Each request has its own progress card, cancellation and follow-up history. The configured idle timeout applies to these requests. Native account limits and permissions still apply.
 
-See the [command and input matrix](../../docs/native-capability-matrix.md) for the 42 command names across all three engines. Verified private uploads use native PDF blocks in Claude Code and capability-dependent PDF, audio and MP4 blocks in Antigravity. File paths, client acceptance and actual provider support are tracked separately.
+See the [command and input matrix](../../docs/native-capability-matrix.md) for the 42 command names across all three engines. Verified private uploads use native PDF blocks in Claude Code and capability-dependent PDF, audio and video blocks in Antigravity. File paths, client acceptance and actual provider support are tracked separately.
 
 The **[v0.10.85 release notes](docs/release-0.10.85.md)** explain how file-only messages wait for a question and mixed posts submit the selected pictures, documents and text together. Side requests prefer to update their original progress card. This release includes the v0.10.84 local preview changes.
 

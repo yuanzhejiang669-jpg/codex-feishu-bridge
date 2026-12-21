@@ -1250,7 +1250,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           ? [body, pendingHandoff.text].join('\n\n') : prependProviderHandoff(body, pendingHandoff);
         const promptInput = attempt === 1 && attemptToolCalls > 0 && session.antigravitySessionId
           ? antigravityContent('上一轮因认证凭证刷新中断（HTTP 401），已自动重连。请基于上述已完成的步骤继续回复用户，不要重复执行已完成的操作。', [])
-          : antigravityContent(fullUserText, event.attachments, { promptCapabilities: acpPromptCapabilities(client) });
+          : antigravityContent(fullUserText, event.attachments, { promptCapabilities: acpPromptCapabilities(client),
+              onAttachments: label => { if (state) state.attachmentDelivery = label; } });
         let triggerStall = null;
         const stallPromise = new Promise((resolve) => { triggerStall = resolve; });
         const attemptCtx = {
@@ -1490,7 +1491,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return { contains, matches, roots: selected.length ? [root] : [] };
   }
 
-  async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onInputStage }) {
+  async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onInputStage, notes, onAttachments }) {
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
     const native = kind === 'btw' || kind === 'plan';
@@ -1601,7 +1602,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       let text;
       try {
         const content = antigravityContent(forkFrom && inheritedPrompt ? inheritedPrompt : prompt, attachments,
-          { promptCapabilities: acpPromptCapabilities(client) });
+          { promptCapabilities: acpPromptCapabilities(client), notes, onAttachments });
         onInputStage?.('sending');
         const result = await client.prompt(content);
         onInputStage?.(result.stopReason === 'refusal' ? 'refused' : 'accepted');
@@ -1815,6 +1816,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const previous = liveJob.steerInFlight || Promise.resolve();
       let outcome = 'sent';
       let accepted = false;
+      let delivery = "";
       let takenAttachments = [];
       const current = previous.catch(() => {}).then(async () => {
         if (entry && isSteerEntryCancelled(liveJob, entry)) { outcome = 'cancelled'; cleanupDirect(); return; }
@@ -1829,7 +1831,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           ...directAttachments,
         ]);
         await getInteractionFeatures()?.tasks?.beforeSteer?.(event, takenAttachments);
-        const payload = antigravityContent(userContent, takenAttachments, { promptCapabilities: acpPromptCapabilities(liveJob.client) });
+        const payload = antigravityContent(userContent, takenAttachments, {
+          promptCapabilities: acpPromptCapabilities(liveJob.client), onAttachments: label => { delivery = label; },
+        });
         if (entry && isSteerEntryCancelled(liveJob, entry)) {
           outcome = 'cancelled';
           const pendingOnly = takenAttachments.filter((item) => !directAttachments.includes(item));
@@ -1865,7 +1869,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         await current;
         if (outcome === 'cancelled') await reply(STEER_CANCELLED_BY_CLEARQUEUE_REPLY);
         else if (outcome === 'ended') await reply('当前任务已结束，未追加任何内容。' + steerFileHint(event));
-        else await reply('已将补充指令发往当前 Antigravity 任务，尚未确认引擎处理。不会另开会话。');
+        else await reply('已将补充指令发往当前 Antigravity 任务，尚未确认引擎处理。不会另开会话。' + (delivery ? '\n' + delivery : ''));
       } catch (error) {
         if (accepted) {
           log?.('WARN', 'steer sent but confirmation failed', { chatId, messageId });

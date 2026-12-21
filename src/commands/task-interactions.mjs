@@ -477,6 +477,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         inheritedPrompt: sidePrompt(job.kind, data, session, { ...options, inherited: true }),
         attachments: job.files, onFallback: () => { job.fallback = true; },
         onProgress: job.progress.update,
+        notes: job.notes, onAttachments: label => { job.attachmentDelivery = label; },
         onInputStage: stage => { job.inputStage = stage; },
         onResult: publish, onSearch: () => { job.searched = true; },
         onReview: native => { job.nativeReview = native; },
@@ -593,7 +594,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       job.abort.signal.throwIfAborted();
       if (!job.matches(current(event))) return reply(event, EXPIRED);
       let text = String(result || "");
-      const fileNotice = materialNotice(job.notes, engine, kind);
+      const fileNotice = [job.attachmentDelivery, materialNotice(job.notes, engine, kind)].filter(Boolean).join("\n");
       if (job.inputStage === "refused") {
         job.publishing = Promise.withResolvers();
         const body = [inputReceipt("refused"), text].filter(Boolean).join("\n\n");

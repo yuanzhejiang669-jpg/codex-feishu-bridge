@@ -1,6 +1,7 @@
 import { sessionStatusLines, sessionListDate } from '../sessions/session-status.mjs';
 import { selectionNote } from "../sessions/local-title.mjs";
 import { taskHelp } from "./task-context.mjs";
+import { codexAudioOptions } from "../codex/audio-input.mjs";
 import { INTERACTIVE_COMMANDS } from "./parser.mjs";
 import { codexEmptyCache, planCodexDeletion } from '../codex/deletion-plan.mjs';
 import { isOwnerDmContext } from "../sessions/access-control.mjs";
@@ -2578,6 +2579,7 @@ export function createCommandRouter(deps = {}) {
     const userContent = String(rest ?? "");
     const selected = hasSteerSelection(event);
     const directAttachments = Array.isArray(event.attachments) ? event.attachments : [];
+    let delivery = "";
     const capturedJob = event._steerJob || activeCodexJobs.get(chatId);
     const steerEntry = capturedJob ? ensureSteerEntry({ event, job: capturedJob, chatId, messageId }) : null;
 
@@ -2696,6 +2698,8 @@ export function createCommandRouter(deps = {}) {
       ));
       steerAttachments = [...pendingTaken, ...directAttachments];
       event.attachments = steerAttachments;
+      const inputOptions = steerAttachments.length && job.turnId
+        ? await codexAudioOptions(job.client, job.model, steerAttachments, job.threadId) : {};
       await deps.interactionFeatures?.tasks?.beforeSteer?.(event, steerAttachments);
 
       // Re-check generation right before irreversible dispatch
@@ -2723,7 +2727,9 @@ export function createCommandRouter(deps = {}) {
         return;
       }
       // Irreversible point of no return: transition to dispatched synchronously right before RPC
-      const params = appServerSteerParams(job.threadId, job.turnId, event, userContent);
+      const params = appServerSteerParams(job.threadId, job.turnId, event, userContent, {
+        ...inputOptions, onAttachments: label => { delivery = label; },
+      });
       markSteerEntryDispatched(job, steerEntry);
       sending = true;
       const result = await job.client.request("turn/steer", params, 60_000);
@@ -2763,7 +2769,7 @@ export function createCommandRouter(deps = {}) {
         await sendText(
           chatId,
           `已将补充指令${steerAttachments.length ? `（含${formatAttachmentCounts(steerAttachments)}）` : ""}`
-            + `追加到当前正在运行的 ${ENGINE_LABEL} 任务，不会创建新任务。`,
+            + `追加到当前正在运行的 ${ENGINE_LABEL} 任务，不会创建新任务。` + (delivery ? "\n" + delivery : ""),
           "steer-done",
           messageId,
         );

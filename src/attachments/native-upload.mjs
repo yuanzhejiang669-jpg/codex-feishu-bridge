@@ -20,7 +20,21 @@ export function bindOwnerUpload(file, root) {
   if (!st.isFile() || st.nlink !== 1 || !st.size) throw changed();
   const stamp = attachmentFingerprint(st);
   if (file.sideStamp && file.sideStamp !== stamp) throw changed();
-  return { ...file, sideStamp: stamp, [upload]: { target, stamp } };
+  return { ...file, sizeBytes: st.size, sideStamp: stamp, [upload]: { target, stamp, realPath: fs.realpathSync(target) } };
+}
+
+// A queued reference is not proof that the same file is still there. Check
+// the descriptor, including paths which Codex will read in another process.
+export function checkOwnerUpload(file) {
+  const record = file?.[upload];
+  if (!record) return false;
+  try {
+    if (path.resolve(file.path) !== record.target) throw changed();
+    const st = fs.lstatSync(record.target);
+    if (!st.isFile() || st.nlink !== 1 || attachmentFingerprint(st) !== record.stamp ||
+        fs.realpathSync(record.target) !== record.realPath) throw changed();
+    return true;
+  } catch { throw changed(); }
 }
 
 // On the base64 transports the JSON message itself must fit a JS string.
@@ -30,7 +44,7 @@ export function binaryEncoder() {
   let encoded = 0;
   return file => {
     const record = file[upload];
-    if (record && path.resolve(file.path) !== record.target) throw changed();
+    if (record) checkOwnerUpload(file);
     const fd = fs.openSync(file.path, "r");
     try {
       const st = fs.fstatSync(fd);

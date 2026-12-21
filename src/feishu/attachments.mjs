@@ -548,14 +548,18 @@ export function createAttachmentManager(deps = {}) {
         return null;
       }
 
-      const detectedImage = !effectiveMediaKind ? detectImageFormatFromFile(savedPath) : null;
+      const binary = owner ? detectAttachmentFormatFromFile(savedPath, { expectedMediaKind: effectiveMediaKind }) : null;
+      // WebM may carry only sound. The content takes precedence over the file
+      // suffix and over the generic Feishu media kind.
+      const detectedKind = binary ? (["audio", "video"].includes(binary.kind) ? binary.kind : "") : effectiveMediaKind;
+      const detectedImage = !detectedKind ? detectImageFormatFromFile(savedPath) : null;
       const promotionLimit = owner ? Infinity : undefined;
-      const promotedImage = !effectiveMediaKind && (
+      const promotedImage = !detectedKind && (!binary || detectedImage) && (
         isPromotableImageFile(savedPath, sizeBytes, promotionLimit)
         || isPromotableImageFile(entry.fileName, sizeBytes, promotionLimit)
         || (Boolean(detectedImage) && isPromotableImageFile(`file${detectedImage.ext}`, sizeBytes, promotionLimit))
       );
-      let finalMediaKind = effectiveMediaKind;
+      let finalMediaKind = detectedKind;
       let finalMimeType = finalMediaKind
         ? (mediaMimeType(savedPath) || mediaMimeType(entry.fileName) || (finalMediaKind === "video" ? "video/mp4" : "audio/ogg"))
         : "";
@@ -571,7 +575,7 @@ export function createAttachmentManager(deps = {}) {
           finalMediaKind = normalizedOther.kind;
         }
       }
-      const effectiveMimeType = finalMimeType;
+      const effectiveMimeType = binary?.mimeType || finalMimeType;
       return downloaded({
         type: promotedImage ? "image" : (finalMediaKind || "file"),
         sourceKind: entry.sourceKind || "file",
@@ -776,7 +780,7 @@ export function createAttachmentManager(deps = {}) {
     engine: CONFIG.engine, group: event?.chat_type === "group",
   });
 
-  function attachmentPromptBlock(attachments) {
+  function attachmentPromptBlock(attachments, modes) {
     const items = Array.isArray(attachments) ? attachments : [];
     const imageLines = items
       .filter((item) => item?.type === "image" && item.path)
@@ -786,7 +790,7 @@ export function createAttachmentManager(deps = {}) {
       .map((item, index) => {
         const label = item.fileName || path.basename(item.path);
         const size = formatBytes(item.sizeBytes);
-        const meta = [item.type, item.duration || "", size || ""].filter(Boolean).join(", ");
+        const meta = [item.type, item.duration || "", size || "", modes?.get(item) === "原生音频" ? "audio input attached" : ""].filter(Boolean).join(", ");
         return `${index + 1}. ${label}: ${item.path}${meta ? ` (${meta})` : ""}`;
       });
     const fileLines = items
@@ -812,6 +816,7 @@ export function createAttachmentManager(deps = {}) {
         "Local media (video/audio) attachments:",
         ...mediaLines,
         "",
+        ...(items.some(x => modes?.get(x) === "原生音频") ? ["Use attached audio directly when available."] : []),
         "The video/audio files above were already downloaded locally. Read them directly with multimodal file-reading tools (e.g. read_file on supported engines) or inspect them with local CLI tools (e.g. ffmpeg/ffprobe) when needed.",
       ].join("\n"));
     }

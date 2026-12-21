@@ -14,6 +14,7 @@ import {
 } from "../feishu/cards/primitives.mjs";
 import { AppServerClient } from "./app-server-client.mjs";
 import { rejectedFinishedTurn, setGoalWithFiles } from "./goal-input.mjs";
+import { codexAudioOptions } from "./audio-input.mjs";
 import openaiAccounts from "./openai-accounts.cjs";
 import {
   prepareThreadContinuation,
@@ -979,6 +980,7 @@ export function createCodexRunner(deps = {}) {
     }
     run.settingGoal = setGoalWithFiles(run, patch, event, {
       turnParams: appServerTurnParams, steerParams: appServerSteerParams,
+      onAttachments: label => { run.state.attachmentDelivery = label; },
       validate: files => deps.interactionFeatures.tasks.checkedFiles(files),
       ensureLive: () => {
         if (run.done || stoppedJobs.has(run.messageId) || stoppedJobs.has(run.rootMessageId) ||
@@ -1101,8 +1103,12 @@ export function createCodexRunner(deps = {}) {
       ].join("\n\n"), "goal-steer-error", messageId).catch(() => log("WARN", "goal steer notice failed", { messageId }));
     };
 
+    const inputOptions = { onAttachments: label => { if (label) run.state.attachmentDelivery = label; } };
     if (event.attachments?.length) {
-      try { await deps.interactionFeatures?.tasks?.checkedFiles?.(event.attachments); }
+      try {
+        Object.assign(inputOptions, await codexAudioOptions(run.client, run.model, event.attachments, run.threadId));
+        await deps.interactionFeatures?.tasks?.checkedFiles?.(event.attachments);
+      }
       catch (error) { await report(error); return true; }
       if (steer.capturedGeneration != null && steer.capturedGeneration !== Number(run.clearGeneration || 0)) {
         steer.outcome = "cancelled";
@@ -1118,7 +1124,7 @@ export function createCodexRunner(deps = {}) {
       try {
         const result = await run.client.request(
           "turn/steer",
-          appServerSteerParams(run.threadId, run.currentTurnId, event, userContent),
+          appServerSteerParams(run.threadId, run.currentTurnId, event, userContent, inputOptions),
           60_000,
         );
         if (!result?.turnId) throw new Error("未收到追加要求的回合标识");
@@ -1144,7 +1150,7 @@ export function createCodexRunner(deps = {}) {
       try {
         const turn = await run.client.request(
           "turn/start",
-          appServerTurnParams(run.threadId, event, userContent, run.session),
+          appServerTurnParams(run.threadId, event, userContent, run.session, inputOptions),
           60_000,
         );
         if (!turn?.turn?.id) throw new Error("未收到补充要求的回合标识");
@@ -1237,6 +1243,8 @@ export function createCodexRunner(deps = {}) {
       }
       watchdog.touch();
       run.threadId = threadId;
+      run.model = activeJob.model = client.lastThreadModel?.id === threadId
+        ? client.lastThreadModel.model : snapshot.settings.model;
       state.threadId = threadId;
       activeJob.threadId = threadId;
 
@@ -1762,7 +1770,15 @@ export function createCodexRunner(deps = {}) {
       const pendingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
       const inputEvent = { ...event, attachments: [...carried.attachments, ...(event.attachments || [])] };
       const turnText = prependProviderHandoff(carried.text + userContent, pendingHandoff);
-      const turnParams = appServerTurnParams(threadId, inputEvent, turnText, session, options);
+      activeJob.model = settings.model || (client.lastThreadModel?.id === threadId ? client.lastThreadModel.model : "");
+      const audioOptions = inputEvent.attachments.length
+        ? await codexAudioOptions(client, activeJob.model, inputEvent.attachments, threadId) : {};
+      if (stoppedJobs.has(messageId) || stoppedJobs.has(activeJob.rootMessageId)) {
+        throw new Error("codex job stopped by user");
+      }
+      const turnParams = appServerTurnParams(threadId, inputEvent, turnText, session, {
+        ...options, ...audioOptions, onAttachments: label => { liveState.attachmentDelivery = label; },
+      });
       markNativeInputSubmitting(session, inputId);
       saveSessions();
       activeJob.turnRequestSubmitted = true;

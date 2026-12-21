@@ -1,3 +1,5 @@
+import { codexAudioOptions } from "./audio-input.mjs";
+
 // Activating a goal can start an idle turn immediately. Validate and store
 // the objective paused, submit its material as one native user input, and
 // activate only after the CLI acknowledges that turn. Never insert raw history.
@@ -6,9 +8,10 @@ export function rejectedFinishedTurn(error) {
     /^no active turn to steer\b/i.test(error.message);
 }
 
-export async function setGoalWithFiles(run, patch, event, { validate, turnParams, steerParams, ensureLive }) {
+export async function setGoalWithFiles(run, patch, event, { validate, turnParams, steerParams, ensureLive, onAttachments }) {
   const { client, threadId, session } = run;
   const set = fields => client.request("thread/goal/set", { threadId, ...fields }, 60_000);
+  const opts = { ...await codexAudioOptions(client, run.model, event.attachments, threadId), onAttachments };
   const files = await validate(event.attachments);
   if (!files?.length) throw Object.assign(new Error("未找到目标附件，未提交。"), { code: "SIDE_INPUT" });
   ensureLive();
@@ -20,7 +23,7 @@ export async function setGoalWithFiles(run, patch, event, { validate, turnParams
     ensureLive();
     let turnId;
     if (run.turnActive && run.currentTurnId) {
-      const params = steerParams(threadId, run.currentTurnId, event, patch.objective);
+      const params = steerParams(threadId, run.currentTurnId, event, patch.objective, opts);
       stage = "sending";
       try {
         const result = await client.request("turn/steer", params, 60_000);
@@ -33,7 +36,7 @@ export async function setGoalWithFiles(run, patch, event, { validate, turnParams
     }
     if (!turnId) {
       ensureLive();
-      const { input, clientUserMessageId } = turnParams(threadId, event, patch.objective, session);
+      const { input, clientUserMessageId } = turnParams(threadId, event, patch.objective, session, opts);
       // Inherit the thread's sandbox and approval policy.
       stage = "sending";
       const result = await client.request("turn/start", { threadId, input, clientUserMessageId }, 60_000);

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isOwnerUpload } from "./native-upload.mjs";
+import { checkOwnerUpload, isOwnerUpload } from "./native-upload.mjs";
+import { extraMediaHeader } from "./media-header.mjs";
 
 export const VISION_IMAGE_MIME_TYPES = Object.freeze({
   ".png": "image/png",
@@ -18,6 +19,7 @@ export const MEDIA_VIDEO_MIME_TYPES = Object.freeze({
   ".avi": "video/x-msvideo",
   ".m4v": "video/x-m4v",
   ".3gp": "video/3gpp",
+  ".mpeg": "video/mpeg", ".mpg": "video/mpeg", ".wmv": "video/wmv", ".flv": "video/x-flv",
 });
 
 export const MEDIA_AUDIO_MIME_TYPES = Object.freeze({
@@ -108,6 +110,7 @@ export function detectAttachmentFormatFromBuffer(buffer, { expectedMediaKind = "
   }
   // Ogg / Opus (Feishu voice messages)
   if (buffer[0] === 0x4f && buffer[1] === 0x67 && buffer[2] === 0x67 && buffer[3] === 0x53) {
+    if (buffer.subarray(0, 128).includes(Buffer.from("theora"))) return null;
     return { ext: ".ogg", mimeType: "audio/ogg", kind: "audio" };
   }
   // WAV: RIFF....WAVE
@@ -139,31 +142,7 @@ export function detectAttachmentFormatFromBuffer(buffer, { expectedMediaKind = "
   ) {
     return { ext: ".mp3", mimeType: "audio/mpeg", kind: "audio" };
   }
-  // ISO BMFF (MP4 / M4A / MOV / 3GP): ....ftyp<brand>
-  if (
-    buffer.length >= 12
-    && buffer[4] === 0x66 && buffer[5] === 0x74 && buffer[6] === 0x79 && buffer[7] === 0x70
-  ) {
-    const brand = buffer.subarray(8, 12).toString("ascii");
-    if (brand === "M4A " || brand === "M4B " || expectedMediaKind === "audio") {
-      return { ext: ".m4a", mimeType: "audio/mp4", kind: "audio" };
-    }
-    if (brand === "qt  ") {
-      return { ext: ".mov", mimeType: "video/quicktime", kind: "video" };
-    }
-    if (brand.startsWith("3gp")) {
-      return { ext: ".3gp", mimeType: "video/3gpp", kind: "video" };
-    }
-    return { ext: ".mp4", mimeType: "video/mp4", kind: "video" };
-  }
-  // EBML (WebM / MKV) when Feishu marks it as media/video
-  if (
-    expectedMediaKind === "video"
-    && buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3
-  ) {
-    return { ext: ".webm", mimeType: "video/webm", kind: "video" };
-  }
-  return null;
+  return extraMediaHeader(buffer);
 }
 
 export function detectAttachmentFormatFromFile(filePath = "", options = {}) {
@@ -172,9 +151,18 @@ export function detectAttachmentFormatFromFile(filePath = "", options = {}) {
   let fd = null;
   try {
     fd = fs.openSync(target, "r");
-    const header = Buffer.alloc(16);
-    const bytesRead = fs.readSync(fd, header, 0, 16, 0);
-    return detectAttachmentFormatFromBuffer(header.subarray(0, bytesRead), options);
+    const header = Buffer.alloc(32);
+    const bytes = fs.readSync(fd, header, 0, header.length, 0);
+    // Inspect track headers only for containers that need them.
+    const prefix = header.readUInt32BE(0);
+    if ([0x1a45dfa3, 0x4f676753, 0x49492a00, 0x4d4d002a, 0x3026b275].includes(prefix) ||
+        /^\uFEFF?\s*</.test(header.toString("utf8", 0, bytes))) {
+      const max = prefix === 0x1a45dfa3 ? 256 * 1024 : 64 * 1024;
+      const buf = Buffer.allocUnsafe(Math.min(max, fs.fstatSync(fd).size));
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return detectAttachmentFormatFromBuffer(buf.subarray(0, n), options);
+    }
+    return detectAttachmentFormatFromBuffer(header.subarray(0, bytes), options);
   } catch {
     return null;
   } finally {
@@ -190,14 +178,30 @@ export function resolveVisionImageMimeType(filePath = "", fileName = "") {
   return visionImageMimeType(filePath) || visionImageMimeType(fileName);
 }
 
-// Client protocols differ. A path, label or filename alone is insufficient
-// to start uploading file bytes to a provider.
+// Only a verified upload can introduce new binary content. A request from
+// a card, persisted JSON, CLI output or an arbitrary local path cannot.
 export function verifiedBinaryFormat(file) {
   if (!isOwnerUpload(file) || file.type === "image") return null;
+  checkOwnerUpload(file);
   const detected = detectAttachmentFormatFromFile(file.path, { expectedMediaKind: file.mediaKind || file.type });
   if (detected?.mimeType === "application/pdf" || detected?.kind === "audio" ||
-      detected?.mimeType === "video/mp4") return detected;
+      detected?.kind === "video") return detected;
   return null;
+}
+
+const moreImageTypes = {
+  codex: new Set(["image/bmp"]),
+  antigravity: new Set(["image/bmp", "image/svg+xml", "image/tiff", "image/avif"]),
+};
+
+// Resolve nonstandard pictures from bytes rather than a user-controlled
+// suffix. These must still pass the same configured count/size budgets.
+function nativePictureType(file, engine) {
+  if (!checkOwnerUpload(file)) return "";
+  const type = detectAttachmentFormatFromFile(file.path)?.mimeType;
+  if (moreImageTypes[engine]?.has(type)) return type;
+  // A JPEG suffix cannot turn known AVIF, HEIC, PDF or video bytes into JPEG.
+  return type && !Object.values(VISION_IMAGE_MIME_TYPES).includes(type) ? null : "";
 }
 
 export function mediaMimeType(filePathOrName = "") {
@@ -240,10 +244,11 @@ export function partitionVisionAttachments(attachments = [], options = {}) {
 
   for (const attachment of Array.isArray(attachments) ? attachments : []) {
     if (!attachment?.path) continue;
-    const isImage = attachment.type === "image";
+    const extra = nativePictureType(attachment, options.engine);
+    const isImage = attachment.type === "image" || !!extra;
     const exists = isImage && fs.existsSync(attachment.path);
-    const mimeType = exists
-      ? (resolveVisionImageMimeType(attachment.path, attachment.fileName) || (attachment.mimeType && Object.values(VISION_IMAGE_MIME_TYPES).includes(attachment.mimeType) ? attachment.mimeType : ""))
+    const mimeType = exists && extra !== null && options.imagesSupported !== false
+      ? (extra || resolveVisionImageMimeType(attachment.path, attachment.fileName) || (attachment.mimeType && Object.values(VISION_IMAGE_MIME_TYPES).includes(attachment.mimeType) ? attachment.mimeType : ""))
       : "";
     if (isImage && mimeType && exists) {
       let size = 0;

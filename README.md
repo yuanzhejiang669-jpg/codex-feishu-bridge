@@ -98,6 +98,8 @@
 
 ## 飞书侧常用命令
 
+**[v0.10.87 附件按原生能力传递](apps/desktop/docs/release-0.10.87.md)**。支持音频的 Codex 模型可直接接收录音，Claude Code 可原生引用文本和代码，Antigravity 根据本次能力接收更多图像和音视频。卡片标明输入方式。只提供路径时，工具能否打开文件取决于当前权限。见[附件对照和样本](docs/native-capability-matrix.md#attachment-evidence)。
+
 **[v0.10.86 并行插问与原生能力核对](apps/desktop/docs/release-0.10.86.md)**。同一主人私聊可连续发多条 `/btw` 或 `/side`，分别取消、追问和选取附件。引擎空闲超时由桌面配置决定。每条请求独立消耗额度。 已核验的私聊文件可按协议直传，Claude Code 支持 PDF，Antigravity 按能力附带 PDF、音频和 MP4。
 
 **[v0.10.85 批量附件等待输入，混发一次提交](apps/desktop/docs/release-0.10.85.md)**。先发多张图或多份文件，飞桥会在普通聊天或当前输入卡列出附件并等你提问。图片和文字放在同一条消息里时，不用换行，整批资料会与之前的选择一起提交。空白表单保留选择。独立请求优先把结果写回原等待卡。见[附件选择和会话边界](docs/configuration-and-security.md#附件选择和会话边界v01084)。
@@ -225,6 +227,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.87 更新说明（原生附件与回执）](apps/desktop/docs/release-0.10.87.md)**
 - **[v0.10.86 更新说明（并行插问、原生能力与附件边界）](apps/desktop/docs/release-0.10.86.md)**
 - **[v0.10.85 更新说明（批量附件、图文混发与等待卡）](apps/desktop/docs/release-0.10.85.md)**
 - **[v0.10.84 更新说明（目标附件、私聊原文与分支保护）](apps/desktop/docs/release-0.10.84.md)**

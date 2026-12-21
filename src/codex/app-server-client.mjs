@@ -183,6 +183,11 @@ export class AppServerClient {
       if (Object.prototype.hasOwnProperty.call(message, "error")) {
         pending.reject(new AppServerRpcError(message.error, pending.method, this.formatError));
       } else {
+        if (pending.method === "initialize") {
+          this.nativeCliVersion = /\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(message.result?.userAgent || "")?.[1] || "";
+        } else if (["thread/start", "thread/resume", "thread/fork"].includes(pending.method)) {
+          this.lastThreadModel = { id: message.result?.thread?.id, model: message.result?.model };
+        }
         pending.resolve(message.result);
       }
       return;

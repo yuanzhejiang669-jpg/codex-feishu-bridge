@@ -30,9 +30,10 @@ export function materialNotice(notes, engine, kind) {
   });
   if (!labels.length) return "";
   if (notes.some(n => n.extraction)) labels.push("本地文档解析仅提取文字，未提取内嵌图片或对象。");
-  if (notes.some(n => n.nativeFile)) labels.push(engine === "claude"
+  if (notes.some(n => n.nativeCandidate)) labels.push(engine === "claude"
     ? "PDF 同时以原生文档块提交，是否解析成功取决于当前模型和渠道。"
-    : "反重力按本次 ACP 能力附带音频、MP4 或 PDF 原件。未声明支持的类型保留路径，不能据此认定模型已读取。");
+    : engine === "codex" ? "按当前模型声明提交可用音频。仅路径的文件需要工具读取。"
+    : "反重力按本次 ACP 能力附带音视频或 PDF 原件。未声明支持的类型保留路径，不能据此认定模型已读取。");
   if (notes.some(n => n.delivery)) labels.push(engine === "claude" && kind === "btw"
     ? "Claude 插问无法读取仅提供路径的附件。请提供文字、字幕或改用普通消息。"
     : "未解析的原件已提供路径，是否可读取取决于引擎和工具权限。");
@@ -64,7 +65,7 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
     }
   }
   async function warnDemotion(event, files) {
-    const count = partitionVisionAttachments(files).demotedImages.length;
+    const count = partitionVisionAttachments(files, { engine: runtime.CONFIG.engine }).demotedImages.length;
     if (!count) return;
     try {
       await runtime.sendText(event.chat_id, count + " 张图片因格式、数量或大小限制只提供文件路径，未直接传入视觉通道。原文件保留。",
@@ -352,9 +353,11 @@ function uploadText(bytes) {
 // Never follow a path guessed from a question or from untrusted document text.
 export async function sourceNotes(files, signal, engine) {
   const items = [];
-  const demoted = new Set(partitionVisionAttachments(files).demotedImages.map(row => row.attachment));
+  const { inlineImages, demotedImages } = partitionVisionAttachments(files, { engine });
+  const pictures = new Set(inlineImages.map(row => row.attachment));
+  const demoted = new Set(demotedImages.map(row => row.attachment));
   for (const file of files) {
-    if (file.type === "image" && !demoted.has(file)) continue;
+    if (pictures.has(file)) continue;
     signal?.throwIfAborted();
     const item = { name: file.fileName || path.basename(file.path), path: file.path };
     const extension = (path.extname(item.name) || path.extname(file.path)).toLowerCase();
@@ -383,8 +386,8 @@ export async function sourceNotes(files, signal, engine) {
       } finally { await handle.close(); }
     } else item.warning = demoted.has(file) ? "图片未内联" : "音视频未转写";
     const format = verifiedBinaryFormat(file);
-    if (format && (engine === "antigravity" || (engine === "claude" && format.mimeType === "application/pdf"))) {
-      item.nativeFile = format.mimeType;
+    if (format && (engine === "antigravity" || (engine === "codex" && format.kind === "audio") || (engine === "claude" && format.mimeType === "application/pdf"))) {
+      item.nativeCandidate = format.mimeType;
     } else if (item.text == null) item.delivery = "只提供原件路径，读取前不得推断文件内容";
     items.push(item);
   }
