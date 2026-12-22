@@ -18,7 +18,7 @@ import { createInteractionFeatures } from "../src/runtime/interaction-features.m
 import { buildSyntheticEvent } from "../src/runtime/synthetic-events.mjs";
 import { parseCronAdd } from "../src/runtime/cron-jobs.mjs";
 import { prependProviderHandoff } from "../src/providers/context-handoff.mjs";
-import { createSideMaterials, sourceNotes } from "../src/commands/side-materials.mjs";
+import { createSideMaterials } from "../src/commands/side-materials.mjs";
 import { recentText, sidePrompt } from "../src/commands/task-context.mjs";
 import { classifyCodexFailure, inputReceipt } from "../src/logging/errors.mjs";
 import { mayClipAntigravityInput } from "../src/antigravity/prompt-size.mjs";
@@ -69,7 +69,7 @@ test("H84-11 Antigravity signals native byte risk and keeps the question before 
   assert.equal(mayClipAntigravityInput("x".repeat(191986)), true);
   const text = "中".repeat(65000) + "end-of-file";
   const question = "  这段配置的结尾是什么？\n  ";
-  const prompt = sidePrompt("btw", question, { engine: "antigravity" }, { notes: [{ name: "a.md", text }] });
+  const prompt = sidePrompt("btw", question, { engine: "antigravity" }, { previous: [{ question: "first", answer: text }] });
   assert.ok(mayClipAntigravityInput(prompt));
   assert.ok(prompt.includes(text) && prompt.includes(question) && prompt.indexOf(question) < prompt.indexOf(text));
 });
@@ -246,7 +246,7 @@ test("H84-09 prompt cache, retry and all cron forms preserve a single syntax del
   assert.ok(handoff.endsWith(longText));
 });
 
-test("H84-09 multiple confirmed text attachments keep all content, including bytes beyond the old aggregate budget", async t => {
+test("H84-09 multiple confirmed text attachments keep all original files without copying them into prompts", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-input-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const manager = createSideMaterials({ CONFIG: {} }, Date.now);
@@ -255,9 +255,15 @@ test("H84-09 multiple confirmed text attachments keep all content, including byt
     fs.writeFileSync(file, longText + i);
     return { type: "file", messageId: "m" + i, path: file, fileName };
   });
-  const notes = await sourceNotes(await manager.checked(files));
+  const selected = await manager.checked(files);
+  const prompt = sidePrompt("btw", "test", { engine: "codex" },
+    { notes: [{ name: "a.md", text: longText }] });
+  assert.ok(!prompt.includes(longText));
+  const protocol = createAppServerProtocol(createAttachmentManager({ CONFIG: {} }));
+  const [input] = protocol.inputItems({ attachments: selected }, prompt);
+  assert.ok(!input.text.includes(longText));
   for (let i = 0; i < files.length; i++) {
-    equalText(notes[i].text, longText + i);
-    assert.ok(!notes[i].partial);
+    equalText(fs.readFileSync(selected[i].path, "utf8"), longText + i);
+    assert.ok(input.text.includes(selected[i].path));
   }
 });

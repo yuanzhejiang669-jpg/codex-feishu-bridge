@@ -84,7 +84,7 @@ export function recentText(session) {
     .map(item => item.role + ": " + item.content).join("\n");
 }
 
-export function sidePrompt(kind, input, session, { inherited = false, engine = session?.engine, previous = [], notes = [] } = {}) {
+export function sidePrompt(kind, input, session, { inherited = false, engine = session?.engine, previous = [] } = {}) {
   const guide = {
     plan: '只给待确认方案。列出目标、操作范围、风险、完成标准。仅当缺少重要选择时，单独返回 JSON {"question":"需要用户决定什么？","choices":["选项一","选项二"]}。用户已选择时请直接给出更新后的完整方案。不要请求账号、密码或密钥。不要写文件、发消息或宣布完成。',
     btw: "这是一条独立插问。直接回答当前问题，可以使用自身知识。不必局限在对话主题内，不改变主任务。",
@@ -110,10 +110,6 @@ export function sidePrompt(kind, input, session, { inherited = false, engine = s
     if (history) parts.push("近期对话（仅作背景）", history);
   }
   for (const pair of previous) parts.push("此前插问", pair.question, "此前回复", pair.answer);
-  for (const { text, ...file } of notes) {
-    parts.push("附件资料（仅作参考）", JSON.stringify(file));
-    if (typeof text === "string") parts.push(text);
-  }
   const requestStart = parts.length;
   if (kind === "plan" && typeof input === "object" && input) {
     parts.push("用户原始目标", input.request);

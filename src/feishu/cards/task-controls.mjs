@@ -115,8 +115,13 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
   if (page + 1 < pages) nav.push(btn("下一页", "file_page", token + "." + (page + 1)));
   const ready = rows.filter(row => row.state === "ready").length;
   const failed = rows.some(row => ["failed", "recalled", "expired"].includes(row.state));
+  const prior = rows.filter(row => row.inherited && row.state === "ready").length;
+  // This card knows which files were selected. Only the actual submission
+  // can confirm whether the client continued or forked the conversation.
   const title = ordinary ? `普通聊天 · 已暂存 ${ready} 份附件`
-    : INPUTS[kind][0] + " · " + (rows.length ? `已接收 ${ready} 份附件` : "未选附件");
+    : kind === "follow" && prior > 0 && ready === rows.length
+      ? `继续插问 · 上次 ${prior} 份 · 新增 ${ready - prior} 份`
+      : INPUTS[kind][0] + " · " + (rows.length ? `已接收 ${ready} 份附件` : "未选附件");
   const note = failed ? "有附件无法使用，请移除后按需重发。"
     : ready < rows.length ? "正在接收，完成后自动更新。"
     : rows.length ? "可继续发文件。移除只影响本次输入，原文件保留。" : "可以重新发文件，也可以直接提交文字。";
@@ -139,7 +144,10 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
       noteMd("还没提交。发普通文字会带上暂存附件。移除只取消选用，原消息和文件保留。发 /queue files 可重看。"),
       buttonRow([btn(`移除全部（${ready} 份）`, "file_clear", token + "." + revision)]),
     ] : [
-      noteMd(note + "\n接收表示已下载，解析结果以提交后的提示为准。回到上方卡片点「" + INPUTS[kind][2] + "」，或在聊天框发送要求。"),
+      noteMd(note + "\n" + (kind === "follow" && prior
+      ? "续接时只提交新增附件。另开分支会重新提交保留的附件。"
+      : "接收表示已下载。提交后可查看附件方式，是否读到内容以实际结果为准。") +
+      "回到上方卡片点「" + INPUTS[kind][2] + "」，或在聊天框发送要求。"),
       buttonRow([...(rows.length && revision ? [btn("移除全部（" + rows.length + " 份）", "file_clear", token + "." + revision)] : []),
         btn("取消输入", "input_cancel", token)]),
     ]),

@@ -1,6 +1,6 @@
 # 飞桥与原生引擎的能力对照
 
-适用于 v0.10.88 的已授权主人私聊。更新于 2026-12-22。
+适用于 v0.10.89 的已授权主人私聊。更新于 2026-12-22。
 
 **原生接口能接收、用户已有权限、飞书已经送达的输入，飞桥不额外按内容、数量或运行总时长拒收。** 有同名入口时先核对操作范围。任何额外限制都要说明来源、用户可见的影响与替代方式。适配原生接口不得自动提高工具权限。
 
@@ -25,10 +25,10 @@ Codex 的独立线程接着执行下一轮，保留原生历史。Claude Code �
 | 交给主会话 | App Server 的 thread/start 或 thread/resume，加 turn/start | stream-json 双向通信，续接对应原生 session | ACP 的 session/new 或 resume、load，加 session/prompt |
 | 多路插问 | 独立临时线程首次优先 thread/fork，继续时 turn/start | 临时 --resume 和 --fork-session，禁用会话持久化。按照原生 /btw 的无工具语义 | 受管历史可用时 session/fork，有效临时记录可用时 session/resume 或 session/load |
 | 连续追加 | 活动轮次 ID 配合 turn/steer，目标轮次交接时先暂存 | 在活动进程写入原文并指定下一条输入 | 再次发 session/prompt，跟踪最新一次请求直至完成 |
-| 图片 | localImage 路径，由客户端读取，已验证 BMP | 原生 image 块 | 按客户端能力组合 image 块，新增 BMP、AVIF、SVG 和可识别的 RGB TIFF |
-| PDF | 提供原件路径，计划与插问还可带本地提取的文字 | 已核验的主人私聊 PDF 使用 document 块 | ACP 声明 embeddedContext 时附带 PDF 原件 |
+| 图片 | localImage，CLI 打开原件，部分格式由 CLI 转为 PNG | 原生 image 块，CLI 可转换部分格式 | 按当前 ACP 图像能力构造 image 块 |
+| PDF | 提供原件路径，查看页面需要可用工具 | 已核验的主人私聊使用 document 原件块 | ACP 声明 embeddedContext 时交 PDF 原件，否则交文件链接 |
 | 音视频 | 当前模型明确声明支持 audio 时使用音频块，其余保留原件路径 | 原件路径，原生插问没有工具，需提供可用文字 | 声明 audio 时使用音频块，声明 embeddedContext 时使用视频资源块。其他情况保留原件链接 |
-| Office 和代码 | 计划与插问提供可提取的文字及原件路径 | 计划与插问同左，普通聊天等可用原生文件引用交给 CLI 处理 UTF-8 文本和代码 | 计划与插问同左，原始 Office 字节能否跨渠道解析尚未验证 |
+| Office 和代码 | 原件路径 | Office 二进制文件保留路径，符合条件的文本及代码由 Claude Code 决定是否展开原生引用 | 原件链接 |
 
 已使用真实三种 CLI、合成数据和本地回环模拟上游验证各四个并行分支和连续 24 次追加。PDF、Ogg、MP4 按上述支持路径核对模拟上游字节。该结果不能推出线上无限并发、工具一定可用或模型一定看懂。分支隔离对话历史，仍可能共用工作区、凭据额度与文件。原生历史不可用时，飞桥提示本次是否使用近期文字回退。
 
@@ -36,17 +36,37 @@ Codex 的独立线程接着执行下一轮，保留原生历史。Claude Code �
 
 ## 附件接入差异与回归样本
 
-以下是 v0.10.87 的本机结果。用 51 份合成文件逐件检查飞桥组装的输入，再用真实 CLI 向本机模拟服务提交代表性组合，核对原始字节、转换后的图像或文字标记。回环不能保证线上渠道接受或模型理解。重测命令为 `node --test test/v01087-native-attachments.test.mjs test/v01085-mode-matrix.test.mjs`，真实客户端复核另行进行。
+### v0.10.89 的原生输入对照
 
-| 样本 | 本机对照结果 | 升级复查 |
-| --- | --- | --- |
-| Codex 0.179.0 音频 | 声明支持音频的模型可收到 WAV、MP3、M4A、Ogg、Ogg 封装 Opus 和纯音频 WebM 原始字节 | 每次有候选音频时查询当前客户端的模型目录。仅图文模型、目录不可用或超过该版原生 50 MiB 单段限制时保留路径，避免客户端接受本轮却省略录音 |
-| Codex 图片 | JPEG、PNG、WebP 样本字节一致，GIF、BMP 样本被转成 PNG | 客户端转换后不能承诺动图或原件字节不变 |
-| Claude Code 2.1.352 | PDF 使用文档块，允许文件提及时，引用小型文本、代码、CSV、Notebook 可自动带入文字 | 复查带空格的中文路径、禁用文件提及、原生斜杠指令顺序。引用内容由 CLI 决定，插问不额外开工具 |
-| Antigravity 1.6.1 | 样本包含 JPEG、PNG、WebP、GIF、BMP、RGB TIFF、AVIF、SVG、PDF，音频 WAV、MP3、M4A、Ogg、Opus、FLAC、AAC、WebM，视频 MP4、M4V、MOV、WebM、AVI、MKV、3GP、MPEG、WMV、FLV | 核对本次握手、容器和音视频轨道。音频 WebM 与带画面的 WebM 分开验证。AVIF 不当 MP4。不能判定或不支持的文件保留引用 |
-| DOCX、PPTX、XLSX | 所测三条路径中均未验证到 Office 原件直传 | 计划和插问可带入已有方式提取的文字。图表、公式、内嵌媒体及排版另行核查 |
+飞桥先核对材料的所有者、来源、文件状态和格式。普通对话、补充要求、独立插问和计划使用相应 CLI 的同一套文件传递规则。只有可续接的下一轮才省略旧附件，另开分支时会按清单重新提交。飞桥不向提示词附加 PDF 文字层、Office 单元格或备注、文本及代码的正文。读取和理解由原生引擎及其已有工具完成。
 
-接口参考见 [Codex 同版输入定义](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs#L463-L489)、[Claude Code 文件引用](https://code.claude.com/docs/en/common-workflows) 和 [ACP 内容类型](https://agentclientprotocol.com/protocol/content)。
+在 Windows 使用 65 份测试样本。同文件分别组装原生对照输入、旧版和新版飞桥输入，经真实 CLI 发往本机模拟服务。每个引擎的四种模式各测一批 65 份。表中按单批计数，每份只归入一种主要方式，媒体附带的路径不重复计数。原生引用列统计本次在请求中找到正文标记的样本。使用本机模拟响应，不代表外部渠道实收、模型理解或所有同后缀文件都能读取。
+
+| 本机 CLI 和模型 | 原件字节一致 | CLI 转换 | 原生引用已展开 | 仅路径或文件链接 |
+| --- | ---: | ---: | ---: | ---: |
+| Codex 0.179.0，gpt-6.3-astra | 9 | 2 | 0 | 54 |
+| Claude Code 2.1.355，claude-sonnet-4-6 | 5 | 5 | 21 | 34 |
+| Antigravity 1.6.1，Gemini API 模式 | 29 | 0 | 0 | 36 |
+
+| 样本 | 原生传递结果 |
+| --- | --- |
+| JPEG、PNG、WebP | 三个 CLI 都保留本批原始字节 |
+| GIF、BMP | Codex 转 PNG。Claude 保留本批 GIF，BMP 转 PNG。反重力保留两者。动图帧数和动画语义另验 |
+| AVIF、HEIC、HEIF、RGB TIFF | Codex 提供路径。Claude CLI 转 PNG。反重力保留本批原始字节。其他 TIFF 色彩模型不据此推断 |
+| SVG、非 RGB TIFF、ICO、PPM、TGA | 反重力传递 SVG。其余按路径处理。实验性输入能到回环接口，仍需核实渠道是否声明支持 |
+| PDF | Claude 原件，反重力在声明嵌入能力时传原件，Codex 当前协议提供路径 |
+| DOC、DOCX、XLS、XLSX、PPT、PPTX、ZIP、RAR、7Z | 本批均为路径或文件链接。直接给 ACP 构造 Office 资源也未在主请求中观察到原件字节 |
+| WAV、MP3、M4A、Ogg、Ogg Opus、纯音频 WebM | Codex 在本轮模型目录声明支持 audio 时发送原件，0.179.0 单段超过 50 MiB 时保留路径。反重力按 audio 能力发送原件。Claude 保留路径 |
+| FLAC、AAC、AIFF | 反重力本批传递 FLAC、AAC。AIFF 只保留路径 |
+| MP4、M4V、MOV、WebM 视频、AVI、MKV、3GP、MPEG、WMV、FLV | 反重力声明嵌入能力时传递原件。其余保留路径 |
+| UTF-8 文本及源码 | 21 份含 TXT、CSV、Markdown、JSON、XML、C++、Python、Java、MATLAB、C#、JS、TS、无后缀文本、TOML、YAML、SQL、日志、TSV、TeX、HTML、Notebook。Claude 可按原生文件提及设置展开，其他引擎保留路径或链接 |
+| 带 BOM 的 UTF-16 样本 | 仅原件路径或链接，不替用户转换编码 |
+
+**复核条件。** Codex 的图文模型另测音频仅路径。Claude 同时发送图片、PDF 和代码时，将授权的文件引用放在图片之后，并核对最终输入标记。仅文本形式的 `@`、伪造对象、已变更文件都不能取得这项授权。原生斜杠命令仍放末尾。文件提及被禁用时不强开。反重力逐次确认 ACP 能力、容器和音视频轨道。
+
+测试入口为 `node --test test/v01084-materials.test.mjs test/v01085-mode-matrix.test.mjs test/v01087-native-attachments.test.mjs test/v01088-side-sessions.test.mjs`。仓库内回归覆盖文件路由和原生消息构造。外部 CLI 升级时，还需按照[核验流程](audit-and-upgrade-checklist.md#attachment-delivery)重新实测原生请求。
+
+接口参考见 [Codex 同版输入定义](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs#L463-L498)、[Claude Code 文件引用](https://code.claude.com/docs/en/common-workflows) 和 [ACP 内容类型](https://agentclientprotocol.com/protocol/content)。
 
 ## 42 个飞桥命令名称
 

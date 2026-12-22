@@ -3,9 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { canSkipMessageEnrich } from "../feishu/message-enrich.mjs";
 import { hasMessageAttachments, isAttachmentOnlyEvent } from "../attachments/intake.mjs";
-import { downloadLimitNotice, feishuDownloadLimit, mediaKindFromFile, partitionVisionAttachments, verifiedBinaryFormat } from "../attachments/vision-guard.mjs";
-import { isUtf8 } from "node:buffer";
-import { documentText } from "../attachments/document-text.mjs";
+import { downloadLimitNotice, feishuDownloadLimit, partitionVisionAttachments } from "../attachments/vision-guard.mjs";
 import { attachmentFingerprint } from "../attachments/native-upload.mjs";
 export { attachmentFingerprint };
 
@@ -22,23 +20,6 @@ const accepts = acceptsMaterials;
 const reservation = Symbol("owner input uploads");
 const key = () => randomBytes(8).toString("hex");
 const fingerprint = attachmentFingerprint;
-
-export function materialNotice(notes, engine, kind) {
-  const labels = notes.flatMap(note => {
-    const status = note.warning || (note.extraction ? "已提取文字" : "");
-    return status ? [Array.from(path.basename(note.name)).slice(-36).join("") + " · " + status] : [];
-  });
-  if (!labels.length) return "";
-  if (notes.some(n => n.extraction)) labels.push("本地文档解析仅提取文字，未提取内嵌图片或对象。");
-  if (notes.some(n => n.nativeCandidate)) labels.push(engine === "claude"
-    ? "PDF 同时以原生文档块提交，是否解析成功取决于当前模型和渠道。"
-    : engine === "codex" ? "按当前模型声明提交可用音频。仅路径的文件需要工具读取。"
-    : "反重力按本次 ACP 能力附带音视频或 PDF 原件。未声明支持的类型保留路径，不能据此认定模型已读取。");
-  if (notes.some(n => n.delivery)) labels.push(engine === "claude" && kind === "btw"
-    ? "Claude 插问无法读取仅提供路径的附件。请提供文字、字幕或改用普通消息。"
-    : "未解析的原件已提供路径，是否可读取取决于引擎和工具权限。");
-  return labels.join("\n");
-}
 
 export function createSideMaterials(runtime, now, hasDraft = () => false) {
   const candidates = new Map();
@@ -334,62 +315,4 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
     rows, problem, drop, dropAll, revision,
     selected: event => Boolean(event[reservation] || hasFile(event) || runtime.preparedGoalAttachments?.(event)),
     clear: () => candidates.clear() };
-}
-
-// Source files can have arbitrary names, including no extension. Only use
-// a lossless decoder. Do not guess an encoding or insert replacement text.
-function uploadText(bytes) {
-  if (bytes[0] === 0xff && bytes[1] === 0xfe || bytes[0] === 0xfe && bytes[1] === 0xff) {
-    try {
-      const encoding = bytes[0] === 0xff ? "utf-16le" : "utf-16be";
-      const text = new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes);
-      return text.includes("\0") ? null : text;
-    } catch { return null; }
-  }
-  return !bytes.includes(0) && isUtf8(bytes) ? bytes.toString("utf8") : null;
-}
-
-// An uploaded text file can supply context even in Claude's tool-free /btw.
-// Never follow a path guessed from a question or from untrusted document text.
-export async function sourceNotes(files, signal, engine) {
-  const items = [];
-  const { inlineImages, demotedImages } = partitionVisionAttachments(files, { engine });
-  const pictures = new Set(inlineImages.map(row => row.attachment));
-  const demoted = new Set(demotedImages.map(row => row.attachment));
-  for (const file of files) {
-    if (pictures.has(file)) continue;
-    signal?.throwIfAborted();
-    const item = { name: file.fileName || path.basename(file.path), path: file.path };
-    const extension = (path.extname(item.name) || path.extname(file.path)).toLowerCase();
-    const document = [".pdf", ".docx", ".xlsx", ".pptx"].includes(extension);
-    const media = ["audio", "video", "media"].includes(file.type) || mediaKindFromFile(item.name);
-    if (!demoted.has(file) && !media) {
-      const handle = await fs.open(file.path, "r");
-      try {
-        const stat = await handle.stat();
-        if (fingerprint(stat) !== file.sideStamp) throw fileError();
-        const bytes = await handle.readFile();
-        if (bytes.length !== stat.size || fingerprint(await handle.stat()) !== file.sideStamp) throw fileError();
-        if (document) {
-          const recognizable = extension === ".pdf" ? bytes.subarray(0, 1024).includes("%PDF-") : bytes.subarray(0, 2).toString() === "PK";
-          const parsed = recognizable ? await documentText(bytes, extension, signal) : null;
-          if (parsed?.text) {
-            item.text = parsed.text;
-            item.extraction = "已提取文档文字，不含图片、嵌入对象或宏";
-            if (parsed.empty) item.warning = parsed.empty + " 页没有可提取文字";
-          } else item.warning = "未提取到文档文字";
-        } else {
-          const text = uploadText(bytes);
-          if (text != null) item.text = text;
-          else item.warning = "二进制或不支持的文字编码，未解码";
-        }
-      } finally { await handle.close(); }
-    } else item.warning = demoted.has(file) ? "图片未内联" : "音视频未转写";
-    const format = verifiedBinaryFormat(file);
-    if (format && (engine === "antigravity" || (engine === "codex" && format.kind === "audio") || (engine === "claude" && format.mimeType === "application/pdf"))) {
-      item.nativeCandidate = format.mimeType;
-    } else if (item.text == null) item.delivery = "只提供原件路径，读取前不得推断文件内容";
-    items.push(item);
-  }
-  return items;
 }

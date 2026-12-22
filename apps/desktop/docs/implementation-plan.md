@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
+## 2026-12-22 — Native file delivery
+
+For 0.10.89, compare installed CLI inputs and local requests before changing file handling. Keep native file blocks, client references, paths and tool permissions consistent in each mode. Check native conversion and partial delivery separately. Gate release on H89-01 through H89-04 and verify the packaged engine excludes the legacy parser.
+
 ## 2026-12-22 — Native side conversations
 
 Use the active client's existing side conversation for a direct follow-up. Submit newly selected attachments once, preserve branch and identity boundaries, and reuse the main tool panels for events from the active side turn. Verify cancellation, expiry, attachment removal, large answers and three native clients against local endpoints.

@@ -1928,3 +1928,10 @@ Adversarial review for the three most likely failures after three months:
 - Added native continuation for eligible side answers and per-request tool panels. New uploads stay separate from selected history.
 - Verified 3, 1 and 0 new images on local Codex, Claude Code and Antigravity clients with simulated upstream services. A real Codex image-view event produced one completed step. No live provider charges or mobile display behavior were measured.
 - Regression checks caught a missing-id delivery case on long answers and an extra option on Claude recap. Corrected both and reran the affected suites.
+
+## 2026-12-22 — 0.10.89 native file delivery
+
+- Compared 65 samples through three installed CLIs and a local simulated service. The initial side and plan runs appended text from 26 files. Those extra prompt copies are gone.
+- Reproduced a loss of chart direction with two PDFs using the same text layer. Moved the previous extractor and its dependencies to tests only.
+- Verified that Claude Code expands selected references after image blocks when the final stream-json message allows native handling. The no-tools side mode remained tool-free. References that only appear in user text did not expand in the control.
+- Tested sample input delivery separately from live provider understanding and Feishu mobile UI behavior.

@@ -191,7 +191,9 @@ export function verifiedBinaryFormat(file) {
 
 const moreImageTypes = {
   codex: new Set(["image/bmp"]),
-  antigravity: new Set(["image/bmp", "image/svg+xml", "image/tiff", "image/avif"]),
+  // Claude Code 2.1.355 converts these to PNG. Leave conversion to the CLI.
+  claude: new Set(["image/bmp", "image/avif", "image/heic", "image/heif", "image/tiff"]),
+  antigravity: new Set(["image/bmp", "image/svg+xml", "image/tiff", "image/avif", "image/heic", "image/heif"]),
 };
 
 // Resolve nonstandard pictures from bytes rather than a user-controlled

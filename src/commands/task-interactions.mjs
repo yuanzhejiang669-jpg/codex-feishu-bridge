@@ -11,7 +11,7 @@ import { createRequestProgress, slowCommand } from "./request-progress.mjs";
 import { createSideSteps } from "../feishu/cards/side-steps.mjs";
 import { createChatInput } from "./chat-input.mjs";
 import { createCronMaterials } from "./cron-materials.mjs";
-import { cancelBtw, createSideMaterials, materialNotice, sourceNotes } from "./side-materials.mjs";
+import { cancelBtw, createSideMaterials } from "./side-materials.mjs";
 import { createQueueControls } from "./queue-controls.mjs";
 import { sliceSafeUtf16, wrapCodeBlock } from "../feishu/cards/primitives.mjs";
 import { createChangeCollector, parseChanges, gitChanges, changeText, omittedChanges } from "./changes.mjs";
@@ -452,14 +452,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         materials.bindInline(event, primary);
         if (primary.verifyingEdits && !(await Promise.all([...primary.verifyingEdits])).every(Boolean)) throw new Error("stale");
         const files = await materials.collect(event, primary, job.files, session.id, primary.guard);
-        const notes = await sourceNotes(files, job.abort.signal, engine);
         if (job.question !== question || job.abort.signal.aborted || !validForm(primary, current(event)) ||
             forms.get(question.ids[0]) !== primary || !allowed(event)) return reply(event, EXPIRED);
         // The native question protocol takes string answers only. Keep the
         // literal answer, then refresh the draft with a full multimodal turn.
         if (question.native && files.length > job.files.length) job.refreshPlan = true;
         job.files = files;
-        job.notes = notes;
       } catch {
         primary.retryable = true;
         primary.receipt?.refresh();
@@ -482,13 +480,9 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const request = async data => {
       job.abort.signal.throwIfAborted();
       if (!allowed(event) || !job.matches(current(event))) throw new Error("expired");
-      const options = { engine, previous: job.resumed ? [] : sideHistory(job.previous), notes: job.notes };
-      if (job.notes.some(note => note.delivery) && job.notified !== job.notes) {
-        job.notified = job.notes;
-        await reply(event, materialNotice(job.notes, engine, job.kind), "materials-" + job.id + "-" + job.answers.length);
-        job.abort.signal.throwIfAborted();
-        if (!job.matches(current(event))) throw new Error("expired");
-      }
+      // Only the native adapter builds file inputs. Keep the side prompt free
+      // of file contents, including when a plan is revised or answered.
+      const options = { engine, previous: job.resumed ? [] : sideHistory(job.previous) };
       if (job.files.length) job.files = await materials.checked(job.files);
       // Only a validated final result may race teardown, never a text delta.
       // Keep the active run registered until all temporary clients are closed.
@@ -507,7 +501,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
             return true;
           } }),
         onProgress: job.progress.update, onTool: job.onTool,
-        notes: job.notes, onAttachments: label => { job.attachmentDelivery = label; },
+        onAttachments: label => { job.attachmentDelivery = label; },
         onInputStage: stage => { job.inputStage = stage; },
         onResult: publish, onSearch: () => { job.searched = true; },
         onReview: native => { job.nativeReview = native; },
@@ -543,7 +537,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (reason) return reply(event, reason + "本次没有提交。");
     const guard = stamp(session, kind === "plan");
     const job = { id: id(), chat, sender: event.sender_id, sessionId: session.id, kind, carried: 0,
-      inputStage: "local", abort: new AbortController(), previous, files: [], notes: [], answers: [], clients: [],
+      inputStage: "local", abort: new AbortController(), previous, files: [], answers: [], clients: [],
       matches: kind === "btw" || kind === "recap" ? liveSessionCheck(runtime, chat, session, stamp) : s => guard === stamp(s, kind === "plan") };
     running.set(job.id, job);
     if (kind === "plan") retirePlan(chat, "正在重新规划 · 旧方案已失效");
@@ -628,11 +622,6 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
             follow.continuation = null;
           }
         }
-        if (job.files.length > job.carried) {
-          progress.update("reading");
-          job.notes = await sourceNotes(job.files.slice(job.carried), job.abort.signal, engine);
-          job.files = await materials.checked(job.files);
-        }
         if (!job.matches(current(event)) || (kind === "plan" && busy(chat))) return reply(event, EXPIRED);
       }
       progress.update("connecting");
@@ -647,7 +636,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       let text = String(result || "");
       const historyNotice = job.carried ? `沿用原插问中的 ${job.carried} 份附件，本轮新增 ${job.files.length - job.carried} 份。`
         : follow && !job.resumed && files.length ? "从所选回答另开分支，本次按清单提交附件。" : "";
-      const fileNotice = [historyNotice, job.attachmentDelivery, materialNotice(job.notes, engine, kind)].filter(Boolean).join("\n");
+      const fileNotice = [historyNotice, job.attachmentDelivery].filter(Boolean).join("\n");
       if (job.inputStage === "refused") {
         job.publishing = Promise.withResolvers();
         const body = [inputReceipt("refused"), text].filter(Boolean).join("\n\n");

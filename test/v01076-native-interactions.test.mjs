@@ -97,8 +97,12 @@ for (const engine of engines) {
     await f.receive(f.upload("file"));
     await f.receive(f.event("post", { image_key: "img_inline", text: "解释一下" }));
     assert.equal(f.requests[0].attachments.length, 2);
-    assert.match(f.requests[0].inheritedPrompt, /fixture text/);
-    assert.match(f.requests[0].inheritedPrompt, /api_key=secret_hidden/);
+    assert.ok(f.requests[0].attachments.some(x => x.path === f.file));
+    assert.equal(fs.readFileSync(f.file, "utf8"), "fixture text\napi_key=secret_hidden");
+    for (const prompt of [f.requests[0].prompt, f.requests[0].inheritedPrompt]) {
+      assert.match(prompt, /解释一下/);
+      assert.doesNotMatch(prompt, /fixture text|secret_hidden/);
+    }
     assert.doesNotMatch(f.requests[0].inheritedPrompt, /原会话/);
     assert.equal(f.requests[0].ownerEvent.sender_id, owner.sender_id);
     assert.equal(f.requests[0].prompt.includes("可用的联网搜索"), engine !== "claude");
@@ -110,6 +114,7 @@ for (const engine of engines) {
       await f.text("第二点呢");
       assert.match(f.requests[1].prompt, /独立结果 1/);
       assert.deepEqual(f.requests[1].attachments, f.requests[0].attachments);
+      assert.doesNotMatch(f.requests[1].prompt, /fixture text|secret_hidden/);
       await f.command("/side 下一题");
       assert.equal(f.requests.at(-1).attachments.length, 0);
       assert.equal(f.requests.at(-1).prompt.includes("第二点呢"), engine === "claude");

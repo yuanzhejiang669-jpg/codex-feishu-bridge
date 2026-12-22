@@ -4,7 +4,7 @@
 
 飞桥把飞书 Bot 接到本机的 **Codex CLI、Claude Code CLI 和 Antigravity CLI**。桌面客户端管理运行环境、Bot、账号与渠道凭据、MCP、Skills 和应用更新。飞桥把消息、图片与文件送到你选的引擎和会话，把进度、工具调用、公式与最终交付物发回飞书。
 
-**原生能力优先。** 同一个按钮在不同引擎上能做什么，取决于该引擎的原生接口和当前授权。比如 Claude 的「临时插问」能解释已有测试输出，重新跑测试请用主会话。详见[能力来源与接入边界](docs/architecture.md#native-integration)和[七项维护原则](docs/audit-and-upgrade-checklist.md#core-principles)。
+**最高设计原则是对齐实际接入的原生 CLI。** 飞桥传递用户输入并展示结果，不替 Agent 决定如何解读附件。同一个按钮在不同引擎上能做什么，取决于该引擎的原生接口和当前授权。比如 Claude 的「临时插问」能解释已有测试输出，重新跑测试请用主会话。详见[能力来源与接入边界](docs/architecture.md#native-integration)和[七项维护原则](docs/audit-and-upgrade-checklist.md#core-principles)。
 
 [三引擎原生能力与限制对照表](docs/native-capability-matrix.md)列出 42 个命令在三种引擎上的路由、同名操作差异及验证范围。主人私聊按已授权的原生能力传递。飞书送达、CLI 接受、上游收到和模型理解分别核对。
 
@@ -98,6 +98,8 @@
 
 ## 飞书侧常用命令
 
+**[v0.10.89 附件原件与原生引用](apps/desktop/docs/release-0.10.89.md)**　普通对话、补充要求、计划和插问都按当前 CLI 的能力提交文件。飞桥不再把 PDF、Office、文本或代码正文拼进提示词。看看[同一份论文在三个 CLI 中怎样传递](docs/native-capability-matrix.md#attachment-evidence)。
+
 **[v0.10.88 继续插问与工具步骤](apps/desktop/docs/release-0.10.88.md)**　点最新一条「继续插问」，原生会话可续接时只提交新增资料。先发三张、再补一张、再发文字，新增图片依次为 3、1、0 张。调用工具时可展开步骤查看进展。另开分支时请核对附件清单。
 
 **[v0.10.87 附件按原生能力传递](apps/desktop/docs/release-0.10.87.md)**。支持音频的 Codex 模型可直接接收录音，Claude Code 可原生引用文本和代码，Antigravity 根据本次能力接收更多图像和音视频。卡片标明输入方式。只提供路径时，工具能否打开文件取决于当前权限。见[附件对照和样本](docs/native-capability-matrix.md#attachment-evidence)。
@@ -124,7 +126,7 @@
 
 在主用户私聊点「先做计划」，看到「等待输入」后直接在飞书底部发送“把论文做成六页答辩汇报”。可改方案，核对后再点「确认执行」。同样可以用聊天框提交补充要求、临时插问和持续目标。每次只接收一条文字。卡片短表单继续可用。新会话根据开头的需求在本地取名，使用 `/rename` 可固定标题。
 
-有附件时，可先发图或文件再开卡，或在「等待输入」后分批发文件，再发需求。「持续执行」会先列出目标和所选附件。直接 `/goal` 可带上之前暂存或图文混发的附件。计划、插问可利用 PDF 文字层和现代 Office 文件中的文本，音视频未转写时会说明。详见[附件使用与限制](docs/configuration-and-security.md#附件选择和会话边界v01084)。
+有附件时，可先发图或文件再开卡，或在「等待输入」后分批发文件，再发需求。「持续执行」会先列出目标和所选附件。直接 `/goal` 可带上之前暂存或图文混发的附件。继续插问会分列上次选择与本轮新增数量。提交后看「附件方式」，仅有路径时需要引擎调用可用的工具读取。详见[附件使用与限制](docs/configuration-and-security.md#附件选择和会话边界v01084)。
 
 临时插问可与主任务、其他插问及回顾并行。聊天框只接收一张等待输入卡的资料，已提交的请求各自运行。Codex 和反重力按已有权限查阅资料和使用工具，Claude 插问只使用已有内容和本次提供的资料。按钮不会更改当前会话的权限。详见 [v0.10.76 三引擎对照表与示例](apps/desktop/docs/release-0.10.76.md)。
 
@@ -229,6 +231,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.89 更新说明（原件、引用和路径）](apps/desktop/docs/release-0.10.89.md)**
 - **[v0.10.88 更新说明（插问续接与工具步骤）](apps/desktop/docs/release-0.10.88.md)**
 - **[v0.10.87 更新说明（原生附件与回执）](apps/desktop/docs/release-0.10.87.md)**
 - **[v0.10.86 更新说明（并行插问、原生能力与附件边界）](apps/desktop/docs/release-0.10.86.md)**

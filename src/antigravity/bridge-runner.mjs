@@ -1491,7 +1491,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return { contains, matches, roots: selected.length ? [root] : [] };
   }
 
-  async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onTool, onInputStage, notes, onAttachments,
+  async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onTool, onInputStage, onAttachments,
     continuation, onContinuation, selectedFiles = attachments }) {
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
@@ -1617,7 +1617,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       let text;
       try {
         const content = antigravityContent((continuation || forkFrom) && inheritedPrompt ? inheritedPrompt : prompt, attachments,
-          { promptCapabilities: acpPromptCapabilities(client), notes, onAttachments });
+          { promptCapabilities: acpPromptCapabilities(client), onAttachments });
         onInputStage?.('sending');
         const result = await client.prompt(content);
         onInputStage?.(result.stopReason === 'refusal' ? 'refused' : 'accepted');

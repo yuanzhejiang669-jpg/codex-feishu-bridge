@@ -5,7 +5,7 @@ import { recapInput, recapSchema, recapText } from "./recap.mjs";
 // Fork the persisted transcript without ever resuming the parent's writer.
 // A direct follow-up already owns the child thread and its notification queue.
 export async function askCodexSide(client, { provider, model, reasoning, cwd, kind, prompt, onQuestion,
-  native = false, sourceId = "", inheritedPrompt, webSearch, protocol, attachments = [], signal, onFallback, onInputStage, onAttachments, notes,
+  native = false, sourceId = "", inheritedPrompt, webSearch, protocol, attachments = [], signal, onFallback, onInputStage, onAttachments,
   inheritTools = false, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress, onTool, onRecap, hasRecentText }) {
   const planning = kind === "plan";
   const review = kind === "review";
@@ -103,7 +103,7 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
     ...(planning && { collaborationMode: { mode: "plan", settings: {
       model: started.model, reasoning_effort: reasoning || null, developer_instructions: null,
     } } }),
-    input: attachments.length ? protocol.inputItems({ attachments }, textInput, { ...inputOptions, onAttachments, notes })
+    input: attachments.length ? protocol.inputItems({ attachments }, textInput, { ...inputOptions, onAttachments })
       : [{ type: "text", text: textInput, text_elements: [] }],
   }, 30000);
   onInputStage?.("accepted");

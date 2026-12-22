@@ -6,7 +6,7 @@ import path from "node:path";
 import { zipSync, strToU8 } from "fflate";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { createCommandRouter } from "../src/commands/router.mjs";
-import { createSideMaterials, sourceNotes, materialNotice } from "../src/commands/side-materials.mjs";
+import { createSideMaterials } from "../src/commands/side-materials.mjs";
 import { createAttachmentManager } from "../src/feishu/attachments.mjs";
 import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
 import { createAppServerProtocol } from "../src/codex/app-server-protocol.mjs";
@@ -16,30 +16,16 @@ import { askCodexSide } from "../src/codex/side-turn.mjs";
 import { createInteractionFeatures } from "../src/runtime/interaction-features.mjs";
 import { claudeContent } from "../src/claude/bridge-runner.mjs";
 import { antigravityContent } from "../src/antigravity/acp-client.mjs";
+import { pdf, workbook } from "./fixtures/native-documents.mjs";
+import { documentText } from "./fixtures/legacy-doc-reader/document-text.mjs";
+import { sidePrompt } from "../src/commands/task-context.mjs";
 import { parseCommand } from "../src/commands/parser.mjs";
 
 const photo = fs.readFileSync(new URL("../apps/desktop/src/renderer/icon.png", import.meta.url));
 const actor = { chat_id: "oc_one", sender_id: "ou_owner", chat_type: "p2p" };
 const raw = "  @owner\r\n    token: sample\n  ";
 const names = ["report.docx", "sheet.xlsx", "slides.pptx", "paper.pdf", "config.txt", "code.py", "voice.wav", "clip.mp4"];
-function pdf() {
-  const stream = "BT /F1 12 Tf 20 50 Td (PDF_MARKER) Tj ET";
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "<< /Length " + stream.length + " >>\nstream\n" + stream + "\nendstream",
-  ];
-  let data = "%PDF-1.4\n";
-  const offsets = [];
-  for (const obj of objects) {
-    offsets.push(String(data.length).padStart(10, "0") + " 00000 n \n");
-    data += offsets.length + " 0 obj\n" + obj + "\nendobj\n";
-  }
-  return Buffer.from(data + "xref\n0 6\n0000000000 65535 f \n" + offsets.join("") +
-    "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + data.length + "\n%%EOF");
-}
-
-function fixture(t, engine = "codex") {
+function fixture(t, engine = "codex", paper = pdf()) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-84-media-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const resources = new Map([
@@ -47,7 +33,7 @@ function fixture(t, engine = "codex") {
     ["slides.pptx", zipSync({ "ppt/slides/slide1.xml": strToU8("<p:sld><a:p><a:t>PPTX_MARKER</a:t></a:p></p:sld>") })],
     ["sheet.xlsx", zipSync({ "xl/sharedStrings.xml": strToU8("<sst><si><t>XLSX_MARKER</t></si></sst>"),
       "xl/worksheets/sheet1.xml": strToU8('<worksheet><row><c r="A1" t="s"><v>0</v></c><c r="B1"><f>3+4</f><v>7</v></c></row></worksheet>') })],
-    ["paper.pdf", pdf()], ["config.txt", raw], ["code.py", "# hello\r\n\tprint('example')\n"], ["photo.png", photo],
+    ["paper.pdf", paper], ["config.txt", raw], ["code.py", "# hello\r\n\tprint('example')\n"], ["photo.png", photo],
   ]);
   const settings = { provider: "test", model: "demo" };
   const session = { id: "s", engine, messages: [] };
@@ -87,28 +73,60 @@ function fixture(t, engine = "codex") {
 }
 
 for (const engine of ["codex", "claude", "antigravity"]) {
-  test(engine + " H84-16 rich upload preserves every reference, PDF and Office text, literal code and media capability warning", async t => {
+  test(engine + " H84-16 rich upload preserves every reference, leaves document contents to the native entry point", async t => {
     const f = fixture(t, engine);
     const files = await f.tasks.checkedFiles(await f.mgr.downloadAllAttachments(f.rich("om_mixed")));
     assert.equal(f.calls.length, 9);
     assert.deepEqual(files.map(file => file.type), ["file", "file", "file", "file", "file", "file", "audio", "video", "image"]);
-    const notes = await sourceNotes(files);
-    const text = notes.map(n => n.text).join("\n");
-    for (const marker of ["  DOCX_中文 &\ttoken: tech", "XLSX_MARKER", "B1 =3+4 7", "PPTX_MARKER", "PDF_MARKER", raw, "\tprint('example')\n"]) {
-      assert.ok(text.includes(marker), marker);
-    }
-    const notice = materialNotice(notes, engine, "btw");
-    assert.match(notice, /音视频未转写/);
-    if (engine === "claude") assert.match(notice, /无法读取/);
     const event = { attachments: files };
-    const blocks = engine === "codex" ? f.protocol.inputItems(event, raw) :
-      engine === "claude" ? claudeContent(raw, files) : antigravityContent(raw, files);
+    const prompt = sidePrompt("btw", "check files", f.session);
+    let receipt;
+    const opts = { toolFree: engine === "claude", onAttachments: s => { receipt = s; },
+      promptCapabilities: { image: true, embeddedContext: true } };
+    const blocks = engine === "codex" ? f.protocol.inputItems(event, prompt, opts) :
+      engine === "claude" ? claudeContent(prompt, files, opts) : antigravityContent(prompt, files, opts);
+    const text = blocks.filter(b => b.type === "text").map(b => b.text).join("\n");
+    for (const marker of ["DOCX_中文", "XLSX_MARKER", "B1 =3+4 7", "PPTX_MARKER", "PDF_MARKER", raw, "print('example')"]) {
+      assert.equal(text.includes(marker), false, marker);
+    }
+    assert.match(receipt, /仅路径/);
+    assert.doesNotMatch(receipt, /已提取|文字和路径|已读取/);
+    if (engine === "claude") assert.match(receipt, /Claude 插问没有文件读取工具/);
+    const sentPdf = blocks.find(b => b.source?.media_type === "application/pdf" || b.resource?.mimeType === "application/pdf");
+    if (engine === "codex") assert.equal(sentPdf, undefined);
+    else assert.deepEqual(Buffer.from(sentPdf?.source?.data ?? sentPdf?.resource?.blob, "base64"), pdf());
     assert.ok(blocks.some(b => b.type === "image" || b.type === "localImage"));
     for (const name of names) assert.ok(JSON.stringify(blocks).includes(name), name);
   });
 }
 
-test("H84-16 source names are unrestricted, BOM text is decoded losslessly and binary input stays a reference", async t => {
+test("H89-01 opposite charts with identical text layers remain distinct as original PDFs", async t => {
+  const up = pdf("0 0 1 RG 4 w 30 100 m 245 260 l S");
+  const down = pdf("1 0 0 RG 4 w 30 260 m 245 100 l S");
+  assert.notDeepEqual(up, down);
+  // Negative control only. The old worker and its libraries are never shipped.
+  const result = await Promise.all([up, down].map(b => documentText(b, ".pdf")));
+  assert.equal(result[0]?.text, "PDF_MARKER");
+  assert.equal(result[1]?.text, result[0].text);
+  assert.match((await documentText(workbook("SHEET_MARKER"), ".xlsx")).text, /SHEET_MARKER/);
+  const files = [];
+  for (const [i, buffer] of [up, down].entries()) {
+    const f = fixture(t, "claude", buffer);
+    const e = f.rich("om_chart_" + i);
+    e.content = JSON.stringify({ content: [[{ tag: "file", file_key: "file_paper.pdf", file_name: "paper.pdf" }]] });
+    const [file] = await f.mgr.downloadAllAttachments(e);
+    assert.deepEqual(fs.readFileSync(file.path), buffer);
+    files.push(file);
+  }
+  for (const adapter of [claudeContent, antigravityContent]) {
+    const blocks = adapter("compare", files, { promptCapabilities: { embeddedContext: true } });
+    assert.deepEqual(blocks.filter(b => b.type === "resource" || b.type === "document")
+      .map(b => Buffer.from(b.source?.data || b.resource.blob, "base64")), [up, down]);
+    assert.ok(blocks.every(b => !b.text?.includes("PDF_MARKER")));
+  }
+});
+
+test("H84-16 BOM, source names and unknown binary input stay untouched at the original path", async t => {
   const f = fixture(t);
   const code = "\t @owner\r\n    secret: example\n  文字🧩\n";
   const entries = [
@@ -121,9 +139,14 @@ test("H84-16 source names are unrestricted, BOM text is decoded losslessly and b
     fs.writeFileSync(file, bytes);
     return { fileName, path: file, type: "file", messageId: "om_source_" + index };
   });
-  const notes = await sourceNotes(await f.tasks.checkedFiles(files));
-  assert.deepEqual(notes.map(n => n.text), ["\ufeff" + code, code, code, code, undefined, undefined]);
-  assert.ok(notes.slice(-2).every(note => note.warning && note.delivery));
+  const checked = await f.tasks.checkedFiles(files);
+  const blocks = f.protocol.inputItems({ attachments: checked }, "check");
+  assert.equal(blocks.length, 1);
+  for (const [i, file] of checked.entries()) {
+    assert.ok(blocks[0].text.includes(file.path));
+    assert.deepEqual(fs.readFileSync(file.path), entries[i][1]);
+  }
+  assert.ok(!blocks[0].text.includes("secret: example"));
 });
 
 test("H84-12 flat posts keep literal markup, fences and whitespace while claiming only genuine resource lines in order", async t => {
@@ -243,7 +266,9 @@ test("H84-16 demoted images retain their path, a visible notice and the complete
   fs.writeFileSync(image.path, "unsupported");
   const files = await manager.collect({ ...event, message_type: "text", content: "text" }, null, [image]);
   assert.equal(files.length, 1);
-  assert.match(materialNotice(await sourceNotes(files), "claude", "btw"), /图片未内联/);
+  let notice;
+  claudeContent(raw, files, { toolFree: true, onAttachments: label => { notice = label; } });
+  assert.match(notice, /仅路径.*\nClaude 插问没有文件读取工具/);
   for (const blocks of [claudeContent(raw, files), antigravityContent(raw, files), f.protocol.inputItems({ attachments: files }, raw)]) {
     assert.ok(JSON.stringify(blocks).includes("picture.unsupported"));
     assert.ok(blocks.some(b => b.text?.includes(raw)));

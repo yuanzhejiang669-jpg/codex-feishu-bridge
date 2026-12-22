@@ -6,9 +6,11 @@ import path from 'node:path';
 import { ClaudeCliClient, probeClaudeCapabilities } from './cli-client.mjs';
 import claudeAccounts from './accounts.cjs';
 import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
-import { binaryEncoder, checkOwnerUpload } from '../attachments/native-upload.mjs';
+import { binaryEncoder } from '../attachments/native-upload.mjs';
+import { appendFileMentions } from './file-mentions.mjs';
 import { attachmentSummary } from '../attachments/delivery.mjs';
 import {
+  VISION_IMAGE_MIME_TYPES,
   formatAttachmentFailurePromptNote,
   formatDemotedVisionNotice,
   partitionVisionAttachments,
@@ -91,27 +93,9 @@ export function extractClaudeContextWindow(result, activeModel = '') {
   return null;
 }
 
-// Let Claude Code handle explicit references under its own settings, including
-// file mention opt-out, ignored paths and context budget. Never generate a
-// mention from arbitrary prompt text or from a serialized attachment object.
-function textMention(file) {
-  if (!checkOwnerUpload(file) || /["\r\n#\0]/.test(file.path) ||
-      /^(?:1|true|yes|on)$/i.test(process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS || "")) return "";
-  if (["image", "audio", "video", "media"].includes(file.type)) return "";
-  const fd = fs.openSync(file.path, "r");
-  try {
-    const buf = Buffer.allocUnsafe(4096);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    const bytes = buf.subarray(0, n);
-    if (!n || bytes.includes(0) || bytes.subarray(0, 5).toString() === "%PDF-") return "";
-    try { new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: n === buf.length }); }
-    catch { return ""; }
-    return '@"' + file.path + '"';
-  } finally { fs.closeSync(fd); }
-}
-
 export function claudeContent(text, attachments = [], options = {}) {
-  const { inlineImages, demotedImages, limits } = partitionVisionAttachments(attachments, options);
+  const { inlineImages, demotedImages, limits } = partitionVisionAttachments(attachments, { ...options, engine: "claude" });
+  const inlineByPath = new Set(inlineImages.map(x => x.attachment.path));
   const demotedByPath = new Map(demotedImages.map((entry) => [entry.attachment?.path, entry.reason]));
   const content = [];
   if (options.nativeCommand && options.context) content.push({ type: 'text', text: options.context });
@@ -131,24 +115,24 @@ export function claudeContent(text, attachments = [], options = {}) {
   if (demotedNotice) content.push({ type: 'text', text: demotedNotice });
   const encode = binaryEncoder();
   const modes = new Map();
-  const mentions = [];
+  const references = [];
   for (const file of attachments) {
     if (verifiedBinaryFormat(file)?.mimeType !== 'application/pdf') {
-      if (!options.notes && !demotedByPath.has(file.path)) {
-        const ref = textMention(file);
-        if (ref) { mentions.push(ref); modes.set(file, "原生引用"); }
-      }
+      if (!demotedByPath.has(file.path) && !inlineByPath.has(file.path)) references.push(file);
       continue;
     }
     modes.set(file, "原生文档");
     content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: encode(file) } });
   }
-  if (mentions.length) content.push({ type: 'text', text: mentions.join('\n') });
   for (const { attachment, mimeType } of inlineImages) {
-    modes.set(attachment, "原生图片");
+    modes.set(attachment, Object.values(VISION_IMAGE_MIME_TYPES).includes(mimeType)
+      ? "原生图片" : "原生图片，可能转码");
     content.push({ type: 'image', source: { type: 'base64', media_type: mimeType,
       data: encode(attachment) } });
   }
+  // In stream-json a trailing image can prevent the CLI from expanding
+  // file mentions. Keep references last, except for a native slash command.
+  appendFileMentions(content, references, modes);
   options.onAttachments?.(attachmentSummary(attachments, modes, options));
   // Claude Code 2.1.352 dispatches a slash command from the final block.
   // Appending the attachment metadata/image after /goal silently ran a
@@ -887,7 +871,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText, onInputStage, notes, onAttachments,
+  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText, onInputStage, onAttachments,
     ownerEvent, continuation, onContinuation, selectedFiles = attachments, previousCount = 0 }) {
     const selected = settings(session);
     const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
@@ -949,7 +933,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     try {
       signal.throwIfAborted();
       const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
-        : claudeContent((continuation || source) && inheritedPrompt ? inheritedPrompt : prompt, attachments, { notes, onAttachments });
+        : claudeContent((continuation || source) && inheritedPrompt ? inheritedPrompt : prompt, attachments, { toolFree: kind === 'btw', onAttachments });
       onProgress?.(continuation || source ? 'restoring' : 'connecting');
       onInputStage?.('sending');
       const response = await (nativeRecap ? client.runTurn(content, { dispatchCommand: true })

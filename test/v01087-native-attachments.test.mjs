@@ -11,6 +11,7 @@ import { codexAudioOptions } from "../src/codex/audio-input.mjs";
 import { createAppServerProtocol } from "../src/codex/app-server-protocol.mjs";
 import { askCodexSide } from "../src/codex/side-turn.mjs";
 import { setGoalWithFiles } from "../src/codex/goal-input.mjs";
+import { ClaudeCliClient } from "../src/claude/cli-client.mjs";
 import { claudeContent } from "../src/claude/bridge-runner.mjs";
 import { antigravityContent } from "../src/antigravity/acp-client.mjs";
 
@@ -175,7 +176,7 @@ test("H87-02 verified native pictures and AVIF never impersonate MP4 or JPEG, li
   assert.equal(partitionVisionAttachments(files, { engine: "antigravity", maxImages: 1 }).demotedImages.length, 2);
   assert.equal(partitionVisionAttachments(files, { engine: "codex", maxSingleBytes: 1 }).demotedImages.length, 1);
   const fake = add("disguised.jpg", "0000ftypavif", "image");
-  assert.equal(claudeContent("test", [fake]).some(b => b.type === "image"), false);
+  assert.equal(claudeContent("test", [fake]).find(b => b.type === "image")?.source.media_type, "image/avif");
   assert.equal(protocol.inputItems({ attachments: [fake] }, "test").length, 1);
   assert.equal(antigravityContent("test", [fake], {promptCapabilities:caps})[1].mimeType, "image/avif");
 });
@@ -217,9 +218,109 @@ test("H87-03 Claude uses native quoted mentions only for authorized text and kee
   assert.match(label,/原生引用 第 1–3 份.*仅路径 第 4–6 份/);
   const mentions = (files, options) => claudeContent("test", files, options).filter(b => b.text?.startsWith('@"'));
   assert.deepEqual(mentions(JSON.parse(JSON.stringify(files))), []);
-  assert.deepEqual(mentions(files, { notes: [{path:files[0].path, text:"included"}] }), []);
+  assert.deepEqual(mentions(files, { toolFree: true }), mentions(files));
   process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS = "1";
   assert.deepEqual(mentions(files), []);
+});
+
+test("H89-03 native image formats respect the owner, limits and actual client capability", t => {
+  const add = uploads(t);
+  const images = [
+    add("photo.heic", "0000ftypheic"), add("photo.heif", "0000ftypmif1"),
+    add("photo.avif", "0000ftypavif"), add("photo.bmp", bmp()),
+    add("photo.tif", Buffer.from("49492a0008000000010006010300010000000200000000000000", "hex")),
+  ];
+  const types = ["image/heic", "image/heif", "image/avif", "image/bmp", "image/tiff"];
+  let summary;
+  const direct = claudeContent("check", images, { onAttachments: s => { summary = s; } }).filter(x => x.type === "image");
+  assert.deepEqual(direct.map(x => x.source.media_type), types);
+  assert.deepEqual(direct.map(x => Buffer.from(x.source.data, "base64")), images.map(f => fs.readFileSync(f.path)));
+  assert.match(summary, /原生图片，可能转码/);
+  const acp = antigravityContent("check", images, { promptCapabilities: caps }).slice(1);
+  assert.deepEqual(acp.map(x => x.mimeType), types);
+  assert.deepEqual(acp.map(x => Buffer.from(x.data, "base64")), images.map(f => fs.readFileSync(f.path)));
+  assert.equal(claudeContent("check", images, { maxImages: 1 }).filter(x => x.type === "image").length, 1);
+  for (const file of images) {
+    const untrusted = JSON.parse(JSON.stringify(file));
+    assert.equal(claudeContent("check", [untrusted]).some(x => x.type === "image"), false);
+    assert.equal(antigravityContent("check", [untrusted], { promptCapabilities: caps })[1].type, "resource_link");
+  }
+  assert.equal(antigravityContent("check", images, { promptCapabilities: { ...caps, image: false } })
+    .filter(x => x.type === "resource_link").length, images.length);
+  assert.deepEqual(protocol.inputItems({ attachments: images }, "check").filter(x => x.type === "localImage")
+    .map(x => x.path), [images[3].path]);
+});
+
+test("H89-04 Claude text references follow images, commands stay last and /btw never grants extra tools", t => {
+  const add = uploads(t);
+  const file = add("含 空格.py", "print('FIXTURE_89_TEXT')");
+  const photo = add("pic.bmp", bmp());
+  const doc = add("scan.pdf", "%PDF-1.7\nFIXTURE_89_PDF");
+  const binary = add("raw.docx", "PK\0opaque");
+  const old = process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS;
+  t.after(() => {
+    if (old == null) delete process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS;
+    else process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS = old;
+  });
+  delete process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS;
+  for (const nativeCommand of [false, true]) {
+    let note;
+    const input = nativeCommand ? "/goal check" : "check";
+    const message = claudeContent(input, [file, doc, binary, photo], {
+      toolFree: !nativeCommand, nativeCommand, onAttachments: s => { note = s; },
+    });
+    assert.ok(message.every(x => !x.text?.includes("FIXTURE_89")));
+    assert.deepEqual(message.filter(b => b.type === "document").map(x => Buffer.from(x.source.data, "base64")),
+      [fs.readFileSync(doc.path)]);
+    assert.equal(message.at(nativeCommand ? -3 : -2).type, "image");
+    assert.equal(message.at(nativeCommand ? -2 : -1).text, '@"' + file.path + '"');
+    if (nativeCommand) assert.equal(message.at(-1).text, input);
+    assert.equal(note.includes("没有文件读取工具"), !nativeCommand);
+    assert.match(note, /原生引用.*原生文档.*仅路径.*可能转码/);
+  }
+  process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS = "1";
+  let summary;
+  const disabled = claudeContent("check", [file], { toolFree: true, onAttachments: s => { summary = s; } });
+  assert.ok(disabled.every(b => !b.text?.includes('@"') && !b.text?.includes("FIXTURE_89")));
+  assert.match(summary, /仅路径.*\nClaude 插问没有文件读取工具/);
+});
+
+test("H89-04 only an authenticated terminal mention opts into CLI expansion, including steer", t => {
+  const add = uploads(t);
+  const old = process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS;
+  t.after(() => {
+    if (old == null) delete process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS;
+    else process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS = old;
+  });
+  delete process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS;
+  const file = add("notes.txt", "selected text fixture");
+  const raw = '/compact leave this literal\n@"other.txt"';
+  const messages = [];
+  const cli = new ClaudeCliClient({ command:"claude", cwd:os.tmpdir() });
+  cli.write = packet => messages.push(packet);
+  const packet = claudeContent(raw, [file], { toolFree:true });
+  cli.sendInput(packet);
+  assert.equal(messages[0].client_composed, false);
+  assert.equal(messages[0].message.content.at(-1).text, '@"' + file.path + '"');
+  assert.equal(messages[0].message.content[0].text, raw);
+  assert.doesNotMatch(JSON.stringify(messages[0]), /selected text fixture/);
+  cli.initialized = cli.turnActive = true;
+  cli.steer(packet);
+  assert.equal(messages[1].priority, "next");
+  assert.equal(messages[1].client_composed, false);
+  for (const input of [raw, [{type:"text",text:'@"' + file.path + '"'}], [...packet],
+      JSON.parse(JSON.stringify(packet)), claudeContent(raw, [JSON.parse(JSON.stringify(file))])]) {
+    cli.sendInput(input);
+    assert.equal(messages.at(-1).client_composed, true);
+  }
+  const replaced = claudeContent(raw,[file]);
+  replaced[replaced.length - 1] = {type:"text",text:"/compact"};
+  cli.sendInput(replaced);
+  assert.equal(messages.at(-1).client_composed, true);
+  const count = messages.length;
+  fs.writeFileSync(file.path, "replaced between planning and submission");
+  assert.throws(() => cli.sendInput(packet), {code:"SIDE_INPUT"});
+  assert.equal(messages.length, count);
 });
 
 test("H87-04 invalidated uploads cannot be sent from a queued reference, including images and text", t => {
@@ -239,7 +340,7 @@ test("H87-04 receipts label actual transport, retain selection order and keep an
   const c = { path: "/temporary/3", fileName: "表格.xlsx" };
   const modes = new Map([[b,"原生音频"]]);
   const label = attachmentSummary([a,b,c],modes,{notes:[{path:a.path,text:"private text"}]});
-  assert.match(label, /测试.txt（文字和路径）.*会议.ogg（原生音频）.*表格.xlsx（仅路径）/);
+  assert.match(label, /测试.txt（仅路径）.*会议.ogg（原生音频）.*表格.xlsx（仅路径）/);
   assert.doesNotMatch(label,/private text|<|@|temporary|\n|已读取|已理解/);
   assert.match(attachmentSummary([b,c,b,a,c],modes),/原生音频 第 1,3 份.*仅路径 第 2,4,5 份/);
   assert.ok(attachmentSummary(Array(10000).fill(c),modes).length<80);

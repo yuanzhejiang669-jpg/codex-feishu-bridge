@@ -12,7 +12,7 @@ import { createAppServerProtocol } from "../src/codex/app-server-protocol.mjs";
 import { createAttachmentManager } from "../src/feishu/attachments.mjs";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { createSideSteps } from "../src/feishu/cards/side-steps.mjs";
-import { waitingCard, resultCard } from "../src/feishu/cards/task-controls.mjs";
+import { attachmentCard, waitingCard, resultCard } from "../src/feishu/cards/task-controls.mjs";
 import { createClaudeBridge } from "../src/claude/bridge-runner.mjs";
 import { createAntigravityBridge } from "../src/antigravity/bridge-runner.mjs";
 
@@ -254,7 +254,24 @@ test("H88-02 closed while entering and clear never resend old attachments implic
   assert.match(f.notices.at(-1),/过期/);
 });
 
-test("H88-01 inherited document text stays in the side, without re-extraction or path replay",async t=>{
+test("H89-02 the follow-up selection separates previous and new files without promising a submission", () => {
+  const items = Array.from({length: 6}, (_,i) => ({
+    id: String(i), state: "ready", inherited: i < 5,
+    file: { type: "image", fileName: "pic" + i + ".png" },
+  }));
+  const render = (rows, page = 0, kind = "follow") => JSON.stringify(attachmentCard(owner, "token", kind, rows, page));
+  for (const page of [0, 1]) {
+    assert.match(render(items, page), /上次 5 份 · 新增 1 份/);
+    assert.match(render(items, page), /另开分支/);
+  }
+  assert.match(render([items[0],items[5]]), /上次 1 份 · 新增 1 份/);
+  assert.match(render([items[0]]), /上次 1 份 · 新增 0 份/);
+  assert.match(render([{...items[0],state:"pending"},items[5]]), /正在接收/);
+  assert.match(render([items[0],{...items[5],state:"failed"}]), /接收失败/);
+  assert.doesNotMatch(render(items,0,"ordinary"), /另开分支|上次 5 份/);
+});
+
+test("H88-01 document reference is submitted once with no automatic text extraction",async t=>{
   let latest;
   const sample=fileURLToPath(new URL("../LICENSE",import.meta.url));
   const session=setup(t,async(_,req)=>{
@@ -264,10 +281,12 @@ test("H88-01 inherited document text stays in the side, without re-extraction or
   });
   session.runtime.downloadAllAttachments=async e=>[{messageId:e.message_id,path:sample,type:"file",fileName:"license.txt"}];
   await session.click("ask_btw");await session.send("",1);await session.send("initial");
-  assert.equal(latest.notes.length,1);
-  assert.ok(latest.prompt.includes("License"));
+  assert.equal(latest.notes,undefined);
+  assert.equal(latest.attachments.length,1);
+  assert.equal(latest.attachments[0].path,sample);
+  assert.doesNotMatch(latest.prompt,/License/);
   await session.click("follow_btw",button(session.latest(),"follow_btw"));await session.send("please continue");
-  assert.deepEqual(latest.notes,[]);
+  assert.equal(latest.notes,undefined);
   assert.equal(latest.selectedFiles.length,1);
   assert.equal(latest.attachments.length,0);
   assert.doesNotMatch(latest.prompt,/license\.txt|first answer|initial/);

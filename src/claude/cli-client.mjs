@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import readline from 'node:readline';
+import { hasNativeFileMentions } from './file-mentions.mjs';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
 
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -410,7 +411,7 @@ export class ClaudeCliClient {
   sendInput(content, { nativeCommand = false, priority } = {}) {
     const uuid = crypto.randomUUID();
     this.write({ type: 'user', session_id: this.sessionId, parent_tool_use_id: null,
-      uuid, client_composed: !nativeCommand, ...(priority ? { priority } : {}), message: { role: 'user', content } });
+      uuid, client_composed: !nativeCommand && !hasNativeFileMentions(content), ...(priority ? { priority } : {}), message: { role: 'user', content } });
     this.pendingInputs.add(uuid);
     return uuid;
   }

@@ -6,6 +6,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { pdf, workbook } from "./fixtures/native-documents.mjs";
 import { createAttachmentManager } from "../src/feishu/attachments.mjs";
 import { createAttachmentIntake } from "../src/attachments/intake.mjs";
 import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
@@ -232,6 +233,40 @@ for(const engine of ["codex","claude","antigravity"]) {
         [...nativeFiles.values()].slice(0, engine === "claude" ? 1 : 3));
       assert.equal(f.store.cleanup(chat).length, 0);
     });
+    test("H89-02 " + engine + " / " + mode + " only the native adapter supplies document, reference or path", async t => {
+      const sentinel = "SYNTHETIC_INPUT_89_7qTx";
+      const nativeFiles = new Map([
+        ["file_src", Buffer.from(sentinel + "_txt")],
+        ["file_pdf", pdf("0 0 1 RG 4 w 30 100 m 245 260 l S", sentinel + "_pdf")],
+        ["file_doc", workbook(sentinel + "_office")],
+      ]);
+      const f = fixture(t, engine, { nativeFiles, promptCapabilities: { embeddedContext: true } });
+      await f.open(mode);
+      f.emit('<file key="file_src" name="notes.txt"/><file key="file_pdf" name="图表.pdf"/><file key="file_doc" name="A.xlsx"/>');
+      await f.idle(mode === "answer" ? 1 : 0);
+      assert.equal(f.calls.length, 0);
+      f.emit((mode === "cron" ? f.command(mode) : "") + question + "![Image](img_v3_a)");
+      await f.finish(mode, false);
+      assert.equal(f.calls.length, 1, f.sent.join("|"));
+      const [{ text, files, blocks }] = f.calls;
+      assert.ok(text.includes(question));
+      assert.ok(!text.includes(sentinel));
+      assert.equal(files.length, 4);
+      assert.deepEqual(Array.from(files).slice(0, 3).map(f => fs.readFileSync(f.path)), [...nativeFiles.values()]);
+      assert.equal(blocks.filter(x => ["image", "localImage"].includes(x.type)).length, 1);
+      assert.ok(blocks.every(x => !x.text?.includes(sentinel)));
+      const docs = blocks.filter(x => x.type === "document" || x.type === "resource");
+      assert.deepEqual(docs.map(x => Buffer.from(x.source?.data || x.resource.blob, "base64")),
+        engine === "codex" ? [] : [nativeFiles.get("file_pdf")]);
+      if (engine === "antigravity") {
+        assert.deepEqual(blocks.filter(x => x.type === "resource_link").map(x => fileURLToPath(x.uri)), [files[0].path, files[2].path]);
+      } else {
+        const body = blocks.filter(x => x.type === "text").map(x => x.text).join("\n");
+        for (const file of files.slice(0, 3)) assert.ok(body.includes(file.path) || body.includes(JSON.stringify(file.path)));
+      }
+      assert.equal(f.store.cleanup(chat).length, 0);
+    });
+
     test("H86-05 " + engine + " / " + mode + " passes the thirteenth inline image with the first twelve", async t => {
       const f = fixture(t, engine);
       await f.open(mode);

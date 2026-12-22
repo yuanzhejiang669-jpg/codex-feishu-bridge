@@ -4,6 +4,8 @@
 
 Follow the [seven maintenance principles](../../docs/audit-and-upgrade-checklist.md#core-principles) when changing a control. Check the target session, permissions and attachments before comparing speed. [Measure delivery](../../docs/audit-and-upgrade-checklist.md#latency-checks) through the moment text appears on the device. An API acknowledgement alone cannot establish that time.
 
+The **[v0.10.89 release notes](docs/release-0.10.89.md)** cover native file delivery across message, steer, side and plan inputs. Bridge leaves reading to the CLI and its authorized tools. The attachment receipt distinguishes native content, references and local paths. See the [protocol checks](../../docs/native-capability-matrix.md#attachment-evidence).
+
 The **[v0.10.88 release notes](docs/release-0.10.88.md)** explain how to continue a native side conversation with only the new attachments. The input card tells you when a separate branch will resubmit selected files. Tool steps use events from that request and respect the final steps setting.
 
 The **[v0.10.87 release notes](docs/release-0.10.87.md)** explain how Codex uses audio-capable models, how Claude Code handles quoted text-file references, and how Antigravity distinguishes pictures from audio and video containers. The attachment summary shows what Bridge handed to the native client. Check the task status separately.
