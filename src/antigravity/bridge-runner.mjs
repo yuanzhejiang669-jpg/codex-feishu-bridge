@@ -1491,7 +1491,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return { contains, matches, roots: selected.length ? [root] : [] };
   }
 
-  async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onInputStage, notes, onAttachments }) {
+  async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onTool, onInputStage, notes, onAttachments,
+    continuation, onContinuation, selectedFiles = attachments }) {
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
     const native = kind === 'btw' || kind === 'plan';
@@ -1500,7 +1501,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       isOwnerDm?.(ownerEvent.chat_id, ownerEvent) === true;
     const inheritTools = kind === 'btw' && isOwner;
     const allowSideReadPermission = native && isOwner && ['always-proceed', 'auto'].includes(selected.permissionMode);
-    const uploads = native && isOwner ? sideUploads(attachments) : null;
+    const uploads = native && isOwner ? sideUploads(selectedFiles) : null;
     const uploadRoots = uploads?.roots || [];
     const selectedTarget = native && sourceId && !session.pendingProviderHandoff &&
       (!session.antigravitySourceId || session.antigravitySourceId === selected.provider)
@@ -1512,8 +1513,15 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         samePath(selectedTarget.geminiDir, sharedSessions?.sessionHome?.(session)));
     const target = canFork ? selectedTarget : { geminiDir: config.antigravityHome,
       appDataDir: provider.mode === 'gemini-api' ? `antigravity-api-${provider.id}` : 'antigravity-cli' };
+    const binding = crypto.createHash('sha256').update(JSON.stringify([
+      sessionFingerprint(session, selected, target), provider.accountId, provider.baseUrl,
+      provider.envKey ? process.env[provider.envKey] : '', ownerEvent?.chat_id, ownerEvent?.sender_id, config.disableMcp,
+    ])).digest('hex');
+    if (continuation && (!inheritTools || continuation.binding !== binding || continuation.closed ||
+        continuation.id === sourceId || session.pendingProviderHandoff)) throw new Error('expired');
     const release = accountLock.acquireOfficialLease(catalogRoot, provider);
     let client, temporaryId, readerDir;
+    let retained = false;
     let blockedTool = '';
     let deniedPermission = '';
     let protectedKey = false;
@@ -1531,6 +1539,12 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       if (item.type === 'agent_thought_chunk') return onProgress?.('working');
       if (!['tool_call', 'tool_call_update'].includes(item.type)) return;
       const search = /^search_web\b/i.test(u.title || u.name || '');
+      if (kind === 'btw' && u.toolCallId) {
+        const completed = ['completed', 'failed', 'cancelled'].includes(u.status);
+        const tool = u.name || (/^read_file\b/i.test(u.title || '') ? 'read_file' : u.kind);
+        onTool?.({ id: u.toolCallId, type: search ? 'webSearch' : 'dynamicToolCall', tool,
+          status: completed ? u.status : 'inProgress' }, completed);
+      }
       if (item.type === 'tool_call' && search) onSearch?.();
       if (['completed', 'failed', 'cancelled'].includes(u.status)) {
         return onProgress?.(u.status === 'completed' ? 'toolDone' : 'toolFailed');
@@ -1588,20 +1602,21 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       }
       clients.add(client);
       signal.addEventListener('abort', stop, { once: true });
-      const forkFrom = canFork ? sourceId : '';
-      if (native && sourceId && !forkFrom) onFallback?.();
+      const forkFrom = !continuation && canFork ? sourceId : '';
+      if (!continuation && native && sourceId && !forkFrom) onFallback?.();
       const mcpServers = inheritTools && !config.disableMcp ? nativeMcpServers({ ...config, workspace }, ownerEvent) : [];
-      onProgress?.(forkFrom ? 'restoring' : 'connecting');
-      const opened = await client.openSession({ sessionId: '', forkFrom, mcpServers,
+      onProgress?.(continuation || forkFrom ? 'restoring' : 'connecting');
+      const opened = await client.openSession({ sessionId: continuation?.id || '', forkFrom, mcpServers,
         mode: inheritTools ? sideMode(selected.permissionMode) : 'plan',
         model: selected.model, effort: selected.reasoning });
+      if (continuation && opened.sessionId !== continuation.id) throw new Error('独立会话的来源或权限校验未通过');
       temporaryId = opened.sessionId;
       if (!temporaryId || temporaryId === sourceId || temporaryId === session.antigravitySessionId) throw new Error('未获得独立会话');
       signal.throwIfAborted();
       onProgress?.('waiting');
       let text;
       try {
-        const content = antigravityContent(forkFrom && inheritedPrompt ? inheritedPrompt : prompt, attachments,
+        const content = antigravityContent((continuation || forkFrom) && inheritedPrompt ? inheritedPrompt : prompt, attachments,
           { promptCapabilities: acpPromptCapabilities(client), notes, onAttachments });
         onInputStage?.('sending');
         const result = await client.prompt(content);
@@ -1619,6 +1634,30 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         if (blockedTool) throw new Error('独立请求尝试调用受限工具，已停止');
         if (deniedPermission) throw new Error('独立请求需要额外工具权限，已拒绝');
       }
+      const caps = client.runtime?.agentCapabilities || client.runtime?.agent_capabilities;
+      if (inheritTools && onContinuation && !signal.aborted && text?.trim() &&
+          (client.supportsResume?.() || caps?.loadSession || caps?.load_session)) {
+        // A managed ACP session can be re-opened by id. Do not park an
+        // account lease or a CLI process for the lifetime of a result card.
+        await client.close();
+        clients.delete(client);
+        client = null;
+        const id = temporaryId;
+        const stamp = nativeConversationStamp(target, id);
+        if (stamp && target.appDataDir !== 'antigravity') {
+          const handle = {
+            id, binding,
+            get closed() {
+              return id === session.antigravitySessionId || nativeConversationStamp(target, id) !== stamp ||
+                isAntigravityConversationBusy({ ...target, conversationId: id });
+            },
+            async close() {
+              if (!this.closed) deleteAntigravityNativeConversation({ ...target, conversationId: id });
+            },
+          };
+          retained = onContinuation(handle) === true;
+        }
+      }
       onResult?.(text);
       return text;
     } finally {
@@ -1633,8 +1672,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         } catch { log?.('WARN', 'side reader directory not empty, retained'); }
       }
       try {
-        temporaryId ||= client?.sessionId;
-        if (temporaryId && temporaryId !== sourceId && temporaryId !== session.antigravitySessionId &&
+        if (!continuation) temporaryId ||= client?.sessionId;
+        if (!retained && temporaryId && temporaryId !== sourceId && temporaryId !== session.antigravitySessionId &&
             (canFork || target.geminiDir === config.antigravityHome)
             && target.appDataDir !== 'antigravity') {
           deleteAntigravityNativeConversation({ ...target, conversationId: temporaryId });

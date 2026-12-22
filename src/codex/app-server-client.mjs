@@ -199,6 +199,7 @@ export class AppServerClient {
     }
 
     if (message.method) {
+      if (this.onThreadNotification) return this.onThreadNotification(message);
       if (this.notificationWaiters.length) {
         const waiter = this.notificationWaiters.shift();
         waiter(message);

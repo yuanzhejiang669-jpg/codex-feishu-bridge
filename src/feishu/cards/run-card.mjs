@@ -1008,7 +1008,7 @@ export function createRunCardRenderer(deps = {}) {
     return {
       tag: "collapsible_panel",
       expanded: !finalized,
-      header: panelHeader(`**${toolSummaryTitle(total, counts, finalized)}**`),
+      header: panelHeader(`**${toolSummaryTitle(total, counts, finalized && !tools.some(tool => tool.unconfirmed))}**`),
       border: { color: !finalized && counts.error ? "red" : "blue", corner_radius: "5px" },
       vertical_spacing: "8px",
       padding: "8px 8px 8px 8px",
@@ -1025,7 +1025,7 @@ export function createRunCardRenderer(deps = {}) {
   function toolSummaryRunningBody(tools, { omitted = 0, followedByLatest = false } = {}) {
     const lines = [];
     if (omitted > 0) {
-      lines.push(`只显示最近 ${tools.length} 个历史步骤；更早 ${omitted} 个已折叠，完整过程仍在本机日志中。`);
+      lines.push(`只显示最近 ${tools.length} 个历史步骤；更早 ${omitted} 个已折叠` + (tools[0]?.statusOnly ? "。" : "，完整过程仍在本机日志中。"));
       lines.push("");
     }
     if (followedByLatest) {
@@ -1051,15 +1051,16 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function toolSummaryFinalBody(tools, counts) {
-    const lines = [`完成 ${counts.done} 个，失败 ${counts.error} 个，运行中 ${counts.running} 个。`];
+    const remaining = tools.some(tool => tool.unconfirmed) ? "未确认" : "运行中";
+    const lines = [`完成 ${counts.done} 个，失败 ${counts.error} 个，${remaining} ${counts.running} 个。`];
     const visibleTools = limitRunningToolDetails(tools);
     const omitted = Math.max(0, tools.length - visibleTools.length);
     lines.push("");
-    lines.push("执行步骤已折叠，保留最近步骤明细；完整过程与报错详情保存在本机日志。");
+    if (!tools[0]?.statusOnly) lines.push("执行步骤已折叠，保留最近步骤明细；完整过程与报错详情保存在本机日志。");
     const names = [...new Set(tools.map((tool) => displayToolName(tool)).filter(Boolean))].slice(0, 6);
     if (names.length) lines.push(`工具：${names.join(" · ")}`);
     if (omitted > 0) {
-      lines.push(`只显示最近 ${visibleTools.length} 个调用明细；更早 ${omitted} 个已折叠，完整过程仍在本机日志中。`);
+      lines.push(`只显示最近 ${visibleTools.length} 个调用明细；更早 ${omitted} 个已折叠` + (tools[0]?.statusOnly ? "。" : "，完整过程仍在本机日志中。"));
     }
     const auditLines = visibleTools.map((tool, index) => `${omitted + index + 1}. ${toolHeaderText(tool, false)}`);
     if (auditLines.length) {
@@ -1095,7 +1096,7 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function toolHeaderText(tool, includeSummary) {
-    const status = tool.status === "done" ? "完成" : tool.status === "error" ? "失败" : "运行中";
+    const status = tool.unconfirmed ? "未确认" : tool.status === "done" ? "完成" : tool.status === "error" ? "失败" : "运行中";
     const summary = includeSummary ? summarizeToolInput(tool) : "";
     const safeTool = escapeInlineMarkdown(displayToolName(tool));
     return summary
@@ -1104,6 +1105,10 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function toolBodyMarkdown(tool, input) {
+    if (tool.statusOnly) {
+      const label = tool.status === "running" ? "正在执行" : tool.status === "error" ? "执行失败" : "已完成";
+      return label + " · 仅显示工具名称和状态";
+    }
     if (!CONFIG.debugCards) {
       const summary = summarizeToolInput(tool);
       const visibleOutput = visibleToolOutput(tool);
@@ -1200,7 +1205,7 @@ export function createRunCardRenderer(deps = {}) {
     const lower = raw.toLowerCase();
     if (lower === "app_server_fallback") return "Bridge · app_server_fallback";
     if (lower === "command_execution" || lower === "exec_command" || lower === "bash") {
-      return `${classifyCommandToolName(commandTextFromInput(toolOrName?.input))} · ${raw}`;
+      return `${toolOrName?.commandLabel || classifyCommandToolName(commandTextFromInput(toolOrName?.input))} · ${raw}`;
     }
     if (source === "mcp") return `MCP · ${raw}`;
     if (source === "dynamic") return `${dynamicToolDisplayCategory(raw)} · ${raw}`;

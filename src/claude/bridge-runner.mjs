@@ -887,7 +887,8 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText, onInputStage, notes, onAttachments }) {
+  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText, onInputStage, notes, onAttachments,
+    ownerEvent, continuation, onContinuation, selectedFiles = attachments, previousCount = 0 }) {
     const selected = settings(session);
     const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
     const recap = kind === 'recap';
@@ -903,56 +904,77 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     } else if (native && (session.claudeSessionId || session.claudeForkFrom) && !source) onFallback?.();
     // Interactive /btw isn't available in stream-json. Resume a non-persistent
     // fork to include prior tool results without granting the question any tools.
-    const client = createClient({
-      command: config.claudeCli.command, cwd: session.claudeWorkspace || config.workspace,
-      home: sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome,
+    const workspace = session.claudeWorkspace || config.workspace;
+    const home = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
+    const eligible = kind === 'btw' && onContinuation && ownerEvent && isOwnerDmContext(accessContextFor(ownerEvent));
+    const binding = eligible && crypto.createHash('sha256').update(JSON.stringify([
+      claudeSessionFingerprint(session, selected, home, workspace, []), provider.baseUrl, provider.authHome,
+      provider.apiKey, provider.oauthToken, ownerEvent.chat_id, ownerEvent.sender_id,
+    ])).digest('hex');
+    if (continuation && (!eligible || continuation.closed || continuation.binding !== binding ||
+        continuation.client.turnActive || session.pendingProviderHandoff)) throw new Error('expired');
+    const report = item => {
+      if (['model_progress', 'text_delta', 'tool_start'].includes(item.type)) onInputStage?.('accepted');
+      switch (item.type) {
+        case 'initialized': onProgress?.('waiting'); break;
+        case 'model_progress': onProgress?.('working'); break;
+        case 'text_delta': onProgress?.('generating'); break;
+        case 'upstream_silent': onProgress?.('silent'); break;
+        case 'api_retry': onProgress?.(item.delayMs > 0 ? 'retry' : 'silent'); break;
+        case 'compacting_started': onProgress?.('compacting'); break;
+        case 'compacted': onProgress?.('waiting'); break;
+        case 'tool_start':
+          if (item.name === 'WebSearch') {
+            onProgress?.('searching');
+            onSearch?.();
+          } else onProgress?.(['Read', 'Glob', 'Grep'].includes(item.name) ? 'reading' : 'tool');
+          break;
+        case 'tool_end': onProgress?.(item.error ? 'toolFailed' : 'toolDone'); break;
+      }
+    };
+    const client = continuation?.client || createClient({
+      command: config.claudeCli.command, cwd: workspace, home,
       toolHome: config.claudeHome, provider, sessionId: crypto.randomUUID(), resume: false, forkFrom: source,
       model: selected.model, effort: selected.reasoning, permissionMode: 'plan',
       persistSession: false, disableMcp: true, tools: kind === 'plan' ? 'Read,Glob,Grep,WebSearch' : '', keepAlive: false,
       idleTimeoutMs: config.codexIdleTimeoutMs,
       onPermission: async () => false,
-      onEvent: item => {
-        if (['model_progress', 'text_delta', 'tool_start'].includes(item.type)) onInputStage?.('accepted');
-        switch (item.type) {
-          case 'initialized': onProgress?.('waiting'); break;
-          case 'model_progress': onProgress?.('working'); break;
-          case 'text_delta': onProgress?.('generating'); break;
-          case 'upstream_silent': onProgress?.('silent'); break;
-          case 'api_retry': onProgress?.(item.delayMs > 0 ? 'retry' : 'silent'); break;
-          case 'compacting_started': onProgress?.('compacting'); break;
-          case 'compacted': onProgress?.('waiting'); break;
-          case 'tool_start':
-            if (item.name === 'WebSearch') {
-              onProgress?.('searching');
-              onSearch?.();
-            } else onProgress?.(['Read', 'Glob', 'Grep'].includes(item.name) ? 'reading' : 'tool');
-            break;
-          case 'tool_end': onProgress?.(item.error ? 'toolFailed' : 'toolDone'); break;
-        }
-      },
+      onEvent: report,
       onStarted: child => activeChildren.set(child.pid, { child, label: 'Claude side' }),
       onClosed: child => activeChildren.delete(child.pid),
     });
+    let retained = false;
     const stop = () => { client.interrupt?.(); void client.close?.(); };
     signal.addEventListener('abort', stop, { once: true });
     try {
       signal.throwIfAborted();
       const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
-        : claudeContent(source && inheritedPrompt ? inheritedPrompt : prompt, attachments, { notes, onAttachments });
-      onProgress?.(source ? 'restoring' : 'connecting');
+        : claudeContent((continuation || source) && inheritedPrompt ? inheritedPrompt : prompt, attachments, { notes, onAttachments });
+      onProgress?.(continuation || source ? 'restoring' : 'connecting');
       onInputStage?.('sending');
       const response = await (nativeRecap ? client.runTurn(content, { dispatchCommand: true })
-        : client.runTurn ? client.runTurn(content) : client.run(content));
+        : continuation ? client.runTurn(content, { onEvent: report }) : client.runTurn ? client.runTurn(content) : client.run(content));
       onInputStage?.(response.stop_reason === 'refusal' ? 'refused' : 'accepted');
       const { result } = response;
       if (nativeRecap && /unknown (?:slash )?command|not available in (?:print|non-interactive) mode/i.test(result)) {
         throw new Error('RECAP_UNSUPPORTED');
       }
+      // The native stream stays tool-free and non-persistent. For text-only
+      // questions the existing overlay history suffices; do not park a process.
+      // Retire it before carrying more history than Claude's /btw overlay.
+      if (eligible && client.runTurn && selectedFiles.length && previousCount < 20 &&
+          !signal.aborted && !client.closed && response.stop_reason !== 'refusal' && result?.trim()) {
+        client.onEvent = () => {};
+        retained = onContinuation({
+          binding, client, get closed() { return client.closed || client.stopped; },
+          async close() { await client.close?.(); },
+        }) === true;
+      }
       onResult?.(result);
       return result;
     } finally {
       signal.removeEventListener('abort', stop);
-      await client.close?.();
+      if (!retained) await client.close?.();
     }
   }
 

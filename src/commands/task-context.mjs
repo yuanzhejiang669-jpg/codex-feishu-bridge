@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mayClipAntigravityInput } from "../antigravity/prompt-size.mjs";
 
 const sideHelp = {
-  codex: "Codex 插问优先从当前记录开临时对话，沿用已有工具权限。点「继续插问」接着聊。新发 /btw 会另起一次。",
+  codex: "Codex 插问从当前记录开临时对话。点最新回答的「继续插问」可沿用原会话，只加新附件。新发 /btw 另起一次。",
   claude: "Claude 插问参考已有记录和近期插问，不调用工具、不联网。查询新资料请发普通消息。",
   antigravity: "反重力新发 /btw 会另起一次。点「继续插问」可带上此前的插问和所选附件。优先继承受管会话，客户端会话只带近期文字。",
 };
@@ -25,6 +25,7 @@ export function taskHelp(engine) {
     "`/plan 目标` 只规划一次 · `/plan full` 查看待确认方案全文 · `/plan adjust 修改意见` 调整 · `/plan cancel` 取消 · 按卡片确认后才执行。纯文字时按提示使用 `/plan answer` 或 `/plan confirm`。",
     "`/btw 问题` 或 `/side 问题` 可以并行插问，每条单独消耗额度。点对应卡片取消。发送 `/btw cancel` 时，只有一条就停止该条，多条会列出编号，再发 `/btw cancel 编号` 指定要停止的插问。`/steer 要求` 追加到正在执行的主任务。",
     "插问、计划、回顾、审查和解释各有进度及用时。取消只停止这次独立请求。要给主任务补文件，可点「补充要求」，在聊天框发文件，核对后点「追加要求」。",
+    "插问有工具调用时，可展开步骤查看名称和状态。继续插问时留意输入卡提示。另开分支会重新提交清单中保留的附件。",
     sideHelp[engine] + " `/btw clear` 清除本会话的插问记忆。",
     "`/fork 标题` 或 `/branch 标题` 从当前会话创建对话分支（共用文件）· `/fork summary 标题` 仅承接近期文字 · `/resume 序号或ID` 切换",
     "`/del`、`/rm` 是 `/delete` 的别名。`/help` 列出飞桥入口，其他指令能否运行取决于引擎提供的接口。",

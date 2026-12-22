@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
+## 2026-12-22 — Native side conversations
+
+Use the active client's existing side conversation for a direct follow-up. Submit newly selected attachments once, preserve branch and identity boundaries, and reuse the main tool panels for events from the active side turn. Verify cancellation, expiry, attachment removal, large answers and three native clients against local endpoints.
+
 ## 2026-11-06 — Provider capacity integration
 
 - Detect a version-compatible Codex Models catalog when saving a Responses Provider or creating a custom Provider Bot; store the endpoint rather than a fixed window.

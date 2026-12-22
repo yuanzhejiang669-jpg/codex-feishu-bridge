@@ -22,6 +22,7 @@ import {
 } from "./thread-continuity.mjs";
 import { probeAppServerModel } from "./model-probe.mjs";
 import { askCodexSide } from "./side-turn.mjs";
+import { createSideThreads } from "./side-threads.mjs";
 import {
   receiveNativeInput,
   nativeInputContext,
@@ -1559,6 +1560,7 @@ export function createCodexRunner(deps = {}) {
     return models.sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  const sideThreads = createSideThreads();
   async function askSide(session, request) {
     const snapshot = runtimeOptionsForSession(session);
     const native = request.kind === "btw" || request.kind === "plan";
@@ -1576,11 +1578,23 @@ export function createCodexRunner(deps = {}) {
     const inheritTools = request.kind === "btw" && CONFIG.codexSandbox === "danger-full-access" &&
       owner?.chat_type === "p2p" && deps.isOwnerDm?.(owner.chat_id, owner) === true;
     if (native && session.codexThreadId && !sourceId) request.onFallback?.();
-    const client = startAppServerClient({ ...snapshot, cwd, disableMcp: !inheritTools, label: "codex-side" });
-    const stop = () => { void client.stop().catch(() => {}); };
+    const connect = () => startAppServerClient({ ...snapshot, cwd, disableMcp: !inheritTools, label: "codex-side" });
+    const reusable = request.kind === "btw" && request.onContinuation && owner?.chat_type === "p2p" &&
+      deps.isOwnerDm?.(owner.chat_id, owner) === true;
+    const binding = JSON.stringify([session.id, owner?.chat_id, owner?.sender_id, cwd, snapshot.codexHome,
+      snapshot.provider, snapshot.accountAlias, snapshot.configIdentity, snapshot.credentialIdentity,
+      snapshot.settings.model, snapshot.settings.reasoning, snapshot.settings.serviceTier, inheritTools, CONFIG.disableMcp]);
+    if (request.continuation && (!reusable || request.continuation.binding !== binding ||
+        request.continuation.closed || request.continuation.active)) throw new Error("expired");
+    const client = reusable ? request.continuation || sideThreads.open(binding, connect, initializeAppServerClient) : connect();
+    if (reusable) client.active = true;
+    const close = () => reusable ? client.close() : client.stop();
+    const stop = () => { void close().catch(() => {}); };
+    let retained = false;
     request.signal.addEventListener("abort", stop, { once: true });
     try {
-      await initializeAppServerClient(client);
+      if (reusable) await client.ready;
+      else await initializeAppServerClient(client);
       request.signal.throwIfAborted();
       if (request.kind === "quota") return await client.request("account/rateLimits/read", {}, 12000);
       const result = await askCodexSide(client, { ...request, ...snapshot.settings, provider: snapshot.provider, cwd,
@@ -1588,11 +1602,15 @@ export function createCodexRunner(deps = {}) {
         threadTier: deps.serviceTierForThreadSettings?.(snapshot.settings),
         turnTier: deps.serviceTierForTurnSettings?.(snapshot.settings),
         webSearch: deps.resolveCodexConfigValue?.("web_search") });
+      if (reusable && !request.signal.aborted && !client.closed && result?.trim()) {
+        client.park();
+        retained = request.onContinuation(client) === true;
+      }
       request.onResult?.(result);
       return result;
     } finally {
       request.signal.removeEventListener("abort", stop);
-      await client.stop();
+      if (!retained) await close();
     }
   }
 

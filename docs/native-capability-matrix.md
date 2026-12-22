@@ -1,6 +1,6 @@
 # 飞桥与原生引擎的能力对照
 
-适用于 v0.10.87 的已授权主人私聊。更新于 2026-12-21。
+适用于 v0.10.88 的已授权主人私聊。更新于 2026-12-22。
 
 **原生接口能接收、用户已有权限、飞书已经送达的输入，飞桥不额外按内容、数量或运行总时长拒收。** 有同名入口时先核对操作范围。任何额外限制都要说明来源、用户可见的影响与替代方式。适配原生接口不得自动提高工具权限。
 
@@ -10,12 +10,20 @@
 - 原生取样共 **128 个引擎与名称组合**，其中 26 个同名入口由飞桥识别，102 个进入原生输入路径。各引擎的清单来源不同，不能用这个数当作原生功能总数。目录外还有运行时加载的 Skills、MCP、插件以及不同渠道的模型能力。
 - 采用 `node --test test/v01086-native-contract.test.mjs` 复查清单。新增命令、别名、引擎路由或 CLI 版本时，同步更新取样、表格和边界用例。只运行命令解析测试，不得报告“全部原生能力已验证”。
 
+## 继续插问会提交哪些文件
+
+沿用最新回答，保留已选历史附件，依次发三张图、补一张图、再问文字。三次新增图像输入分别是 3、1、0。用 Windows 上的 Codex CLI 0.179.0、Claude Code 2.1.355 和 Antigravity CLI 1.6.1 对本机模拟服务验证。服务收到的主请求可包含 3、4、4 张历史与新增图片。测试不测量线上额度、缓存命中或理解质量。反重力另有辅助请求，未合并计数。
+
+Codex 的独立线程接着执行下一轮，保留原生历史。Claude Code 使用未持久化的无工具流，受最近 20 组问答范围约束。反重力在客户端支持时恢复受管 ACP 临时会话。临时线程无法任意回到较早的回答。回到旧卡、移除历史附件或原生续接不可用时，输入卡提示另开分支，清单中的附件将重新提交。普通聊天和补充要求使用原有路由。
+
+[工具步骤与续接边界](../apps/desktop/docs/release-0.10.88.md) · [Codex 原生侧聊](https://learn.chatgpt.com/docs/developer-commands?surface=cli#start-a-side-chat-with-side) · [回归用例](../test/v01088-side-sessions.test.mjs)
+
 ## 三个引擎怎样执行
 
 | 操作 | Codex | Claude Code | Antigravity |
 | --- | --- | --- | --- |
 | 交给主会话 | App Server 的 thread/start 或 thread/resume，加 turn/start | stream-json 双向通信，续接对应原生 session | ACP 的 session/new 或 resume、load，加 session/prompt |
-| 多路插问 | 优先从已落盘历史执行临时 thread/fork，各分支独立 | 临时 --resume 和 --fork-session，禁用会话持久化。按照原生 /btw 的无工具语义 | 对可派生的受管历史执行 session/fork，独立会话和客户端 |
+| 多路插问 | 独立临时线程首次优先 thread/fork，继续时 turn/start | 临时 --resume 和 --fork-session，禁用会话持久化。按照原生 /btw 的无工具语义 | 受管历史可用时 session/fork，有效临时记录可用时 session/resume 或 session/load |
 | 连续追加 | 活动轮次 ID 配合 turn/steer，目标轮次交接时先暂存 | 在活动进程写入原文并指定下一条输入 | 再次发 session/prompt，跟踪最新一次请求直至完成 |
 | 图片 | localImage 路径，由客户端读取，已验证 BMP | 原生 image 块 | 按客户端能力组合 image 块，新增 BMP、AVIF、SVG 和可识别的 RGB TIFF |
 | PDF | 提供原件路径，计划与插问还可带本地提取的文字 | 已核验的主人私聊 PDF 使用 document 块 | ACP 声明 embeddedContext 时附带 PDF 原件 |

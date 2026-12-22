@@ -1,11 +1,12 @@
 import { codexAudioOptions } from "./audio-input.mjs";
+import { appServerToolStatus } from "../runtime/run-activity.mjs";
 import { recapInput, recapSchema, recapText } from "./recap.mjs";
 
 // Fork the persisted transcript without ever resuming the parent's writer.
-// A native side request has its own client, so it cannot steal turn notifications.
+// A direct follow-up already owns the child thread and its notification queue.
 export async function askCodexSide(client, { provider, model, reasoning, cwd, kind, prompt, onQuestion,
   native = false, sourceId = "", inheritedPrompt, webSearch, protocol, attachments = [], signal, onFallback, onInputStage, onAttachments, notes,
-  inheritTools = false, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress, onRecap, hasRecentText }) {
+  inheritTools = false, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress, onTool, onRecap, hasRecentText }) {
   const planning = kind === "plan";
   const review = kind === "review";
   const recap = kind === "recap";
@@ -44,9 +45,10 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
       (side ? "Be read-only unless the current side question explicitly requests a change. Only delegate if explicitly requested by this user in this question and allowed by the configured permissions. Changes affect the same workspace."
         : "Plan only. Never delegate. You may inspect the specified user uploads using read-only parsers inside the sandbox. Never run code from an upload, change files, run project code, or contact people."),
   } : restricted;
-  let started, forked = false;
+  let started = kind === "btw" && native ? client.sideThread : null;
+  let forked = Boolean(started);
   if (recap) prompt = await recapInput(client, { sourceId, signal, prompt, inheritedPrompt, hasRecentText, onProgress, onRecap });
-  if (research && sourceId) {
+  if (research && sourceId && !started) {
     onProgress?.("restoring");
     try {
       started = await client.request("thread/fork", { ...options, threadId: sourceId, excludeTurns: true }, 30000);
@@ -127,7 +129,11 @@ export async function askCodexSide(client, { provider, model, reasoning, cwd, ki
       const phase = codexProgress(message.method, item);
       if (phase) onProgress(phase);
     }
-    if (message.method === "item/completed" && item?.type === "agentMessage" && (!recap || item.phase !== "commentary")) text += item.text || "";
+    if (kind === "btw" && turnId === turn.turn.id && item &&
+        (message.method === "item/started" || message.method === "item/completed")) {
+      onTool?.(item, message.method === "item/completed");
+    }
+    if (message.method === "item/completed" && item?.type === "agentMessage" && (!(recap || kind === "btw") || item.phase !== "commentary")) text += item.text || "";
     if (nativeReview && turnId === turn.turn.id && message.method === "item/completed"
         && item?.type === "exitedReviewMode" && typeof item.review === "string") findings = item.review.trim();
     if (message.method === "item/completed" && item?.type === "webSearch" && item.status !== "failed") onSearch?.();
@@ -159,10 +165,13 @@ function codexProgress(method, item) {
     case "fileChange": phase = "editing"; break;
     case "imageView": phase = "reading"; break;
     case "contextCompaction": phase = "compacting"; break;
+    case "imageGeneration":
+    case "collabAgentToolCall":
     case "mcpToolCall":
     case "dynamicToolCall": phase = "tool"; break;
     default: return;
   }
   if (method === "item/started") return phase;
-  return ["failed", "declined", "cancelled"].includes(item.status) || item.success === false ? "toolFailed" : "toolDone";
+  return appServerToolStatus(item, { completed: true }) === "error" || item.error || item.result?.isError === true
+    ? "toolFailed" : "toolDone";
 }

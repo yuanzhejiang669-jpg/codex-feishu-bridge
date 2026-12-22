@@ -49,6 +49,7 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
   const start = now();
   let phase = "preparing", lastEvent = start, lastSent = start, displayed = phase;
   let timer, due, pending, closed = false, failures = 0, count = 0;
+  let revision = 0, displayedRevision = 0;
   function describe() {
     const time = now();
     const seconds = time - lastEvent;
@@ -89,10 +90,11 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
       ]);
     } finally { clearTimeout(deadline); }
   }
-  function update(next) {
+  function update(next, stepChanged = false) {
     if (closed || !Object.hasOwn(PHASES, next)) return;
     lastEvent = now();
-    if (phase === next) return;
+    if (stepChanged) revision++;
+    if (phase === next && !stepChanged) return;
     phase = next;
     // Give a short-lived phase (often one final text delta) time to finish
     // before issuing a redundant status write. Results never use this timer.
@@ -104,12 +106,13 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
     try { if (!active()) { stop(); return; } } catch { stop(); return; }
     // A burst may leave us in exactly the state that is already visible.
     const t = now();
-    if (!delay && displayed === phase && t - lastSent < heartbeat()) {
+    if (!delay && displayed === phase && displayedRevision === revision && t - lastSent < heartbeat()) {
       schedule(lastSent + heartbeat() - t);
       return;
     }
     lastSent = t;
     displayed = phase;
+    displayedRevision = revision;
     pending = Promise.resolve().then(() => !closed && render(describe())).then(ok => {
       if (closed) return;
       if (ok) {
@@ -121,7 +124,7 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
     }).catch(() => { failures++; }).finally(() => {
       pending = null;
       if (failures >= 2) { stop(); return; }
-      const period = failures ? 15000 : displayed !== phase ? 1500 : heartbeat();
+      const period = failures ? 15000 : displayed !== phase || displayedRevision !== revision ? 1500 : heartbeat();
       schedule(Math.max(350, lastSent + period - now()));
     });
   }

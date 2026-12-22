@@ -1922,3 +1922,9 @@ Adversarial review for the three most likely failures after three months:
 - A real isolated Bridge process plus codex-cli 0.171.0 passed official -> codexes-api -> official native inference, both 6.2 model paths, latest-history recall, repeated-command idempotency, email links, process restart and list/workspace preservation. Only the Feishu transport was replaced locally.
 - Actual Windows add/replace calls with an isolated Home and a unique fake registry variable completed in 2.2 s / 0.64 s; readback matched and cleanup was verified. No real credential was replaced.
 - Publication, platform builds, old-device synchronization, current-device idle installation and post-install verification are recorded in the task rollout report only after observed completion. No active Bot is stopped for this release.
+
+## 2026-12-22 — 0.10.88 side conversations
+
+- Added native continuation for eligible side answers and per-request tool panels. New uploads stay separate from selected history.
+- Verified 3, 1 and 0 new images on local Codex, Claude Code and Antigravity clients with simulated upstream services. A real Codex image-view event produced one completed step. No live provider charges or mobile display behavior were measured.
+- Regression checks caught a missing-id delivery case on long answers and an extra option on Claude recap. Corrected both and reran the affected suites.

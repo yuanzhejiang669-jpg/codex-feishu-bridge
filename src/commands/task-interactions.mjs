@@ -8,6 +8,7 @@ import { sideFailure, sideNotice } from "./side-failure.mjs";
 import { createAttachmentReceipt, waitForDelivery } from "./attachment-receipt.mjs";
 import { createPendingFiles } from "./pending-files.mjs";
 import { createRequestProgress, slowCommand } from "./request-progress.mjs";
+import { createSideSteps } from "../feishu/cards/side-steps.mjs";
 import { createChatInput } from "./chat-input.mjs";
 import { createCronMaterials } from "./cron-materials.mjs";
 import { cancelBtw, createSideMaterials, materialNotice, sourceNotes } from "./side-materials.mjs";
@@ -25,14 +26,20 @@ const EXPIRED = "这次操作已过期或会话已变化，请从当前会话重
 const BUSY = "当前有任务正在处理，请等它结束再操作。临时提问可以用 /btw。";
 const inputHint = { steer: "/steer 补充要求", plan: "/plan 目标", btw: "/btw 问题", follow: "/btw 问题（请附上前文）", goal: "/goal 目标", adjust: "/plan adjust 修改意见" };
 
-function timedMap(capacity, ttl, now) {
+function timedMap(capacity, ttl, now, onRemove) {
   const data = new Map();
   let expiry;
+  function remove(key) {
+    const record = data.get(key);
+    if (!data.delete(key)) return false;
+    onRemove?.(record.value);
+    return true;
+  }
   function prune() {
     const at = now();
     for (const [key, record] of data) {
       if (record.until > at) break;
-      data.delete(key);
+      remove(key);
     }
   }
   // Entries are inserted in expiry order. A history with no count ceiling
@@ -50,15 +57,20 @@ function timedMap(capacity, ttl, now) {
   return {
     set(key, value) {
       prune();
-      data.delete(key);
-      if (data.size >= capacity) data.delete(data.keys().next().value);
+      remove(key);
+      if (data.size >= capacity) remove(data.keys().next().value);
       data.set(key, { until: now() + ttl, value });
       scheduleExpiry();
     },
     get(key) { prune(); return data.get(key)?.value; },
-    delete: key => data.delete(key),
+    delete: remove,
     values() { prune(); return Array.from(data.values(), entry => entry.value).reverse(); },
-    clear() { clearTimeout(expiry); expiry = undefined; data.clear(); },
+    clear() {
+      clearTimeout(expiry);
+      expiry = undefined;
+      if (onRemove) for (const key of data.keys()) remove(key);
+      else data.clear();
+    },
   };
 }
 
@@ -70,7 +82,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   const drafts = timedMap(32, 30 * MIN, now);
   // A burst of unrelated answers must not invalidate a still-live follow-up.
   // Store each exchange once. Branches share the immutable chain of older turns.
-  const sideAnswers = timedMap(Infinity, 30 * MIN, now);
+  function releaseSide(entry) {
+    const client = entry.continuation;
+    entry.continuation = null;
+    if (client) void Promise.resolve().then(() => client.close()).catch(() => log("WARN", "side session cleanup failed", { engine }));
+  }
+  const sideAnswers = timedMap(Infinity, 30 * MIN, now, releaseSide);
   function rememberExchange(previous, question, answer) {
     // Claude's native /btw overlay uses its last 20 completed exchanges.
     // Avoid keeping an unreachable older history via a linked-list tail.
@@ -336,7 +353,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       : kind === "follow" ? sideAnswers.get(form.answerId)?.files : undefined;
     materials.reserve(event, form, prior);
     inbox.start(event.chat_id, token, form);
-    const opened = await show(event, taskForm(kind, token, "", event, engine), "input-" + token, msg => { form.messageId = msg; });
+    const follow = kind === "follow" && sideAnswers.get(form.answerId);
+    form.reuseSide = Boolean(follow?.continuation && !follow.continuation.closed);
+    const description = !follow ? "" : form.reuseSide
+      ? "接着原插问聊，只提交新增附件。移除历史附件后会另开分支，重新提交保留的附件。"
+      : "从这条回答另开分支，带上此前问答。清单中保留的附件会重新提交，可先移除。";
+    const opened = await show(event, taskForm(kind, token, description, event, engine), "input-" + token, msg => { form.messageId = msg; });
     if (opened && forms.get(token) !== form) {
       if (form.messageId) void replace(form.messageId, resultCard("输入已结束", "本卡片已失效，请查看最近的消息。"));
       return;
@@ -460,7 +482,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const request = async data => {
       job.abort.signal.throwIfAborted();
       if (!allowed(event) || !job.matches(current(event))) throw new Error("expired");
-      const options = { engine, previous: sideHistory(job.previous), notes: job.notes };
+      const options = { engine, previous: job.resumed ? [] : sideHistory(job.previous), notes: job.notes };
       if (job.notes.some(note => note.delivery) && job.notified !== job.notes) {
         job.notified = job.notes;
         await reply(event, materialNotice(job.notes, engine, job.kind), "materials-" + job.id + "-" + job.answers.length);
@@ -472,11 +494,19 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       // Keep the active run registered until all temporary clients are closed.
       let publish;
       const ready = new Promise(resolve => { publish = resolve; });
-      const closed = Promise.resolve(service.askSide(session, { kind: job.kind, prompt: sidePrompt(job.kind, data, session, options),
+      const closed = Promise.resolve(service.askSide(session, { kind: job.kind, prompt: sidePrompt(job.kind, data, session, { ...options, inherited: job.resumed }),
         ownerEvent: ["btw", "plan"].includes(job.kind) ? event : undefined,
         inheritedPrompt: sidePrompt(job.kind, data, session, { ...options, inherited: true }),
-        attachments: job.files, onFallback: () => { job.fallback = true; },
-        onProgress: job.progress.update,
+        attachments: job.files.slice(job.carried), onFallback: () => { job.fallback = true; },
+        ...(job.kind === "btw" && { continuation: job.continuation, selectedFiles: job.files,
+          previousCount: engine === "claude" ? job.previous?.length || 0 : 0,
+          onContinuation(client) {
+            if (job.abort.signal.aborted || job.finishing || !allowed(event) || !job.matches(current(event))) return false;
+            job.continuation = client;
+            job.renewed = true;
+            return true;
+          } }),
+        onProgress: job.progress.update, onTool: job.onTool,
         notes: job.notes, onAttachments: label => { job.attachmentDelivery = label; },
         onInputStage: stage => { job.inputStage = stage; },
         onResult: publish, onSearch: () => { job.searched = true; },
@@ -507,12 +537,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     return request({ ...input, question: question.question, selection: result.selection.answers[0] });
   }
 
-  async function side(event, session, kind, input, { form, files = [], previous } = {}) {
+  async function side(event, session, kind, input, { form, files = [], previous, follow } = {}) {
     const chat = event.chat_id;
     const reason = conflict(chat, kind);
     if (reason) return reply(event, reason + "本次没有提交。");
     const guard = stamp(session, kind === "plan");
-    const job = { id: id(), chat, sender: event.sender_id, sessionId: session.id, kind,
+    const job = { id: id(), chat, sender: event.sender_id, sessionId: session.id, kind, carried: 0,
       inputStage: "local", abort: new AbortController(), previous, files: [], notes: [], answers: [], clients: [],
       matches: kind === "btw" || kind === "recap" ? liveSessionCheck(runtime, chat, session, stamp) : s => guard === stamp(s, kind === "plan") };
     running.set(job.id, job);
@@ -533,16 +563,22 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const recorded = runtime.recordActiveRunSafely?.({ chatId: chat, messageId: key, sessionId: session.id,
       startedAt: now(), cardId: "", cardMessageId: "" }, "independent-start");
     const label = { plan: "正在规划", btw: "正在回答插问", recap: "正在回顾进度", review: "正在审查代码", explain: "正在解释变化" }[kind];
-    const viewFor = status => waitingCard(event, job.id, label, kind === "btw"
-      ? { ...status, note: status.note + "\n插问编号 " + job.id } : status);
+    const steps = kind === "btw" ? createSideSteps(config) : null;
+    const resultViewFor = view => steps ? steps.decorate(view, true) : view;
+    const viewFor = status => steps
+      ? steps.decorate(waitingCard(event, job.id, label, { ...status, note: status.note + "\n插问编号 " + job.id }))
+      : waitingCard(event, job.id, label, status);
     const progress = job.progress = createRequestProgress({ engine, kind, now, log,
       active: () => running.get(job.id) === job && allowed(event) && job.matches(current(event)),
       render: async status => (await waiting) && !!job.messageId && !job.finishing && !job.abort.signal.aborted
         && replace(job.messageId, viewFor(status)) });
     const update = progress.update;
-    progress.update = phase => {
+    progress.update = (phase, changed) => {
       if (phase !== "silent") lastActivity = now();
-      return update(phase);
+      return update(phase, changed);
+    };
+    if (steps) job.onTool = (item, completed) => {
+      if (!job.finishing && !job.abort.signal.aborted && steps.record(item, completed)) progress.update(progress.phase, true);
     };
     const openedAt = now();
     let opening = true;
@@ -552,7 +588,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         if (!sent || !job.messageId) progress.stop();
         return sent;
       });
-    let settled = false, sentElsewhere = false, replacementId, resultAt, putAt;
+    let settled = false, sentElsewhere = false, deliveredCard = false, replacementId, resultAt, putAt;
     // Only the ID from this request's initial POST is eligible for recall.
     // A user message, callback or newly sent result can never be the target.
     async function retireWaiting() {
@@ -564,11 +600,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       }
       const notice = job.expired ? "本次请求已超时。" : job.abort.signal.aborted ? "本次请求已停止。" :
         sentElsewhere ? "结果已另行发送。" : "本次请求已结束。";
-      await replace(job.messageId, job.failureTitle
-        ? sideFailureCard(job.failureTitle, "请查看本次失败说明。") : resultCard("独立请求", notice));
+      await replace(job.messageId, resultViewFor(job.failureTitle
+        ? sideFailureCard(job.failureTitle, "请查看本次失败说明。") : resultCard("独立请求", notice)));
     }
     function delivered(via) {
       sentElsewhere = via !== "patch";
+      deliveredCard = via === "patch" || via === "card";
       const at = now();
       log("INFO", "side result delivered", { engine, kind, via,
         sideResultWaitMs: putAt - resultAt, sideResultPutMs: at - putAt, sideResultAckMs: at - resultAt });
@@ -577,9 +614,23 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       if (kind === "btw" || kind === "plan") {
         progress.update("attachments");
         job.files = await materials.collect(event, form, files, session.id, form?.guard || guard);
-        if (job.files.length) {
+        // Consume a native leaf once. An earlier card, a concurrent sibling
+        // or a changed selection must never see the later/removed material.
+        if (follow) {
+          if (sideAnswers.get(form.answerId) !== follow) throw new Error("expired");
+          const unchanged = files.every((file, i) => job.files[i] && file.messageId === job.files[i].messageId &&
+            file.path === job.files[i].path && file.sideStamp === job.files[i].sideStamp);
+          if (form.reuseSide && unchanged && (!follow.continuation || follow.continuation.closed)) throw new Error("expired");
+          if (unchanged && follow.continuation && !follow.continuation.closed) {
+            job.resumed = true;
+            job.carried = files.length;
+            job.continuation = follow.continuation;
+            follow.continuation = null;
+          }
+        }
+        if (job.files.length > job.carried) {
           progress.update("reading");
-          job.notes = await sourceNotes(job.files, job.abort.signal, engine);
+          job.notes = await sourceNotes(job.files.slice(job.carried), job.abort.signal, engine);
           job.files = await materials.checked(job.files);
         }
         if (!job.matches(current(event)) || (kind === "plan" && busy(chat))) return reply(event, EXPIRED);
@@ -594,11 +645,13 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       job.abort.signal.throwIfAborted();
       if (!job.matches(current(event))) return reply(event, EXPIRED);
       let text = String(result || "");
-      const fileNotice = [job.attachmentDelivery, materialNotice(job.notes, engine, kind)].filter(Boolean).join("\n");
+      const historyNotice = job.carried ? `沿用原插问中的 ${job.carried} 份附件，本轮新增 ${job.files.length - job.carried} 份。`
+        : follow && !job.resumed && files.length ? "从所选回答另开分支，本次按清单提交附件。" : "";
+      const fileNotice = [historyNotice, job.attachmentDelivery, materialNotice(job.notes, engine, kind)].filter(Boolean).join("\n");
       if (job.inputStage === "refused") {
         job.publishing = Promise.withResolvers();
         const body = [inputReceipt("refused"), text].filter(Boolean).join("\n\n");
-        settled = !patchBusy && await replace(job.messageId, resultCard("模型拒绝回答", body));
+        settled = !patchBusy && await replace(job.messageId, resultViewFor(resultCard("模型拒绝回答", body)));
         if (!settled) {
           await answer(event, body, key + "-refused");
           sentElsewhere = true;
@@ -617,10 +670,11 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         }
         const follow = kind === "btw";
         const display = fileNotice ? fileNotice + "\n\n" + text : text;
-        let resultView = resultCard(name, display, follow ? event : null, job.id, job.searched);
+        let resultView = resultViewFor(resultCard(name, display, follow ? event : null, job.id, job.searched));
         if (follow) {
           sideAnswers.set(job.id, { id: job.id, guard: stamp(current(event), false), chat, sender: event.sender_id, sessionId: session.id, files: job.files,
-            tail: rememberExchange(previous, input, text) });
+            continuation: job.renewed ? job.continuation : null, tail: rememberExchange(previous, input, text) });
+          job.continuation = null;
         }
         job.publishing = Promise.withResolvers();
         putAt = now();
@@ -628,7 +682,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         if (separate) {
           await answer(event, display, key + "-answer");
           sentElsewhere = true;
-          resultView = resultCard(name, "完整回答已另行发送。可继续这次插问。", event, job.id, job.searched);
+          resultView = resultViewFor(resultCard(name, "完整回答已另行发送。可继续这次插问。", event, job.id, job.searched));
         }
         settled = !patchBusy && await replace(job.messageId, resultView);
         if (settled) delivered("patch");
@@ -673,7 +727,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
           return;
         }
         // A late status PATCH cannot be allowed to overwrite the error.
-        settled = !opening && !patchBusy && await replace(job.messageId, sideFailureCard(title, notice));
+        settled = !opening && !patchBusy && await replace(job.messageId, resultViewFor(sideFailureCard(title, notice)));
         if (!settled) {
           await reply(event, title + "\n" + notice, key + "-failed");
           sentElsewhere = true;
@@ -684,6 +738,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       clearTimeout(timeout);
       clearQuestion(job);
       running.delete(job.id);
+      releaseSide(job);
+      if (!deliveredCard) sideAnswers.delete(job.id);
       job.publishing?.resolve();
       await waiting;
       await progress.drain();
@@ -1111,7 +1167,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const entry = form?.answerId ? sideAnswers.get(form.answerId)
       : engine === "claude" ? sideAnswers.values().find(matches) : null;
     if (form?.answerId && !matches(entry)) return reply(event, EXPIRED);
-    return side(event, session, "btw", text, { form, previous: entry?.tail, files: form?.answerId ? entry.files : [] });
+    return side(event, session, "btw", text, { form, previous: entry?.tail, files: form?.answerId ? entry.files : [],
+      follow: form?.answerId ? entry : null });
   }
 
   function recap(event, session) {
@@ -1192,6 +1249,9 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
 
   function attachmentRecalled(chatId, messageId) {
     materials.forget(chatId, new Set([messageId]));
+    for (const entry of sideAnswers.values()) {
+      if (entry.chat === chatId && entry.files.some(file => file.messageId === messageId)) releaseSide(entry);
+    }
     const form = forms.get(pending.get(chatId)?.token);
     if (form?.receipt && materials.rows(form).some(row => row.file?.messageId === messageId)) {
       form.receipt.refresh();
