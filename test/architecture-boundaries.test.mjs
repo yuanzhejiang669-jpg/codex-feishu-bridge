@@ -278,7 +278,6 @@ test("app-server protocol preserves thread and turn request contracts", () => {
     clientUserMessageId: "message-1",
     cwd: "C:\\work",
     approvalPolicy: "never",
-    sandboxPolicy: { type: "dangerFullAccess" },
     turnOverrideApplied: true,
   });
 });

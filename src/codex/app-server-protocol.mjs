@@ -79,7 +79,8 @@ export function createAppServerProtocol({
       clientUserMessageId: event.message_id || event.id || undefined,
       cwd: session?.codexWorkspace || config.workspace,
       approvalPolicy: "never",
-      sandboxPolicy: { type: "dangerFullAccess" },
+      // Omit sandboxPolicy to inherit the actual thread policy. Codex can
+      // return a stricter policy than the one requested at start or resume.
     };
     return applySessionTurnOverrides(params, session, options);
   }

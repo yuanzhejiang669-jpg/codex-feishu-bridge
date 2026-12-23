@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { setTimeout: delay } = require("node:timers/promises");
 const { writeAtomicFile } = require("./atomic-file.cjs");
 
 function markerPath(dataRoot) {
@@ -75,10 +76,22 @@ async function restoreUpdateBots(dataRoot, startBot, { concurrency = 6 } = {}) {
     if (item.ok) restored.push(item.name);
     else failed.push({ name: item.name, error: item.error });
   }
-  if (!failed.length) {
-    clearRecoveryMarker(dataRoot);
-  } else {
-    writeRecoveryMarker(dataRoot, failed.map((item) => item.name), marker.targetVersion, { recoveryId: marker.recoveryId });
+  // A Windows file lock can outlast the short synchronous rename retries.
+  // Only retry the checkpoint, never the starts. Re-check the marker after
+  // each wait so that an older batch cannot clear a newer installation.
+  const waits = [100, 250, 500];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (JSON.stringify(readRecoveryMarker(dataRoot, true)) !== JSON.stringify(marker)) {
+        throw new Error("升级恢复记录已变化，已保留当前记录。");
+      }
+      if (!failed.length) clearRecoveryMarker(dataRoot);
+      else writeRecoveryMarker(dataRoot, failed.map(item => item.name), marker.targetVersion, { recoveryId: marker.recoveryId });
+      break;
+    } catch (error) {
+      if (attempt >= waits.length || !["EACCES", "EBUSY", "EPERM"].includes(error.code)) throw error;
+      await delay(waits[attempt]);
+    }
   }
   return { restored, failed };
 }

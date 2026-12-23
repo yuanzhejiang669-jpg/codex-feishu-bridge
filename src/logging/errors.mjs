@@ -74,9 +74,23 @@ export function bridgeTimeoutError(reason = "", timeoutType = "total") {
   return errorFromFailure(bridgeTimeoutFailure(reason, timeoutType));
 }
 
-export function shouldWaitForNativeRetry(failure, willRetry) {
-  const item = normalizeFailure(failure) || classifyCodexFailure(failure);
-  return item.recoverable && willRetry === true;
+export function shouldWaitForNativeRetry(_failure, willRetry) {
+  // The CLI owns this in-flight turn. Waiting for its next event does not
+  // authorize a bridge retry or a second submission (recoverable).
+  return willRetry === true;
+}
+
+export function codexTurnFailure(turn) {
+  if (!["failed", "interrupted", "cancelled", "canceled"].includes(turn?.status)) return null;
+  if (turn.error) {
+    const failure = classifyCodexFailure(turn.error);
+    if (failure.kind !== "unknown") return failure;
+  }
+  const failed = turn.status === "failed";
+  return { kind: failed ? "turn_failed" : "turn_interrupted", recoverable: false,
+    label: failed ? "Codex 本轮失败" : "Codex 本轮中断",
+    message: "原生引擎没有完成本次请求。此前的输出可能不完整。",
+    suggestion: "请核对已经执行的操作，再决定是否继续。", detail: "", at: Date.now() };
 }
 
 export function nativeRetryExhaustedFailure(failure, willRetry) {
@@ -94,7 +108,7 @@ export function httpStatusFromText(text) {
   const value = String(text || "");
   const match = value.match(/httpStatusCode["']?\s*[:=]\s*(\d{3})/i)
     || value.match(/(?:API Error:|\bHTTP)\s*(\d{3})\b/i)
-    || value.match(/\(code\s*(\d{3})\)/i)
+    || value.match(/(?:\(code\s*|request rejected\s*\()([45]\d{2})\)/i)
     || value.match(/\b(\d{3})\s+(?:Unauthorized|Too Many Requests|Forbidden|Payment Required)\b/i);
   return match ? Number(match[1]) : null;
 }
@@ -134,7 +148,8 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
   const detail = errorText(value, fallback);
   const lower = detail.toLowerCase();
   const errorCode = String(value?.code || value?.cause?.code || "").toUpperCase();
-  const httpStatus = httpStatusFromText(detail);
+  const httpStatus = httpStatusFromText(detail) || Number(value?.statusCode || value?.status || value?.error?.statusCode) || null;
+  const engineName = value?.engine === "antigravity" ? "Antigravity" : value?.engine === "claude" ? "Claude Code" : "Codex";
   const base = {
     kind: "unknown",
     label: "未知错误",
@@ -145,6 +160,18 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     at: Date.now(),
   };
 
+  if (errorCode === "ANTIGRAVITY_MODEL_CATALOG") {
+    return { ...base, kind: "model_catalog", label: "未取得可用模型列表", detail: "",
+      message: "Antigravity 没有返回可用列表，无法确认当前模型。已保留模型、思考强度和渠道。",
+      suggestion: "请先用 /model refresh 刷新列表。确认模型可用后再提交。" };
+  }
+  if (errorCode === "ANTIGRAVITY_MODEL_UNAVAILABLE" ||
+      ((!httpStatus || [400, 404, 422].includes(httpStatus)) &&
+        /\b(?:unknown model(?: id)?|invalid model id|model[_ ]not[_ ]found|no such model|unknown provider for model|model is not supported when using Codex)\b/i.test(detail))) {
+    return { ...base, kind: "model_unavailable", label: "当前模型或思考强度不可用", detail: "",
+      message: "原生引擎无法使用当前选择。飞桥没有切换模型或渠道。",
+      suggestion: "请打开「模型列表」，核对当前渠道支持的模型与思考强度。" };
+  }
   if (errorCode === "GOAL_INPUT_INCOMPLETE") {
     return { ...base, kind: "goal_input", label: "目标附件提交未完成", message: detail,
       suggestion: "请先用 /goal status 核对目标，并查看原生会话。核对前请勿重试或直接恢复目标。", detail: "" };
@@ -203,6 +230,19 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
       suggestion: '请等待客户端本轮完成后重试，或先 /new 创建独立会话。' };
   }
 
+  if (httpStatus === 403 || /\bpermission[_ ]denied\b/i.test(detail) && (value?.engine || value?.code === "ANTIGRAVITY_RPC_ERROR")) {
+    return { ...base, kind: "provider_denied", label: engineName + " 拒绝了请求",
+      message: "引擎或当前渠道未允许这次操作。", suggestion: "请核对当前账号、渠道和所选模型的访问权限。" };
+  }
+  if (/\b(?:serverOverloaded|model is at capacity)\b/i.test(detail) ||
+      value?.error?.codexErrorInfo === "serverOverloaded" || value?.codexErrorInfo === "serverOverloaded") {
+    return { ...base, kind: "capacity", label: "当前模型繁忙", message: "所选模型暂时没有空闲容量。",
+      suggestion: "可稍后再试，或在模型列表中选择其他可用模型。飞桥不会自行切换。", detail: "" };
+  }
+  if (/\b(?:ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|unexpected EOF)\b|(?:^|:\s*)EOF\s*$/i.test(detail)) {
+    return { ...base, kind: "network", label: engineName + " 连接异常",
+      message: "与原生引擎或上游服务的连接中断。", suggestion: "请核对连接和已有结果，避免重复提交。", detail: "" };
+  }
   if (httpStatus >= 500 && httpStatus <= 599) {
     return { ...base, kind: 'upstream_http', label: `上游服务异常（HTTP ${httpStatus}）`,
       message: `模型服务商返回 HTTP ${httpStatus}，本轮请求未能完成。`,
@@ -233,7 +273,12 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
   }
 
   const structured = safeJson(value?.data || value?.codexErrorInfo || value?.cause?.data || "").toLowerCase();
-  if (structured.includes("modelprovidermismatch") || /cannot change this thread.s model provider.+on resume/.test(lower)) {
+  if (lower.includes("workspace routing discovery failed")) {
+    return { ...base, kind: "workspace_routing", label: "工作区路由失败", detail: "",
+      message: "原生引擎无法确定当前工作区的请求路由。", suggestion: "请核对当前工作区和账号绑定，确认已有结果后再试。" };
+  }
+  if (structured.includes("modelprovidermismatch") ||
+      /cannot change this thread.s model provider.+on resume|this chat uses .+, but your current provider is /.test(lower)) {
     return { ...base, kind: "model_provider_mismatch", label: "Provider 与原生会话不匹配",
       message: "目标 Provider 与当前原生 thread 的 Provider 不同，不能直接恢复。",
       suggestion: "Bridge 需要从当前最新历史创建目标 Provider 的接续分支；原会话绑定与历史已保留，不自动重放任务。" };
@@ -334,13 +379,15 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     || lower.includes("unauthorized")
     || lower.includes("not logged in")
     || lower.includes("authentication")
+    || lower.includes("failed to authenticate")
+    || lower.includes("oauth token expired")
   ) {
     return {
       ...base,
       kind: "auth",
-      label: "Codex 鉴权失败",
-      message: "Codex 登录或 API Key 鉴权失败。",
-      suggestion: "这类失败不自动续跑；需要先修复 Codex 登录/API Key。",
+      label: engineName + " 鉴权失败",
+      message: engineName + " 登录或 API Key 鉴权失败。",
+      suggestion: "请核对当前 CLI 的登录状态和所选渠道的凭据。",
     };
   }
 
@@ -355,8 +402,8 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     return {
       ...base,
       kind: "quota",
-      label: "Codex 额度不足",
-      message: "Codex 额度、账单或预算限制导致任务停止。",
+      label: engineName + " 额度不足",
+      message: engineName + " 额度、账单或预算限制导致任务停止。",
       suggestion: "这类失败不自动续跑；需要补充额度或调整账号限制后再继续。",
     };
   }
@@ -365,8 +412,8 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     return {
       ...base,
       kind: "rate_limit",
-      label: "Codex 限流",
-      message: "Codex 上游限流，当前不适合立即自动续跑。",
+      label: engineName + " 限流",
+      message: engineName + " 上游限流，当前不适合立即自动续跑。",
       suggestion: "稍后手动重试，或降低并发。",
     };
   }
@@ -382,11 +429,6 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
   }
 
   if (isStreamDisconnect) {
-    const engineName = value?.engine === "antigravity"
-      ? "Antigravity"
-      : value?.engine === "claude"
-        ? "Claude Code"
-        : "Codex";
     return {
       ...base,
       kind: "stream_disconnect",

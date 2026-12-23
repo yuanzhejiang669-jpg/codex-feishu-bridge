@@ -12,6 +12,8 @@ const PHASES = Object.freeze({
   command: "正在运行命令",
   editing: "正在修改文件",
   tool: "正在调用工具",
+  approval: "等待你批准或拒绝本次工具调用",
+  approved: "已允许本次工具调用，等待返回",
   toolDone: "工具已返回，等待模型继续",
   toolFailed: "工具未完成，等待模型继续",
   generating: "正在生成回复",
@@ -54,7 +56,7 @@ export function createRequestProgress({ engine, kind, now, active, render, log, 
     const time = now();
     const seconds = time - lastEvent;
     const field = kind === "receiving" ? "附件下载中，完成后请核对清单" : delay ? "等待操作结果" : PHASES[phase];
-    const stale = !delay && phase !== "choice" && seconds >= 15000
+    const stale = !delay && phase !== "choice" && phase !== "approval" && seconds >= 15000
       ? ` · ${duration(seconds)}没有新进展` : "";
     return { field, note: `${name} · 已用 ${duration(time - start)}${stale}` };
   }

@@ -37,6 +37,7 @@ export class AppServerClient {
     maxLineBytes = undefined,
     stopGraceMs = 5000,
     environment = {},
+    sandbox,
     accountAlias = "",
     refreshAccountTokens = null,
   } = {}) {
@@ -66,6 +67,8 @@ export class AppServerClient {
     this.stopEscalationTimer = null;
     this.closed = false;
     this.environment = environment;
+    this.restrictApprovals = Boolean(sandbox && sandbox !== "danger-full-access");
+    this.restrictedThreads = new Set();
     this.accountAlias = accountAlias;
     this.refreshAccountTokens = refreshAccountTokens;
   }
@@ -176,7 +179,9 @@ export class AppServerClient {
   }
 
   handleMessage(message) {
-    if (message.id !== undefined && this.pending.has(message.id)) {
+    // Each JSON-RPC direction has its own id space. A simultaneous server
+    // approval can have the same id as our still-pending turn/start.
+    if (message.id !== undefined && !message.method && this.pending.has(message.id)) {
       const pending = this.pending.get(message.id);
       this.pending.delete(message.id);
       clearTimeout(pending.timer);
@@ -186,7 +191,19 @@ export class AppServerClient {
         if (pending.method === "initialize") {
           this.nativeCliVersion = /\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(message.result?.userAgent || "")?.[1] || "";
         } else if (["thread/start", "thread/resume", "thread/fork"].includes(pending.method)) {
-          this.lastThreadModel = { id: message.result?.thread?.id, model: message.result?.model };
+          const id = message.result?.thread?.id;
+          const actual = message.result?.sandbox?.type;
+          if (actual && ((pending.sandbox === "read-only" && actual !== "readOnly") ||
+              (pending.sandbox === "workspace-write" && !["workspaceWrite", "readOnly"].includes(actual)))) {
+            if (id) this.restrictedThreads.add(id);
+            pending.reject(new Error("Codex 返回的沙箱权限超出本次请求，未提交输入"));
+            return;
+          }
+          if (id && actual && actual !== "dangerFullAccess") this.restrictedThreads.add(id);
+          if (id && actual === "dangerFullAccess") this.restrictedThreads.delete(id);
+          this.lastThreadModel = { id, model: message.result?.model };
+        } else if (pending.method === "thread/unsubscribe" && pending.threadId) {
+          this.restrictedThreads.delete(pending.threadId);
         }
         pending.resolve(message.result);
       }
@@ -218,10 +235,6 @@ export class AppServerClient {
         });
       return;
     }
-    if (this.denyServerRequests) {
-      this.write({ id: message.id, error: { code: -32000, message: "Tool and approval requests are disabled during model verification" } });
-      return;
-    }
     if (message.method === "account/chatgptAuthTokens/refresh") {
       void Promise.resolve().then(async () => {
         if (!this.refreshAccountTokens) throw new Error("该进程没有可刷新的独立账号");
@@ -231,6 +244,12 @@ export class AppServerClient {
       }).catch(() => {
         try { this.write({ id: message.id, error: { code: -32000, message: "账号刷新失败，请在 Bridge 客户端重新登录所选账号" } }); } catch {}
       });
+      return;
+    }
+    const target = message.params?.threadId || message.params?.conversationId;
+    const restricted = this.restrictApprovals || (target ? this.restrictedThreads.has(target) : this.restrictedThreads.size > 0);
+    if (this.denyServerRequests || (restricted && /(?:requestApproval|applyPatchApproval|execCommandApproval)$/.test(message.method))) {
+      this.write({ id: message.id, error: { code: -32000, message: "This session cannot grant additional permissions" } });
       return;
     }
     this.write({
@@ -257,7 +276,7 @@ export class AppServerClient {
         reject(error);
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer, method });
+      this.pending.set(id, { resolve, reject, timer, method, sandbox: params?.sandbox, threadId: params?.threadId });
       try {
         this.write(params === undefined ? { id, method } : { id, method, params });
       } catch (error) {

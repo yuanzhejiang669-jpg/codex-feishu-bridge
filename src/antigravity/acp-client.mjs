@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import configuration from './configuration.cjs';
+import { applyModelSelection } from './model-selection.mjs';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
 import { redactSecrets } from '../logging/secret-values.mjs';
 import { formatDemotedVisionNotice, mediaMimeType, partitionVisionAttachments, verifiedBinaryFormat } from '../attachments/vision-guard.mjs';
@@ -271,6 +272,11 @@ export class AntigravityAcpClient {
       return;
     }
     const params = message.params || {};
+    if (this.stopped || this.closed || this.replaying ||
+        (params.sessionId && this.sessionId && params.sessionId !== this.sessionId)) {
+      try { this.write({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'cancelled' } } }); } catch {}
+      return;
+    }
     if (this.permissionMode === 'always-proceed') {
       const option = (params.options || []).find((item) => item.kind === 'allow_always')
         || (params.options || []).find((item) => item.kind === 'allow_once');
@@ -324,11 +330,14 @@ export class AntigravityAcpClient {
     return Boolean(sessionCaps && Object.prototype.hasOwnProperty.call(sessionCaps, 'resume'));
   }
 
-  async openSession({ sessionId, forkFrom, mcpServers = [], model, effort, mode } = {}) {
+  async openSession({ sessionId, forkFrom, mcpServers = [], model, effort, mode } = {}, refresh = true) {
     await this.initialize();
     if (sessionId && forkFrom) throw new Error('不能同时恢复和派生会话');
     if (this.stopped) throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' });
     this.sessionId = sessionId || '';
+    // Session metadata is scoped to this open. Never carry a previous
+    // conversation's catalog or current mode across a load or refresh.
+    for (const key of ['models', 'configOptions', 'modes']) delete this.runtime[key];
     this.replaying = Boolean(sessionId || forkFrom);
     const openTimeoutMs = Math.max(this.requestTimeoutMs || 60_000, 180_000);
     let result;
@@ -356,33 +365,24 @@ export class AntigravityAcpClient {
         result = await this.request('session/new', { cwd: this.cwd, mcpServers }, openTimeoutMs);
       }
     } finally { this.replaying = false; }
-    this.sessionId = result.sessionId || sessionId;
+    if (sessionId && result?.sessionId && result.sessionId !== sessionId) {
+      throw new Error('Antigravity 恢复的会话与请求不匹配');
+    }
+    this.sessionId = result?.sessionId || sessionId;
+    if (!this.sessionId) throw new Error('Antigravity 未返回会话标识');
     if (this.stopped) throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' });
     this.runtime = { ...this.runtime, ...result };
-    let modelChanged = false;
-    if (model) {
-      const modelConfigOpt = (this.runtime.configOptions || []).find((item) => item?.id === 'model');
-      const baseOptions = Array.isArray(modelConfigOpt?.options)
-        ? modelConfigOpt.options.map((opt) => (typeof opt === 'string' ? opt : String(opt?.value || '').trim())).filter(Boolean)
-        : [];
-      if (baseOptions.includes(model)) {
-        if (String(modelConfigOpt?.currentValue || '').trim() !== model) {
-          const updated = await this.request('session/set_config_option', { sessionId: this.sessionId, configId: 'model', value: model });
-          if (updated?.configOptions) this.runtime.configOptions = updated.configOptions;
-          modelChanged = true;
-        }
-      } else if (String(this.runtime.models?.currentModelId || '').trim() !== model) {
-        await this.request('session/set_model', { sessionId: this.sessionId, modelId: model });
-        modelChanged = true;
-      }
-    }
-    if (effort) {
-      const thoughtOpt = (this.runtime.configOptions || []).find((item) => item?.id === 'thought_level');
-      const currentThought = String(thoughtOpt?.currentValue || '').trim();
-      if (modelChanged || !currentThought || currentThought !== effort) {
-        const updated = await this.request('session/set_config_option', { sessionId: this.sessionId, configId: 'thought_level', value: effort });
-        if (updated?.configOptions) this.runtime.configOptions = updated.configOptions;
-      }
+    try {
+      await applyModelSelection(this, model, effort);
+    } catch (error) {
+      const caps = this.runtime.agentCapabilities || this.runtime.agent_capabilities;
+      if (!refresh || error?.code !== 'ANTIGRAVITY_MODEL_CATALOG' || this.stopped || this.closed ||
+          this.turnActive || !(this.supportsResume() || caps?.loadSession || caps?.load_session)) throw error;
+      // An empty catalog plus "Unknown model ID" can follow a failed model
+      // list fetch. Reopen just this session once. Never repeat new/fork or
+      // user input, and do not replace the configured model or account.
+      this.onEvent({ type: 'model_catalog_refresh', sessionId: this.sessionId });
+      return this.openSession({ sessionId: this.sessionId, mcpServers, model, effort, mode }, false);
     }
     if (mode && mode !== 'always-proceed' && String(this.runtime.modes?.currentModeId || '').trim() !== mode) {
       await this.request('session/set_mode', { sessionId: this.sessionId, modeId: mode });

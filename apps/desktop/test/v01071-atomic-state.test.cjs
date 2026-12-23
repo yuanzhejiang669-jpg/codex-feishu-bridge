@@ -56,9 +56,39 @@ test("H68-05 / H71-01 partial recovery retries a transient marker lock without r
   move.mock.restore();
   const permanentlyBusy = t.mock.method(fs, "renameSync", () => { throw ioError("EBUSY"); });
   await assert.rejects(restoreUpdateBots(root, async () => { throw Error("offline"); }), { code: "EBUSY" });
-  assert.equal(permanentlyBusy.mock.callCount(), 3);
+  assert.equal(permanentlyBusy.mock.callCount(), 12); // four bounded batches of three atomic rename attempts
   assert.deepEqual(readRecoveryMarker(root, true).botNames, ["manual"]);
   assert.deepEqual(fs.readdirSync(root), [path.basename(markerPath(root))]);
+});
+
+test("H68-05 / S26 longer marker contention retries persistence only and preserves a replacement marker", async t => {
+  const root = folder(t);
+  writeRecoveryMarker(root, ["A", "B"], "v1", { recoveryId: "old" });
+  let busy = true, moves = 0;
+  const original = fs.renameSync;
+  const starts = [];
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === markerPath(root) && busy && ++moves <= 3) {
+      if (moves === 3) setImmediate(() => { busy = false; });
+      throw ioError("EPERM");
+    }
+    return original(from, to);
+  });
+  const restored = await restoreUpdateBots(root, async name => {
+    starts.push(name);
+    if (name === "B") throw Error("offline");
+  });
+  assert.deepEqual(starts, ["A", "B"]);
+  assert.deepEqual(restored.restored, ["A"]);
+  assert.deepEqual(readRecoveryMarker(root, true).botNames, ["B"]);
+  assert.equal(readRecoveryMarker(root, true).recoveryId, "old");
+
+  // Another writer replaces the marker while the old batch is finishing.
+  await assert.rejects(restoreUpdateBots(root, async () => {
+    writeRecoveryMarker(root, ["C"], "v2", { recoveryId: "new" });
+  }), /恢复记录已变化/);
+  assert.equal(readRecoveryMarker(root, true).recoveryId, "new");
+  assert.deepEqual(readRecoveryMarker(root, true).botNames, ["C"]);
 });
 
 test("H71-01 / S26 replacement failure retains the protected value even after restarting", async (t) => {

@@ -241,7 +241,8 @@ test("v0.10.22 (P1-6 & P1-9): runCard caps failed tool panels, escapes header co
   assert.equal(panels[0].expanded, false);
   assert.equal(panels[0].border.color, "blue");
   const normalJson = JSON.stringify(normalCard);
-  assert.match(normalJson, /12 个步骤已完成/);
+  assert.match(normalJson, /12 个步骤已记录 · 失败 12 个/);
+  assert.doesNotMatch(normalJson, /步骤已完成/);
   assert.doesNotMatch(normalJson, /需查看/);
 
   // Debug card mode still renders individual error tool panels with escaped headers and safe outer code fences
@@ -268,7 +269,8 @@ test("v0.10.22 (P1-6 & P1-9): runCard caps failed tool panels, escapes header co
   assert.equal(manyPanels[0].expanded, false);
   assert.equal(manyPanels[0].border.color, "blue");
   const manyText = JSON.stringify(manyPanels[0]);
-  assert.match(manyText, /25 个步骤已完成/);
+  assert.match(manyText, /25 个步骤已记录 · 失败 9 个/);
+  assert.match(manyText, /完成 16 个，失败 9 个/);
   assert.doesNotMatch(manyText, /需查看/);
   assert.match(manyText, /只显示最近 20 个调用明细/);
   assert.match(manyText, /\\n6\. /);

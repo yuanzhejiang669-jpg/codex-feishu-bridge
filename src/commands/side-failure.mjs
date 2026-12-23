@@ -3,6 +3,14 @@ import { classifyCodexFailure, errorText } from "../logging/errors.mjs";
 // Only these fixed labels cross into a card or log. Provider errors may
 // contain requests, document names, tool arguments, credentials or URLs.
 const reasons = {
+  catalog: "Antigravity 未返回可用的模型列表。请用 /model refresh 刷新，核对所选模型后再提交。",
+  capacity: "所选模型暂时没有空闲容量。可稍后再试，或主动选择其他模型。",
+  workspace: "原生引擎无法确定工作区的请求路由。请核对工作区和账号绑定。",
+  policy: "飞桥按本次请求的权限限制停止了工具调用。请核对是否处于只读模式或涉及未选附件。",
+  approval_denied: "你已拒绝这次工具调用，插问未能完成。",
+  approval_expired: "这次工具审批已过期，未授予权限。",
+  approval_delivery: "工具审批请求未能送达，飞桥没有授予权限。请核对飞书连接。",
+  approval_unsupported: "原生工具未提供仅允许本次的选项。飞桥没有代你授权后续调用。",
   transport_size: "附件编码后超过本机原生消息通道可构建的单条消息容量。未提交，请分批发送原件。",
   auth: "当前渠道的身份验证失败。请在客户端核对登录或渠道凭据。",
   denied: "引擎或渠道拒绝了这次操作。请核对当前账号的模型和工具权限。",
@@ -33,6 +41,13 @@ export function sideFailure(error, { expired, publishing } = {}) {
   if (error?.code === "SIDE_INPUT") return "attachment";
   if (error?.code === "ATTACHMENT_TRANSPORT_SIZE") return "transport_size";
   if (error?.code === "SIDE_KEY_FILE") return "key_file";
+  if (error?.code === "SIDE_POLICY") return "policy";
+  if (error?.code === "SIDE_APPROVAL_DENIED") return "approval_denied";
+  if (error?.code === "SIDE_APPROVAL_EXPIRED") return "approval_expired";
+  if (error?.code === "SIDE_APPROVAL_DELIVERY") return "approval_delivery";
+  if (error?.code === "SIDE_APPROVAL_UNSUPPORTED") return "approval_unsupported";
+  if (error?.code === "ANTIGRAVITY_MODEL_CATALOG") return "catalog";
+  if (error?.code === "ANTIGRAVITY_MODEL_UNAVAILABLE") return "model";
   const detail = error?.cause || error;
   const known = classifyCodexFailure(detail).kind;
   if (known === "fork_history_missing") return known;
@@ -44,7 +59,9 @@ export function sideFailure(error, { expired, publishing } = {}) {
   if (/context(?:[_ ]?window)?[_ ]?(?:limit|length|exceeded)|too many tokens|prompt is too long|上下文.*超/i.test(message)) return "context";
   if (/\b401\b|unauthorized|unauthenticated|invalid[_ ]api[_ ]key/i.test(message)) return "auth";
   if (/\b403\b|permissionDenied|forbidden|尝试调用.*工具|工具权限.*拒绝/i.test(message)) return "denied";
-  if (/quota|usage[_ ]?limit|insufficient[_ ]credits|额度不足/i.test(message)) return "quota";
+  if (known === "quota" || /quota|usage[_ ]?limit|insufficient[_ ]credits|额度不足/i.test(message)) return "quota";
+  if (known === "capacity" || known === "network") return known;
+  if (known === "provider_denied") return "denied";
   if (/\b429\b|rate[_ ]?limit|too many requests/i.test(message)) return "rate";
   if (/附件输入不可用|unsupported[_ ]image|invalid[_ ]image|image.*(?:not supported|exceed|too large)|does not support image/i.test(message)) return "attachment";
   if (/环境或来源|线程不匹配/i.test(message)) return "environment";
@@ -56,6 +73,7 @@ export function sideFailure(error, { expired, publishing } = {}) {
   const kind = new Map([
     ["auth", "auth"], ["rate_limit", "rate"], ["quota", "quota"], ["upstream_http", "service"],
     ["timeout", "timeout"], ["upstream_timeout", "timeout"], ["stream_disconnect", "network"],
+    ["model_unavailable", "model"], ["model_catalog", "catalog"], ["workspace_routing", "workspace"],
     ["provider_not_configured", "model"], ["model_provider_mismatch", "model"],
     ["missing_rollout", "history"], ["empty_completion", "empty"], ["provider_policy", "denied"],
   ]).get(known);
@@ -63,5 +81,6 @@ export function sideFailure(error, { expired, publishing } = {}) {
 }
 
 export function sideNotice(reason, field, ref) {
+  field = field.replace(/，等待模型继续$/, "");
   return `${reasons[reason]}\n\n最后阶段为“${field}”。本次未转为主会话消息。\n诊断编号 ${ref}`;
 }

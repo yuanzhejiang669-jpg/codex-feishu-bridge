@@ -975,7 +975,9 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function renderToolGroup(tools, finalized) {
-    const visibleTools = CONFIG.debugCards ? tools : tools.filter(shouldShowToolInCard);
+    const shown = CONFIG.debugCards ? tools : tools.filter(shouldShowToolInCard);
+    const visibleTools = finalized ? shown.map(tool => tool.status === "running" && !tool.unconfirmed
+      ? { ...tool, unconfirmed: true } : tool) : shown;
     if (visibleTools.length === 0) return [];
     if (CONFIG.debugCards) {
       const capped = visibleTools.length > 20 ? visibleTools.slice(-20) : visibleTools;
@@ -1008,7 +1010,7 @@ export function createRunCardRenderer(deps = {}) {
     return {
       tag: "collapsible_panel",
       expanded: !finalized,
-      header: panelHeader(`**${toolSummaryTitle(total, counts, finalized && !tools.some(tool => tool.unconfirmed))}**`),
+      header: panelHeader(`**${toolSummaryTitle(total, counts, finalized)}**`),
       border: { color: !finalized && counts.error ? "red" : "blue", corner_radius: "5px" },
       vertical_spacing: "8px",
       padding: "8px 8px 8px 8px",
@@ -1045,7 +1047,11 @@ export function createRunCardRenderer(deps = {}) {
     }, { done: 0, error: 0, running: 0 });
   }
 
-  function toolSummaryTitle(total, _counts, finalized) {
+  function toolSummaryTitle(total, counts, finalized) {
+    if (finalized && (counts.error || counts.running)) {
+      return [total + " 个步骤已记录", counts.error && "失败 " + counts.error + " 个",
+        counts.running && "未确认 " + counts.running + " 个"].filter(Boolean).join(" · ");
+    }
     if (!finalized) return `${total} 个步骤已记录`;
     return `${total} 个步骤已完成`;
   }
@@ -1276,7 +1282,7 @@ export function createRunCardRenderer(deps = {}) {
     const code = Number(item.exit_code);
     if (Number.isFinite(code) && code !== 0) return "error";
     const status = String(item.status || "").toLowerCase();
-    if (["error", "failed", "failure"].includes(status)) return "error";
+    if (["error", "failed", "failure", "cancelled", "canceled", "declined"].includes(status)) return "error";
     return "done";
   }
 

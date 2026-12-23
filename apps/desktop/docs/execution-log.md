@@ -1935,3 +1935,11 @@ Adversarial review for the three most likely failures after three months:
 - Reproduced a loss of chart direction with two PDFs using the same text layer. Moved the previous extractor and its dependencies to tests only.
 - Verified that Claude Code expands selected references after image blocks when the final stream-json message allows native handling. The no-tools side mode remained tool-free. References that only appear in user text did not expand in the control.
 - Tested sample input delivery separately from live provider understanding and Feishu mobile UI behavior.
+
+## 2026-12-23 — 0.10.90 native errors and approvals
+
+- Reproduced a Windows recovery marker lock that outlasted the short atomic rename retries. Bound the delayed retries to persistence and tested stale marker replacement without restarting bots.
+- Replayed the empty-list and tool rejection paths from two separate Antigravity incidents. The installed CLI resumed the original session after an injected catalog fault and submitted one prompt.
+- Exercised an isolated command against a loopback provider. One simulated approval let the CLI return the expected echo. Denial returned a distinct reason. Planning stayed read-only.
+- Added coverage for one-shot approval lifetimes, account-bound catalogs, failed steps, restricted sandbox settings, overload retries, incomplete turns and provider error labels.
+- Compared the three installed CLIs with synthetic attachments. The loopback checks do not verify live provider availability, real Feishu delivery or an installed upgrade.

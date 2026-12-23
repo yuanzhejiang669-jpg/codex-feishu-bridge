@@ -208,6 +208,7 @@ test('ENG-AGY-002: /model status uses zero subprocesses, /model list uses zero-M
   let createClientCalls = 0;
   const openSessionCalls = [];
   let closeCalls = 0;
+  let emptyCatalog = false;
 
   const bridge = createAntigravityBridge({
     config: {
@@ -241,6 +242,7 @@ test('ENG-AGY-002: /model status uses zero subprocesses, /model list uses zero-M
         runtime: { agentInfo: { version: '1.6.0' } },
         async openSession(opts) {
           openSessionCalls.push(opts);
+          if (emptyCatalog) return { sessionId: 'ephemeral-probe-session', configOptions: [], models: { availableModels: [] } };
           return {
             sessionId: 'ephemeral-probe-session',
             models: { availableModels: [{ modelId: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
@@ -282,6 +284,14 @@ test('ENG-AGY-002: /model status uses zero subprocesses, /model list uses zero-M
   await bridge.handleCommand(event, { name: '/model', rest: 'status' });
   assert.equal(createClientCalls, 2);
 
+  // H90-01 An empty refresh must not overwrite a valid model list.
+  emptyCatalog = true;
+  await assert.rejects(bridge.handleCommand(event, { name: '/model', rest: 'refresh' }),
+    error => error.code === 'ANTIGRAVITY_MODEL_CATALOG');
+  await bridge.handleCommand(event, { name: '/model', rest: 'list' });
+  assert.equal(createClientCalls, 3);
+  assert.match(replies.at(-1), /gemini-4-neon/);
+  assert.equal(fs.readFileSync(runtimePath, 'utf8'), originalRuntime);
   // 4) /effort rejects option outside cached thought_level; /effort clear restores default
   await assert.rejects(bridge.handleCommand(event, { name: '/effort', rest: 'max' }), /可用选项/);
   await bridge.handleCommand(event, { name: '/effort', rest: 'clear' });

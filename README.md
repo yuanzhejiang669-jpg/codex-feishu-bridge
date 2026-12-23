@@ -98,6 +98,8 @@
 
 ## 飞书侧常用命令
 
+**[v0.10.90 模型选择和插问审批](apps/desktop/docs/release-0.10.90.md)**　反重力选择模型前遇到空列表，可以在原会话中恢复一次。主人私聊能按插问编号处理额外工具授权。卡片分别显示已完成、失败和未确认的步骤。Codex 会等待原生重试并沿用沙箱设置。
+
 **[v0.10.89 附件原件与原生引用](apps/desktop/docs/release-0.10.89.md)**　普通对话、补充要求、计划和插问都按当前 CLI 的能力提交文件。飞桥不再把 PDF、Office、文本或代码正文拼进提示词。看看[同一份论文在三个 CLI 中怎样传递](docs/native-capability-matrix.md#attachment-evidence)。
 
 **[v0.10.88 继续插问与工具步骤](apps/desktop/docs/release-0.10.88.md)**　点最新一条「继续插问」，原生会话可续接时只提交新增资料。先发三张、再补一张、再发文字，新增图片依次为 3、1、0 张。调用工具时可展开步骤查看进展。另开分支时请核对附件清单。
@@ -231,6 +233,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.90 更新说明（模型、权限和工具结果）](apps/desktop/docs/release-0.10.90.md)**
 - **[v0.10.89 更新说明（原件、引用和路径）](apps/desktop/docs/release-0.10.89.md)**
 - **[v0.10.88 更新说明（插问续接与工具步骤）](apps/desktop/docs/release-0.10.88.md)**
 - **[v0.10.87 更新说明（原生附件与回执）](apps/desktop/docs/release-0.10.87.md)**

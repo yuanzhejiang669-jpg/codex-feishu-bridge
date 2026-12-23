@@ -1,6 +1,6 @@
 # 飞桥与原生引擎的能力对照
 
-适用于 v0.10.89 的已授权主人私聊。更新于 2026-12-22。
+适用于 v0.10.90 的已授权主人私聊。更新于 2026-12-23。
 
 **原生接口能接收、用户已有权限、飞书已经送达的输入，飞桥不额外按内容、数量或运行总时长拒收。** 有同名入口时先核对操作范围。任何额外限制都要说明来源、用户可见的影响与替代方式。适配原生接口不得自动提高工具权限。
 
@@ -31,6 +31,17 @@ Codex 的独立线程接着执行下一轮，保留原生历史。Claude Code �
 | Office 和代码 | 原件路径 | Office 二进制文件保留路径，符合条件的文本及代码由 Claude Code 决定是否展开原生引用 | 原件链接 |
 
 已使用真实三种 CLI、合成数据和本地回环模拟上游验证各四个并行分支和连续 24 次追加。PDF、Ogg、MP4 按上述支持路径核对模拟上游字节。该结果不能推出线上无限并发、工具一定可用或模型一定看懂。分支隔离对话历史，仍可能共用工作区、凭据额度与文件。原生历史不可用时，飞桥提示本次是否使用近期文字回退。
+
+### v0.10.90 的原生事件和权限
+
+| 情形 | 采用的原生信号 | 飞桥的处理 |
+| --- | --- | --- |
+| Antigravity 选择模型 | 目录选项、当前值和已公布的完整 ID | 空列表伴随模型选择错误时，在同一会话尝试恢复一次。正常鉴权、额度和已知目录的错误直接报告 |
+| Antigravity 插问 | ACP 的 `session/request_permission` 和 `allow_once` | 保留安全读取判定。其他可审批操作转给原私聊主人，仅答复当前请求。临时进程不传全局跳过审批参数 |
+| Codex 对话和插问 | 沙箱类型、线程实际配置、`willRetry` 和终态 | 受限线程的轮次沿用已有沙箱。重试由 CLI 执行。中断或失败时保留部分输出并提示未完成 |
+| Claude Code 插问 | 原生 `/btw` 无工具 | 可使用已有上下文，保持无工具。普通请求中的鉴权、额度和渠道模型错误按实际引擎提示 |
+
+本机回环验证包括 Codex CLI 0.179.0、Claude Code 2.1.355、Antigravity CLI 1.6.1。外部服务使用模拟响应，插问的命令调用由实际 ACP 进程执行。Windows 隔离测试中，申请 `workspace-write` 时 Codex 有时返回 `readOnly`。插问会说明本轮只读，继续使用原生返回的权限。核对[Codex App Server](https://developers.openai.com/codex/app-server/)、[Claude Code 插问](https://code.claude.com/docs/en/interactive-mode#side-questions-with-btw)和[Antigravity 权限](https://antigravity.google/docs/learn/permissions-and-unattended-runs/)时，应继续以当前接入的 CLI 版本为准。
 
 <a name="attachment-evidence"></a>
 

@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
+## 2026-12-23 — Model selection and tool results
+
+For 0.10.90, test an empty ACP model list followed by recovery in the same conversation. Check one-time approval, cancellation, cross-account isolation, restricted Codex launches, CLI retry events and failed turns. Keep tool results distinct from the outcome of a full response.
+
 ## 2026-12-22 — Native file delivery
 
 For 0.10.89, compare installed CLI inputs and local requests before changing file handling. Keep native file blocks, client references, paths and tool permissions consistent in each mode. Check native conversion and partial delivery separately. Gate release on H89-01 through H89-04 and verify the packaged engine excludes the legacy parser.

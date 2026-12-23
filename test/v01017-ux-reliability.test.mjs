@@ -133,6 +133,7 @@ function createStubAntigravityBridge(t, clientHandlers) {
     },
     reduceEvent: (state, ev) => {
       if (ev.type === 'item.started') state.blocks.push({ kind: 'tool', tool: { ...ev.item, status: 'running' } });
+      if (ev.type === 'item.completed') state.blocks.find(b => b.tool?.id === ev.item.id).tool.status = ev.item.status;
     },
     markPhase: (state, phase, opts = {}) => {
       state.phases.push({ phase, ...opts });
@@ -190,6 +191,18 @@ function createStubAntigravityBridge(t, clientHandlers) {
   t.after(() => bridge.close());
   return { bridge, session, createdClients, doneCalls, errorCalls };
 }
+
+test('H90-03 ACP accepts a terminal status in the first tool event and records a later cancellation', async t => {
+  const { bridge, session } = createStubAntigravityBridge(t, [async client => {
+    client.onEvent({ type: 'tool_call', update: { toolCallId: 'a', status: 'failed', name: 'run_command' } });
+    client.onEvent({ type: 'tool_call', update: { toolCallId: 'b', status: 'in_progress', name: 'read_file' } });
+    client.onEvent({ type: 'tool_call_update', update: { toolCallId: 'b', status: 'cancelled' } });
+    return { text: 'two failures' };
+  }]);
+  const state = { blocks: [], meta: {}, phases: [], terminal: 'running' };
+  await bridge.run({ chat_id: 'chat-1', sender_id: 'ou_1', chat_type: 'p2p', message_id: 'm1', content: 'test' }, session, state, async () => {});
+  assert.deepEqual(state.blocks.filter(b => b.tool).map(b => b.tool.status), ['error', 'error']);
+});
 
 test('Antigravity 401 auto-retry: closes stale warm client, strips error chunk, and succeeds transparently on fresh client', async (t) => {
   let firstClientPrompts = 0;

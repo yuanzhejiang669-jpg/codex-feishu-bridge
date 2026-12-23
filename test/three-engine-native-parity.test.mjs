@@ -252,6 +252,15 @@ test('Antigravity /model shows real active ID, /model list shows clean base mode
   assert.equal(probeClients, 0);
   assert.match(replies.at(-1), /gemini-4-neon/);
   assert.match(replies.at(-1), /high/);
+  // H90-01 A different managed account must not inherit an observed model
+  // just because the endpoint has the same name.
+  const runtimeFile = path.join(stateDir, 'antigravity-runtime.json');
+  const runtime = JSON.parse(fs.readFileSync(runtimeFile, 'utf8'));
+  fs.writeFileSync(runtimeFile, JSON.stringify({ ...runtime, accountId: 'different-account' }));
+  await bridge.handleCommand(ownerDm, { name: '/model', rest: 'status' });
+  assert.doesNotMatch(replies.at(-1), /gemini-4-neon/);
+  assert.equal(probeClients, 0);
+  fs.writeFileSync(runtimeFile, JSON.stringify(runtime));
 
   // 2) /model list shows clean base models (NOT Cartesian product) with ● highlight
   await bridge.handleCommand(ownerDm, { name: '/model', rest: 'list' });

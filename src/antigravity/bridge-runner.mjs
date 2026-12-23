@@ -9,8 +9,10 @@ import { isSystemKeyFile } from '../config/key-files.mjs';
 import { attachmentFingerprint } from '../commands/side-materials.mjs';
 import { antigravityInputNotice, mayClipAntigravityInput } from './prompt-size.mjs';
 import { inputReceipt } from '../logging/errors.mjs';
+import { redactSecrets } from '../logging/secret-values.mjs';
+import { modelOptions, optionValues, modelSelectionError } from './model-selection.mjs';
 import crypto from 'node:crypto';
-import { AntigravityAcpClient, acpPromptCapabilities, antigravityContent, antigravityEnvironment } from './acp-client.mjs';
+import { AntigravityAcpClient, acpPromptCapabilities, antigravityContent, antigravityEnvironment, safeMessage } from './acp-client.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
@@ -134,16 +136,9 @@ function samePath(a, b) {
 }
 
 export function extractAntigravityModelCatalog(models, configOptions) {
-  const optionsList = Array.isArray(configOptions) ? configOptions : [];
   const available = Array.isArray(models?.availableModels) ? models.availableModels : [];
-  const modelOpt = optionsList.find((item) => String(item?.id || item?.category || '').toLowerCase() === 'model');
-  const effortOpt = optionsList.find((item) => {
-    const id = String(item?.id || item?.name || item?.category || '').toLowerCase();
-    return id === 'thought_level' || id === 'reasoning_effort' || id === 'effort';
-  });
-  const thoughtLevels = Array.isArray(effortOpt?.options)
-    ? effortOpt.options.map((item) => (typeof item === 'string' ? item : String(item?.value || item?.id || '').trim())).filter(Boolean)
-    : [];
+  const { modelOpt, effortOpt } = modelOptions(configOptions);
+  const thoughtLevels = optionValues(effortOpt);
 
   let currentBaseModel = String(modelOpt?.currentValue || '').trim();
   let currentEffort = String(effortOpt?.currentValue || '').trim().toLowerCase();
@@ -283,7 +278,18 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   const botConfiguration = () => config.antigravityBotConfig ? readJson(config.antigravityBotConfig, {}) : {};
 
   function catalogCacheKey(provider) {
-    return `${provider?.id || 'official'}\0${provider?.accountId || ''}`;
+    return crypto.createHash('sha256').update(JSON.stringify([
+      provider.id, provider.accountId || '', provider.mode, provider.baseUrl || '', provider.envKey || '',
+    ])).digest('hex');
+  }
+
+  function sameCatalogSource(runtime, provider) {
+    if (!runtime || runtime.provider !== provider.id) return false;
+    const legacyAccount = runtime.provider === 'official' ? 'current' : '';
+    if ((runtime.accountId || legacyAccount) !== (provider.accountId || '')) return false;
+    // Old snapshots have no endpoint identity. Only named official accounts
+    // (or the same implicit official account) have no configurable endpoint.
+    return runtime.catalogSource ? runtime.catalogSource === catalogCacheKey(provider) : provider.mode === 'official';
   }
 
   function higherContextUsage(current, candidate) {
@@ -360,7 +366,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     const cached = modelCatalogCache.get(catalogCacheKey(provider));
     if (cached) return cached.catalog || extractAntigravityModelCatalog(cached.models, cached.configOptions);
     const runtime = readJson(runtimePath, null);
-    if (runtime && (!runtime.provider || runtime.provider === provider.id)) {
+    if (sameCatalogSource(runtime, provider)) {
       return extractAntigravityModelCatalog(runtime.models, runtime.configOptions);
     }
     return null;
@@ -523,19 +529,43 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return resolved?.kind === 'bridge' ? resolved.session : null;
   }
 
-  async function requestPermission(event, request) {
+  async function requestPermission(event, request, side = null) {
     const token = crypto.randomBytes(6).toString('hex');
-    let resolve;
-    const answer = new Promise((done) => { resolve = done; });
-    const timer = setTimeout(() => { permissions.delete(token); resolve(false); }, 30 * 60_000); timer.unref?.();
-    permissions.set(token, { resolve, timer, event, chatId: event.chat_id, senderId: event.sender_id || '' });
+    let settle;
+    const answer = new Promise(done => { settle = done; });
+    const finish = (approved, reason = 'SIDE_APPROVAL_DENIED') => {
+      if (!permissions.delete(token)) return;
+      clearTimeout(timer);
+      if (side && !approved) side.denied(reason);
+      settle(approved);
+    };
+    const cancel = () => finish(false, 'SIDE_APPROVAL_EXPIRED');
+    const timer = setTimeout(cancel, 30 * 60_000);
+    timer.unref?.();
+    permissions.set(token, { resolve: finish, timer, event, side, chatId: event.chat_id, senderId: event.sender_id || '' });
+    side?.signal.addEventListener('abort', cancel, { once: true });
     try {
+      if (side && !side.valid()) { cancel(); return false; }
       const tool = request.toolCall || {};
-      await sendMarkdown(event.chat_id, `Antigravity 申请执行 **${tool.title || tool.name || tool.kind || '工具'}**\n\n`
-        + `${wrapCodeBlock(JSON.stringify(tool.rawInput || tool.args || {}, null, 2).slice(0, 4500), 'json')}\n\n`
-        + `允许一次：\`/approve ${token}\`\n拒绝：\`/deny ${token}\``, `antigravity-permission-${token}`, event.message_id);
+      const name = safeMessage(tool.name || tool.kind || tool.title || '工具').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 128) || '工具';
+      const label = side ? 'Antigravity 插问' + (side.id ? ' ' + side.id : '') : 'Antigravity';
+      // An approving owner must be able to see the full command, not the
+      // last part of a truncated CLI diagnostic. Never put it in progress.
+      const details = redactSecrets(JSON.stringify(tool.rawInput || tool.args || {}, null, 2))
+        .replace(/Bearer\s+[^\s"\\]+/gi, 'Bearer [redacted]');
+      const message = label + ' 申请执行 **' + name + '**\n\n'
+        + wrapCodeBlock(details, 'json') + '\n\n'
+        + '允许一次：`/approve ' + token + '`\n拒绝：`/deny ' + token + '`';
+      // Cancellation, expiry and shutdown also settle a slow delivery.
+      const sent = Promise.resolve().then(() => permissions.has(token) &&
+        sendMarkdown(event.chat_id, message, 'antigravity-permission-' + token, event.message_id || event.id));
+      sent.then(result => { if (result === false) finish(false, 'SIDE_APPROVAL_DELIVERY'); },
+        () => finish(false, 'SIDE_APPROVAL_DELIVERY'));
       return await answer;
-    } finally { clearTimeout(timer); permissions.delete(token); }
+    } finally {
+      cancel();
+      side?.signal.removeEventListener('abort', cancel);
+    }
   }
 
   function sideMode(mode) {
@@ -569,8 +599,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     });
   }
 
-  function sessionFingerprint(session, selected, target) {
+  function sessionFingerprint(session, selected, target, provider) {
     return JSON.stringify([
+      catalogCacheKey(provider), Boolean(config.disableMcp),
       session?.id || '',
       session?.antigravitySessionId || '',
       selected?.provider || '',
@@ -988,7 +1019,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       saveSessions();
     }
     const target = resolveSessionTarget(session, provider);
-    const desiredFingerprint = sessionFingerprint(session, selected, target);
+    const desiredFingerprint = sessionFingerprint(session, selected, target, provider);
 
     let reusedClient = false;
     let client;
@@ -1113,6 +1144,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       attemptCtx.watchdogTimer.unref?.();
     };
     const foregroundOnEvent = (item) => {
+      if (item.type === 'model_catalog_refresh') {
+        log?.('INFO', 'Antigravity model catalog unavailable, refreshing before submit');
+        if (state) { markPhase(state, 'reconnecting', { connection: 'recovering' }); schedule(); }
+        return;
+      }
       const update = item.update;
       if (item.type === 'tool_call' || item.type === 'tool_call_update') state?.captureChange?.(update);
       if (item.type === 'session_info_update' && update.title && !session.userRenamed) { session.title = update.title; saveSessions(); }
@@ -1168,8 +1204,14 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       if (!state) return;
       if (item.type === 'agent_message_chunk' && update.content?.type === 'text') { appendText(state, update.content.text); markPhase(state, 'model_streaming', { connection: 'connected' }); }
       else if (item.type === 'agent_thought_chunk') markPhase(state, 'model_thinking', { connection: 'connected' });
-      else if (item.type === 'tool_call') reduceEvent(state, { type: 'item.started', item: { type: 'tool', id: update.toolCallId, name: update.name || update.title || update.kind, input: update.rawInput || update.args } });
-      else if (item.type === 'tool_call_update' && ['completed', 'failed'].includes(update.status)) reduceEvent(state, { type: 'item.completed', item: { type: 'tool', id: update.toolCallId, name: update.name || update.title || update.kind, output: update.rawOutput || update.content, status: update.status === 'failed' ? 'error' : 'completed' } });
+      else if (item.type === 'tool_call' || item.type === 'tool_call_update') {
+        const tool = { type: 'tool', id: update.toolCallId, name: update.name || update.title || update.kind };
+        if (item.type === 'tool_call') reduceEvent(state, { type: 'item.started', item: { ...tool, input: update.rawInput || update.args } });
+        if (['completed', 'failed', 'cancelled', 'canceled'].includes(update.status)) {
+          reduceEvent(state, { type: 'item.completed', item: { ...tool, output: update.rawOutput || update.content,
+            status: update.status === 'completed' ? 'completed' : 'error' } });
+        }
+      }
       else if (initialized) markPhase(state, 'model_thinking', { connection: 'connected' });
       schedule();
     };
@@ -1221,7 +1263,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           if (observedCatalog.baseModels.length) rememberCatalog(catalogCacheKey(provider), opened, observedCatalog);
           atomicJson(runtimePath, { engine: 'antigravity', version: client.runtime.agentInfo?.version,
             sessionId: opened.sessionId, pid: client.child?.pid, provider: selected.provider,
-            accountId: selected.accountAlias, models: opened.models, configOptions: opened.configOptions,
+            accountId: selected.accountAlias, catalogSource: catalogCacheKey(provider), models: opened.models, configOptions: opened.configOptions,
             modes: opened.modes, observedAt: new Date().toISOString(), geminiDir: target.geminiDir, appDataDir: effectiveAppDataDir });
           Object.assign(job, { pid: client.child?.pid, threadId: opened.sessionId });
           if (state) {
@@ -1376,7 +1418,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     } finally {
       clearAttemptWatchdog();
       activeAttempt = null;
-      for (const [token, pending] of permissions) if (pending.event === event) { clearTimeout(pending.timer); pending.resolve(false); permissions.delete(token); }
+      for (const pending of permissions.values()) if (!pending.side && pending.event === event) pending.resolve(false);
       clearTimeout(flushTimer);
       if (activeJobs.get(event.chat_id)?.client === client) activeJobs.delete(event.chat_id);
       resolveFinished?.();
@@ -1387,7 +1429,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           client,
           target,
           selected,
-          fingerprint: sessionFingerprint(session, selected, target),
+          fingerprint: sessionFingerprint(session, selected, target, provider),
           releaseAccount,
           releaseSession,
           replyMessageId: event.message_id || event.id,
@@ -1402,7 +1444,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           session,
           client,
           target,
-          fingerprint: sessionFingerprint(session, selected, target),
+          fingerprint: sessionFingerprint(session, selected, target, provider),
           nativeStamp: nativeConversationStamp(target, session.antigravitySessionId),
         });
       } else {
@@ -1423,6 +1465,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       catalog,
       fetchedAt,
     };
+    if (!catalog.baseModels.length) throw modelSelectionError('ANTIGRAVITY_MODEL_CATALOG');
     modelCatalogCache.set(key, entry);
     return entry;
   }
@@ -1430,12 +1473,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   function sideReadDecision(tool, cwd, uploads) {
     const kind = String(tool.kind || '').toLowerCase();
     const name = String(tool.name || '').toLowerCase();
-    if (name === 'search_web' && kind === 'search') return 'allow';
-    if (name !== 'read_file' || kind !== 'read') return 'deny';
+    const fileRead = name === 'read_file' && kind === 'read';
     const paths = new Set();
     for (const src of [tool.rawInput, tool.args]) {
       if (src && typeof src === 'object') {
-        for (const key of ['Path', 'path', 'file_path', 'filePath', 'target']) {
+        for (const key of ['Path', 'path', 'file_path', 'filePath', 'FilePath', 'AbsolutePath', 'TargetFile', 'target']) {
           if (typeof src[key] === 'string' && src[key].trim()) paths.add(src[key]);
         }
       }
@@ -1445,7 +1487,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         if (typeof loc?.path === 'string' && loc.path.trim()) paths.add(loc.path);
       }
     }
-    if (!paths.size) return 'deny';
+    if (!paths.size) return name === 'search_web' && kind === 'search' ? 'allow' : 'deny';
     let selected = 0;
     for (const raw of paths) {
       try {
@@ -1454,7 +1496,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         const exact = path.resolve(cwd, file);
         if (isSystemKeyFile(exact)) return 'key';
         if (uploads?.contains(exact)) {
-          if (!uploads.matches(exact)) return 'unselected';
+          if (!fileRead || !uploads.matches(exact)) return 'unselected';
           selected++;
         }
         const real = fs.realpathSync.native(exact);
@@ -1465,6 +1507,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         if (error?.code !== 'ENOENT') return 'deny';
       }
     }
+    if (!fileRead) return 'deny';
     if (selected) return selected === paths.size ? 'attachment' : 'unselected';
     return 'allow';
   }
@@ -1492,7 +1535,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   }
 
   async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onTool, onInputStage, onAttachments,
-    continuation, onContinuation, selectedFiles = attachments }) {
+    continuation, onContinuation, selectedFiles = attachments, sideId, isCurrent, onApproval }) {
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
     const native = kind === 'btw' || kind === 'plan';
@@ -1514,7 +1557,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     const target = canFork ? selectedTarget : { geminiDir: config.antigravityHome,
       appDataDir: provider.mode === 'gemini-api' ? `antigravity-api-${provider.id}` : 'antigravity-cli' };
     const binding = crypto.createHash('sha256').update(JSON.stringify([
-      sessionFingerprint(session, selected, target), provider.accountId, provider.baseUrl,
+      sessionFingerprint(session, selected, target, provider),
       provider.envKey ? process.env[provider.envKey] : '', ownerEvent?.chat_id, ownerEvent?.sender_id, config.disableMcp,
     ])).digest('hex');
     if (continuation && (!inheritTools || continuation.binding !== binding || continuation.closed ||
@@ -1524,13 +1567,25 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     let retained = false;
     let blockedTool = '';
     let deniedPermission = '';
+    const side = {
+      id: sideId, signal,
+      valid: () => !signal.aborted && !client?.stopped && !client?.closed &&
+        ownerEvent?.chat_type === 'p2p' && isOwnerDm?.(ownerEvent.chat_id, ownerEvent) === true &&
+        (!isCurrent || isCurrent()),
+      denied: code => { deniedPermission = code; },
+    };
+    function permissionError(cause) {
+      return Object.assign(new Error(blockedTool ? '独立请求尝试调用受限工具，已停止' : '独立请求需要额外工具权限，已拒绝', { cause }),
+        { code: blockedTool ? 'SIDE_POLICY' : deniedPermission });
+    }
     let protectedKey = false;
     const keyError = () => Object.assign(new Error('独立请求跳过了受保护的系统密钥文件'), { code: 'SIDE_KEY_FILE' });
     function report(item) {
+      if (item.type === 'model_catalog_refresh') return onProgress?.('retry');
       if (!temporaryId || (item.sessionId && item.sessionId !== temporaryId)) return;
       const u = item.update || {};
       if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(item.type)) onInputStage?.('accepted');
-      if (item.type === 'tool_call' && u.kind === 'read') {
+      if (item.type === 'tool_call') {
         const decision = sideReadDecision(u, client.cwd || config.workspace, uploads);
         if (decision === 'key') { protectedKey = true; return stop(); }
         if (decision === 'unselected') { blockedTool = 'unselected attachment'; return stop(); }
@@ -1557,12 +1612,35 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
     const stop = () => { client?.interrupt?.(); void client?.close?.(); };
     const sidePermissionHandler = async (request) => {
-      if (native && isOwner) {
-        const decision = sideReadDecision(request?.toolCall || {}, client.cwd || config.workspace, uploads);
+      const tool = request?.toolCall || {};
+      if (native && isOwner && side.valid() && temporaryId && (!request.sessionId || request.sessionId === temporaryId)) {
+        const decision = sideReadDecision(tool, client.cwd || config.workspace, uploads);
         if (decision === 'attachment' || (allowSideReadPermission && decision === 'allow')) return true;
         if (decision === 'key') protectedKey = true;
+        // Preserve the ACP permission boundary. Only the verified owner may
+        // approve this call, never an unselected upload or an ambiguous read.
+        const unsafeRead = decision === 'deny' && (tool.name === 'read_file' || tool.kind === 'read');
+        if (inheritTools && selected.permissionMode !== 'plan' && !unsafeRead && !protectedKey &&
+            decision !== 'unselected' && ownerEvent.sender_id && tool.toolCallId && request.sessionId === temporaryId) {
+          if (!request.options?.some(option => option.kind === 'allow_once')) {
+            side.denied('SIDE_APPROVAL_UNSUPPORTED');
+            return false;
+          }
+          onInputStage?.('accepted');
+          onProgress?.('approval');
+          onApproval?.(true);
+          try {
+            const approved = await requestPermission(ownerEvent, request, side);
+            if (approved && side.valid()) return true;
+            deniedPermission ||= 'SIDE_APPROVAL_EXPIRED';
+            return false;
+          } finally {
+            onApproval?.(false);
+            if (!signal.aborted) onProgress?.(deniedPermission ? 'toolFailed' : 'approved');
+          }
+        }
       }
-      deniedPermission = request?.toolCall?.name || request?.toolCall?.kind || 'tool';
+      side.denied('SIDE_POLICY');
       return false;
     };
     try {
@@ -1575,8 +1653,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         });
         return JSON.parse(stdout)?.command?.data;
       }
-      // Keep the native tool catalog for owner questions. Additional approvals
-      // must go through the same read-only callback as planning.
+      // Owner questions retain their tool catalog but never install permanent
+      // permissions. Planning and passive readers cannot enter owner approval.
       const workspace = session.antigravityWorkspace || config.workspace;
       if (inheritTools) {
         client = newClient(session, ownerEvent, report, target, '', uploadRoots, sidePermissionHandler);
@@ -1623,17 +1701,18 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         onInputStage?.(result.stopReason === 'refusal' ? 'refused' : 'accepted');
         await warnLongInput(ownerEvent, content);
         text = result.text;
+        const upstream = result.stopReason === 'refusal' ? null : detectAntigravityResultError(text);
+        if (upstream) throw Object.assign(new Error(upstream.message), {
+          engine: 'antigravity', code: upstream.isAuth401 ? 'ANTIGRAVITY_AUTH_401' : 'ANTIGRAVITY_EXECUTOR_ERROR',
+        });
       } catch (error) {
         if (protectedKey && !signal.aborted) throw keyError();
-        if (blockedTool) throw new Error('独立请求尝试调用受限工具，已停止', { cause: error });
-        if (deniedPermission && !signal.aborted) throw new Error('独立请求需要额外工具权限，已拒绝', { cause: error });
+        if ((blockedTool || deniedPermission) && !signal.aborted) throw permissionError(error);
         throw error;
       }
-      if (protectedKey && !signal.aborted) throw keyError();
-      if (!String(text || '').trim() && !signal.aborted) {
-        if (blockedTool) throw new Error('独立请求尝试调用受限工具，已停止');
-        if (deniedPermission) throw new Error('独立请求需要额外工具权限，已拒绝');
-      }
+      signal.throwIfAborted();
+      if (protectedKey) throw keyError();
+      if (blockedTool || (deniedPermission && !String(text || '').trim())) throw permissionError();
       const caps = client.runtime?.agentCapabilities || client.runtime?.agent_capabilities;
       if (inheritTools && onContinuation && !signal.aborted && text?.trim() &&
           (client.supportsResume?.() || caps?.loadSession || caps?.load_session)) {
@@ -1662,6 +1741,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       return text;
     } finally {
       signal.removeEventListener('abort', stop);
+      for (const entry of permissions.values()) if (entry.side === side) entry.resolve(false, 'SIDE_APPROVAL_EXPIRED');
       try { await client?.close(); } catch {}
       clients.delete(client);
       if (readerDir) {
@@ -1722,7 +1802,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     if (!forceRefresh) {
       const runtime = readJson(runtimePath, null);
       const fetchedAt = Date.parse(runtime?.observedAt);
-      if (runtime?.provider === provider.id && (runtime.accountId || '') === (provider.accountId || '')
+      if (sameCatalogSource(runtime, provider) && fetchedAt <= Date.now()
           && Date.now() - fetchedAt < MODEL_CATALOG_TTL_MS) {
         const catalog = extractAntigravityModelCatalog(runtime.models, runtime.configOptions);
         if (catalog.baseModels.length) return { ...rememberCatalog(cacheKey, runtime, catalog, fetchedAt), fromCache: true };
@@ -1933,7 +2013,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
     if (['/approve', '/deny'].includes(command.name)) {
       const pending = permissions.get(command.rest.trim());
-      if (!pending || pending.chatId !== event.chat_id || (pending.senderId && pending.senderId !== event.sender_id)) await reply('工具请求已过期或不属于当前用户。');
+      if (!pending || pending.chatId !== event.chat_id || (pending.senderId && pending.senderId !== event.sender_id) ||
+          (pending.side && (event.chat_type !== 'p2p' || !pending.side.valid()))) await reply('工具请求已过期或不属于当前用户。');
       else { pending.resolve(command.name === '/approve'); await reply(command.name === '/approve' ? '已允许本次调用。' : '已拒绝本次调用。'); }
       return true;
     }

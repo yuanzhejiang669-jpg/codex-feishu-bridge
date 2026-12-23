@@ -35,8 +35,7 @@ export function createSideSteps(config) {
 
   function decorate(view, finalized = false) {
     if (!tools.size || (finalized && config.showFinalSteps === false && !config.debugCards)) return view;
-    const steps = [...tools.values()].map(tool => finalized && tool.status === "running"
-      ? { ...tool, unconfirmed: true } : tool);
+    const steps = [...tools.values()];
     const panels = renderer.renderToolGroup(steps, finalized);
     const rows = view.body.elements;
     const position = rows.at(-1)?.tag === "column_set" ? rows.length - 1 : rows.length;

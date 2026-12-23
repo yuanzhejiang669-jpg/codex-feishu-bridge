@@ -490,6 +490,9 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       const ready = new Promise(resolve => { publish = resolve; });
       const closed = Promise.resolve(service.askSide(session, { kind: job.kind, prompt: sidePrompt(job.kind, data, session, { ...options, inherited: job.resumed }),
         ownerEvent: ["btw", "plan"].includes(job.kind) ? event : undefined,
+        sideId: job.id,
+        isCurrent: () => running.get(job.id) === job && allowed(event) && job.matches(current(event)),
+        onApproval: waiting => { job.approvals = (job.approvals || 0) + (waiting ? 1 : -1); },
         inheritedPrompt: sidePrompt(job.kind, data, session, { ...options, inherited: true }),
         attachments: job.files.slice(job.carried), onFallback: () => { job.fallback = true; },
         ...(job.kind === "btw" && { continuation: job.continuation, selectedFiles: job.files,
@@ -502,6 +505,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
           } }),
         onProgress: job.progress.update, onTool: job.onTool,
         onAttachments: label => { job.attachmentDelivery = label; },
+        onRestriction: label => { job.restriction = label; },
         onInputStage: stage => { job.inputStage = stage; },
         onResult: publish, onSearch: () => { job.searched = true; },
         onReview: native => { job.nativeReview = native; },
@@ -548,8 +552,9 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     function checkIdle() {
       if (job.finishing || job.abort.signal.aborted) return;
       const remaining = idleMs - (now() - lastActivity);
-      if (remaining <= 0 && !job.question) { job.expired = true; abortJob(job); return; }
-      timeout = setTimeout(checkIdle, job.question ? idleMs : remaining);
+      const paused = job.question || job.approvals > 0;
+      if (remaining <= 0 && !paused) { job.expired = true; abortJob(job); return; }
+      timeout = setTimeout(checkIdle, paused ? idleMs : remaining);
       timeout.unref?.();
     }
     if (idleMs > 0) checkIdle();
@@ -636,7 +641,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       let text = String(result || "");
       const historyNotice = job.carried ? `沿用原插问中的 ${job.carried} 份附件，本轮新增 ${job.files.length - job.carried} 份。`
         : follow && !job.resumed && files.length ? "从所选回答另开分支，本次按清单提交附件。" : "";
-      const fileNotice = [historyNotice, job.attachmentDelivery].filter(Boolean).join("\n");
+      const fileNotice = [historyNotice, job.attachmentDelivery, job.restriction].filter(Boolean).join("\n");
       if (job.inputStage === "refused") {
         job.publishing = Promise.withResolvers();
         const body = [inputReceipt("refused"), text].filter(Boolean).join("\n\n");

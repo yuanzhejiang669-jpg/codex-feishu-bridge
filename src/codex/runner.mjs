@@ -54,6 +54,7 @@ import { readJsonFile } from "../utils/json.mjs";
 import {
   bridgeTimeoutError,
   classifyCodexFailure,
+  codexTurnFailure,
   emptyCompletionError,
   errorFromFailure,
   errorText,
@@ -158,6 +159,7 @@ export function createCodexRunner(deps = {}) {
       },
       codexHome: CONFIG.codexHome,
       workspace: CONFIG.workspace,
+      sandbox: CONFIG.codexSandbox,
       cwd,
       label,
       activeChildren,
@@ -1324,6 +1326,8 @@ export function createCodexRunner(deps = {}) {
         } else if (message.method === "turn/completed") {
           const completedTurnId = params.turn?.id || params.turnId || "";
           if (!completedTurnId || !run.currentTurnId || completedTurnId === run.currentTurnId) {
+            const failure = codexTurnFailure(params.turn);
+            if (failure && !stoppedJobs.has(messageId) && !stoppedJobs.has(run.rootMessageId)) throw errorFromFailure(failure);
             run.turnActive = false;
             run.currentTurnId = "";
             activeJob.turnId = "";
@@ -1575,7 +1579,7 @@ export function createCodexRunner(deps = {}) {
     const owner = request.ownerEvent;
     // Only an independently authenticated private question may reuse this Bot's
     // existing tool configuration. Planning and passive previews stay isolated.
-    const inheritTools = request.kind === "btw" && CONFIG.codexSandbox === "danger-full-access" &&
+    const inheritTools = request.kind === "btw" && ["danger-full-access", "workspace-write"].includes(CONFIG.codexSandbox) &&
       owner?.chat_type === "p2p" && deps.isOwnerDm?.(owner.chat_id, owner) === true;
     if (native && session.codexThreadId && !sourceId) request.onFallback?.();
     const connect = () => startAppServerClient({ ...snapshot, cwd, disableMcp: !inheritTools, label: "codex-side" });
@@ -1583,7 +1587,7 @@ export function createCodexRunner(deps = {}) {
       deps.isOwnerDm?.(owner.chat_id, owner) === true;
     const binding = JSON.stringify([session.id, owner?.chat_id, owner?.sender_id, cwd, snapshot.codexHome,
       snapshot.provider, snapshot.accountAlias, snapshot.configIdentity, snapshot.credentialIdentity,
-      snapshot.settings.model, snapshot.settings.reasoning, snapshot.settings.serviceTier, inheritTools, CONFIG.disableMcp]);
+      snapshot.settings.model, snapshot.settings.reasoning, snapshot.settings.serviceTier, inheritTools, CONFIG.codexSandbox, CONFIG.disableMcp]);
     if (request.continuation && (!reusable || request.continuation.binding !== binding ||
         request.continuation.closed || request.continuation.active)) throw new Error("expired");
     const client = reusable ? request.continuation || sideThreads.open(binding, connect, initializeAppServerClient) : connect();
@@ -1598,7 +1602,7 @@ export function createCodexRunner(deps = {}) {
       request.signal.throwIfAborted();
       if (request.kind === "quota") return await client.request("account/rateLimits/read", {}, 12000);
       const result = await askCodexSide(client, { ...request, ...snapshot.settings, provider: snapshot.provider, cwd,
-        native, sourceId, protocol: deps.appServerProtocol, inheritTools, disableMcp: CONFIG.disableMcp,
+        native, sourceId, protocol: deps.appServerProtocol, inheritTools, sandbox: CONFIG.codexSandbox, disableMcp: CONFIG.disableMcp,
         threadTier: deps.serviceTierForThreadSettings?.(snapshot.settings),
         turnTier: deps.serviceTierForTurnSettings?.(snapshot.settings),
         webSearch: deps.resolveCodexConfigValue?.("web_search") });
@@ -1848,7 +1852,6 @@ export function createCodexRunner(deps = {}) {
           }
           continue;
         }
-        watchdog.touch();
         if (!appServerNotificationMatchesRun(message, threadId, turnId)) {
           log("INFO", "ignored app-server notification for another run", {
             messageId,
@@ -1861,6 +1864,7 @@ export function createCodexRunner(deps = {}) {
           });
           continue;
         }
+        watchdog.touch();
         if (message.method === "turn/diff/updated") liveState.captureChange?.(message.params?.diff);
         if (!firstTextSeen && (
           (message.method === "item/agentMessage/delta" && message.params?.delta?.trim())
@@ -1874,6 +1878,8 @@ export function createCodexRunner(deps = {}) {
         }
         if (reduceAppServerEvent(liveState, message)) await flushState();
         if (message.method === "turn/completed" && (!turnId || message.params?.turn?.id === turnId)) {
+          const failure = codexTurnFailure(message.params?.turn);
+          if (failure && !stoppedJobs.has(messageId) && !stoppedJobs.has(activeJob.rootMessageId)) throw errorFromFailure(failure);
           completed = true;
         }
         if (message.method === "error") {

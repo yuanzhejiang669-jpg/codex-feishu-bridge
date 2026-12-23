@@ -58,6 +58,26 @@ test("windowsProviderEnvironment imports missing provider env_keys and proxy var
   }
 });
 
+test("H90-04 direct launcher preserves explicit sandbox and MCP restrictions", t => {
+  const keys = ["CODEX_FEISHU_SANDBOX", "CODEX_FEISHU_DISABLE_MCP"];
+  for (const key of keys) {
+    const old = process.env[key];
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-launch-sandbox-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const options = { dataRoot: root, localAppData: root, platform: "win32", nodePath: process.execPath,
+    larkCliPath: process.execPath, readWindowsUserEnvironment: () => ({}) };
+  const bot = { name: "x", engine: "codex", workspace: root, profile: "x", configPath: path.join(root, "bot.json") };
+  for (const level of ["read-only", "workspace-write", "danger-full-access"]) {
+    process.env.CODEX_FEISHU_SANDBOX = level;
+    process.env.CODEX_FEISHU_DISABLE_MCP = "1";
+    const env = directBridgeEnvironment(bot, root, options, { stateDir: root, logDir: root });
+    assert.equal(env.CODEX_FEISHU_SANDBOX, level);
+    assert.equal(env.CODEX_FEISHU_DISABLE_MCP, "1");
+  }
+});
+
 test("directBridgeEnvironment preserves desktopSettings.idleTimeoutMinutes instead of clobbering with 3600000", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-direct-env-test-"));
   const dataRoot = path.join(root, "data");
