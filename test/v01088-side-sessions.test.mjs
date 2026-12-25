@@ -416,6 +416,33 @@ test("H88-03 large step bursts cannot displace answers, continue or cancel actio
   assert.equal(button(running,"cancel_side"),"active");
 });
 
+test("H96-03 parallel tool updates cannot hide another pending native decision", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1700000000000 });
+  const gate = Promise.withResolvers();
+  let request;
+  const f = setup(t, async (_, req) => { request = req; return gate.promise; }, "antigravity");
+  const run = f.command("test");
+  await tick();
+  request.onApproval(true);
+  request.onApproval(true);
+  request.onProgress("toolDone");
+  t.mock.timers.tick(1500);
+  await tick();
+  assert.match(JSON.stringify(f.latest()), /待处理的原生请求 2 项/);
+  request.onApproval(false);
+  request.onProgress("approved");
+  t.mock.timers.tick(1500);
+  await tick();
+  assert.match(JSON.stringify(f.latest()), /待处理的原生请求 1 项/);
+  request.onApproval(false);
+  request.onProgress("toolDone");
+  t.mock.timers.tick(1500);
+  await tick();
+  assert.doesNotMatch(JSON.stringify(f.latest()), /待处理的原生请求/);
+  gate.resolve("ok");
+  await run;
+});
+
 test("H88-03 same phase tool changes refresh the right waiting cards, each result folds independently",async t=>{
   t.mock.timers.enable({apis:["Date","setTimeout"],now:1700000000000});
   const pending=[];

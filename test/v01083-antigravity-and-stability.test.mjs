@@ -34,7 +34,8 @@ function makeAntigravitySideFixture(t, { confirmRead = false, permissionMode = "
     antigravity: { permissionMode },
   }));
 
-  const captured = { options: [], readerPrompt: "", permissions: [], interrupted: false };
+  const activeJobs = new Map();
+  const captured = { options: [], opened: [], readerPrompt: "", permissions: [], interrupted: false };
   let active;
   const noop = () => {};
   const bridge = createAntigravityBridge({
@@ -72,7 +73,7 @@ function makeAntigravitySideFixture(t, { confirmRead = false, permissionMode = "
       }
     },
     userText: (v) => String(v || ""),
-    activeJobs: new Map(),
+    activeJobs,
     activeChildren: new Map(),
     createClient: (options) => {
       captured.options.push(options);
@@ -83,7 +84,9 @@ function makeAntigravitySideFixture(t, { confirmRead = false, permissionMode = "
         onPermission: options.onPermission,
         interrupt() { captured.interrupted = true; },
         async close() {},
-        async openSession() {
+        async openSession(request) {
+          captured.opened.push(request);
+          captured.onOpen?.();
           this.sessionId = "temp-side-session";
           return { sessionId: this.sessionId };
         },
@@ -99,7 +102,7 @@ function makeAntigravitySideFixture(t, { confirmRead = false, permissionMode = "
     active = session;
     return request.kind === "plan" ? primaryPlan(bridge, session, request) : bridge.askSide(session, request);
   };
-  return { bridge, captured, workspace, run };
+  return { bridge, captured, workspace, run, botConfigPath, activeJobs };
 }
 
 const actor = { chat_id: "oc_unit", sender_id: "ou_owner", chat_type: "p2p", message_id: "om_message" };
@@ -107,6 +110,104 @@ const execute = { sessionId: "temp-side-session",
   toolCall: { toolCallId: "call", name: "run_command", kind: "execute", rawInput: { CommandLine: "echo test" } },
   options: ["allow_always", "allow_once", "reject_once"].map(kind => ({ kind, optionId: kind })) };
 const question = (extra = {}) => ({ kind: "btw", ownerEvent: actor, prompt: "test", signal: new AbortController().signal, ...extra });
+
+test("H96-01 a fresh owner selection starts independent ACP clients with the native full grant", async t => {
+  const notices = [];
+  const { bridge, run, captured, botConfigPath } = makeAntigravitySideFixture(t, {
+    sendMarkdown: async (_, text) => notices.push(text),
+    behavior: async ({ content }) => ({ text: content[0].text }),
+  });
+  const session = { id: "s1" };
+  const mode = rest => bridge.handleCommand(actor, { name: "/mode", rest });
+  const input = "   问题\n 012  ";
+  const ask = () => run(session, question({ sideInput: input }));
+  const skipped = options => antigravityArguments(options).includes("--dangerously-skip-permissions");
+  assert.equal(await ask(), input);
+  assert.equal(skipped(captured.options[0]), false);
+  await mode("");
+  assert.match(notices.at(-1), /旧版仅主进程/);
+  await mode("always-proceed");
+  assert.equal(JSON.parse(fs.readFileSync(botConfigPath)).antigravity.fullAccessScope, "owner-dialogs");
+  assert.equal(bridge.settings(session).fullAccessScope, "owner-dialogs");
+  assert.match(notices.at(-1), /本人私聊插问/);
+  const responses = await Promise.all(Array.from({ length: 5 }, ask));
+  assert.deepEqual(responses, Array(5).fill(input));
+  assert.equal(captured.options.length, 6);
+  assert.ok(captured.options.slice(1).every(skipped));
+  assert.ok(captured.opened.every(request => request.mode === ""));
+  await mode("default");
+  assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(botConfigPath)).antigravity, "fullAccessScope"), false);
+  assert.equal(await ask(), input);
+  assert.equal(skipped(captured.options.at(-1)), false);
+  assert.equal(captured.opened.at(-1).mode, "default");
+});
+
+test("H96-01 no group, synthetic or unverified grant and no access for a different owner", async t => {
+  const { bridge, run, captured } = makeAntigravitySideFixture(t, {
+    isOwnerDm: (chat, e) => chat === actor.chat_id && e?.sender_id === actor.sender_id && e.chat_type === "p2p",
+    behavior: async () => ({ text: "unexpected" }),
+  });
+  const grant = event => bridge.handleCommand(event, { name: "/mode", rest: "always-proceed" });
+  for (const changes of [{ chat_type: "group" }, { synthetic: true }, { sender_id: "ou_stranger" }]) {
+    await assert.rejects(grant({ ...actor, ...changes }), /主人/);
+    assert.equal(bridge.settings({}).fullAccessScope, undefined);
+  }
+  await grant(actor);
+  for (const changes of [{ chat_type: "group" }, { sender_id: "ou_stranger" }]) {
+    await assert.rejects(run({ id: "s" }, question({ ownerEvent: { ...actor, ...changes } })), { code: "SIDE_POLICY" });
+  }
+  assert.equal(captured.options.length, 0);
+});
+
+test("H96-01 owner full execution never overrides an active plan or a stricter native plan", async t => {
+  const { bridge, run, captured, activeJobs } = makeAntigravitySideFixture(t, { behavior: async () => ({ text: "ok" }) });
+  await bridge.handleCommand(actor, { name: "/mode", rest: "always-proceed" });
+  const session = { id: "primary" };
+  for (const live of [{ planning: true }, { client: { runtime: { modes: { currentModeId: "plan" } } } }]) {
+    activeJobs.set(actor.chat_id, { ...live, sessionId: session.id });
+    assert.equal(await run(session, question()), "ok");
+    assert.equal(captured.options.at(-1).permissionMode, "plan");
+    assert.equal(captured.opened.at(-1).mode, "plan");
+    assert.ok(!antigravityArguments(captured.options.at(-1)).includes("--dangerously-skip-permissions"));
+  }
+  activeJobs.delete(actor.chat_id);
+  assert.equal(await run(session, question()), "ok");
+  assert.equal(captured.options.at(-1).permissionMode, "always-proceed");
+});
+
+test("H96-02 real ACP requests still require the owner's one-shot decision under a scoped grant", async t => {
+  const messages = [];
+  const { bridge, run } = makeAntigravitySideFixture(t, {
+    sendMarkdown: async (_, text) => messages.push(text),
+    behavior: async ({ client }) => ({ text: await client.onPermission(execute) ? "unexpected" : "" }),
+  });
+  await bridge.handleCommand(actor, { name: "/mode", rest: "always-proceed" });
+  const denied = assert.rejects(run({ id: "s" }, question()), { code: "SIDE_APPROVAL_DENIED" });
+  await new Promise(resolve => setImmediate(resolve));
+  const notice = messages.find(m => m.includes("/approve "));
+  assert.match(notice, /run_command/);
+  assert.doesNotMatch(notice, /主任务的完全执行设置不变/);
+  const token = notice.match(/\/approve (\w+)/)[1];
+  await bridge.handleCommand(actor, { name: "/deny", rest: token });
+  await denied;
+  await bridge.handleCommand(actor, { name: "/approve", rest: token });
+  assert.match(messages.at(-1), /过期/);
+});
+
+test("H96-02 a revoked owner grant cannot submit after an asynchronous native fork", async t => {
+  let prompts = 0;
+  const { bridge, run, captured, botConfigPath } = makeAntigravitySideFixture(t, {
+    behavior: async () => { prompts++; return { text: "unexpected" }; },
+  });
+  await bridge.handleCommand(actor, { name: "/mode", rest: "always-proceed" });
+  captured.onOpen = () => {
+    const b = JSON.parse(fs.readFileSync(botConfigPath));
+    delete b.antigravity.fullAccessScope;
+    fs.writeFileSync(botConfigPath, JSON.stringify(b));
+  };
+  await assert.rejects(run({ id: "s" }, question()), { code: "SIDE_POLICY" });
+  assert.equal(prompts, 0);
+});
 
 test("H90-02 ACP owner permission is interactive, one-shot, redacted and scoped to each side request", async t => {
   const notices = [], token = randomUUID();

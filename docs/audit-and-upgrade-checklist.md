@@ -1293,6 +1293,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H94-03 | P1 | 普通、计划、插问和文字回退，正常设置、缺少部分回报、参数冲突与调试开关 | 一致时默认无回执小字，差异可见，不能把 CLI 默认值当成云端已应用，保留真实报警 |
 | H94-04 | P0 | 反重力同父分支并行、不同配置目录、主动取消、原生复制失败、过程中切换身份 | 仅同一来源的复制请求串行，回答并发。逐条检查交付，不重放输入。失效不提交，原生授权只由本人处置 |
 
+#### H96 反重力权限范围与待审批提示
+
+| 编号 | 级别 | 操作 | 通过条件 |
+|---|---|---|---|
+| H96-01 | P0 | 旧配置、改名、新建、旧创建队列、选择均完全执行、主会话、追加、五条插问和续问、规划 | 只有明确选择后才对核验的主人私聊插问启用进程级授权。计划、预览和群聊没有新增授权。检查实际命令效果与原生审批次数 |
+| H96-02 | P0 | 切换权限、异步派生期间撤权、账号或会话变化、原生仍发额外请求 | 失效分支不再提交或获批。剩余原生审批由主人单次决定 |
+| H96-03 | P1 | 两条审批、并发工具返回、消息断线、答复重放和取消 | 待处理数量与每条回执对应。注明票据最长有效期。不得自动补批或把卡片成功当作消息送达 |
+
+A 类为 CLI 进程开关与 ACP 可用决策。D 类为主人明确选择。E 类包括身份、原生单次授权与旧授权范围。用原生参数保留能力，不能用提示词或自动批准代替。见[验证方法](native-regression-guide.md)。
+
 #### 复查依据与已有自动化入口
 
 每份说明可追溯到对应修复。下表测试文件名相对于仓库的 `test/` 或 `apps/desktop/test/`，测试只证明其实际断言。性能阈值、手机显示和真实收发另附现场证据。
@@ -1335,6 +1345,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [本地 0.10.93](native-input-contract.md) | 11 | `v01093-native-plans.test.mjs`、`native-protocol-drift.test.mjs`、`npm run smoke:native-plans` | 原会话、增量附件、执行凭据、模式恢复、审批、旧接口负对照及 Windows 队列 |
 | [0.10.94](../apps/desktop/docs/release-0.10.94.md) | 4 | `v01088-side-sessions.test.mjs`、`native-events.test.mjs`、`v01090-native-errors.test.mjs`、`v01083-antigravity-and-stability.test.mjs` | 24 轮、历史缺失、正常回执隐藏、同父复制冲突与单次审批 |
 | [0.10.95](../apps/desktop/docs/release-0.10.95.md) | 1 | 桌面端 `antigravity-engine.test.cjs`、`v01063-final-audit-fixes.test.cjs`、`v01066-desktop-speed.test.cjs`、`staged-engine-parity.test.cjs` | 根目录未安装依赖时验证随包引擎、TOML 版本和 ACP 导入 |
+| [0.10.96](../apps/desktop/docs/release-0.10.96.md) | 3 | `v01083-antigravity-and-stability.test.mjs`、`native-consent.test.mjs`、`v01088-side-sessions.test.mjs` | `bot-config-editor.test.cjs`、`antigravity-engine.test.cjs` |
 
 先在独立检出目录按[桌面构建步骤](native-regression-guide.md)运行桌面检查，再安装根目录依赖。在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 

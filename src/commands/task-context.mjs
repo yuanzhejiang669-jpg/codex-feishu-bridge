@@ -44,6 +44,7 @@ export function sessionStamp(session, settings, { progress = true } = {}) {
   const identity = [s.id, s.engine, s.codexThreadId ?? "", s.claudeSessionId ?? "", s.antigravitySessionId ?? "",
     s.codexWorkspace ?? "", s.claudeWorkspace ?? "", s.antigravityWorkspace ?? "",
     settings.provider, settings.accountAlias, settings.model, settings.reasoning, settings.permissionMode, settings.serviceTier];
+  if (settings.fullAccessScope) identity.push(settings.fullAccessScope);
   if (progress) identity.push(s.messages?.length, s.messages?.at(-1)?.at, s.messages?.at(-1)?.content, s.initialGoal ?? "");
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 32);
 }

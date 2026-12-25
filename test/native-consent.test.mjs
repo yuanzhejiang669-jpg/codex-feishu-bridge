@@ -30,6 +30,25 @@ function fixture(deliver) {
   return { client, request, attach, token, answer, replies, unsupported, outgoing, phases };
 }
 const cmd = "item/commandExecution/requestApproval";
+test("H96-03 approval and denial receipts match their own single-use request and actual lifetime", async () => {
+  const messages = [];
+  const prompts = createNativePrompts({ owner: () => true, sendMarkdown: async (_, m) => messages.push(m) });
+  const ask = timeoutMs => prompts.ask({ event: owner, title: "test", details: {}, timeoutMs });
+  const one = ask(60_000), two = ask(31 * 60_000);
+  await tick();
+  const [first, second] = messages.map(m => m.match(/\/approve (\w+)/)[1]);
+  assert.match(messages[0], /最长有效 1 分钟/);
+  assert.match(messages[1], /最长有效 30 分钟/);
+  assert.ok(messages[0].includes(first.slice(-6)));
+  assert.ok(messages[1].includes(second.slice(-6)));
+  const no = prompts.answer(owner, { name: "/deny", rest: second });
+  const yes = prompts.answer(owner, { name: "/approve", rest: first });
+  assert.ok(no.includes("拒绝") && no.includes(second.slice(-6)) && !no.includes(second));
+  assert.ok(yes.includes("允许") && yes.includes(first.slice(-6)) && !yes.includes(first));
+  assert.deepEqual(await Promise.all([one, two]), [true, false]);
+  assert.match(prompts.answer(owner, { name: "/approve", rest: second }), /过期/);
+});
+
 test("native consent: simultaneous fork prompts, origin, only one answer and no approval by a synthetic event", async () => {
   const f = fixture();
   const end = f.attach("t");

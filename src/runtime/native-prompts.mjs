@@ -55,13 +55,15 @@ export function createNativePrompts({ sendMarkdown, owner, ttlMs = 30 * 60_000 }
     const lifetime = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(ttlMs, timeoutMs) : ttlMs;
     timer = setTimeout(cancel, lifetime);
     timer.unref?.();
+    const lifetimeText = lifetime % 60_000 === 0 ? (lifetime / 60_000) + " 分钟" : (lifetime / 1000) + " 秒";
     const instructions = input
       ? "答复一次：" + "\x60/approve " + token + " 你的答复\x60。请勿提交密码、令牌等敏感信息。"
       : "允许一次：\x60/approve " + token + "\x60";
     Promise.resolve().then(() => {
       if (!tickets.has(token) || !valid(entry)) return cancel();
       const message = promptPreview(title) + "\n\n" + wrapCodeBlock(promptPreview(details), "json")
-        + "\n\n" + instructions + "\n拒绝：\x60/deny " + token + "\x60";
+        + "\n\n" + instructions + "\n拒绝：\x60/deny " + token + "\x60"
+        + "\n请求最长有效 " + lifetimeText + "。请核对回执尾号 " + token.slice(-6) + "，未收到回执时请勿重复授权。";
       return sendMarkdown(event.chat_id, message, "native-request-" + token, event.message_id || event.id);
     }).then(result => { if (result === false) finish(false, "delivery"); }, () => finish(false, "delivery"));
     return promise;
@@ -74,7 +76,8 @@ export function createNativePrompts({ sendMarkdown, owner, ttlMs = 30 * 60_000 }
     if (!entry || event?.synthetic || event?.chat_id !== entry.event.chat_id ||
         event?.sender_id !== entry.event.sender_id || !eligible(event)) return expired;
     if (!valid(entry)) { entry.finish(false, "expired"); return expired; }
-    if (command.name === "/deny") { entry.finish(false, "denied"); return "已拒绝本次请求。"; }
+    const receipt = "（请求码尾号 " + token.slice(-6) + "）";
+    if (command.name === "/deny") { entry.finish(false, "denied"); return "已拒绝本次请求。" + receipt; }
     if (command.name !== "/approve") return expired;
     if (entry.input) {
       if (!text?.trim()) return "请在请求码后填写本次答复。";
@@ -82,11 +85,11 @@ export function createNativePrompts({ sendMarkdown, owner, ttlMs = 30 * 60_000 }
       try { answer = entry.parse(text); }
       catch { return "答复格式与原生请求不符，请检查后重新答复。"; }
       entry.finish(answer, "answered");
-      return "已转交本次答复。";
+      return "已转交本次答复。" + receipt;
     }
     if (text?.trim()) return "单次授权只接收请求码。";
     entry.finish(true, "approved");
-    return "已允许本次调用。";
+    return "已允许本次调用。" + receipt;
   }
   return { ask, answer, cancelWhere };
 }

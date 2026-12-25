@@ -5,7 +5,7 @@ const path = require('node:path');
 const test = require('node:test');
 const service = require('../src/main/services/antigravity.cjs');
 const { createManagedBot } = require('../src/main/services/bot-setup.cjs');
-const { previewWorkspaceFactory, createWorkspaceFactoryQueue } = require('../src/main/services/workspace-factory.cjs');
+const { previewWorkspaceFactory, createWorkspaceFactoryQueue, registerFactoryBot } = require('../src/main/services/workspace-factory.cjs');
 const { normalizeProvider, readAccounts, atomicJson, prepareNativeProfile } = require('../../../src/antigravity/configuration.cjs');
 const { acquireOfficialLease } = require('../../../src/antigravity/account-lock.cjs');
 const { inspectClaudeCapabilities, saveClaudeMcp, migrateClaudeCapabilities } = require('../src/main/services/claude-capabilities.cjs');
@@ -93,6 +93,29 @@ test('factory creates exactly five native-engine entries and registration persis
   assert.equal(JSON.parse(fs.readFileSync(explicitDefault.configPath)).antigravity.permissionMode, 'default');
   assert.equal(fs.realpathSync(path.join(config.antigravityHome, 'config', 'skills')), fs.realpathSync(path.join(f.root, 'antigravity-tools', '.agents', 'skills')));
   assert.ok(!JSON.stringify(config).includes('fixture-app-secret'));
+});
+
+test('H96-01 manual creation and saved factory queues retain exactly the original Antigravity grant', async t => {
+  const credentials = { appId: 'cli_fixture123', appSecret: 'fixture-app-secret' };
+  const input = { engine: 'antigravity', providerId: 'official', permissionMode: 'always-proceed' };
+  const direct = await createManagedBot({ ...input, name: 'antigravity-1' }, credentials, fixture(t).options);
+  assert.equal(direct.antigravity.fullAccessScope, 'owner-dialogs');
+  for (const legacy of [true, false]) {
+    const { root, options } = fixture(t);
+    const queue = createWorkspaceFactoryQueue({ ...input, count: 1 }, options);
+    assert.equal(queue.factory.fullAccessScope, 'owner-dialogs');
+    if (legacy) {
+      delete queue.factory.fullAccessScope;
+      fs.writeFileSync(path.join(root, 'workspace-factory.json'), JSON.stringify(queue));
+    }
+    const result = await registerFactoryBot(queue.bots[0].name, {
+      dataRoot: root, registrationOptions: options,
+      registerBot: (raw, setup) => createManagedBot(raw, credentials, setup),
+    });
+    const config = JSON.parse(fs.readFileSync(result.bots[0].createdBot.configPath, 'utf8'));
+    assert.equal(config.antigravity.permissionMode, 'always-proceed');
+    assert.equal(config.antigravity.fullAccessScope, legacy ? undefined : 'owner-dialogs');
+  }
 });
 
 test('native toolset and pending restarts stay separate from Claude', (t) => {

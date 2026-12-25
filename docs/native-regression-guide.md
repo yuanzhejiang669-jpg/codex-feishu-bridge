@@ -2,6 +2,13 @@
 
 适用于维护飞桥的开发者。最高原则见 [AGENTS.md](../AGENTS.md)。先固定版本和证据，再修改。本文与[逐层清单](audit-and-upgrade-checklist.md)配合使用。**运行中的版本与源码工作区分开验收。**
 
+## 0.10.96 反重力权限与审批
+
+1. 运行 `node --test test/v01083-antigravity-and-stability.test.mjs test/native-consent.test.mjs test/v01088-side-sessions.test.mjs`。在桌面端准备随包引擎后，运行 `node --test test/antigravity-engine.test.cjs test/bot-config-editor.test.cjs`。
+2. 使用隔离用户目录、空工作区、回环模型服务和合成凭据。只让工具写本次测试的标记文件。逐一检查旧配置、仅改名称、明确选择、回到默认模式、新旧批量队列和原生规划。不得在真实数据目录试验免审批权限。
+3. 保持第一次模型响应尚未结束，通过 `/steer` 追加标记。分别让主任务、追加后的同一进程、新插问和同一分支追问写入不同文件。比对子进程启动参数、ACP 会话 ID、原生审批次数、输入原文和最终文件。`default` 的模式回报不能单独否定或证明进程开关。
+4. 注入两条待审批请求及另一工具的完成事件。核对卡片数量和回执尾号，逐一允许、拒绝或取消。重放、冒用、过期及等待 fork 期间撤权都不得执行。独立记录真实飞书文字事件与卡片事件。
+
 ## 0.10.95 桌面端独立构建
 
 在全新检出的目录中，先进入 `apps/desktop`，依次执行 `npm ci`、`npm run check`。仓库根目录不要预装依赖。预检会创建 `generated/engine` 并按其锁文件安装生产依赖。反重力渠道校验、模型列表、单会话复用必须使用该副本。核对 `staged-engine-parity.test.cjs` 中 TOML 版本和 ACP 导入测试。随后再单独准备根目录测试环境。不要移除现有工作区的依赖来模拟干净环境。

@@ -140,7 +140,7 @@ async function createAntigravityBot(raw, credentials, options, helpers) {
       { input: credentials.appSecret, profileHome: path.join(options.dataRoot, 'profile-home') });
     profileAdded = true;
     saveRegistrationSecret(transaction, credentials.appSecret, options.encryptSecret);
-    const config = { schemaVersion: 2, ...preview.bot, provider, antigravity: { permissionMode },
+    const config = { schemaVersion: 2, ...preview.bot, provider, antigravity: configuration.withPermissionMode(null, permissionMode, raw.fullAccessScope),
       appId: credentials.appId, state: 'configured', createdAt: new Date().toISOString(), autoStart: false,
       permissionPolicy: require('./permission-policy.cjs').publicPermissionPolicy() };
     atomicJson(path.join(transaction, 'bot.json'), config); fs.mkdirSync(path.dirname(destination), { recursive: true });
@@ -165,7 +165,7 @@ function previewAntigravityFactory(raw, options, existing) {
   if (new Set(bots.map((item) => item.name)).size !== count) throw new Error('名称模板生成重复标识');
   return { factory: { engine: 'antigravity', count, baseIndex, spaceName: raw.spaceName || 'Antigravity', slug: 'antigravity',
     providerId: provider.id, providerReference: provider, model: provider.model, reasoning: provider.reasoning,
-    permissionMode: raw.permissionMode || '', namePattern: raw.namePattern || 'antigravity-{index}', labelPattern: raw.labelPattern || 'Antigravity-{index}',
+    ...configuration.withPermissionMode(null, raw.permissionMode || ''), namePattern: raw.namePattern || 'antigravity-{index}', labelPattern: raw.labelPattern || 'Antigravity-{index}',
     codexHome: path.join(options.dataRoot, 'antigravity-home') }, bots, available: bots.every((item) => !item.conflicts.length) };
 }
 

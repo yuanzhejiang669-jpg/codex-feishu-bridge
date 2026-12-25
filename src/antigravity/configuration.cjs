@@ -8,6 +8,21 @@ const MODES = new Set(['official', 'gemini-api']);
 const { effortToken } = require('../config/native-options.cjs');
 const EFFORTS = new Set(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const NATIVE_MODES = new Set(['default', 'accept-edits', 'auto', 'plan', 'always-proceed']);
+// Earlier desktop versions offered a main-process grant only. A new, explicit
+// selection covers the owner's conversations. Never infer it from an old file.
+const OWNER_DIALOGS = 'owner-dialogs';
+function withPermissionMode(previous, permissionMode, scope = OWNER_DIALOGS) {
+  if (permissionMode !== '' && !NATIVE_MODES.has(permissionMode)) throw new Error('Antigravity 权限模式无效');
+  const next = { ...previous, permissionMode };
+  if (permissionMode === 'always-proceed' && scope === OWNER_DIALOGS) next.fullAccessScope = OWNER_DIALOGS;
+  else delete next.fullAccessScope;
+  return next;
+}
+
+function coversOwnerDialogs(settings) {
+  return settings?.permissionMode === 'always-proceed' && settings.fullAccessScope === OWNER_DIALOGS;
+}
+
 const CURRENT = Object.freeze({ id: 'official', name: '官方 Google 当前账号', mode: 'official', accountId: 'current', model: '', effort: '' });
 
 function catalogPath(dataRoot) { return path.join(dataRoot, 'antigravity-providers.json'); }
@@ -121,5 +136,5 @@ function prepareNativeProfile(geminiDir, provider = {}, options = {}) {
   if (settings.modelProvider !== 'gemini') atomicJson(file, { ...settings, modelProvider: 'gemini' });
   return appDataDir;
 }
-module.exports = { CURRENT, ID, MODES, EFFORTS, NATIVE_MODES, catalogPath, accountCatalogPath, defaultsPath,
+module.exports = { CURRENT, ID, MODES, EFFORTS, NATIVE_MODES, withPermissionMode, coversOwnerDialogs, catalogPath, accountCatalogPath, defaultsPath,
   atomicJson, readJson, readCatalog, readEngineDefaults, writeEngineDefaults, normalizeProvider, selectProvider, readAccounts, assertOfficialAccount, prepareNativeProfile };

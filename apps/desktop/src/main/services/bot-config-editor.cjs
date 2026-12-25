@@ -54,7 +54,7 @@ async function updateManagedBotConfig(input = {}, options = {}) {
       if (mode && !antigravityConfig.NATIVE_MODES.has(mode)) {
         throw new Error(`Antigravity 权限模式无效：${mode}`);
       }
-      next.antigravity = { ...(next.antigravity || {}), permissionMode: mode };
+      next.antigravity = antigravityConfig.withPermissionMode(next.antigravity, mode);
     }
     const targetProviderId = Object.prototype.hasOwnProperty.call(input, "providerId") && input.providerId !== undefined
       ? String(input.providerId || "").trim() || "official"

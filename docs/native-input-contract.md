@@ -1,6 +1,6 @@
 # 原文交付与计划确认契约
 
-适用于 0.10.95，2026-12-25 北京时间核对。版本为 Codex CLI 0.179.0、Claude Code 2.1.355、Antigravity CLI 1.6.3。本机回环使用已安装的 CLI，模型服务、账号、附件和飞书消息均为测试数据。真实服务、正式 Bot 和设备上呈现的结果需要另行验证。
+适用于 0.10.96，2026-12-25 北京时间核对。版本为 Codex CLI 0.179.0、Claude Code 2.1.355、Antigravity CLI 1.6.3。本机回环使用已安装的 CLI，模型服务、账号、附件和飞书消息均为测试数据。真实服务、正式 Bot 和设备上呈现的结果需要另行验证。
 
 ## 哪些文字可以进入用户请求
 
@@ -17,7 +17,7 @@
 | --- | --- | --- | --- |
 | 新建与继续 | `thread/start` 或 `thread/resume` 后 `turn/start` | stream-json 的 user 输入或恢复 UUID | `session/new`、`resume` 或 `load`，再 `session/prompt` |
 | 执行中追加 | `turn/steer` 绑定回合 | 同一在途进程的下一条 user 消息 | 同一会话再次 prompt，跟踪后一个回执 |
-| 主人插问 | 优先临时 fork，继承已核验范围 | 流式入口用无工具、无 MCP 的临时分支，文字和附件均可续接 | 优先在受管会话 fork，不复制主进程免审批开关，不强设 default |
+| 主人插问 | 优先临时 fork，继承已核验范围 | 流式入口用无工具、无 MCP 的临时分支，文字和附件均可续接 | 优先在受管会话 fork。「均完全执行」授权独立进程。旧版仅主进程授权不扩展，不强设 default |
 | 主人计划 | 当前线程 `turn/start` 设置 `collaborationMode.mode=plan`，`developer_instructions: null` | 当前 UUID 使用 `--permission-mode plan`，未指定权限时先读取原生模式，再请求 `set_permission_mode` | 同一 ACP 会话请求 `session/set_mode` 为 `plan`，原工作区与 MCP 配置不变 |
 | 计划答复 | 只按原生 `item/tool/requestUserInput` 的线程、回合、问题 ID 和请求生命周期答复 | 只按原生 `AskUserQuestion` 的原始问题映射文字 | `ask_question` 为 pending 且返回 `end_turn` 时，同会话再交一次文字。只呈现公开问题，不展示原始工具参数 |
 | 计划修改 | 校验最新回合头，原线程只收新增量 | 同一 UUID 的热进程或 `--resume` | 复用或重新打开相同 sessionId，核验实际模式和身份 |

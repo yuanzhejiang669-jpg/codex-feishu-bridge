@@ -62,7 +62,26 @@ test("updateManagedBotConfig switches Antigravity permissionMode and restarts id
   assert.deepEqual(calls, ["stop:antigravity-1", "start:antigravity-1"]);
   const saved = JSON.parse(fs.readFileSync(path.join(root, "managed-bots", "antigravity-1", "bot.json"), "utf8"));
   assert.equal(saved.antigravity.permissionMode, "always-proceed");
+  assert.equal(saved.antigravity.fullAccessScope, "owner-dialogs");
   assert.equal(saved.provider.reasoning, "xhigh");
+});
+
+test("H96-01 legacy main-only Bots require a fresh selection, and switching modes revokes the scope", async t => {
+  const { root } = createFixture(t);
+  const name = "antigravity-1";
+  const file = path.join(root, "managed-bots", name, "bot.json");
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  const options = { dataRoot: root, inspectBots: async () => [{ name, engine: "antigravity", online: false }] };
+  const legacy = { permissionMode: "always-proceed", extra: "keep" };
+  fs.writeFileSync(file, JSON.stringify({ ...read(), antigravity: legacy }));
+  await updateManagedBotConfig({ name, label: "Edited", autoStart: true }, options);
+  assert.deepEqual(read().antigravity, legacy);
+  for (const permissionMode of ["plan", "auto", "accept-edits", "default", ""]) {
+    await updateManagedBotConfig({ name, permissionMode: "always-proceed" }, options);
+    assert.deepEqual(read().antigravity, { ...legacy, fullAccessScope: "owner-dialogs" });
+    await updateManagedBotConfig({ name, permissionMode }, options);
+    assert.deepEqual(read().antigravity, { permissionMode, extra: "keep" });
+  }
 });
 
 test("updateManagedBotConfig queues idle reload when Bot has active runs and never interrupts it", async (t) => {

@@ -1,5 +1,9 @@
 # Antigravity implementation and validation
 
+## Owner dialog grants (2026-12-25)
+
+The explicit setting pairs `permissionMode: "always-proceed"` with `fullAccessScope: "owner-dialogs"`. Only the process option controls this grant. Do not pass it as an ACP mode ID or manufacture an approval response. Revalidate the owner, target and selected scope before submitting a side prompt. Compare permission requests, actual file changes and session IDs as described in the [verification matrix](native-capability-matrix.md).
+
 ## Current protocol verification (2026-12-24)
 
 The working tree targets ACP v1 as observed in agy 1.6.3. Recheck the [current matrix](native-capability-matrix.md) after a CLI upgrade. Body and session evidence come from separate experiments. The 1.5.14 notes below describe an earlier deployment and cannot verify the current installed account, quota, command set or tools.

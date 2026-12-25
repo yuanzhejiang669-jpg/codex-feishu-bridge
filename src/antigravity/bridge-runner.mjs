@@ -341,7 +341,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return { model: session?.modelOverride || defaultModel, provider: provider.id,
       accountAlias: provider.accountId || '', reasoning: session?.reasoningOverride || defaultReasoning,
       requestedReasoning: session?.reasoningOverride || defaultReasoning,
-      permissionMode: bot.antigravity?.permissionMode || '', reasoningMapping: { supported: true, mapped: false }, serviceTier: '' };
+      permissionMode: bot.antigravity?.permissionMode || '',
+      ...(configuration.coversOwnerDialogs(bot.antigravity) && { fullAccessScope: bot.antigravity.fullAccessScope }),
+      reasoningMapping: { supported: true, mapped: false }, serviceTier: '' };
   }
 
   function observedCatalogFor(provider) {
@@ -538,15 +540,22 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     });
   }
 
-  function sideMode(mode) {
-    // always-proceed is a process switch, not an ACP mode. Do not
-    // overwrite a stricter inherited native mode on a fork.
-    return mode === 'always-proceed' ? '' : mode;
+  function ownerSideMode(session, event, selected) {
+    const mode = selected.permissionMode;
+    if (mode !== 'always-proceed') return mode;
+    if (!configuration.coversOwnerDialogs(selected)) return '';
+    // A temporary plan overrides the saved permission without changing it.
+    const chat = event.chat_id;
+    const parent = activeJobs.get(chat) || warmSessions.get(chat) || backgroundSessions.get(chat);
+    if ((parent?.sessionId ?? parent?.session?.id) === session.id &&
+        (parent?.planning || parent?.client?.permissionMode === 'plan' ||
+         parent?.client?.runtime?.modes?.currentModeId === 'plan')) return 'plan';
+    return mode;
   }
 
   function newClient(session, event, onEvent = () => {}, targetOverride = null, readerDir = '', readRoots = [], sidePermission = null, planning = false) {
     const readOnly = Boolean(readerDir);
-    const selected = settings(session);
+    const selected = sidePermission?.selection || settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
     assertOfficialAccount(catalogRoot, provider);
     const apiKey = provider.mode === 'gemini-api' ? process.env[provider.envKey] : '';
@@ -560,12 +569,13 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       appDataDir: target.appDataDir,
       logFile: path.join(config.logDir, 'antigravity-acp.log'),
       provider: { ...provider, apiKey },
-      // Native skip-permissions would bypass both the CLI and ACP callback.
-      permissionMode: readOnly || planning ? 'plan' : sidePermission ? sideMode(selected.permissionMode) : selected.permissionMode,
+      // Only the native process selects permission behavior. Any request
+      // it still sends must go through the original owner decision path.
+      permissionMode: readOnly || planning ? 'plan' : selected.permissionMode,
       additionalDirectories: [...new Set([...(readOnly ? [] : [config.antigravityToolsRoot]), ...readRoots].filter(Boolean))],
       disableMcp: config.disableMcp, totalTimeoutMs: config.codexTimeoutMs,
       idleTimeoutMs: config.codexIdleTimeoutMs,
-      onPermission: sidePermission || ((request) => !readOnly && requestPermission(event, request, null, session)),
+      onPermission: sidePermission?.handle || ((request) => !readOnly && requestPermission(event, request, null, session)),
       onEvent,
       onStarted: (child) => { activeChildren.set(child.pid, { child, label: 'Antigravity CLI' }); },
       onClosed: (child) => { activeChildren.delete(child.pid); },
@@ -592,7 +602,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       selected?.provider || '',
       selected?.model || '',
       selected?.reasoning || '',
-      selected?.permissionMode || '',
+      selected?.permissionMode || '', selected?.fullAccessScope || '',
       target?.geminiDir || '',
       target?.appDataDir || '',
       session?.antigravityWorkspace || config.workspace || '',
@@ -1314,7 +1324,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     let resolveFinished;
     const finished = new Promise((resolve) => { resolveFinished = resolve; });
     const job = {
-      client, mode: 'antigravity', sessionId: session.id, messageId: event.message_id || event.id, startedAt, finished,
+      client, mode: 'antigravity', planning: Boolean(planning), sessionId: session.id, messageId: event.message_id || event.id, startedAt, finished,
       clearGeneration: 0, pendingSteerEntries: [], steerInFlight: null,
       ...(reusedClient ? { pid: client.child?.pid, threadId: session.antigravitySessionId } : {}),
     };
@@ -1649,6 +1659,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       throw Object.assign(new Error('未核验独立请求的主人权限，已拒绝。'), { code: 'SIDE_POLICY' });
     }
     const inheritTools = native && isOwner;
+    const requestMode = inheritTools ? ownerSideMode(session, ownerEvent, selected) : '';
+    const sideSelection = { ...selected, permissionMode: requestMode };
     const uploads = native && isOwner ? sideUploads(selectedFiles) : null;
     const uploadRoots = uploads?.roots || [];
     const selectedTarget = native && sourceId && !session.pendingProviderHandoff &&
@@ -1662,7 +1674,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     const target = canFork ? selectedTarget : { geminiDir: config.antigravityHome,
       appDataDir: provider.mode === 'gemini-api' ? `antigravity-api-${provider.id}` : 'antigravity-cli' };
     const binding = crypto.createHash('sha256').update(JSON.stringify([
-      kind, sessionFingerprint(session, selected, target, acpProcessBinding(session, target, provider)),
+      kind, requestMode, sessionFingerprint(session, selected, target, acpProcessBinding(session, target, provider)),
       ownerEvent?.chat_id, ownerEvent?.sender_id,
     ])).digest('hex');
     const reusable = native && isOwner && !session.pendingProviderHandoff;
@@ -1675,12 +1687,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     let deniedPermission = '';
     const side = {
       id: sideId, signal, kind,
-      // A process-wide grant is not a per-session mode. Explain the
-      // difference on the actual ACP ticket, not on every successful reply.
-      separateGrant: inheritTools && selected.permissionMode === 'always-proceed',
+      separateGrant: inheritTools && selected.permissionMode === 'always-proceed' && !requestMode,
       valid: () => !signal.aborted && !client?.stopped && !client?.closed &&
         ownerEvent?.chat_type === 'p2p' && isOwnerDm?.(ownerEvent.chat_id, ownerEvent) === true &&
-        (!isCurrent || isCurrent()),
+        (!isCurrent || isCurrent()) &&
+        (!inheritTools || requestMode === ownerSideMode(session, ownerEvent, settings(session))),
       denied: code => { deniedPermission = code; },
     };
     function permissionError(cause) {
@@ -1720,7 +1731,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         // Preserve the ACP permission boundary. Only the verified owner may
         // approve this call, never an unselected upload or an ambiguous read.
         const unsafeRead = decision === 'deny' && (/^read_file$/i.test(tool.name) || /^read$/i.test(tool.kind));
-        if ((safeRead || (inheritTools && selected.permissionMode !== 'plan')) && !unsafeRead && !protectedKey &&
+        if ((safeRead || (inheritTools && requestMode !== 'plan')) && !unsafeRead && !protectedKey &&
             decision !== 'unselected' && ownerEvent.sender_id && tool.toolCallId && request.sessionId === temporaryId) {
           if (!request.options?.some(option => option.kind === 'allow_once')) {
             side.denied('SIDE_APPROVAL_UNSUPPORTED');
@@ -1755,8 +1766,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         return JSON.parse(stdout)?.command?.data;
       }
       const workspace = session.antigravityWorkspace || config.workspace;
+      const sidePermission = { selection: sideSelection, handle: sidePermissionHandler };
       if (inheritTools) {
-        client = newClient(session, ownerEvent, report, target, '', uploadRoots, sidePermissionHandler);
+        if (!side.valid()) throw Object.assign(new Error('插问身份或权限已变化'), { code: 'SIDE_POLICY' });
+        client = newClient(session, ownerEvent, report, target, '', uploadRoots, sidePermission);
       } else {
         // The explicit text-only utilities have no workspace grant. ACP
         // 1.6.3 has no per-session tools=[] switch. The profile contains
@@ -1773,7 +1786,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             return stop();
           }
           report(item);
-        }, target, readerDir, [], sidePermissionHandler);
+        }, target, readerDir, [], sidePermission);
       }
       clients.add(client);
       signal.addEventListener('abort', stop, { once: true });
@@ -1783,7 +1796,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       onProgress?.(continuation || forkFrom ? 'restoring' : 'connecting');
       const literal = inheritTools && typeof sideInput === 'string';
       const opened = await client.openSession({ sessionId: continuation?.id || '', forkFrom, mcpServers,
-        mode: inheritTools ? sideMode(selected.permissionMode) : '',
+        // always-proceed is a process option, never a session/set_mode ID.
+        mode: requestMode === 'always-proceed' ? '' : requestMode,
         model: selected.model, effort: selected.reasoning });
       if (continuation && opened.sessionId !== continuation.id) throw new Error('独立会话的来源或权限校验未通过');
       temporaryId = opened.sessionId;
@@ -2156,7 +2170,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         '`/model effort <强度|clear>` / `/effort <强度|clear>` — 独立切换或清除思考强度',
         '`/model save [模型ID] [强度]` / `/model save effort <强度>` — 保存为全部 Antigravity Bot 引擎默认',
         '`/model clear` — 恢复 Antigravity 引擎默认模型与强度',
-        '`/mode [always-proceed|auto|accept-edits|default|plan]` — 查看或切换工具执行授权模式',
+        '`/mode [always-proceed|auto|accept-edits|default|plan]` — 查看或切换工具执行授权模式。完全执行包含主会话、追加要求和本人私聊插问。',
         '`/steer <补充指令>` — 任务运行中追加要求，并入当前这一轮，做完手头这一步后读取',
         '`/stop` / `/stopall` — 停止当前任务或后台等待唤醒会话',
         '`/queue` / `/clearqueue [all]` / `/clearqueueall` — 查看或清空等待队列',
@@ -2991,16 +3005,28 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
     if (command.name === '/mode') {
       const value = command.rest.trim();
-      if (!value) { await reply(`当前权限模式：\`${settings(session).permissionMode || '原生默认'}\`\n可选：\`always-proceed\`、\`auto\`、\`accept-edits\`、\`default\`、\`plan\``); return true; }
+      if (!value) {
+        const selected = settings(session);
+        const scope = selected.permissionMode !== 'always-proceed' ? '' : configuration.coversOwnerDialogs(selected)
+          ? '（主会话、追加要求和本人私聊插问）'
+          : '（旧版仅主进程。重新选择完全执行后也适用于本人私聊插问。）';
+        await reply(`当前权限模式：\`${selected.permissionMode || '原生默认'}\`${scope}\n可选：\`always-proceed\`、\`auto\`、\`accept-edits\`、\`default\`、\`plan\``);
+        return true;
+      }
+      if (value === 'always-proceed' && (event.synthetic || !event.sender_id || event.chat_type !== 'p2p' ||
+          !(isOwnerDm ? isOwnerDm(event.chat_id, event) === true : isOwnerDmContext(accessCtx)))) {
+        throw new Error('仅允许已核验的主人在私聊中选择完全执行');
+      }
       if (!NATIVE_MODES.has(value)) throw new Error('支持 always-proceed、auto、accept-edits、default、plan');
       if (activeJobs.has(event.chat_id)) throw new Error('当前任务仍在运行');
       if (!config.antigravityBotConfig) throw new Error('当前 Bot 没有可写的默认配置路径');
       await retireWarmSession(event.chat_id, 'mode-change');
       await retireBackgroundSession(event.chat_id, 'mode-change', { interrupt: true, flush: true });
       persistBotConfig((bot) => {
-        bot.antigravity = { ...bot.antigravity, permissionMode: value };
+        bot.antigravity = configuration.withPermissionMode(bot.antigravity, value);
       });
-      await reply(`已选择权限模式 \`${value}\`（下轮由 CLI 确认）`); return true;
+      const scope = value === 'always-proceed' ? '，适用于主会话、追加要求和本人私聊插问' : '';
+      await reply(`已选择权限模式 \`${value}\`${scope}（下轮由 CLI 确认）`); return true;
     }
     // Advertised native slash commands and Skills are handled by the regular task queue.
     return false;

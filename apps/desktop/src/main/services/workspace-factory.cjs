@@ -236,6 +236,8 @@ async function registerFactoryBot(name, options, onProgress = () => {}) {
   try {
     const registrationInput = ['claude', 'antigravity'].includes(state.factory.engine)
       ? { ...bot, provider: state.factory.providerReference, permissionMode: state.factory.permissionMode } : bot;
+    // Queues created before the owner-dialog grant retain the old scope.
+    if (state.factory.engine === 'antigravity') registrationInput.fullAccessScope = state.factory.fullAccessScope || '';
     const created = await options.registerBot(registrationInput, options.registrationOptions, (progress) => {
       onProgress({ ...progress, botName: bot.name, botLabel: bot.label });
     });

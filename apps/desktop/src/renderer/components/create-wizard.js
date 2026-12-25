@@ -222,11 +222,12 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
         <select class="select" id="wiz-perm" name="permissionMode">
           <option value="" selected>沿用 Antigravity 设置</option>
           <option value="auto">原生自动审批（需 CLI 支持）</option>
-          <option value="always-proceed">完全授权（always-proceed）</option>
+          <option value="always-proceed">均完全执行（主会话、追加要求、本人私聊插问）</option>
           <option value="default">交互审批（default）</option>
           <option value="accept-edits">自动接受编辑（accept-edits）</option>
           <option value="plan">只规划（plan）</option>
         </select>
+        <span class="field-hint">均完全执行允许直接运行命令和修改共享工作区文件。计划模式和原生强制审批仍生效。</span>
       </div>
     `;
   }

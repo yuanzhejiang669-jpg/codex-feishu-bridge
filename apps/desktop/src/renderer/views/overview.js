@@ -31,7 +31,8 @@ export function renderOverview(container, actions = {}) {
   const codexRuntime = state.codex || {};
   const claudeRuntime = state.claude || {};
   const agyRuntime = state.antigravity || {};
-  const agyFullAuth = agyBots.length > 0 && agyBots.every((b) => b.antigravity?.permissionMode === "always-proceed");
+  const agyFullAuth = agyBots.length > 0 && agyBots.every((b) =>
+    b.antigravity?.permissionMode === "always-proceed" && b.antigravity.fullAccessScope === "owner-dialogs");
   const claudeFullAuth = claudeBots.length > 0 && claudeBots.every((b) => b.claude?.permissionMode === "bypassPermissions");
 
   const codexProviderText = state.providerCatalog?.selectedId
@@ -112,7 +113,7 @@ export function renderOverview(container, actions = {}) {
           <span class="engine-meta-k">账号 / 渠道</span>
           <span class="engine-meta-v" title="${escapeHtml(agyActiveAccount)}">${escapeHtml(agyActiveAccount)} · ${agyProviderCount} 渠道</span>
           <span class="engine-meta-k">授权策略</span>
-          <span class="engine-meta-v">${agyFullAuth ? "完全授权 (always-proceed)" : "按 Bot 与原生设置"}</span>
+          <span class="engine-meta-v">${agyFullAuth ? "均完全执行（含本人私聊插问）" : "按 Bot 与原生设置"}</span>
           <span class="engine-meta-k">MCP / Skills</span>
           <span class="engine-meta-v">${activeMcpCount(state.antigravityCapabilities?.mcpServers)} 活跃 MCP · ${(state.antigravityCapabilities?.skills || []).length} Skills</span>
         </div>

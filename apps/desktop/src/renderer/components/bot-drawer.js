@@ -259,13 +259,14 @@ function renderConfigTab(bot, state) {
 
   if (engine === "antigravity") {
     const currentMode = bot.antigravity?.permissionMode || "";
+    const legacyGrant = currentMode === "always-proceed" && bot.antigravity?.fullAccessScope !== "owner-dialogs";
     const providers = state?.antigravityConfiguration?.providers || [];
     const currentProviderId = bot.provider?.id || "official";
     const currentModel = bot.provider?.model || "";
     const currentReasoning = bot.provider?.reasoning || "";
     const modeOptions = [
       ["", "沿用 Antigravity 设置"], ["auto", "原生自动审批（需 CLI 支持）"],
-      ["always-proceed", "主进程完全授权（always-proceed）"],
+      ["always-proceed", "均完全执行（主会话、追加要求、本人私聊插问）"],
       ["default", "交互审批（default · 敏感工具需飞书内 /approve）"],
       ["accept-edits", "自动接受编辑（accept-edits）"],
       ["plan", "只规划（plan）"],
@@ -274,9 +275,10 @@ function renderConfigTab(bot, state) {
       <div class="field">
         <label for="cfg-perm-mode">工具授权模式</label>
         <select class="select" id="cfg-perm-mode" name="permissionMode">
-          ${modeOptions.map(([val, text]) => `<option value="${escapeHtml(val)}" ${val === currentMode ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}
+          ${legacyGrant ? '<option disabled hidden selected>旧版授权仅限主进程，重新选择可更新</option>' : ""}
+          ${modeOptions.map(([val, text]) => `<option value="${escapeHtml(val)}" ${!legacyGrant && val === currentMode ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}
         </select>
-        <span class="field-hint">修改后若 Bot 空闲会自动平滑重启生效；若有在途任务则加入空闲重载队列。</span>
+        <span class="field-hint">均完全执行允许直接运行命令和修改共享工作区文件。计划模式和原生强制审批仍生效。修改后将在 Bot 空闲时重载。</span>
       </div>
     `;
     providerSection = `
@@ -918,7 +920,12 @@ export function renderBotDrawer() {
       const prov = form.querySelector("#cfg-provider");
       const model = form.querySelector("#cfg-model");
       const reasoning = form.querySelector("#cfg-reasoning");
-      if (perm) payload.permissionMode = perm.value;
+      // A saved main-only grant requires a fresh selection. Saving a label,
+      // or a stale drawer after revocation, must not grant tool access.
+      const option = perm?.selectedOptions?.[0];
+      if (perm && (engine === "claude" || (option && !option.disabled && !option.defaultSelected))) {
+        payload.permissionMode = perm.value;
+      }
       if (prov && prov.value) payload.providerId = prov.value;
       if (model) payload.model = model.value.trim();
       if (reasoning) payload.reasoning = reasoning.value;

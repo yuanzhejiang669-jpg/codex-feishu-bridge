@@ -542,7 +542,10 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       const callbacks = {
         selectedFiles,
         isCurrent: () => running.get(job.id) === job && allowed(event) && job.matches(current(event)),
-        onApproval: waiting => { job.approvals = (job.approvals || 0) + (waiting ? 1 : -1); },
+        onApproval: waiting => {
+          job.approvals = Math.max(0, (job.approvals || 0) + (waiting ? 1 : -1));
+          job.progress.update(job.progress.phase, true);
+        },
         attachments,
         onProgress: job.progress.update, onTool: job.onTool,
         onAttachments: label => { job.attachmentDelivery = label; },
@@ -654,6 +657,11 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const steps = ["btw", "plan"].includes(kind) ? createSideSteps(config) : null;
     const resultViewFor = view => steps ? steps.decorate(view, true) : view;
     const viewFor = status => {
+      // Other tools may report progress while one or more decisions are pending.
+      if (job.approvals > 0) {
+        const pending = "待处理的原生请求 " + job.approvals + " 项，请核对请求码和回执尾号。";
+        status = job.question ? { ...status, note: status.note + "\n" + pending } : { ...status, field: pending };
+      }
       const view = waitingCard(event, job.id, label, kind === "btw"
         ? { ...status, note: status.note + "\n插问编号 " + job.id } : status);
       return steps ? steps.decorate(view) : view;
