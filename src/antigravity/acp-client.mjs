@@ -1,23 +1,19 @@
+import { scheduleTimeout, cancelTimeout } from "../runtime/duration-timer.mjs";
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import configuration from './configuration.cjs';
+import { checkNativeMcpOff } from './mcp.mjs';
 import { applyModelSelection } from './model-selection.mjs';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
-import { redactSecrets } from '../logging/secret-values.mjs';
-import { formatDemotedVisionNotice, mediaMimeType, partitionVisionAttachments, verifiedBinaryFormat } from '../attachments/vision-guard.mjs';
-import { binaryEncoder } from '../attachments/native-upload.mjs';
+import { redactDiagnostics } from '../logging/secret-values.mjs';
+import { mediaMimeType, partitionVisionAttachments, verifiedBinaryFormat } from '../attachments/vision-guard.mjs';
+import { binaryEncoder, isOwnerUpload, uniqueUploads } from '../attachments/native-upload.mjs';
 import { attachmentSummary } from '../attachments/delivery.mjs';
 
-export const DEFAULT_MAX_LINE_BYTES = 128 * 1024 * 1024;
-export const MAX_ALLOWED_LINE_BYTES = 450 * 1024 * 1024;
-
-function resolveMaxLineBytes(value) {
-  const envRaw = process.env.CODEX_FEISHU_ANTIGRAVITY_MAX_LINE_BYTES;
-  const parsed = Number(value ?? (envRaw ? Number(envRaw) : DEFAULT_MAX_LINE_BYTES));
-  const candidate = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_LINE_BYTES;
-  return Math.min(MAX_ALLOWED_LINE_BYTES, Math.max(64 * 1024, Math.floor(candidate)));
-}
+import { createNativeJsonl, lineLimit } from "../runtime/native-jsonl.mjs";
+export { DEFAULT_MAX_LINE_BYTES, MAX_ALLOWED_LINE_BYTES } from "../runtime/native-jsonl.mjs";
 
 export function antigravityArguments({ geminiDir, appDataDir = 'antigravity-cli', logFile, additionalDirectories = [], permissionMode = 'default', sideReader = false } = {}) {
   const args = ['acp', '--process-per-session'];
@@ -41,89 +37,117 @@ export function antigravityEnvironment(environment, provider = {}) {
   return env;
 }
 
-function formatAntigravityMediaNotice(files = []) {
-  const mediaEntries = files.filter(({ attachment }) => (
-    attachment?.path && (attachment.type === 'video' || attachment.type === 'audio')
-  ));
-  if (!mediaEntries.length) return '';
-  const lines = mediaEntries.map(({ attachment }, index) => {
-    const filename = attachment.fileName || attachment.name || path.basename(attachment.path);
-    const sizeMb = Number(attachment.sizeBytes || 0) > 0
-      ? `${(Number(attachment.sizeBytes) / (1024 * 1024)).toFixed(1)} MB`
-      : '';
-    const meta = [attachment.type, attachment.duration || '', sizeMb].filter(Boolean).join(', ');
-    return `${index + 1}. ${filename}: ${attachment.path}${meta ? ` (${meta})` : ''}`;
-  });
-  return [
-    '[本地媒体附件] 下列路径对应已下载的原件。缺少内嵌内容且权限允许时可尝试 read_file。请以实际读取结果为准，不要从路径推测内容。',
-    ...lines,
-  ].join('\n');
-}
-
 export function acpPromptCapabilities(client) {
   const caps = client?.runtime?.agentCapabilities || client?.runtime?.agent_capabilities;
   return caps?.promptCapabilities || caps?.prompt_capabilities || {};
 }
 
+export function acpAttachmentOptions(client) {
+  return {
+    promptCapabilities: acpPromptCapabilities(client),
+    version: client?.runtime?.agentInfo?.version ?? client?.runtime?.agent_info?.version,
+  };
+}
+
+// ACP does not advertise these limits. Local agy 1.6.3 rejects the entire
+// prompt at 20 MiB + 1 per block or 30 MiB + 1 combined (decoded bytes).
+// Keep original order and link only the items that would not fit. Do not
+// assume that another version has the same limits, or retry model requests.
+function inlineBudget(version) {
+  let used = 0;
+  return bytes => {
+    if (version !== '1.6.3') return '';
+    if (bytes > 20 * 1024 * 1024) return '，超出单件直传上限 20 MiB';
+    if (bytes + used > 30 * 1024 * 1024) return '，超出合计直传上限 30 MiB';
+    used += bytes;
+    return '';
+  };
+}
+
 export function antigravityContent(text, attachments = [], options = {}) {
+  attachments = uniqueUploads(attachments);
   const capabilities = options.promptCapabilities || {};
-  const { inlineImages, demotedImages, files, limits } = partitionVisionAttachments(attachments,
-    { ...options, engine: 'antigravity', imagesSupported: capabilities.image !== false });
+  const { inlineImages, demotedImages } = partitionVisionAttachments(attachments,
+    { ...options, engine: 'antigravity', imagesSupported: capabilities.image === true });
   const modes = new Map();
-  const demotedNotice = formatDemotedVisionNotice(demotedImages, limits);
-  const mediaNotice = formatAntigravityMediaNotice(files);
-  const combinedText = [text, mediaNotice, demotedNotice].filter(Boolean).join('\n\n');
-  const content = combinedText ? [{ type: 'text', text: combinedText }] : [];
+  const content = text ? [{ type: 'text', text }] : [];
   const encode = binaryEncoder();
-  for (const { attachment, mimeType } of inlineImages) {
-    modes.set(attachment, '原生图片');
-    content.push({ type: 'image', mimeType, data: encode(attachment) });
-  }
-  for (const { attachment } of files) {
+  const pictures = new Map(inlineImages.map(item => [item.attachment, item]));
+  const reserve = inlineBudget(options.version);
+  const inlinePaths = [];
+  for (const attachment of attachments) {
+    if (!attachment?.path) continue;
+    const picture = pictures.get(attachment);
     const filename = attachment.fileName || attachment.name || path.basename(attachment.path);
-    const mimeType = attachment.mimeType || mediaMimeType(attachment.path) || mediaMimeType(filename);
-    const binary = verifiedBinaryFormat(attachment);
-    if (binary?.kind === 'audio' && capabilities.audio === true) {
+    const uri = pathToFileURL(path.resolve(attachment.path)).href;
+    const binary = picture ? null : verifiedBinaryFormat(attachment);
+    const audio = binary?.kind === 'audio' && capabilities.audio === true;
+    const embedded = binary && (binary.mimeType === 'application/pdf' || binary.kind === 'video') &&
+      (capabilities.embeddedContext === true || capabilities.embedded_context === true);
+    const reason = picture || audio || embedded ? reserve(picture?.size ?? statSync(attachment.path).size) : '';
+    if (!reason && picture) {
+      modes.set(attachment, '原生图片');
+      content.push({ type: 'image', mimeType: picture.mimeType, data: encode(attachment) });
+    } else if (!reason && audio) {
       modes.set(attachment, '原生音频');
       content.push({ type: 'audio', mimeType: binary.mimeType, data: encode(attachment) });
-      continue;
-    }
-    if (binary && (binary.mimeType === 'application/pdf' || binary.kind === 'video') &&
-        (capabilities.embeddedContext === true || capabilities.embedded_context === true)) {
-      const nativeMime = ({ 'video/quicktime': 'video/mov', 'video/x-msvideo': 'video/avi' })[binary.mimeType] || binary.mimeType;
+    } else if (!reason && embedded) {
+      const mimeType = ({ 'video/quicktime': 'video/mov', 'video/x-msvideo': 'video/avi' })[binary.mimeType] || binary.mimeType;
       modes.set(attachment, binary.kind === 'video' ? '原生视频' : '原生文档');
-      content.push({ type: 'resource', resource: { uri: pathToFileURL(path.resolve(attachment.path)).href,
-        mimeType: nativeMime, blob: encode(attachment) } });
+      content.push({ type: 'resource', resource: { uri, mimeType, blob: encode(attachment) } });
+    } else {
+      const mimeType = picture?.mimeType || binary?.mimeType || attachment.mimeType || mediaMimeType(attachment.path) || mediaMimeType(filename);
+      modes.set(attachment, '原生引用，ACP 传路径' + reason);
+      content.push({ type: 'resource_link', uri, name: filename, ...(mimeType ? { mimeType } : {}) });
       continue;
     }
-    content.push({
-      type: 'resource_link',
-      uri: pathToFileURL(path.resolve(attachment.path)).href,
-      name: filename,
-      ...(mimeType ? { mimeType } : {}),
-    });
+    // agy 1.6.3 omits editable paths from image/audio and strips the
+    // embedded resource URI on the model request. Links keep their own
+    // path. Keep the command first and never duplicate the file content.
+    if (options.version === '1.6.3' && isOwnerUpload(attachment)) inlinePaths.push(attachment.path);
   }
-  options.onAttachments?.(attachmentSummary(attachments, modes, options));
+  if (inlinePaths.length) content.push({ type: 'text', text: JSON.stringify({ attachmentPaths: inlinePaths }) });
+  options.onAttachments?.(attachmentSummary(attachments, modes, { ...options, demotedImages }));
   return content.length ? content : [{ type: 'text', text: '(attachment only)' }];
 }
 
 export function safeMessage(value, secrets = []) {
-  let text = redactSecrets(value);
+  let text = redactDiagnostics(value);
   for (const secret of secrets) if (secret) text = text.split(secret).join('[redacted]');
   // CLI diagnostics may contain a transport token acquired by the CLI itself.
   return text.replace(/Bearer\s+[^\s"\\]+/gi, 'Bearer [redacted]').slice(-3000);
 }
 
+// Antigravity 1.6.3 checkpoints the parent SQLite WAL during session/fork.
+// Two workers cloning the same trajectory can return TRAJ_STORAGE_V1_BUSY.
+// Protect only that RPC, not initialization, model selection or prompting.
+const forkTails = new Map();
+async function forkWhenAvailable(client, sessionId, send) {
+  const root = path.resolve(client.geminiDir || '.', client.appDataDir || 'antigravity-cli');
+  const key = JSON.stringify([process.platform === 'win32' ? root.toLowerCase() : root, sessionId]);
+  const previous = forkTails.get(key);
+  const stopped = () => { throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' }); };
+  const invoke = () => client.closed || client.stopped || client.closeTimer ? stopped() : send();
+  const result = previous ? previous.then(invoke) : invoke();
+  const release = () => { if (forkTails.get(key) === tail) forkTails.delete(key); };
+  // Cancellation can return immediately but must never let the next waiter
+  // jump ahead of the still-running clone. Neither success nor error retries.
+  const tail = result.then(release, release);
+  forkTails.set(key, tail);
+  return previous ? Promise.race([result, client.closedPromise.then(stopped)]) : result;
+}
+
 export class AntigravityAcpClient {
   constructor({ command, cwd, geminiDir, appDataDir, logFile, provider, environment = process.env,
     additionalDirectories = [], permissionMode = 'default', sideReader = false, spawnProcess = spawn,
-    requestTimeoutMs = 60_000, idleTimeoutMs = 60 * 60_000, maxLineBytes = undefined,
+    disableMcp = false, totalTimeoutMs = 0, requestTimeoutMs = 60_000, idleTimeoutMs = 0, maxLineBytes = undefined,
     onEvent = () => {}, onPermission = async () => false, onStarted = () => {}, onClosed = () => {} } = {}) {
     Object.assign(this, { command, cwd, geminiDir, appDataDir, logFile, provider, environment, additionalDirectories,
-      permissionMode, sideReader, spawnProcess, requestTimeoutMs, idleTimeoutMs, onEvent, onPermission, onStarted, onClosed });
-    this.pending = new Map(); this.permissions = new Map(); this.pendingTools = new Set(); this.nextId = 1;
-    this.lineChunks = []; this.lineByteLength = 0;
-    this.maxLineBytes = resolveMaxLineBytes(maxLineBytes);
+      permissionMode, sideReader, spawnProcess, disableMcp, totalTimeoutMs, requestTimeoutMs, idleTimeoutMs, onEvent, onPermission, onStarted, onClosed });
+    this.pending = new Map(); this.permissions = new Map(); this.pendingTools = new Set(); this.pendingQuestions = new Set(); this.nextId = 1;
+    this.maxLineBytes = lineLimit(maxLineBytes ?? process.env.CODEX_FEISHU_ANTIGRAVITY_MAX_LINE_BYTES);
+    this.frames = createNativeJsonl("antigravity", this.maxLineBytes, bytes =>
+      this.onEvent({ type: 'protocol_warning', bytes, message: 'CLI 返回了非协议诊断行' }));
     this.stderr = ''; this.closed = false; this.stopped = false;
     this.replaying = false; this.sessionId = ''; this.text = ''; this.runtime = {};
     this.closedPromise = new Promise((resolve) => { this.resolveClosed = resolve; });
@@ -136,6 +160,13 @@ export class AntigravityAcpClient {
 
   request(method, params = {}, timeoutMs = this.requestTimeoutMs) {
     if (this.closed) return Promise.reject(new Error('Antigravity 已退出'));
+    if (method === 'session/fork' && params?.sessionId) {
+      return forkWhenAvailable(this, params.sessionId, () => this.sendRequest(method, params, timeoutMs));
+    }
+    return this.sendRequest(method, params, timeoutMs);
+  }
+
+  sendRequest(method, params, timeoutMs) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const armTimer = () => (timeoutMs > 0 ? setTimeout(() => {
@@ -161,9 +192,9 @@ export class AntigravityAcpClient {
   }
 
   activity() {
-    clearTimeout(this.idleTimer);
+    cancelTimeout(this.idleTimer);
     if (this.idleTimeoutMs > 0 && !this.permissions.size && this.turnActive) {
-      this.idleTimer = setTimeout(() => {
+      this.idleTimer = scheduleTimeout(() => {
         this.timeoutError = Object.assign(new Error('Antigravity 长时间没有返回进展'), { code: 'ANTIGRAVITY_TIMEOUT' });
         this.close();
       }, this.idleTimeoutMs);
@@ -177,6 +208,7 @@ export class AntigravityAcpClient {
     this.appDataDir = configuration.prepareNativeProfile(this.geminiDir, this.provider, {
       officialAppDataDir: this.appDataDir,
     });
+    if (this.disableMcp) checkNativeMcpOff(this);
     this.child = this.spawnProcess(this.command, antigravityArguments(this), {
       cwd: this.cwd, env: antigravityEnvironment(this.environment, this.provider),
       ...(process.platform !== 'win32' ? { detached: true } : {}),
@@ -189,11 +221,7 @@ export class AntigravityAcpClient {
     this.child.once('error', (error) => this.fail(error));
     this.child.once('close', (code, signal) => {
       this.closed = true;
-      if (this.lineByteLength > 0 && this.lineByteLength <= this.maxLineBytes) {
-        const tail = Buffer.concat(this.lineChunks, this.lineByteLength).toString('utf8').trim();
-        if (tail) this.processLine(tail);
-      }
-      this.lineChunks = []; this.lineByteLength = 0;
+      this.read(null);
       this.fail(this.timeoutError || Object.assign(new Error(this.stopped ? 'Antigravity 已停止' : safeMessage(this.stderr) || `Antigravity 退出 (${code ?? signal})`), { code: this.stopped ? 'USER_STOP' : 'ANTIGRAVITY_EXIT' }));
       this.onClosed(this.child);
       clearTimeout(this.closeTimer); this.resolveClosed();
@@ -209,49 +237,17 @@ export class AntigravityAcpClient {
   }
 
   read(chunk) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk || ''), 'utf8');
-    let offset = 0;
-    while (offset < buf.length) {
-      const nl = buf.indexOf(0x0a, offset);
-      if (nl < 0) {
-        const tail = offset === 0 ? buf : buf.subarray(offset);
-        this.lineChunks.push(tail);
-        this.lineByteLength += tail.length;
-        if (this.lineByteLength > this.maxLineBytes) {
-          this.lineChunks = []; this.lineByteLength = 0;
-          this.fail(new Error(`Antigravity 单条事件超过上限 (${this.maxLineBytes} bytes)`));
-          void this.close();
-          return;
-        }
-        return;
-      }
-      const segment = buf.subarray(offset, nl);
-      offset = nl + 1;
-      const totalBytes = this.lineByteLength + segment.length;
-      if (totalBytes > this.maxLineBytes) {
-        this.lineChunks = []; this.lineByteLength = 0;
-        this.fail(new Error(`Antigravity 单条事件超过上限 (${this.maxLineBytes} bytes)`));
-        void this.close();
-        return;
-      }
-      if (totalBytes === 0) {
-        this.lineChunks = []; this.lineByteLength = 0;
-        continue;
-      }
-      const rawLine = this.lineChunks.length
-        ? Buffer.concat([...this.lineChunks, segment], totalBytes)
-        : segment;
-      this.lineChunks = []; this.lineByteLength = 0;
-      const line = rawLine.toString('utf8').trim();
-      if (!line) continue;
-      this.processLine(line);
+    if (this.protocolError) return;
+    try {
+      for (const message of this.frames.read(chunk)) this.processMessage(message);
+    } catch (error) {
+      this.protocolError = error;
+      this.fail(error);
+      if (!this.closed) void this.close();
     }
   }
 
-  processLine(line) {
-    let message;
-    try { message = JSON.parse(line); }
-    catch { this.onEvent({ type: 'protocol_warning', message: '忽略了一条非 JSON 的 CLI 输出' }); return; }
+  processMessage(message) {
     this.activity();
     if (message.method) {
       if (message.id != null) void this.handleRequest(message);
@@ -261,8 +257,13 @@ export class AntigravityAcpClient {
       }
     } else if (this.pending.has(message.id)) {
       const pending = this.pending.get(message.id); this.pending.delete(message.id); clearTimeout(pending.timer);
-      if (message.error) pending.reject(Object.assign(new Error(safeMessage(message.error.message, [this.provider?.apiKey])), { rpcCode: message.error.code, code: 'ANTIGRAVITY_RPC_ERROR' }));
-      else pending.resolve(message.result);
+      if (message.error) {
+        const text = safeMessage(message.error.message, [this.provider?.apiKey]);
+        const forkFailure = pending.method === 'session/fork' && /TRAJ_STORAGE_V1_BUSY|failed to fork trajectory/i.test(text);
+        pending.reject(Object.assign(new Error(text), {
+          rpcCode: message.error.code, code: forkFailure ? 'ANTIGRAVITY_FORK_FAILED' : 'ANTIGRAVITY_RPC_ERROR',
+        }));
+      } else pending.resolve(message.result);
     }
   }
 
@@ -272,27 +273,35 @@ export class AntigravityAcpClient {
       return;
     }
     const params = message.params || {};
-    if (this.stopped || this.closed || this.replaying ||
-        (params.sessionId && this.sessionId && params.sessionId !== this.sessionId)) {
+    if (this.stopped || this.closed || this.replaying || !this.sessionId || params.sessionId !== this.sessionId) {
       try { this.write({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'cancelled' } } }); } catch {}
       return;
     }
-    if (this.permissionMode === 'always-proceed') {
-      const option = (params.options || []).find((item) => item.kind === 'allow_always')
-        || (params.options || []).find((item) => item.kind === 'allow_once');
-      const outcome = option && !this.stopped ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' };
-      try { this.write({ jsonrpc: '2.0', id: message.id, result: { outcome } }); } catch {}
-      return;
-    }
-    let cancel;
-    const cancelled = new Promise((resolve) => { cancel = () => resolve(false); });
-    this.permissions.set(message.id, cancel); clearTimeout(this.idleTimer);
+    // ACP only asks for decisions still pending after native policy.
+    // Never enlarge a one-shot request into allow_always.
+    if (this.permissions.has(message.id)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancelled = new Promise(resolve => signal.addEventListener('abort', () => resolve(false), { once: true }));
+    this.permissions.set(message.id, () => controller.abort());
+    cancelTimeout(this.idleTimer);
     let outcome = { outcome: 'cancelled' };
     try {
-      const approved = await Promise.race([Promise.resolve().then(() => this.onPermission(params)), cancelled]);
-      const kind = approved ? 'allow_once' : 'reject_once';
-      const option = (params.options || []).find((item) => item.kind === kind);
-      if (option && !this.stopped) outcome = { outcome: 'selected', optionId: option.optionId };
+      const options = Array.isArray(params.options) ? params.options : [];
+      const unique = kind => {
+        const offered = options.filter(item => item?.kind === kind);
+        const id = offered[0]?.optionId;
+        return offered.length === 1 && typeof id === 'string' && id && options.filter(o => o?.optionId === id).length === 1 ? id : '';
+      };
+      const once = unique('allow_once');
+      if (!once) this.onEvent({ type: 'permission_unavailable', sessionId: this.sessionId });
+      const approved = Boolean(once) && await Promise.race([
+        Promise.resolve().then(() => !signal.aborted && this.onPermission({ ...params, signal })), cancelled,
+      ]);
+      const optionId = approved === true ? once : unique('reject_once');
+      if (optionId && !signal.aborted && !this.stopped && !this.closed && this.sessionId === params.sessionId) {
+        outcome = { outcome: 'selected', optionId };
+      }
     } catch {}
     finally {
       this.permissions.delete(message.id); this.activity();
@@ -301,20 +310,39 @@ export class AntigravityAcpClient {
   }
 
   handleNotification(message) {
+    if (message.method === '$/cancel_request') {
+      // Only the originating ACP connection may revoke this request. The
+      // AbortSignal also retires its Feishu approval ticket immediately.
+      this.permissions.get(message.params?.requestId)?.();
+      return;
+    }
     if (message.method !== 'session/update') return;
     if (this.replaying) this.touchPendingRequests(['session/load', 'session/resume', 'session/fork']);
     const { sessionId, update = {} } = message.params || {};
     if (this.sessionId && sessionId !== this.sessionId) return;
     const type = update.sessionUpdate;
     if (type === 'usage_update') this.runtime.context = { usedTokens: update.used, contextWindow: update.size };
-    if (type === 'config_option_update') this.runtime.configOptions = update.configOptions;
+    if (type === 'config_option_update' && Array.isArray(update.configOptions)) this.runtime.configOptions = update.configOptions;
+    if (type === 'current_mode_update' && typeof update.currentModeId === 'string') {
+      this.runtime.modes = { ...this.runtime.modes, currentModeId: update.currentModeId };
+    }
     if (type === 'available_commands_update') this.runtime.availableCommands = update.availableCommands;
     if (this.replaying) return;
-    if (type === 'tool_call' && update.toolCallId) {
-      if (['completed', 'failed', 'cancelled'].includes(update.status)) this.pendingTools.delete(update.toolCallId);
-      else this.pendingTools.add(update.toolCallId);
-    } else if (type === 'tool_call_update' && update.toolCallId && ['completed', 'failed', 'cancelled'].includes(update.status)) {
-      this.pendingTools.delete(update.toolCallId);
+    if ((type === 'tool_call' || type === 'tool_call_update') && update.toolCallId) {
+      const id = update.toolCallId;
+      if (['completed', 'failed', 'cancelled', 'canceled'].includes(update.status)) {
+        this.pendingTools.delete(id);
+        this.pendingQuestions.delete(id);
+      } else {
+        if (type === 'tool_call') this.pendingTools.add(id);
+        // agy 1.6.3 sends a pending ask_question and ends this exchange.
+        // Only the native tool event counts. Never interpret answer text or
+        // an unrelated tool's pending state as a host question.
+        if (update.name === 'ask_question' && update.status === 'pending') {
+          this.pendingTools.add(id);
+          this.pendingQuestions.add(id);
+        }
+      }
     }
     if (type === 'agent_message_chunk' && update.content?.type === 'text') this.text += update.content.text;
     this.onEvent({ type, update, sessionId });
@@ -334,39 +362,43 @@ export class AntigravityAcpClient {
     await this.initialize();
     if (sessionId && forkFrom) throw new Error('不能同时恢复和派生会话');
     if (this.stopped) throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' });
+    this.pendingQuestions.clear();
     this.sessionId = sessionId || '';
     // Session metadata is scoped to this open. Never carry a previous
     // conversation's catalog or current mode across a load or refresh.
-    for (const key of ['models', 'configOptions', 'modes']) delete this.runtime[key];
-    this.replaying = Boolean(sessionId || forkFrom);
+    for (const key of ['models', 'configOptions', 'modes', 'selection', 'availableCommands', 'context']) delete this.runtime[key];
+    this.replaying = true;
+    const params = { cwd: this.cwd, mcpServers };
     const openTimeoutMs = Math.max(this.requestTimeoutMs || 60_000, 180_000);
     let result;
     try {
       if (forkFrom) {
         const caps = this.runtime.agentCapabilities || this.runtime.agent_capabilities;
         if (!(caps?.sessionCapabilities || caps?.session_capabilities)?.fork) throw new Error('ACP 不支持分支');
-        result = await this.request('session/fork', { sessionId: forkFrom, cwd: this.cwd, mcpServers }, openTimeoutMs);
-        if (!result?.sessionId || result.sessionId === forkFrom) throw new Error('未返回独立的临时分支');
+        result = await this.request('session/fork', { sessionId: forkFrom, ...params }, openTimeoutMs);
       } else if (sessionId) {
         if (this.supportsResume()) {
           try {
-            result = await this.request('session/resume', { sessionId, cwd: this.cwd, mcpServers }, openTimeoutMs);
+            result = await this.request('session/resume', { sessionId, ...params }, openTimeoutMs);
           } catch (error) {
             if (error?.rpcCode === -32601) {
-              result = await this.request('session/load', { sessionId, cwd: this.cwd, mcpServers }, openTimeoutMs);
+              result = await this.request('session/load', { sessionId, ...params }, openTimeoutMs);
             } else {
               throw error;
             }
           }
         } else {
-          result = await this.request('session/load', { sessionId, cwd: this.cwd, mcpServers }, openTimeoutMs);
+          result = await this.request('session/load', { sessionId, ...params }, openTimeoutMs);
         }
       } else {
-        result = await this.request('session/new', { cwd: this.cwd, mcpServers }, openTimeoutMs);
+        result = await this.request('session/new', params, openTimeoutMs);
       }
     } finally { this.replaying = false; }
+    if (!result || typeof result !== 'object' || (forkFrom && (!result.sessionId || result.sessionId === forkFrom))) {
+      throw Object.assign(new Error('Antigravity 未确认独立会话，未提交本轮输入。'), { code: 'ANTIGRAVITY_SESSION_MISMATCH' });
+    }
     if (sessionId && result?.sessionId && result.sessionId !== sessionId) {
-      throw new Error('Antigravity 恢复的会话与请求不匹配');
+      throw Object.assign(new Error('Antigravity 恢复的会话与请求不匹配'), { code: 'ANTIGRAVITY_SESSION_MISMATCH' });
     }
     this.sessionId = result?.sessionId || sessionId;
     if (!this.sessionId) throw new Error('Antigravity 未返回会话标识');
@@ -385,11 +417,22 @@ export class AntigravityAcpClient {
       return this.openSession({ sessionId: this.sessionId, mcpServers, model, effort, mode }, false);
     }
     if (mode && mode !== 'always-proceed' && String(this.runtime.modes?.currentModeId || '').trim() !== mode) {
-      await this.request('session/set_mode', { sessionId: this.sessionId, modeId: mode });
+      const previous = this.runtime.modes;
+      const previousOptions = this.runtime.configOptions;
+      const result = await this.request('session/set_mode', { sessionId: this.sessionId, modeId: mode });
+      const reported = result?.modes?.currentModeId ?? result?.currentModeId ??
+        (previous !== this.runtime.modes ? this.runtime.modes?.currentModeId : undefined);
+      const options = result?.configOptions ?? (previousOptions !== this.runtime.configOptions ? this.runtime.configOptions : null);
+      const configured = Array.isArray(options) ? options.find(o => o.id === 'mode' || o.category === 'mode')?.currentValue : undefined;
+      if ([configured, reported].some(value => value != null && value !== mode)) {
+        throw Object.assign(new Error('Antigravity 返回的权限模式与选择不一致，尚未提交输入。'), { code: 'ANTIGRAVITY_MODE_MISMATCH' });
+      }
+      if (reported || configured) this.runtime.modes = { ...this.runtime.modes, currentModeId: reported || configured };
     }
     return {
       ...result,
       sessionId: this.sessionId,
+      modes: this.runtime.modes || result.modes,
       configOptions: this.runtime.configOptions || result.configOptions,
       models: this.runtime.models || result.models,
     };
@@ -399,6 +442,15 @@ export class AntigravityAcpClient {
     if (!this.sessionId) throw new Error('Antigravity 原生会话尚未创建');
     if (this.stopped) throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' });
     this.text = ''; this.turnActive = true; this.activity();
+    if (this.totalTimeoutMs > 0) {
+      this.totalTimer = scheduleTimeout(() => {
+        this.timeoutError = Object.assign(new Error('Antigravity 超过配置的总运行时限。'), { code: 'ANTIGRAVITY_TOTAL_TIMEOUT' });
+        this.interrupt();
+        this.fail(this.timeoutError);
+        void this.close();
+      }, this.totalTimeoutMs);
+      this.totalTimer.unref?.();
+    }
     this.turnPromise = this.request('session/prompt', { sessionId: this.sessionId, prompt: content }, 0);
     try {
       // Native steering: a session/prompt sent while a turn runs joins that turn. agy answers the
@@ -413,9 +465,16 @@ export class AntigravityAcpClient {
         }
         if (awaited === this.turnPromise || this.stopped) break;
       }
+      if (!this.stopped && (typeof result?.stopReason !== 'string' || !result.stopReason ||
+          (result.sessionId && result.sessionId !== this.sessionId))) {
+        throw Object.assign(new Error('Antigravity 未返回匹配的结束回执。请核对原会话，避免重复提交。'), { code: 'NATIVE_ACK_UNKNOWN' });
+      }
       if (this.stopped || result.stopReason === 'cancelled') throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' });
-      return { ...result, text: this.text, sessionId: this.sessionId, runtime: this.runtime };
-    } finally { this.turnActive = false; this.turnPromise = null; clearTimeout(this.idleTimer); }
+      const unknownStop = !['end_turn', 'max_tokens', 'max_turn_requests', 'refusal'].includes(result.stopReason);
+      const awaitingAnswer = result.stopReason === 'end_turn' && this.pendingQuestions.size > 0;
+      return { ...result, ...(unknownStop && { unconfirmedStop: true }), awaitingAnswer,
+        text: this.text, sessionId: this.sessionId, runtime: this.runtime };
+    } finally { this.turnActive = false; this.turnPromise = null; cancelTimeout(this.idleTimer); cancelTimeout(this.totalTimer); }
   }
 
   canSteer() {
@@ -451,13 +510,16 @@ export class AntigravityAcpClient {
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear();
     this.pendingTools.clear();
+    this.pendingQuestions.clear();
     for (const cancel of this.permissions.values()) cancel();
-    clearTimeout(this.idleTimer);
+    cancelTimeout(this.idleTimer);
   }
 
   close() {
-    clearTimeout(this.idleTimer);
+    cancelTimeout(this.totalTimer);
+    cancelTimeout(this.idleTimer);
     this.pendingTools.clear();
+    this.pendingQuestions.clear();
     for (const cancel of this.permissions.values()) cancel();
     if (!this.child) { this.closed = true; this.resolveClosed(); return this.closedPromise; }
     this.child?.stdin?.end();

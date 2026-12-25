@@ -5,7 +5,13 @@ const path = require('node:path');
 
 const ALIAS_RE = /^claude-[^\s`<>/\\]{1,120}$/;
 const DEFAULT_OFFICIAL_MODELS = ['opus', 'fable', 'sonnet', 'haiku'];
-const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const { effortToken } = require('../config/native-options.cjs');
+
+function accountEffort(value) {
+  const token = String(value ?? '').trim();
+  if (token && !effortToken(token)) throw new Error('Claude 账号思考强度格式无效');
+  return token;
+}
 
 function accountsRoot(dataRoot = '') {
   if (process.env.CLAUDE_FEISHU_ACCOUNTS_ROOT) {
@@ -118,10 +124,8 @@ function normalizeModelCatalog(models = [], modelCapabilities = {}) {
 function accountToProviderEntry(record, env = process.env) {
   const cred = resolveAccountCredential(record, env);
   const { models, modelCapabilities } = normalizeModelCatalog(record.models, record.modelCapabilities);
-  const defaultModel = String(record.defaultModel || models[0] || 'opus').trim();
-  const defaultEffort = DEFAULT_EFFORTS.includes(String(record.defaultEffort || '').trim())
-    ? String(record.defaultEffort).trim()
-    : 'high';
+  const defaultModel = String(record.defaultModel || '').trim();
+  const defaultEffort = String(record.defaultEffort ?? '').trim();
   return {
     id: record.alias,
     name: record.email
@@ -165,8 +169,8 @@ function listAccounts(root, env = process.env) {
         authKind: record.authKind || (cred.oauthToken ? 'oauth-token' : 'config-dir'),
         envKey: record.envKey || envKeyForAccount(record.key),
         authHome: record.authHome || '',
-        defaultModel: record.defaultModel || models[0] || 'opus',
-        defaultEffort: record.defaultEffort || 'high',
+        defaultModel: record.defaultModel || '',
+        defaultEffort: String(record.defaultEffort ?? '').trim(),
         models,
         modelCapabilities,
         state: cred.available ? 'saved' : 'reauth-required',
@@ -231,10 +235,8 @@ function saveAccount(root, input = {}) {
     input.models?.length ? input.models : existing?.models,
     Object.keys(input.modelCapabilities || {}).length ? input.modelCapabilities : existing?.modelCapabilities,
   );
-  const defaultModel = String(input.defaultModel || existing?.defaultModel || models[0] || 'opus').trim();
-  const defaultEffort = DEFAULT_EFFORTS.includes(String(input.defaultEffort || existing?.defaultEffort || '').trim())
-    ? String(input.defaultEffort || existing?.defaultEffort).trim()
-    : 'high';
+  const defaultModel = String(input.defaultModel ?? existing?.defaultModel ?? '').trim();
+  const defaultEffort = accountEffort(input.defaultEffort ?? existing?.defaultEffort);
   const nowIso = new Date().toISOString();
 
   const record = {
@@ -271,7 +273,7 @@ function updateAccountCatalog(root, alias, { models, modelCapabilities, defaultM
     models: normalized.models,
     modelCapabilities: normalized.modelCapabilities,
     ...(defaultModel ? { defaultModel: String(defaultModel).trim() } : {}),
-    ...(defaultEffort && DEFAULT_EFFORTS.includes(String(defaultEffort).trim()) ? { defaultEffort: String(defaultEffort).trim() } : {}),
+    ...(defaultEffort !== undefined ? { defaultEffort: accountEffort(defaultEffort) } : {}),
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(path.join(root, existing.key, 'account.json'), updated);

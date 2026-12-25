@@ -57,12 +57,12 @@ export function engineLabel(engine) {
 export function isBotFullAutoAuth(bot) {
   const engine = normalizeEngine(bot?.engine);
   if (engine === "claude") {
-    return (bot?.claude?.permissionMode || "bypassPermissions") === "bypassPermissions";
+    return bot?.claude?.permissionMode === "bypassPermissions";
   }
   if (engine === "antigravity") {
-    return (bot?.antigravity?.permissionMode || "always-proceed") === "always-proceed";
+    return bot?.antigravity?.permissionMode === "always-proceed";
   }
-  return true;
+  return false;
 }
 
 export function getManagedBots(state = store.desktopState) {
@@ -115,6 +115,7 @@ function summarizeLocalMcpServers(state, mcpHealth) {
   }
   const byName = new Map();
   for (const server of state?.capabilities?.mcpServers || []) {
+    if (server.disabled === true) continue;
     byName.set(server.name, {
       name: server.name,
       disabled: false,
@@ -124,9 +125,8 @@ function summarizeLocalMcpServers(state, mcpHealth) {
   for (const list of [state?.claudeCapabilities?.mcpServers || [], state?.antigravityCapabilities?.mcpServers || []]) {
     for (const server of list) {
       if (server.disabled === true) continue;
-      if (!byName.has(server.name)) {
-        byName.set(server.name, { name: server.name, disabled: false, healthy: true });
-      }
+      const healthy = byName.get(server.name)?.healthy !== false && server.commandAvailable !== false;
+      byName.set(server.name, { name: server.name, disabled: false, healthy });
     }
   }
   const entries = [...byName.values()];
@@ -160,17 +160,7 @@ export function computeOverviewMetrics(state = store.desktopState, mcpHealth = s
   const mcpSummary = summarizeLocalMcpServers(state, mcpHealth);
   const alerts = [];
 
-  if (nonFullAuthBots.length > 0) {
-    alerts.push({
-      id: "non-full-auth",
-      severity: "warn",
-      title: `${nonFullAuthBots.length} 个 Bot 尚未开启默认完全授权`,
-      detail: `涉及：${nonFullAuthBots.map((bot) => bot.label || bot.name).join("、")}。执行敏感工具时将等待飞书内逐次审批。`,
-      actionLabel: "查看并切换",
-      actionType: "open-bot-auth",
-      botName: nonFullAuthBots[0].name,
-    });
-  }
+  // Inherited and interactive modes are both valid choices.
 
   if (state?.setup?.startupError || state?.app?.credentialStorageAvailable === false) {
     alerts.push({
@@ -243,6 +233,32 @@ export function computeOverviewMetrics(state = store.desktopState, mcpHealth = s
       actionLabel: "查看 Bot 中心",
       actionType: "goto-view",
       view: "bots",
+    });
+  }
+
+  const updateRecovery = state?.setup?.updateRecovery;
+  if (updateRecovery?.status === "unreadable") {
+    alerts.push({
+      id: "update-recovery", severity: "danger",
+      title: "无法核对升级恢复名单",
+      detail: "恢复记录不可读，已保留原文件。请先检查系统诊断和各 Bot 的在线状态。",
+      actionLabel: "前往系统诊断", actionType: "goto-view", view: "system",
+    });
+  } else if (updateRecovery?.status === "pending" && updateRecovery.names?.length) {
+    const pending = new Set(updateRecovery.names);
+    const known = bots.filter(bot => pending.has(bot.name));
+    const missing = pending.size - known.length;
+    const offline = known.filter(bot => !bot.online);
+    const details = [];
+    if (offline.length) details.push("尚未上线的 Bot 有 " + offline.map(bot => bot.name).join("、"));
+    if (missing > 0) details.push("未匹配到本机资料的实例有 " + missing + " 个");
+    if (known.length > offline.length) details.push("已显示在线、仍在名单中的 Bot 有 " +
+      known.filter(bot => bot.online).map(bot => bot.name).join("、"));
+    alerts.push({
+      id: "update-recovery", severity: missing || offline.length ? "danger" : "warn",
+      title: "升级恢复仍有 " + pending.size + " 个 Bot 待核对",
+      detail: details.join("。") + "。请核对运行状态和日志。打开列表不会重启 Bot。",
+      actionLabel: "查看 Bot 中心", actionType: "goto-view", view: "bots",
     });
   }
 

@@ -1,5 +1,7 @@
 const { writeAtomicFile } = require("./atomic-file.cjs");
 const fs = require("node:fs");
+const { createHash } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 const TOML = require("smol-toml");
@@ -23,7 +25,8 @@ function readConfig(configPath) {
     return { text, config: TOML.parse(text) };
   } catch (error) {
     if (error?.code === "ENOENT") return { text: "", config: {} };
-    throw new Error(`无法读取 Codex 配置：${error.message}`);
+    // Parser messages may include the offending line and an inline credential.
+    throw new Error(error?.code ? `无法读取 Codex 配置（${error.code}）` : "无法解析 Codex 配置，请检查 TOML 格式");
   }
 }
 
@@ -122,7 +125,7 @@ function removeProviderDefinition(text, id, clearSelection = false) {
   let start = -1;
   let end = lines.length;
   for (let index = 0; index < lines.length; index += 1) {
-    const match = lines[index].match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+    const match = lines[index].match(/^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$/);
     if (!match) continue;
     const tablePath = match[1].trim();
     if (start < 0 && paths.includes(tablePath)) {
@@ -141,7 +144,26 @@ function removeProviderDefinition(text, id, clearSelection = false) {
     next = removeTopLevelAssignment(next, "model_provider");
     next = removeTopLevelAssignment(next, "model");
   }
-  return `${next.join("\n").trimEnd()}\n`;
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const result = next.join(eol);
+  // A table-looking line can occur inside a TOML multiline string. Only
+  // write a result whose parsed delta is exactly the confirmed removal.
+  let expected, actual;
+  try {
+    expected = TOML.parse(text);
+    actual = TOML.parse(result);
+  } catch {
+    throw new Error("无法安全校验渠道变更范围，已停止写入配置");
+  }
+  if (!Object.hasOwn(expected.model_providers || {}, id)) throw new Error("无法确认配置中的 Provider");
+  delete expected.model_providers[id];
+  if (!Object.keys(expected.model_providers).length && !actual.model_providers) delete expected.model_providers;
+  if (clearSelection) {
+    delete expected.model_provider;
+    delete expected.model;
+  }
+  if (!isDeepStrictEqual(expected, actual)) throw new Error("变更超出确认范围，已停止写入配置");
+  return result;
 }
 
 function writeTextAtomic(destination, text) {
@@ -372,16 +394,25 @@ function previewGlobalProviderRemoval(raw, options) {
   const provider = catalog.providers.find((item) => item.id === id);
   if (!provider) throw new Error(`找不到 Provider：${id}`);
   const managedBots = readManagedBots(options.dataRoot).filter((bot) => !['claude', 'antigravity'].includes(bot.engine));
+  // The desktop confirms a concrete set of files and proxy settings.
+  // Do not send the source TOML or its embedded values to the renderer.
+  const revision = createHash("sha256")
+    .update(JSON.stringify([id, rawCatalog.configPath, provider.managedProxy === true]))
+    .update(fs.readFileSync(rawCatalog.configPath));
   const homes = uniqueManagedHomes(options.dataRoot).map((home) => {
     const configPath = configPathFor(home.codexHome);
     const read = readConfig(configPath);
     const definitions = read.config.model_providers && typeof read.config.model_providers === "object"
       ? read.config.model_providers
       : {};
+    const containsProvider = Object.hasOwn(definitions, id);
+    if (containsProvider) {
+      revision.update(JSON.stringify([configPath, home.bots.map((bot) => bot.name).sort()])).update(read.text);
+    }
     return {
       ...home,
       configPath,
-      containsProvider: Object.hasOwn(definitions, id),
+      containsProvider,
       selected: String(read.config.model_provider || "") === id,
       envReferences: Object.entries(definitions)
         .filter(([providerId, definition]) => providerId !== id && String(definition?.env_key || "") === provider.envKey)
@@ -410,6 +441,7 @@ function previewGlobalProviderRemoval(raw, options) {
     id,
     provider,
     configPath: rawCatalog.configPath,
+    revision: revision.digest("hex"),
     selected: provider.selected === true,
     managedProxy: provider.managedProxy === true,
     referencedBots: referencedBots.map((bot) => ({ name: bot.name, label: bot.label || bot.name, codexHome: bot.codexHome })),
@@ -435,6 +467,9 @@ function previewGlobalProviderRemoval(raw, options) {
 async function applyGlobalProviderRemoval(raw, options) {
   const preview = previewGlobalProviderRemoval(raw, options);
   if (preview.blockers.length) throw new Error(preview.blockers.join("；"));
+  if (Object.hasOwn(raw || {}, "expectedRevision") && raw.expectedRevision !== preview.revision) {
+    throw new Error("渠道配置或影响范围已变化，请重新预览后确认");
+  }
   const removeFromManagedSpaces = raw?.removeFromManagedSpaces !== false;
   const deleteApiKey = raw?.deleteApiKey === true;
   if (deleteApiKey && !preview.canDeleteApiKey) {

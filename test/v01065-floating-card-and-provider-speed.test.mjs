@@ -32,13 +32,15 @@ test("v0.10.65: ephemeral Codex probes (withConfigClient & testCurrentProviderMo
   assert.ok(testStart >= 0 && testEnd > testStart);
   assert.match(runnerSrc.slice(testStart, testEnd), /startAppServerClient\s*\([^\n]*disableMcp:\s*true/);
 
-  // Verify startAppServerClient wires disableMcp -> -c mcp_servers={} and skips codexCloakBrowserArgs.
+  // Empty overrides leave inherited MCP servers enabled on 0.179. The
+  // client must read the effective cwd and disable servers by name.
   const startStart = runnerSrc.indexOf("function startAppServerClient(");
   const startEnd = runnerSrc.indexOf("function runtimeOptionsForSession(", startStart);
   assert.ok(startStart >= 0 && startEnd > startStart);
   const startBody = runnerSrc.slice(startStart, startEnd);
   assert.match(startBody, /disableMcp\s*=\s*false/);
-  assert.match(startBody, /mcp_servers=\{\}/);
+  assert.match(startBody, /disableMcp:\s*suppressMcp/);
+  assert.doesNotMatch(startBody, /mcp_servers=\{\}/);
   assert.match(startBody, /suppressMcp\s*\?\s*\[\]\s*:\s*codexCloakBrowserArgs/);
 });
 

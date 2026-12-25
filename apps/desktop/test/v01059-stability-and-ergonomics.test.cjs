@@ -74,8 +74,11 @@ test("Bot drawer has Antigravity model probe, Codex ultra, credentials link and 
   const editor = read("src/main/services/bot-config-editor.cjs");
   assert.match(drawer, /btn-drawer-probe-antigravity/);
   assert.match(drawer, /antigravityListModels/);
-  assert.match(drawer, /"max", "ultra"/);
-  assert.match(editor, /"max", "ultra"/);
+  assert.match(drawer, /effortOptions\(CODEX_HINTS, currentReasoning\)/);
+  assert.match(read("src/renderer/effort-options.js"), /"max", "ultra"/);
+  assert.match(editor, /effortToken\(targetReasoning\)/);
+  const { effortToken } = require("../../../src/config/native-options.cjs");
+  for (const effort of ["max", "ultra", "future_2"]) assert.equal(effortToken(effort), true);
   assert.match(drawer, /gpt-6\.3-astra/);
   assert.match(drawer, /btn-lark-console-baseinfo/);
   assert.match(drawer, /log-filter-input/);

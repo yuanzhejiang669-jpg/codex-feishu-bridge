@@ -23,8 +23,18 @@ function clip(text, max) {
 }
 
 export function formatJobLine(job) {
-  const state = job.enabled ? `下次 ${formatLocalTime(job.nextRunAt)}` : (job.schedule?.kind === "once" && job.runCount ? "已执行完毕" : "已暂停");
-  const last = job.lastStatus ? ` · 上次：${clip(job.lastStatus, 40)}` : "";
+  // The scheduler only knows whether the event was handed to the dispatcher.
+  // The native task can still be queued, running, refused or unconfirmed.
+  const once = job.schedule?.kind === "once";
+  const result = String(job.lastStatus || "");
+  const missed = result.startsWith("missed ");
+  const state = job.enabled ? `下次 ${formatLocalTime(job.nextRunAt)}`
+    : once && (job.runCount || missed) ? "一次性计划已到期" : "已暂停";
+  const outcome = result === "fired" ? "已派发，执行结果见任务回复"
+    : result === "firing" ? "已领取，派发未确认"
+    : result.startsWith("failed:") ? "派发失败，请核对任务消息和日志"
+    : missed ? "已错过补跑时间" : result ? "状态未确认" : "";
+  const last = outcome ? ` · 上次${outcome}` : "";
   const files = job.materials ? " · " + job.materials.references.length + " 份附件" : "";
   return `**#${job.id}** ${job.scheduleText} · ${state}${files}${last}\n> ${clip(job.prompt, 80)}`;
 }

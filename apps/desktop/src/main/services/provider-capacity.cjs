@@ -33,7 +33,13 @@ async function clientVersion(options) {
       });
     }));
   }
-  return versions.get(options.codexPath);
+  // Share concurrent probes. Do not pin a failed lookup or a previous
+  // binary to the same path after an in-place CLI update.
+  const pending = versions.get(options.codexPath);
+  try { return await pending; }
+  finally {
+    if (versions.get(options.codexPath) === pending) versions.delete(options.codexPath);
+  }
 }
 
 function normalizeCatalog(body) {

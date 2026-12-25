@@ -1,4 +1,5 @@
 import test from "node:test";
+import { runPlanTurn } from "../src/runtime/native-plan.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -113,13 +114,19 @@ for (const engine of ["codex", "claude", "antigravity"]) {
     }
   });
 
-  test("H84-09 " + engine + " side questions and plan revisions carry literal, unescaped user blocks", () => {
-    for (const [kind, input] of [["btw", longText], ["plan", { request: longText }], ["plan", { request: sample, revision: longText }]]) {
-      for (const inherited of [false, true]) {
-        const prompt = sidePrompt(kind, input, { engine }, { engine, inherited });
-        assert.ok(prompt.includes(longText));
-        assert.equal(prompt.indexOf(longText), prompt.lastIndexOf(longText));
-      }
+  test("H84-09 " + engine + " side questions and primary plan updates keep literal user input", async () => {
+    for (const inherited of [false, true]) {
+      assert.equal(sidePrompt("btw", longText, { engine }, { engine, inherited }), longText);
+    }
+    const rt = { createRunState: () => ({}), async runCodex(event, session, state, update, { nativePlan }) {
+      assert.equal(JSON.parse(event.content).text, longText);
+      assert.equal(nativePlan.prompt, longText);
+      assert.equal(nativePlan.inheritedPrompt, undefined);
+      return { text: "ok", planCursor: { id: "native" } };
+    } };
+    for (const cursor of [undefined, { id: "native", revision: 1 }]) {
+      const request = { prompt: longText, signal: new AbortController().signal, isCurrent: () => true };
+      await runPlanTurn(rt, {}, { engine, messages: [{ content: sample }] }, request, cursor, id => assert.equal(id, "native"));
     }
   });
 }

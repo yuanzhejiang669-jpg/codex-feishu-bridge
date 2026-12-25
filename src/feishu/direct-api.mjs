@@ -1,18 +1,43 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { retryFloorMs } from "./write-outcome.mjs";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const authPath = "/open-apis/auth/v3/tenant_access_token/internal";
 const apps = new Map();
 
+// An uploaded data file may itself contain a numeric "code" field. Only
+// classify a known Feishu API envelope, never reserialize attachment bytes.
+function resourceError(value) {
+  return value && typeof value === "object" && !Array.isArray(value) &&
+    Number.isInteger(value.code) && /^(?:23\d{4}|999\d{5})$/.test(String(value.code)) &&
+    typeof value.msg === "string" &&
+    Object.keys(value).every(key => ["code", "msg", "error", "data", "request_id"].includes(key));
+}
+
+function verifyLength(headers, size) {
+  const declared = headers.get("content-length");
+  if (!headers.get("content-encoding") && declared && Number(declared) !== size) {
+    throw new Error("Incomplete Feishu resource");
+  }
+}
+
+async function publishResource(temp, target) {
+  try { await fs.promises.link(temp, target); }
+  catch (error) {
+    if (!["EXDEV", "ENOTSUP", "EPERM", "ENOSYS"].includes(error.code)) throw error;
+    await fs.promises.copyFile(temp, target, fs.constants.COPYFILE_EXCL);
+  }
+}
+
 async function saveBufferResource(buffer, target) {
   await fs.promises.mkdir(path.dirname(target), { recursive: true });
-  const temp = `${target}.${randomUUID()}.part`;
+  const temp = path.join(path.dirname(target), `${randomUUID()}.part`);
   try {
     await fs.promises.writeFile(temp, buffer, { flag: "wx" });
-    await fs.promises.rename(temp, target);
+    await publishResource(temp, target);
     return { data: { saved_path: target, size_bytes: buffer.length } };
   } finally {
     await fs.promises.rm(temp, { force: true });
@@ -21,21 +46,19 @@ async function saveBufferResource(buffer, target) {
 
 async function saveResource(response, target, signal) {
   await fs.promises.mkdir(path.dirname(target), { recursive: true });
-  const temp = `${target}.${randomUUID()}.part`;
+  const temp = path.join(path.dirname(target), `${randomUUID()}.part`);
   try {
     await pipeline(response.body, fs.createWriteStream(temp, { flags: "wx" }), { signal });
-    await fs.promises.rename(temp, target);
-    return { data: { saved_path: target } };
+    const size = (await fs.promises.stat(temp)).size;
+    verifyLength(response.headers, size);
+    await publishResource(temp, target);
+    return { data: { saved_path: target, size_bytes: size } };
   } finally {
     await fs.promises.rm(temp, { force: true });
   }
 }
 
-function retryDelay(header, attempt) {
-  if (header) {
-    const ms = /^\d+(\.\d+)?$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
-    if (Number.isFinite(ms)) return Math.max(0, ms);
-  }
+function retryDelay(attempt) {
   return Math.min(2000, 300 * 2 ** attempt + Math.floor(Math.random() * 200));
 }
 
@@ -53,7 +76,7 @@ export function createDirectApi({
 
   async function exchange(route, { method, body, output, token }, deadline, timeoutMs, attempts) {
     const multipart = body instanceof FormData;
-    const canRetryTransport = method === "GET" || method === "DELETE" || method === "PUT" || multipart || Boolean(body?.uuid);
+    const canRetryTransport = method === "GET" || method === "DELETE" || method === "PUT" || route === authPath || Boolean(body?.uuid);
     for (let attempt = 0; ; attempt++) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error("Feishu deadline exceeded");
@@ -75,12 +98,12 @@ export function createDirectApi({
           if (hasDisposition || !/application\/json/i.test(contentType)) {
             return { payload: await saveResource(response, output, signal) };
           }
-          // Without Content-Disposition, an application/json 200 could be either a real .json file
-          // attachment or a Feishu OpenAPI JSON error (which carries a non-zero numeric `code`).
+          // With no disposition, keep the original bytes even for valid JSON data.
           const rawBytes = Buffer.from(await response.arrayBuffer());
+          verifyLength(response.headers, rawBytes.length);
           let parsedJson = null;
           try { parsedJson = JSON.parse(rawBytes.toString("utf8")); } catch {}
-          if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson) && typeof parsedJson.code === "number" && parsedJson.code !== 0) {
+          if (resourceError(parsedJson)) {
             payload = parsedJson;
           } else {
             return { payload: await saveBufferResource(rawBytes, output) };
@@ -89,7 +112,7 @@ export function createDirectApi({
           payload = await response.json().catch(() => null);
         }
       } catch (error) {
-        const wait = retryDelay(null, attempt);
+        const wait = retryDelay(attempt);
         if (canRetryTransport && attempt + 1 < attempts && Date.now() + wait < deadline) {
           await delay(wait);
           continue;
@@ -101,16 +124,21 @@ export function createDirectApi({
       if (response.ok && !code && payload) return { payload };
       const rejected = status === 401 || [99991663, 99991661, 99991668].includes(code);
       const retry = status === 429 || code === 99991400 || [500, 502, 503, 504].includes(status);
-      const wait = retryDelay(response.headers.get("retry-after"), attempt);
-      if (!rejected && retry && attempt + 1 < attempts && Date.now() + wait < deadline) {
+      const retryAfterMs = retryFloorMs(response.headers.get("retry-after"), response.headers.get("x-ogw-ratelimit-reset"));
+      const wait = retryAfterMs ?? retryDelay(attempt);
+      if (!rejected && retry && (canRetryTransport || status === 429 || code === 99991400) &&
+          attempt + 1 < attempts && Date.now() + wait < deadline) {
         await delay(wait);
         continue;
+      }
+      if (!rejected && !canRetryTransport && (status >= 500 || response.ok && !payload)) {
+        return { error: "Feishu write outcome unknown" };
       }
       let msg = String(payload?.msg || "").trim();
       for (const value of [appSecret, token, state.token, payload?.tenant_access_token]) {
         if (value) msg = msg.replaceAll(value, "[redacted]");
       }
-      return { rejected, error: `Feishu HTTP ${status} code ${code}${msg ? `: ${msg}` : ""}` };
+      return { rejected, ...(retry && retryAfterMs != null && { retryAfterMs }), error: `Feishu HTTP ${status} code ${code}${msg ? `: ${msg}` : ""}` };
     }
   }
 
@@ -150,7 +178,8 @@ export function createDirectApi({
           if (state.token === auth.token) state.token = null;
           if (!refresh) continue;
         }
-        if (result.error) return { code: 1, stderr: result.error, stdout: "" };
+        if (result.error) return { code: 1, stderr: result.error, stdout: "",
+          ...(result.retryAfterMs != null && { retryAfterMs: result.retryAfterMs }) };
         const stdout = JSON.stringify(result.payload, (name, value) => {
           if (["app_secret", "appSecret", "tenant_access_token"].includes(name)) return undefined;
           return typeof value === "string" && (value.includes(auth.token) || value.includes(appSecret)) ? "[redacted]" : value;

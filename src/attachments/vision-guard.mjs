@@ -153,6 +153,16 @@ export function detectAttachmentFormatFromFile(filePath = "", options = {}) {
     fd = fs.openSync(target, "r");
     const header = Buffer.alloc(32);
     const bytes = fs.readSync(fd, header, 0, header.length, 0);
+    // TGA has no reliable leading signature. Only promote a version 2
+    // footer paired with an actual image header, irrespective of the name.
+    if (bytes >= 18 && [1, 2, 3, 9, 10, 11].includes(header[2]) && header[1] <= 1 &&
+        header.readUInt16LE(12) && header.readUInt16LE(14) && [8, 15, 16, 24, 32].includes(header[16])) {
+      const size = fs.fstatSync(fd).size;
+      const tail = Buffer.alloc(18);
+      if (size > 44 && fs.readSync(fd, tail, 0, 18, size - 18) === 18 && tail.toString("latin1") === "TRUEVISION-XFILE.\0") {
+        return { ext: ".tga", mimeType: "image/x-tga", kind: "image" };
+      }
+    }
     // Inspect track headers only for containers that need them.
     const prefix = header.readUInt32BE(0);
     if ([0x1a45dfa3, 0x4f676753, 0x49492a00, 0x4d4d002a, 0x3026b275].includes(prefix) ||
@@ -193,7 +203,8 @@ const moreImageTypes = {
   codex: new Set(["image/bmp"]),
   // Claude Code 2.1.355 converts these to PNG. Leave conversion to the CLI.
   claude: new Set(["image/bmp", "image/avif", "image/heic", "image/heif", "image/tiff"]),
-  antigravity: new Set(["image/bmp", "image/svg+xml", "image/tiff", "image/avif", "image/heic", "image/heif"]),
+  antigravity: new Set(["image/bmp", "image/svg+xml", "image/tiff", "image/avif", "image/heic", "image/heif",
+    "image/x-icon", "image/x-portable-pixmap", "image/x-tga"]),
 };
 
 // Resolve nonstandard pictures from bytes rather than a user-controlled
@@ -201,9 +212,9 @@ const moreImageTypes = {
 function nativePictureType(file, engine) {
   if (!checkOwnerUpload(file)) return "";
   const type = detectAttachmentFormatFromFile(file.path)?.mimeType;
-  if (moreImageTypes[engine]?.has(type)) return type;
-  // A JPEG suffix cannot turn known AVIF, HEIC, PDF or video bytes into JPEG.
-  return type && !Object.values(VISION_IMAGE_MIME_TYPES).includes(type) ? null : "";
+  if (moreImageTypes[engine]?.has(type) || Object.values(VISION_IMAGE_MIME_TYPES).includes(type)) return type;
+  // A verified file with an image extension but unknown bytes stays intact.
+  return null;
 }
 
 export function mediaMimeType(filePathOrName = "") {
@@ -293,25 +304,6 @@ export function partitionVisionAttachments(attachments = [], options = {}) {
   };
 }
 
-export function formatDemotedVisionNotice(demotedImages = [], limits = {}) {
-  if (!Array.isArray(demotedImages) || !demotedImages.length) return "";
-  const maxImages = limits.maxImages || DEFAULT_MAX_INLINE_VISION_IMAGES;
-  const maxTotalMb = Math.round((limits.maxTotalBytes || DEFAULT_MAX_TOTAL_VISION_IMAGE_BYTES) / (1024 * 1024));
-  const lines = demotedImages.map((entry, idx) => {
-    const label = entry.attachment?.fileName || entry.attachment?.name || path.basename(entry.attachment?.path || "");
-    const reasonText = entry.reason === "unsupported_format" ? "格式无法直接识图" : entry.reason === "too_large"
-      ? "单张超限"
-      : entry.reason === "count_limit"
-        ? `超出单轮直传张数上限(${maxImages}张)`
-        : `超出单轮直传总大小上限(${maxTotalMb}MiB)`;
-    return `${idx + 1}. ${label}: ${entry.attachment?.path || ""} (${reasonText})`;
-  });
-  return [
-    `[图片附件降级保留] 以下 ${demotedImages.length} 张图片未直接内联进视觉通道，已完整保存在本地路径，如需查看请使用文件读取工具打开：`,
-    ...lines,
-  ].join("\n");
-}
-
 export const feishuDownloadLimit = item => /\b234037\b/.test(String(item?.detail || ""));
 export const downloadLimitNotice = "超过飞书消息资源下载上限（100 MB，234037），尚未取得原件";
 
@@ -338,7 +330,7 @@ export function formatAttachmentFailurePromptNote(failures = [], maxFileBytes = 
           : "文件附件"
   );
   const lines = failures.map((item, idx) => {
-    const name = item.fileName || item.fileKey || kindFallback(item.kind);
+    const name = item.fileName || kindFallback(item.kind);
     const maxMb = (Number(item.maxBytes || fallbackMaxBytes) / (1024 * 1024)).toFixed(0);
     const reason = item.reason === "too_large"
       ? `超过 ${maxMb}MB 大小限制`
@@ -346,7 +338,7 @@ export function formatAttachmentFailurePromptNote(failures = [], maxFileBytes = 
     return `${idx + 1}. ${name}（${reason}）`;
   });
   return [
-    `[附件下载缺失提示] 用户本条消息中共有 ${failures.length} 个附件未能成功下载，请勿假设已看到这些附件，并在回复中必要时提示用户重发：`,
+    `[附件下载缺失提示] 本条消息有 ${failures.length} 个附件未能成功下载。`,
     ...lines,
   ].join("\n");
 }

@@ -3,43 +3,15 @@ import { getManagedBots, normalizeEngine, setState, store } from "../state.js";
 import { openConfirmModal } from "../components/confirm-modal.js";
 import { showToast } from "../components/toast.js";
 
-const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-let codexModelSuggestions = [];
-let claudeModelSuggestions = [];
-let claudeLiveCapabilities = {};
-let claudeAssignModels = [];
-let claudeAssignCapabilities = {};
-let agyModelSuggestions = [];
+import { checkedModelProbe, CLAUDE_HINTS, effortOptions, lookupClaudeEfforts, updateEffortSelectOptions } from "../effort-options.js";
 
-function lookupClaudeEfforts(modelId, capabilities = {}) {
-  const id = String(modelId || "").trim();
-  if (!id || !capabilities || typeof capabilities !== "object") return EFFORTS;
-  const direct = capabilities[id];
-  if (Array.isArray(direct?.supportedEffortLevels) && direct.supportedEffortLevels.length) return direct.supportedEffortLevels;
-  const lower = id.toLowerCase();
-  for (const [k, cap] of Object.entries(capabilities)) {
-    if (k.toLowerCase() === lower && Array.isArray(cap?.supportedEffortLevels) && cap.supportedEffortLevels.length) {
-      return cap.supportedEffortLevels;
-    }
-  }
-  for (const alias of ["opus", "fable", "sonnet", "haiku"]) {
-    if (lower.includes(alias) && Array.isArray(capabilities[alias]?.supportedEffortLevels) && capabilities[alias].supportedEffortLevels.length) {
-      return capabilities[alias].supportedEffortLevels;
-    }
-  }
-  if (Array.isArray(capabilities.default?.supportedEffortLevels) && capabilities.default.supportedEffortLevels.length) {
-    return capabilities.default.supportedEffortLevels;
-  }
-  return EFFORTS;
-}
+const AGY_HINTS = ["none", "low", "medium", "high", "xhigh", "max"];
 
-function updateEffortSelectOptions(selectEl, efforts, preferred = "") {
-  if (!selectEl) return;
-  const list = Array.isArray(efforts) && efforts.length ? efforts : EFFORTS;
-  const current = preferred || selectEl.value || "high";
-  const nextVal = list.includes(current) ? current : (list.includes("high") ? "high" : list[0]);
-  selectEl.innerHTML = list.map((e) => `<option value="${escapeHtml(e)}" ${e === nextVal ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
-  selectEl.value = nextVal;
+// A delayed result for a different identity must not populate this form.
+function sameDiscoveryTarget(form, initial) {
+  if (!form?.isConnected) return false;
+  const now = formValues(form);
+  return ["id", "baseUrl", "mode", "auth", "apiKey", "accountId"].every(k => initial[k] === now[k]);
 }
 
 function formValues(form) {
@@ -56,6 +28,13 @@ function updateDatalistOptions(container, listId, items) {
       return `<option value="${escapeHtml(value)}">${label ? escapeHtml(label) : ""}</option>`;
     })
     .join("");
+}
+
+function showCatalogNotice(res) {
+  const source = res.source ? `（${res.source}）` : "";
+  const result = res.models.length ? `目录返回 ${res.models.length} 个模型${source}` : "模型目录为空";
+  showToast(res.catalogWarning ? `${res.catalogWarning}。${result}` : result,
+    res.catalogWarning || !res.models.length ? "warn" : "ok");
 }
 
 function renderCodexProvidersTab(state) {
@@ -210,7 +189,7 @@ function renderCodexProvidersTab(state) {
               <div class="field">
                 <label>默认测试模型</label>
                 <input class="input" name="model" list="codex-model-list" placeholder="可点击拉取模型" />
-                <datalist id="codex-model-list">${codexModelSuggestions.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}</datalist>
+                <datalist id="codex-model-list"></datalist>
               </div>
               <div class="inline-actions form-span-2">
                 <button class="btn btn-sm" type="button" id="btn-codex-list-models">拉取模型</button>
@@ -237,8 +216,8 @@ function renderClaudeProvidersTab(state) {
   const loginJob = state.claudeAccounts?.accountLoginJob || null;
   const loginInProgress = ["running", "finishing"].includes(loginJob?.status);
   const firstAssign = allAssignProviders[0] || null;
-  const assignModels = claudeAssignModels.length ? claudeAssignModels : (firstAssign?.models || []);
-  const assignEfforts = lookupClaudeEfforts(firstAssign?.model || "", Object.keys(claudeAssignCapabilities).length ? claudeAssignCapabilities : (firstAssign?.modelCapabilities || {}));
+  const assignModels = firstAssign?.models || [];
+  const assignEfforts = lookupClaudeEfforts(firstAssign?.model, firstAssign?.modelCapabilities);
 
   return `
     <div class="card">
@@ -276,7 +255,7 @@ function renderClaudeProvidersTab(state) {
                 <span class="pill ${acc.credentialAvailable ? "pill-ok" : "pill-warn"}">${acc.credentialAvailable ? "已授权" : "需重新登录"}</span>
                 <span class="pill pill-neutral">${escapeHtml(acc.authKind === "config-dir" ? "CLI 凭据目录" : "加密 OAuth Token")}</span>
               </div>
-              <div class="item-sub mono">${escapeHtml(acc.alias)} · 模型 ${escapeHtml(acc.defaultModel || acc.models?.[0] || "opus")}（${(acc.models || []).length} 个）${acc.boundBots?.length ? ` · 绑定：${escapeHtml(acc.boundBots.join("、"))}` : ""}</div>
+              <div class="item-sub mono">${escapeHtml(acc.alias)} · 模型 ${escapeHtml(acc.defaultModel || "跟随原生")}（${(acc.models || []).length} 个）${acc.boundBots?.length ? ` · 绑定：${escapeHtml(acc.boundBots.join("、"))}` : ""}</div>
             </div>
             <div class="inline-actions">
               <button class="btn btn-sm" type="button" data-probe-claude-account="${escapeHtml(acc.alias)}">探测实时模型</button>
@@ -345,12 +324,12 @@ function renderClaudeProvidersTab(state) {
               <div class="field">
                 <label>默认模型 <span class="req-mark">*</span></label>
                 <input class="input" name="model" id="claude-form-model" required list="claude-model-list" placeholder="例如 claude-opus-5-5" />
-                <datalist id="claude-model-list">${claudeModelSuggestions.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}</datalist>
+                <datalist id="claude-model-list"></datalist>
               </div>
               <div class="field">
                 <label>默认思考强度（随实时探测动态更新）</label>
                 <select class="select" name="effort" id="claude-form-effort">
-                  ${EFFORTS.map((e) => `<option value="${e}" ${e === "high" ? "selected" : ""}>${e}</option>`).join("")}
+                  ${effortOptions(CLAUDE_HINTS)}
                 </select>
               </div>
               <div class="inline-actions form-span-2">
@@ -374,13 +353,13 @@ function renderClaudeProvidersTab(state) {
               </div>
               <div class="field">
                 <label>模型 <span class="req-mark">*</span></label>
-                <input class="input" name="model" id="claude-assign-model" list="claude-assign-model-list" required value="${escapeHtml(firstAssign?.model || "")}" />
+                <input class="input" name="model" id="claude-assign-model" list="claude-assign-model-list" placeholder="官方账号可留空" value="${escapeHtml(firstAssign?.model || "")}" />
                 <datalist id="claude-assign-model-list">${assignModels.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}</datalist>
               </div>
               <div class="field">
                 <label>思考强度</label>
                 <select class="select" name="reasoning" id="claude-assign-reasoning">
-                  ${assignEfforts.map((e) => `<option value="${e}" ${e === (firstAssign?.effort || "high") ? "selected" : ""}>${e}</option>`).join("")}
+                  ${effortOptions(assignEfforts, firstAssign?.effort)}
                 </select>
               </div>
               <div class="field">
@@ -528,13 +507,12 @@ function renderAntigravityProvidersTab(state) {
               <div class="field">
                 <label>默认模型（可选）</label>
                 <input class="input" name="model" list="agy-model-list" placeholder="留空使用原生默认" />
-                <datalist id="agy-model-list">${agyModelSuggestions.map((m) => `<option value="${escapeHtml(m.modelId || m)}">${escapeHtml(m.name || m)}</option>`).join("")}</datalist>
+                <datalist id="agy-model-list"></datalist>
               </div>
               <div class="field">
                 <label>思考强度</label>
                 <select class="select" name="effort">
-                  <option value="">原生默认</option>
-                  ${EFFORTS.map((e) => `<option value="${e}">${e}</option>`).join("")}
+                  ${effortOptions(AGY_HINTS)}
                 </select>
               </div>
               <div class="inline-actions form-span-2">
@@ -563,8 +541,7 @@ function renderAntigravityProvidersTab(state) {
               <div class="field">
                 <label>思考强度</label>
                 <select class="select" name="reasoning">
-                  <option value="">原生默认</option>
-                  ${EFFORTS.map((e) => `<option value="${e}">${e}</option>`).join("")}
+                  ${effortOptions(AGY_HINTS)}
                 </select>
               </div>
               <div class="field form-span-2">
@@ -652,12 +629,16 @@ export function renderProvidersView(container, actions = {}) {
       const alias = btn.dataset.probeOpenai;
       btn.disabled = true;
       try {
-        const res = await api.codexProbeCapabilities({ accountAlias: alias });
+        const reply = await api.codexProbeCapabilities({ accountAlias: alias });
+        if (!btn.isConnected) return;
+        const res = checkedModelProbe(reply, "codex", { accountAlias: alias, providerId: "openai" });
         const count = (res?.models || []).length;
-        const sample = (res?.models || []).slice(0, 3).map((m) => `${m.id}[${(m.supportedReasoningEfforts || []).join("/")}]`).join("，");
+        if (!count) return showToast(`${alias} 模型目录为空`, "warn");
+        const sample = res.models.slice(0, 3).map((m) => m.liveEfforts
+          ? `${m.id}[${(m.supportedReasoningEfforts || []).join("/")}]` : m.id).join("，");
         showToast(`实时探测 ${alias}：${count} 个模型${sample ? `（${sample}）` : ""}`, "ok");
       } catch (error) {
-        showToast(formatIpcError(error), "error");
+        if (btn.isConnected) showToast(formatIpcError(error), "error");
       } finally {
         btn.disabled = false;
       }
@@ -795,19 +776,38 @@ export function renderProvidersView(container, actions = {}) {
       const id = btn.dataset.codexRemoveProv;
       try {
         const preview = await api.previewGlobalProviderRemoval({ id });
+        if (!btn.isConnected) return;
         const referenced = Array.isArray(preview?.referencedBots)
-          ? preview.referencedBots.map((bot) => (typeof bot === "string" ? bot : (bot.label || bot.name))).filter(Boolean)
-          : (Array.isArray(preview?.affectedBots) ? preview.affectedBots : []);
-        const blockerText = Array.isArray(preview?.blockers) && preview.blockers.length ? preview.blockers.join("；") : "";
+          ? preview.referencedBots : (Array.isArray(preview?.affectedBots) ? preview.affectedBots : []);
+        const names = referenced.map((bot) => {
+          if (typeof bot === "string") return bot;
+          return bot?.label && bot.label !== bot.name ? `${bot.label}（${bot.name}）` : bot?.name;
+        }).filter(Boolean);
+        const spaces = Array.isArray(preview?.managedSpaces) ? preview.managedSpaces : [];
+        const valid = preview?.id === id && preview?.revision && preview.configPath &&
+          Array.isArray(preview.managedSpaces) && Array.isArray(preview.referencedBots) &&
+          Array.isArray(preview.blockers) && spaces.every((entry) => entry?.configPath && Array.isArray(entry.bots));
+        const disabledReason = !valid ? "删除预览不完整，请刷新后重新预览。"
+          : preview.blockers.join("；") || (names.length ? "仍有 Bot 在使用此渠道，请先迁移。" : "");
+        const details = [
+          ["全局配置", preview?.configPath || "未返回路径"],
+          ["引用 Bot", names.join("、") || (valid ? "无" : "待确认")],
+          ...spaces.map((space, i) => [`隔离空间 ${i + 1}`, `${space?.configPath || "未知"}（${space?.bots?.join?.("、") || "无 Bot"}）`]),
+          ...(preview?.selected ? [["默认选择", "一并清除全局 model_provider 和 model"]] : []),
+          ...(preview?.managedProxy ? [["托管代理", "一并移除此渠道对应的托管代理"]] : []),
+        ];
         openConfirmModal({
           title: `删除全局 Provider：${id}`,
-          description: "将从 ~/.codex/config.toml 中移除该 Provider 定义。",
-          warning: blockerText || (referenced.length ? `受影响 Bot：${referenced.join("、")}` : ""),
-          disabledReason: blockerText,
+          description: `将从全局配置及 ${spaces.length} 个隔离空间移除此渠道。本次保留 API Key。`,
+          details,
+          disabledReason,
           danger: true,
           confirmLabel: "确认删除 Provider",
           onConfirm: async () => {
-            await api.applyGlobalProviderRemoval({ id });
+            if (disabledReason) return;
+            await api.applyGlobalProviderRemoval({
+              id, expectedRevision: preview.revision, removeFromManagedSpaces: true, deleteApiKey: false,
+            });
             showToast(`已删除全局 Provider：${id}`, "ok");
             await actions.onRefresh?.({ force: true });
           },
@@ -823,13 +823,15 @@ export function renderProvidersView(container, actions = {}) {
     if (!codexForm) return;
     const btn = event.currentTarget;
     btn.disabled = true;
+    const initial = formValues(codexForm);
     try {
-      const res = await api.listProviderModels(formValues(codexForm));
-      codexModelSuggestions = res.models || [];
+      const res = await api.listProviderModels(initial);
+      if (!sameDiscoveryTarget(codexForm, initial)) return;
+      const codexModelSuggestions = res.models || [];
       updateDatalistOptions(container, "codex-model-list", codexModelSuggestions);
       showToast(`读取到 ${codexModelSuggestions.length} 个模型`, "ok");
     } catch (error) {
-      showToast(formatIpcError(error), "error");
+      if (sameDiscoveryTarget(codexForm, initial)) showToast(formatIpcError(error), "error");
     } finally {
       btn.disabled = false;
     }
@@ -977,13 +979,16 @@ export function renderProvidersView(container, actions = {}) {
       const alias = btn.dataset.probeClaudeAccount;
       btn.disabled = true;
       try {
-        const res = await api.claudeProbeCapabilities({ providerId: alias, authMode: "official" });
+        const reply = await api.claudeProbeCapabilities({ providerId: alias, authMode: "official" });
+        if (!btn.isConnected) return;
+        const res = checkedModelProbe(reply, "claude", { providerId: alias });
         const count = (res?.models || []).length;
-        const firstCap = res?.models?.[0] ? lookupClaudeEfforts(res.models[0], res.modelCapabilities) : [];
+        if (!count) return showToast(`${alias} 模型目录为空`, "warn");
+        const firstCap = res.modelCapabilities?.[res.models[0]]?.supportedEffortLevels || [];
         showToast(`实时探测 ${alias}：${count} 个模型${firstCap.length ? `（档位：${firstCap.join("/")}）` : ""}`, "ok");
         await actions.onRefresh?.({ force: false });
       } catch (error) {
-        showToast(formatIpcError(error), "error");
+        if (btn.isConnected) showToast(formatIpcError(error), "error");
       } finally {
         btn.disabled = false;
       }
@@ -1009,6 +1014,15 @@ export function renderProvidersView(container, actions = {}) {
 
   // Claude provider bindings
   const claudeForm = container.querySelector("#claude-provider-form");
+  let claudeLiveCapabilities = {};
+  let claudeAssignModels = [];
+  let claudeAssignCapabilities = {};
+  claudeForm?.addEventListener("input", event => {
+    if (!["id", "baseUrl", "auth", "apiKey"].includes(event.target.name)) return;
+    claudeLiveCapabilities = {};
+    updateDatalistOptions(container, "claude-model-list", []);
+    updateEffortSelectOptions(claudeForm.elements.effort, CLAUDE_HINTS);
+  });
   container.querySelectorAll("[data-claude-replace-key]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.claudeReplaceKey;
@@ -1049,6 +1063,9 @@ export function renderProvidersView(container, actions = {}) {
       for (const field of ["id", "name", "baseUrl", "auth", "model", "effort"]) {
         if (claudeForm.elements[field]) claudeForm.elements[field].value = prov[field] || "";
       }
+      claudeLiveCapabilities = prov.modelCapabilities || {};
+      updateDatalistOptions(container, "claude-model-list", prov.models);
+      updateEffortSelectOptions(claudeForm.elements.effort, lookupClaudeEfforts(prov.model, claudeLiveCapabilities), prov.effort || "");
       if (claudeForm.elements.apiKey) claudeForm.elements.apiKey.value = "";
       const details = container.querySelector("#claude-provider-details");
       if (details) {
@@ -1061,19 +1078,20 @@ export function renderProvidersView(container, actions = {}) {
     if (!claudeForm) return;
     const btn = event.currentTarget;
     btn.disabled = true;
+    const values = formValues(claudeForm);
     try {
-      const values = formValues(claudeForm);
-      const res = await api.claudeProbeCapabilities(values);
-      claudeModelSuggestions = res.models || [];
+      const reply = await api.claudeProbeCapabilities(values);
+      if (!sameDiscoveryTarget(claudeForm, values)) return;
+      const res = checkedModelProbe(reply, "claude", { providerId: values.id });
+      const claudeModelSuggestions = res.models;
       claudeLiveCapabilities = res.modelCapabilities || {};
       updateDatalistOptions(container, "claude-model-list", claudeModelSuggestions);
       const modelInput = container.querySelector("#claude-form-model");
       const effortSelect = container.querySelector("#claude-form-effort");
-      if (modelInput && !modelInput.value && claudeModelSuggestions[0]) modelInput.value = claudeModelSuggestions[0];
-      updateEffortSelectOptions(effortSelect, lookupClaudeEfforts(modelInput?.value || claudeModelSuggestions[0] || "", claudeLiveCapabilities));
-      showToast(`实时读取到 ${claudeModelSuggestions.length} 个 Claude 模型（来源：${res.source || "live"}）`, "ok");
+      updateEffortSelectOptions(effortSelect, lookupClaudeEfforts(modelInput?.value, claudeLiveCapabilities));
+      showCatalogNotice(res);
     } catch (error) {
-      showToast(formatIpcError(error), "error");
+      if (sameDiscoveryTarget(claudeForm, values)) showToast(formatIpcError(error), "error");
     } finally {
       btn.disabled = false;
     }
@@ -1099,9 +1117,10 @@ export function renderProvidersView(container, actions = {}) {
     const submitBtn = event.submitter;
     if (submitBtn) submitBtn.disabled = true;
     try {
-      await api.claudeSaveProvider(formValues(claudeForm));
+      const saved = await api.claudeSaveProvider(formValues(claudeForm));
       claudeForm.elements.apiKey.value = "";
-      showToast("Claude 渠道已保存，相关 Bot 将在空闲时重载", "ok");
+      if (saved?.modelListed === false) showToast("渠道已保存。目录未列出此模型，将按原值传入 CLI，实际可用性待确认。", "warn");
+      else showToast("Claude 渠道已保存，相关 Bot 将在空闲时重载", "ok");
       await actions.onRefresh?.({ force: true });
     } catch (error) {
       showToast(formatIpcError(error), "error");
@@ -1126,8 +1145,8 @@ export function renderProvidersView(container, actions = {}) {
       claudeAssignModels = Array.isArray(prov.models) ? prov.models : [];
       claudeAssignCapabilities = prov.modelCapabilities || {};
       updateDatalistOptions(container, "claude-assign-model-list", claudeAssignModels);
-      if (modelInput) modelInput.value = prov.model || claudeAssignModels[0] || "";
-      updateEffortSelectOptions(effortSelect, lookupClaudeEfforts(modelInput?.value || "", claudeAssignCapabilities), prov.effort || "high");
+      if (modelInput) modelInput.value = prov.model || "";
+      updateEffortSelectOptions(effortSelect, lookupClaudeEfforts(modelInput?.value || "", claudeAssignCapabilities), prov.effort || "");
     }
   });
   container.querySelector("#claude-assign-model")?.addEventListener("change", (event) => {
@@ -1140,19 +1159,19 @@ export function renderProvidersView(container, actions = {}) {
     btn.disabled = true;
     try {
       const prov = allClaudeAssignTargets.find((p) => p.id === providerId);
-      const res = await api.claudeProbeCapabilities({ providerId, authMode: prov?.authMode || undefined });
-      claudeAssignModels = res.models || [];
+      const reply = await api.claudeProbeCapabilities({ providerId, authMode: prov?.authMode || undefined });
+      if (!btn.isConnected || container.querySelector("#claude-assign-provider")?.value !== providerId) return;
+      const res = checkedModelProbe(reply, "claude", { providerId });
+      claudeAssignModels = res.models;
       claudeAssignCapabilities = res.modelCapabilities || {};
       updateDatalistOptions(container, "claude-assign-model-list", claudeAssignModels);
       const modelInput = container.querySelector("#claude-assign-model");
       const effortSelect = container.querySelector("#claude-assign-reasoning");
-      if (modelInput && claudeAssignModels.length && (!modelInput.value || !claudeAssignModels.includes(modelInput.value))) {
-        modelInput.value = claudeAssignModels[0];
-      }
+
       updateEffortSelectOptions(effortSelect, lookupClaudeEfforts(modelInput?.value || "", claudeAssignCapabilities));
-      showToast(`已实时刷新 ${claudeAssignModels.length} 个模型与支持强度`, "ok");
+      showCatalogNotice(res);
     } catch (error) {
-      showToast(formatIpcError(error), "error");
+      if (btn.isConnected && container.querySelector("#claude-assign-provider")?.value === providerId) showToast(formatIpcError(error), "error");
     } finally {
       btn.disabled = false;
     }
@@ -1265,6 +1284,7 @@ export function renderProvidersView(container, actions = {}) {
       for (const field of ["id", "name", "mode", "accountId", "baseUrl", "model", "effort"]) {
         if (agyForm.elements[field]) agyForm.elements[field].value = prov[field] || "";
       }
+      updateEffortSelectOptions(agyForm.elements.effort, AGY_HINTS, prov.effort || "");
       if (agyForm.elements.apiKey) agyForm.elements.apiKey.value = "";
       const details = container.querySelector("#agy-provider-details");
       if (details) {
@@ -1277,13 +1297,15 @@ export function renderProvidersView(container, actions = {}) {
     if (!agyForm) return;
     const btn = event.currentTarget;
     btn.disabled = true;
+    const initial = formValues(agyForm);
     try {
       const res = await api.antigravityListModels(agyPayload());
-      agyModelSuggestions = res.models || [];
+      if (!sameDiscoveryTarget(agyForm, initial)) return;
+      const agyModelSuggestions = res.models || [];
       updateDatalistOptions(container, "agy-model-list", agyModelSuggestions);
       showToast(`读取到 ${agyModelSuggestions.length} 个原生模型`, "ok");
     } catch (error) {
-      showToast(formatIpcError(error), "error");
+      if (sameDiscoveryTarget(agyForm, initial)) showToast(formatIpcError(error), "error");
     } finally {
       btn.disabled = false;
     }

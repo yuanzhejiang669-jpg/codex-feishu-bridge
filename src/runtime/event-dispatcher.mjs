@@ -10,6 +10,7 @@ export function createEventDispatcher({
   parseCommand = () => null,
   isOutOfBandCommand = () => false,
   isAttachmentOnlyEvent = () => false,
+  needsAttachmentLookup = () => false,
   takeTaskInput = null,
   onQueueChanged = null,
   onOutOfBandEnqueued = null,
@@ -29,6 +30,7 @@ export function createEventDispatcher({
   });
   const concurrency = Math.max(1, Number(maxConcurrent) || 1);
   const inFlight = new Set();
+  const activeChats = new Set();
   let activeJobs = 0;
   let independentJobs = 0;
   // Keep immediate intake synchronous so a following text message sees the download.
@@ -87,19 +89,34 @@ export function createEventDispatcher({
       return;
     }
 
+    const chatId = chatIdOf(event);
+    const chatBusy = activeChats.has(chatId);
+    const wasQueued = activeJobs >= concurrency || chatBusy || queue.countForChat(chatId) > 0;
     if (typeof handleAttachmentOnlyEvent === "function" && isAttachmentOnlyEvent(stampedEvent)) {
-      void trackIndependent(() => handleAttachmentOnlyEvent(stampedEvent))
-        .catch((error) => log("ERROR", "attachment-only event handling failed", {
-          messageId,
-          chatId: chatIdOf(stampedEvent),
-          error: String(error?.stack || error),
-        }));
+      // A partial rich event can acquire text during mget. Reserve its FIFO
+      // position while looking it up, without serializing file downloads or
+      // running an independent main turn on a busy chat.
+      const slot = needsAttachmentLookup(stampedEvent)
+        ? { event: stampedEvent, wasQueued, pending: true } : null;
+      if (slot) queue.enqueue(slot);
+      let resolved;
+      void trackIndependent(() => handleAttachmentOnlyEvent(stampedEvent, enriched => {
+        if (slot && chatIdOf(enriched) === chatId && messageIdOf(enriched) === messageId) {
+          resolved = { ...enriched, enqueueSeq, _alreadyRemembered: true };
+        } else if (!slot || !chatId) {
+          enqueue({ ...enriched, _alreadyRemembered: true });
+        } else log("WARN", "attachment origin changed during lookup", { chatId, messageId });
+      })).catch(error => log("ERROR", "attachment-only event handling failed", {
+        messageId, chatId, error: String(error?.stack || error),
+      })).finally(() => {
+        if (!slot) return;
+        if (resolved) Object.assign(slot, { event: resolved, pending: false, enriched: true });
+        else queue.dequeue(entry => entry === slot);
+        drain();
+      });
       return;
     }
 
-    const chatId = chatIdOf(stampedEvent);
-    const chatBusy = Boolean(chatId) && [...inFlight].some((state) => chatIdOf(state.event) === chatId);
-    const wasQueued = activeJobs >= concurrency || chatBusy || queue.countForChat(chatId) > 0;
     if (wasQueued) {
       queueChanged(chatId);
       void acknowledgeQueued(stampedEvent, queue.length + activeJobs, queue.countForChat(chatId) + 1)
@@ -113,13 +130,37 @@ export function createEventDispatcher({
       event: { ...stampedEvent, queuedAt: now() },
       wasQueued,
     });
+    if (!chatBusy) drain();
+  }
+
+  // Card actions and their replies arrive outside the queue. A plan writes
+  // to the same native session as an ordinary turn, so claim its real slot.
+  function reserveTurn(event) {
+    const key = chatIdOf(event);
+    if (!key || isShuttingDown() || activeChats.has(key) || queue.countForChat(key) || activeJobs >= concurrency) return null;
+    const state = { event, committed: true };
+    activeChats.add(key);
+    inFlight.add(state);
+    activeJobs++;
+    return () => releaseTurn(state, key);
+  }
+
+  function releaseTurn(state, key) {
+    if (!inFlight.delete(state)) return;
+    activeChats.delete(key);
+    activeJobs--;
     drain();
   }
 
   function drain() {
     if (isShuttingDown()) return;
     while (activeJobs < concurrency && queue.length) {
-      const entry = queue.dequeue(candidate => ![...inFlight].some(state => chatIdOf(state.event) === chatIdOf(candidate.event)));
+      const blocked = new Set();
+      const entry = queue.dequeue(candidate => {
+        const key = chatIdOf(candidate.event);
+        if (candidate.pending) blocked.add(key);
+        return !activeChats.has(key) && !blocked.has(key);
+      });
       if (!entry) break;
       if (entry.wasQueued) queueChanged(chatIdOf(entry.event));
       const state = {
@@ -128,10 +169,13 @@ export function createEventDispatcher({
         cancelled: false,
         committed: false,
       };
+      const key = chatIdOf(state.event);
+      activeChats.add(key);
       inFlight.add(state);
       activeJobs += 1;
       handleEvent(state.event, {
         wasQueued: state.wasQueued,
+        enriched: entry.enriched === true,
         isCancelled: () => state.cancelled,
         commit: () => {
           if (state.cancelled) return false;
@@ -142,11 +186,7 @@ export function createEventDispatcher({
         .catch((error) => log("ERROR", "event handling failed", {
           error: String(error?.stack || error),
         }))
-        .finally(() => {
-          inFlight.delete(state);
-          activeJobs -= 1;
-          drain();
-        });
+        .finally(() => releaseTurn(state, key));
     }
   }
 
@@ -208,6 +248,7 @@ export function createEventDispatcher({
     isChatBusy,
     isChatActive: isChatBusy,
     trackIndependent,
+    reserveTurn,
     get independentJobs() { return independentJobs; },
     get activeJobs() {
       return activeJobs;

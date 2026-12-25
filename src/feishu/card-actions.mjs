@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
 
   DELETE_CONFIRM_ARG_PATTERN,
-  EFFORT_ARG_SET,
+  decodeEffort,
   FORM_SUBMIT_NAMES,
   KEEP_EFFORT_SENTINEL,
   MODEL_ID_ARG_PATTERN,
@@ -75,7 +75,7 @@ function validateScope(raw) {
 function validateOptionalEffort(raw) {
   const value = String(raw ?? "").trim().toLowerCase();
   if (!value || value === KEEP_EFFORT_SENTINEL) return "";
-  return EFFORT_ARG_SET.has(value) ? value : null;
+  return decodeEffort(value);
 }
 
 function parseFormSubmitAction(event) {
@@ -134,14 +134,14 @@ function validateSpecialActionArg(action, rawArg) {
   const arg = String(rawArg ?? "").trim();
   if (TASK_ACTIONS.has(action)) return taskArg(action, arg);
   if (action === "switch_session") {
-    return SWITCH_SESSION_ARG_PATTERN.test(arg) ? arg : null;
+    return SWITCH_SESSION_ARG_PATTERN.test(arg) && Number.isSafeInteger(Number(arg)) ? arg : null;
   }
   if (action === "confirm_delete") {
     return DELETE_CONFIRM_ARG_PATTERN.test(arg) && /\d/.test(arg) ? arg : null;
   }
   if (action === "set_effort") {
     const normalized = arg.toLowerCase();
-    return EFFORT_ARG_SET.has(normalized) ? normalized : null;
+    return decodeEffort(normalized);
   }
   return "";
 }
@@ -212,6 +212,7 @@ export function createCardActionHandler({
   getRunPrompt = null,
   getRetryInput = null,
   getRunGuard = null,
+  getSwitchTarget = null,
   log = () => {},
   now = () => Date.now(),
   dedupeWindowMs = 10 * 60_000,
@@ -232,8 +233,9 @@ export function createCardActionHandler({
   }
 
   async function dispatchSynthetic(parsed, { text, anchorText }) {
-    const sessionGuard = parsed.runScoped ? getRunGuard?.(parsed) : "";
-    if (parsed.runScoped && !sessionGuard) {
+    const requireGuard = parsed.runScoped || (parsed.chatType === "p2p" && parsed.action === "retry" && getRunGuard);
+    const sessionGuard = requireGuard ? getRunGuard?.(parsed) : "";
+    if (requireGuard && !sessionGuard) {
       await notify(parsed.chatId, "旧任务卡已失效。请从当前会话的最新回复继续，或重新发送原始需求。", parsed.cardMessageId);
       return;
     }
@@ -245,6 +247,10 @@ export function createCardActionHandler({
       text: anchorText,
       dedupeKey: `card:${parsed.eventId || `${parsed.runMessageId}:${parsed.action}:${parsed.arg || ""}:${now()}`}`,
     });
+    if (anchor.chatId !== parsed.chatId) {
+      await notify(parsed.chatId, "回执会话与操作来源不一致，未提交。", parsed.cardMessageId);
+      return;
+    }
     enqueueSynthetic({
       source: "card",
       ...(sessionGuard && { sessionGuard }),
@@ -389,8 +395,13 @@ export function createCardActionHandler({
     }
 
     if (parsed.action === "switch_session") {
+      const target = getSwitchTarget ? getSwitchTarget(parsed) : parsed.arg;
+      if (!target) {
+        await notify(parsed.chatId, "这个会话列表已失效，请重新发送 /list。", parsed.cardMessageId);
+        return;
+      }
       await dispatchSynthetic(parsed, {
-        text: `/switch ${parsed.arg}`,
+        text: `/switch ${target}`,
         anchorText: `🔀 切换到会话 #${parsed.arg}（来自卡片按钮）`,
       });
       return;

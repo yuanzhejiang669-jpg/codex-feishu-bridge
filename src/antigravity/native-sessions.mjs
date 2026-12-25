@@ -70,7 +70,7 @@ export function listAntigravityNativeConversations({ geminiDir, appDataDir = 'an
         AND coalesce(parent_conversation_id, '') = ''
       ORDER BY last_modified_time DESC
       LIMIT ?
-    `).all(Math.max(1, Math.min(500, Number(limit) || 100)));
+    `).all(limit === Infinity ? -1 : Math.max(1, Math.floor(Number(limit) || 100)));
     return rows
       .filter((row) => row && typeof row.conversation_id === 'string' && row.conversation_id.trim())
       .filter((row) => (appDataDir === 'antigravity' && !hasConversationsDir) || hasConversationStoreFile(baseDir, row.conversation_id.trim()))

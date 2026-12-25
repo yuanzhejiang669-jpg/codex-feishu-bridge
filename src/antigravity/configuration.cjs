@@ -1,43 +1,29 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { writeAtomic } = require('../utils/atomic-write.cjs');
 
 const ID = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 const MODES = new Set(['official', 'gemini-api']);
-const EFFORTS = new Set(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+const { effortToken } = require('../config/native-options.cjs');
+const EFFORTS = new Set(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const NATIVE_MODES = new Set(['default', 'accept-edits', 'auto', 'plan', 'always-proceed']);
 const CURRENT = Object.freeze({ id: 'official', name: '官方 Google 当前账号', mode: 'official', accountId: 'current', model: '', effort: '' });
 
 function catalogPath(dataRoot) { return path.join(dataRoot, 'antigravity-providers.json'); }
 function accountCatalogPath(dataRoot) { return path.join(dataRoot, 'antigravity-accounts.json'); }
 function defaultsPath(dataRoot) { return path.join(dataRoot, 'antigravity-defaults.json'); }
+const { readSettings, readDefaults, changeDefaults } = require('../config/engine-defaults.cjs');
+
 function readEngineDefaults(dataRoot) {
-  if (!dataRoot) return { schemaVersion: 1, provider: '', model: '', modelProvider: '', reasoning: '', updatedAt: '' };
-  const raw = readJson(defaultsPath(dataRoot), {});
-  return {
-    schemaVersion: 1,
-    provider: typeof raw?.provider === 'string' ? raw.provider.trim() : '',
-    model: typeof raw?.model === 'string' ? raw.model.trim() : '',
-    modelProvider: typeof raw?.modelProvider === 'string' ? raw.modelProvider.trim() : '',
-    reasoning: typeof raw?.reasoning === 'string' ? raw.reasoning.trim().toLowerCase() : '',
-    updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt.trim() : '',
-  };
+  return readDefaults(dataRoot && defaultsPath(dataRoot));
 }
 function writeEngineDefaults(dataRoot, patch = {}, { currentBotConfig = '', propagateManagedBots = true } = {}) {
   const nowIso = new Date().toISOString();
   let saved = null;
   if (dataRoot) {
     const prev = readEngineDefaults(dataRoot);
-    saved = {
-      schemaVersion: 1,
-      provider: patch.provider !== undefined ? String(patch.provider || '').trim() : prev.provider,
-      model: patch.model !== undefined ? String(patch.model || '').trim() : prev.model,
-      modelProvider: patch.model !== undefined
-        ? String(patch.modelProvider ?? patch.provider ?? prev.modelProvider ?? '').trim()
-        : prev.modelProvider,
-      reasoning: patch.reasoning !== undefined ? String(patch.reasoning || '').trim().toLowerCase() : prev.reasoning,
-      updatedAt: nowIso,
-    };
+    saved = changeDefaults(prev, patch, nowIso);
     atomicJson(defaultsPath(dataRoot), saved);
     if (propagateManagedBots) {
       const managedRoot = path.join(dataRoot, 'managed-bots');
@@ -54,7 +40,8 @@ function writeEngineDefaults(dataRoot, patch = {}, { currentBotConfig = '', prop
             const applyModel = patch.model !== undefined
               && (patch.provider !== undefined || !saved.modelProvider || botProviderId === saved.modelProvider);
             const applyProvider = patch.provider !== undefined;
-            const applyReasoning = patch.reasoning !== undefined;
+            const applyReasoning = patch.reasoning !== undefined
+              && (applyProvider || !saved.reasoningProvider || botProviderId === saved.reasoningProvider);
             if (!applyProvider && !applyModel && !applyReasoning) continue;
             const nextProvider = {
               ...(bot.provider || { mode: 'antigravity', id: 'official', name: CURRENT.name, accountId: 'current' }),
@@ -75,10 +62,7 @@ function readJson(file, fallback) {
   catch (error) { if (error.code === 'ENOENT') return structuredClone(fallback); throw error; }
 }
 function atomicJson(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temp = `${file}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(temp, file);
+  writeAtomic(file, JSON.stringify(value, null, 2) + '\n');
 }
 function readCatalog(dataRoot) {
   const data = readJson(catalogPath(dataRoot), { schemaVersion: 1, providers: [] });
@@ -91,7 +75,7 @@ function normalizeProvider(raw) {
   const mode = String(raw.mode || 'gemini-api');
   if (!MODES.has(mode)) throw new Error('仅支持官方账号或 Gemini API 协议');
   const effort = String(raw.effort || '');
-  if (!EFFORTS.has(effort)) throw new Error('思考强度无效');
+  if (effort && !effortToken(effort)) throw new Error('思考强度无效');
   const model = String(raw.model || '').trim();
   if (/[\r\n\0]/.test(model)) throw new Error('模型名称无效');
   const provider = { id, name: String(raw.name || id).trim().slice(0, 100), mode, model, effort };
@@ -123,7 +107,7 @@ function prepareNativeProfile(geminiDir, provider = {}, options = {}) {
   const officialAppDataDir = String(options?.officialAppDataDir || 'antigravity-cli').trim() || 'antigravity-cli';
   if (!geminiDir) return officialAppDataDir;
   if (provider.mode !== 'gemini-api') {
-    const settings = readJson(path.join(geminiDir, officialAppDataDir, 'settings.json'), {});
+    const settings = readSettings(path.join(geminiDir, officialAppDataDir, 'settings.json'), {});
     if (settings.modelProvider === 'gemini') throw new Error('官方渠道的原生目录被设置为 Gemini API 模式，请在客户端使用独立渠道目录');
     return officialAppDataDir;
   }
@@ -133,7 +117,7 @@ function prepareNativeProfile(geminiDir, provider = {}, options = {}) {
   // official/API channels from overwriting each other's native settings.
   const appDataDir = `antigravity-api-${provider.id}`;
   const file = path.join(geminiDir, appDataDir, 'settings.json');
-  const settings = readJson(file, {});
+  const settings = readSettings(file, {});
   if (settings.modelProvider !== 'gemini') atomicJson(file, { ...settings, modelProvider: 'gemini' });
   return appDataDir;
 }

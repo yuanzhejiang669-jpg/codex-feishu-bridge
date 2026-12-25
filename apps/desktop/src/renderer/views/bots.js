@@ -106,7 +106,7 @@ export function renderBotsView(container, actions = {}) {
             <option value="idle" ${store.botFilters.status === "idle" ? "selected" : ""}>在线空闲</option>
             <option value="busy" ${store.botFilters.status === "busy" ? "selected" : ""}>运行中</option>
             <option value="offline" ${store.botFilters.status === "offline" ? "selected" : ""}>离线</option>
-            <option value="non-full-auth" ${store.botFilters.status === "non-full-auth" ? "selected" : ""}>非完全授权</option>
+            <option value="non-full-auth" ${store.botFilters.status === "non-full-auth" ? "selected" : ""}>未明确配置完全授权</option>
             <option value="no-direct-api" ${store.botFilters.status === "no-direct-api" ? "selected" : ""}>未开飞书直连</option>
           </select>
           <input class="input input-sm input-search" id="bot-search" type="search" value="${escapeHtml(store.botFilters.search)}" placeholder="搜索名称 / ID / 渠道 / 目录" aria-label="搜索 Bot" />
@@ -208,7 +208,7 @@ export function renderBotsView(container, actions = {}) {
                   <td class="col-provider">
                     <div class="cell-stack">
                       <span class="truncate" title="${escapeHtml(`${providerId}${modelName ? ` / ${modelName}` : ""}`)}">${escapeHtml(providerId)}${modelName ? ` · <span class="mono">${escapeHtml(modelName)}</span>` : ""}</span>
-                      <div class="inline-actions">${fullAuth ? `<span class="pill pill-ok">完全授权</span>` : `<span class="pill pill-warn">需审批</span>`}${bot.directApiConfigured ? `<span class="pill pill-ok">飞书直连</span>` : ""}${enabledFeatureTags.map((tag) => `<span class="pill pill-busy">${escapeHtml(tag)}</span>`).join("")}</div>
+                      <div class="inline-actions">${fullAuth ? `<span class="pill pill-ok">完全授权</span>` : `<span class="pill">按配置执行</span>`}${bot.directApiConfigured ? `<span class="pill pill-ok">飞书直连</span>` : ""}${enabledFeatureTags.map((tag) => `<span class="pill pill-busy">${escapeHtml(tag)}</span>`).join("")}</div>
                     </div>
                   </td>
                   <td class="col-workspace">
@@ -274,21 +274,32 @@ export function renderBotsView(container, actions = {}) {
         showToast("当前未检测到需要接管的遗留脚本 Bot", "info");
         return;
       }
-      const blocked = items.filter((item) => item.ready === false && !item.queueable);
+      const pending = items.filter(item => item.ready === false && item.queueable);
+      const blocked = items.filter(item => item.ready === false && !item.queueable);
+      const names = items.filter(item => item.ready !== false || item.queueable).map(item => item.name);
       openConfirmModal({
-        title: `接管 ${items.length} 个现有脚本 Bot`,
-        description: "将本机已发现的旧脚本实例纳入桌面端统一管理，并保留其工作空间和飞书凭据。",
-        warning: blocked.length ? `其中 ${blocked.length} 个存在前置阻断项，接管时将自动跳过。` : "",
-        details: items.slice(0, 8).map((item) => [
+        title: `接管预览 · ${items.length} 个现有脚本 Bot`,
+        description: `可立即接管 ${names.length - pending.length} 个，待空闲接管 ${pending.length} 个，阻断 ${blocked.length} 个。已接管的实例保留原工作空间和飞书凭据。`,
+        warning: blocked.length ? "存在阻断项的 Bot 不会提交。其余实例执行前将重新检查。" : "",
+        disabledReason: names.length ? "" : "当前没有可提交的 Bot。请先处理阻断项。",
+        details: items.map((item) => [
           item.name,
           item.ready === false
-            ? (item.queueable ? `待空闲接管（${(item.blockers || []).join("；")}）` : `阻断：${(item.blockers || []).join("；")}`)
-            : (item.workspace || item.status || "可接管"),
+            ? (item.queueable ? `待空闲接管（${(item.blockers || []).join("、")}）` : `阻断原因　${(item.blockers || []).join("、")}`)
+            : item.workspace || item.status || "可接管",
         ]),
-        confirmLabel: "确认接管",
+        confirmLabel: `确认提交 ${names.length} 个`,
         onConfirm: async () => {
-          await api.applyLegacyAdoption({ names: items.map((item) => item.name) });
-          showToast(`已提交接管 ${items.length} 个 Bot`, "ok");
+          if (!names.length) return;
+          const result = await api.applyLegacyAdoption({ names });
+          const groups = [result?.adopted, result?.queued, result?.skipped, result?.failed];
+          if (groups.every(Array.isArray) && groups.reduce((n, items) => n + items.length, 0) === names.length) {
+            const [done, queued, skipped, failed] = groups.map(items => items.length);
+            showToast(`已接管 ${done} 个，排队 ${queued} 个，跳过 ${skipped} 个，失败 ${failed} 个`,
+              failed ? "error" : skipped || queued ? "info" : "ok");
+          } else {
+            showToast("提交后未收到完整的接管结果，请刷新并核对各实例。", "info");
+          }
           await actions.onRefresh?.({ force: true });
         },
       });

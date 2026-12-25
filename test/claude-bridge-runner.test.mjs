@@ -19,12 +19,12 @@ test('Claude Bridge preserves text, maps tool activity, resumes native identity 
   fs.writeFileSync(catalog, JSON.stringify({ providers: [{ id: 'provider', envKey, model: 'claude-test', effort: 'high', models: ['claude-test'] }] }));
   const session = { id: 'local-session', engine: 'claude', title: 'test' };
   const chat = { currentSessionId: session.id, sessions: [session] };
-  const event = { chat_id: 'chat-a', sender_id: 'user-a', message_id: 'message-a', content: '  用户原话\n不加要求。  ' };
+  const event = { chat_id: 'chat-a', chat_type: 'p2p', sender_id: 'user-a', message_id: 'message-a', content: '  用户原话\n不加要求。  ' };
   const state = { meta: {}, blocks: [] };
   const activeJobs = new Map(); const activeChildren = new Map(); const reduced = []; const replies = []; const phases = [];
   let saved = 0; let turnCount = 0; let bridge;
   const nativeId = crypto.randomUUID();
-  bridge = createClaudeBridge({ config: { claudeProviderCatalog: catalog, claudeProviderId: 'provider', claudeBotConfig: botConfig,
+  bridge = createClaudeBridge({ config: { ownerOpenId: 'user-a', claudeProviderCatalog: catalog, claudeProviderId: 'provider', claudeBotConfig: botConfig,
     claudeCli: { command: 'claude' }, claudeHome: root, workspace: root, stateDir: root, larkProfile: 'claude-1' },
     getSession: () => session, getChatState: () => chat, resetSession: () => session,
     saveSessions: () => { saved += 1; }, userText: (content) => content, activeJobs, activeChildren,
@@ -37,7 +37,9 @@ test('Claude Bridge preserves text, maps tool activity, resumes native identity 
       if (token) {
         await bridge.handleCommand({ ...event, sender_id: 'other-user' }, { name: '/approve', rest: token });
         assert.match(replies.at(-1).text, /不属于当前用户/);
-        await bridge.handleCommand(event, { name: '/approve', rest: token });
+        assert.equal(state.pendingNativePrompts, 1);
+        const answer = text.includes('Color?') ? ' Green' : text.includes('Size?') ? ' L' : '';
+        await bridge.handleCommand(event, { name: '/approve', rest: token + answer });
       }
     },
     createClient: (options) => ({ child: { pid: 123 }, async run(content) {
@@ -56,6 +58,10 @@ test('Claude Bridge preserves text, maps tool activity, resumes native identity 
         options.onEvent({ type: 'model_progress' });
         assert.equal(state.meta.upstreamRetry, undefined);
         if (options.permissionMode === 'manual') assert.equal(await options.onPermission({ id: 'permission', toolName: 'Write', sessionId: nativeId, input: { file_path: '/fixture' } }), true);
+        const reply = await options.onPermission({ id: 'question', toolName: 'AskUserQuestion', sessionId: nativeId,
+          input: { questions: [{ question: 'Color?' }, { question: 'Size?' }] } });
+        assert.deepEqual({ ...reply.answers }, { 'Color?': 'Green', 'Size?': 'L' });
+        assert.equal(state.pendingNativePrompts, 0);
         options.onEvent({ type: 'tool_start', id: 'tool', name: 'Write', input: { file_path: '/fixture' } });
         options.onEvent({ type: 'tool_end', id: 'tool', name: 'Write', output: 'success', error: false });
         options.onEvent({ type: 'context', usedTokens: 120 });

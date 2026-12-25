@@ -424,7 +424,7 @@ function startClaudeAccountLogin(input = {}, options = {}) {
       const modelCapabilities = probed?.modelCapabilities && Object.keys(probed.modelCapabilities).length
         ? probed.modelCapabilities
         : existingRecord?.modelCapabilities;
-      const defaultModel = existingRecord?.defaultModel || models?.[0] || 'opus';
+      const defaultModel = existingRecord?.defaultModel || '';
 
       const saved = store.saveAccount(root, {
         email,
@@ -438,7 +438,7 @@ function startClaudeAccountLogin(input = {}, options = {}) {
         models,
         modelCapabilities,
         defaultModel,
-        defaultEffort: existingRecord?.defaultEffort || 'high',
+        defaultEffort: existingRecord?.defaultEffort || '',
       });
       if (token && typeof options.setCredential === 'function') {
         await options.setCredential(saved.envKey, token);
@@ -497,8 +497,8 @@ async function saveClaudeOAuthToken(input = {}, options = {}) {
   const email = String(input.email || probed.account?.email || existingRecord?.email || '').trim();
   const orgName = String(probed.account?.organizationName || existingRecord?.orgName || '').trim();
   const subscriptionType = String(probed.account?.subscriptionType || 'claudeai').trim();
-  const defaultModel = String(input.defaultModel || existingRecord?.defaultModel || probed.models?.[0] || 'opus').trim();
-  const defaultEffort = String(input.defaultEffort || existingRecord?.defaultEffort || 'high').trim();
+  const defaultModel = String(input.defaultModel ?? existingRecord?.defaultModel ?? '').trim();
+  const defaultEffort = String(input.defaultEffort ?? existingRecord?.defaultEffort ?? '').trim();
 
   const saved = store.saveAccount(root, {
     email,

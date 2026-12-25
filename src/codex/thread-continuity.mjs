@@ -1,5 +1,6 @@
 import {
   buildCrossProviderHandoff,
+  handoffMessages,
   normalizePendingProviderHandoff,
 } from '../providers/context-handoff.mjs';
 import { resetThreadUsage, threadUsageSnapshot } from '../sessions/session-status.mjs';
@@ -67,6 +68,7 @@ export async function prepareThreadContinuation({
   targetAccount = '',
   timeoutMs = 60000,
   isBusy = () => false,
+  isDeleted = () => false,
   loadFallbackTurns = null,
   deferNewThread = false,
   canRestoreOriginal = false,
@@ -75,6 +77,14 @@ export async function prepareThreadContinuation({
   const account = clean(targetAccount);
   const source = clean(session.codexThreadId);
   const existingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
+
+  const unavailable = error => /no rollout found|thread not found|not persisted|no saved rollout/i.test(String(error?.message || ""));
+  const guard = id => {
+    if (id && (isDeleted(id) || isBusy(id))) {
+      throw Object.assign(new Error('原生会话仍有活动任务或已删除，已保留原绑定。'), { code: 'CODEX_BINDING_UNAVAILABLE' });
+    }
+  };
+  guard(source);
 
   // If the user switched A -> B and switches back to A before sending a turn on B,
   // restore the original native thread A losslessly whenever possible.
@@ -85,6 +95,7 @@ export async function prepareThreadContinuation({
     && existingHandoff.fromAccount === account
     && (existingHandoff.toProvider !== provider || existingHandoff.toAccount !== account)
   ) {
+    guard(existingHandoff.sourceNativeId);
     if (!client && deferNewThread && canRestoreOriginal) {
       const lineage = source && source !== existingHandoff.sourceNativeId
         ? appendCodexLineage(session.codexThreadLineage, [
@@ -105,25 +116,26 @@ export async function prepareThreadContinuation({
     try {
       const restored = await client.request('thread/resume', { ...params, threadId: existingHandoff.sourceNativeId, excludeTurns: true }, timeoutMs);
       const restoredProvider = clean(restored.modelProvider || restored.thread?.modelProvider) || provider;
-      if (restored?.thread?.id && restoredProvider === provider) {
-        const lineage = source && source !== restored.thread.id
-          ? appendCodexLineage(session.codexThreadLineage, [
-              { threadId: source, provider: clean(session.codexThreadProvider), account: clean(session.codexThreadAccount), fromThreadId: existingHandoff.sourceNativeId, at: Date.now() },
-              { threadId: restored.thread.id, provider, account, fromThreadId: '', at: Date.now() },
-            ])
-          : (session.codexThreadLineage || []);
-        return {
-          threadId: restored.thread.id,
-          provider,
-          account,
-          lineage,
-          transition: null,
-          pendingProviderHandoff: null,
-          handoffMode: 'restored-original',
-        };
+      if (restored?.thread?.id !== existingHandoff.sourceNativeId || restoredProvider !== provider) {
+        throw Object.assign(new Error('原渠道返回的会话或 Provider 与目标不一致'), { code: 'CODEX_SESSION_MISMATCH' });
       }
-    } catch {
-      // Fall through to normal start/handoff if the original thread is no longer resumeable.
+      const lineage = source && source !== restored.thread.id
+        ? appendCodexLineage(session.codexThreadLineage, [
+            { threadId: source, provider: clean(session.codexThreadProvider), account: clean(session.codexThreadAccount), fromThreadId: existingHandoff.sourceNativeId, at: Date.now() },
+            { threadId: restored.thread.id, provider, account, fromThreadId: '', at: Date.now() },
+          ])
+        : (session.codexThreadLineage || []);
+      return {
+        threadId: restored.thread.id,
+        provider,
+        account,
+        lineage,
+        transition: null,
+        pendingProviderHandoff: null,
+        handoffMode: 'restored-original',
+      };
+    } catch (error) {
+      if (!unavailable(error)) throw error;
     }
   }
 
@@ -146,6 +158,7 @@ export async function prepareThreadContinuation({
     const started = await client.request('thread/start', params, timeoutMs);
     if (!started?.thread?.id) throw new Error('目标渠道未返回新 thread ID');
     const resolvedProvider = clean(started.modelProvider || started.thread?.modelProvider) || provider;
+    if (resolvedProvider !== provider) throw new Error('新会话返回的 Provider 与目标不一致');
     const carriedHandoff = existingHandoff
       ? { ...existingHandoff, toProvider: resolvedProvider, toAccount: account }
       : null;
@@ -176,6 +189,7 @@ export async function prepareThreadContinuation({
   if (sourceProvider === provider && sourceAccount === account) {
     try {
       const resumed = await client.request('thread/resume', { ...params, threadId: source, excludeTurns: true }, timeoutMs);
+      if (resumed?.thread?.id !== source) throw Object.assign(new Error('恢复的会话与原绑定不一致'), { code: 'CODEX_SESSION_MISMATCH' });
       const resumedProvider = clean(resumed.modelProvider || resumed.thread?.modelProvider);
       if (resumedProvider && resumedProvider !== provider) throw new Error('恢复结果的 Provider 与目标不一致');
       return {
@@ -188,7 +202,7 @@ export async function prepareThreadContinuation({
         handoffMode: 'native-resume',
       };
     } catch (error) {
-      if (!existingHandoff) throw error;
+      if (!existingHandoff || !unavailable(error)) throw error;
       if (deferNewThread) {
         return {
           threadId: '',
@@ -221,8 +235,6 @@ export async function prepareThreadContinuation({
     }
   }
 
-  if (isBusy(source)) throw new Error('原生会话仍有活动任务，已拒绝切换 Provider');
-
   // Cross-provider or cross-account switch: always create a clean native thread
   // on the destination provider rather than thread/fork (which replays external
   // response_item IDs and triggers HTTP 400 on OpenAI official endpoints).
@@ -252,7 +264,7 @@ export async function prepareThreadContinuation({
     };
   } else {
     let fallbackTurns = [];
-    if ((Array.isArray(session.messages) ? session.messages.length : 0) < 2 && typeof loadFallbackTurns === 'function') {
+    if (handoffMessages(session).length < 2 && typeof loadFallbackTurns === 'function') {
       try {
         fallbackTurns = await loadFallbackTurns(source);
       } catch {
@@ -260,7 +272,7 @@ export async function prepareThreadContinuation({
       }
     }
     pendingProviderHandoff = buildCrossProviderHandoff({
-      messages: session.messages,
+      messages: handoffMessages(session),
       initialGoal: session.initialGoal,
       fallbackTurns,
       fromProvider: sourceProvider,

@@ -21,10 +21,10 @@ test("marks verified Jiuuij Gemini models as reasoning and vision capable", () =
   }), { supportsReasoning: true, supportsVision: true });
 });
 
-test("maps Jiuuij Gemini requests to each model's verified ceiling and floor", () => {
-  assert.equal(resolveReasoningSelection({ provider: "jiuuij-api", model: "gemini-3.5-flash", effort: "max" }).effectiveEffort, "high");
-  assert.equal(resolveReasoningSelection({ provider: "jiuuij-api", model: "gemini-3.1-flash-lite", effort: "none" }).effectiveEffort, "minimal");
-  assert.equal(resolveReasoningSelection({ provider: "jiuuij-api", model: "gemini-3.1-pro", effort: "minimal" }).effectiveEffort, "low");
+test("stores literal efforts including historical floor and ceiling cases", () => {
+  assert.equal(resolveReasoningSelection({ provider: "jiuuij-api", model: "gemini-3.5-flash", effort: "max" }).effectiveEffort, "max");
+  assert.equal(resolveReasoningSelection({ provider: "jiuuij-api", model: "gemini-3.1-flash-lite", effort: "none" }).effectiveEffort, "none");
+  assert.equal(resolveReasoningSelection({ provider: "jiuuij-api", model: "gemini-3.1-pro", effort: "minimal" }).effectiveEffort, "minimal");
 });
 
 test("maps a model-specific request without losing the requested effort", () => {
@@ -34,17 +34,17 @@ test("maps a model-specific request without losing the requested effort", () => 
     effort: "medium",
   });
   assert.equal(result.requestedEffort, "medium");
-  assert.equal(result.effectiveEffort, "high");
-  assert.equal(result.upstreamValue, "high");
+  assert.equal(result.effectiveEffort, "medium");
+  assert.equal(result.upstreamValue, "");
   assert.equal(result.capabilityId, "deepseek-v4");
 });
 
-test("rejects an impossible model-specific effort and keeps unknown models generic", () => {
-  assert.throws(() => resolveReasoningSelection({
+test("historical tables cannot override the CLI or a new provider version", () => {
+  assert.equal(resolveReasoningSelection({
     provider: "xai",
     model: "grok-4.5",
     effort: "none",
-  }), /Grok 4\.5.*不支持/);
+  }).effectiveEffort, "none");
   const generic = resolveReasoningSelection({ provider: "custom", model: "future-model", effort: "xhigh" });
   assert.equal(generic.effectiveEffort, "xhigh");
   assert.equal(generic.capabilityKnown, false);

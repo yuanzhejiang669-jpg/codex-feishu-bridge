@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as tick } from "node:timers/promises";
+import { mockPlanRunner } from "./fixtures/plan-runner.mjs";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { createCommandRouter } from "../src/commands/router.mjs";
 import { parseCommand } from "../src/commands/parser.mjs";
@@ -61,6 +62,7 @@ function fixture(t, engine = "codex") {
   });
   rt.clearPendingEventsForChat = d.clearForChat;
   rt.queueSummary = d.summary;
+  mockPlanRunner(rt);
   const tasks = f.tasks = createTaskInteractions(rt, {
     now: () => time, enqueueSynthetic: o => f.synthetic.push(buildSyntheticEvent(o)),
     sendAnchor: async () => ({ chatId: chat, messageId: "om_anchor" }),
@@ -470,6 +472,52 @@ test("H75-05 a previous run cannot continue in a different session, including a 
   assert.equal(f.synthetic.length, 1);
 });
 
+test("same session routing changes cannot authorize an old run card or replay the prompt", t => {
+  const f = fixture(t);
+  const first = f.card("error");
+  first.retryable = true;
+  first.inputStage = "accepted";
+  const parsed = { chatId: chat, operatorOpenId: base.sender_id, runMessageId: base.message_id };
+  f.session.codexThreadId = "assigned-during-turn";
+  f.tasks.bindRunResult(first);
+  assert.ok(f.tasks.getRunGuard(parsed));
+  assert.equal(button(f.grid(first), "重新提交").type, "danger");
+  f.ctx.provider = "another-channel";
+  assert.equal(f.tasks.getRunGuard(parsed), "");
+  f.tasks.bindRunResult(first);
+  assert.equal(f.tasks.getRunGuard(parsed), "");
+});
+
+test("an interrupted main delivery has an owner-only receipt with no native replay or double click", async t => {
+  for (const engine of engines) {
+    const f = fixture(t, engine);
+    const event = { ...base, attachments: [{ messageId: "file_a" }] };
+    const text = "FULL_UNIQUE_445 " + "12345".repeat(2600);
+    const retrieve = (key = "", e = base) => f.router.handleCommand(e, { name: "/status", rest: ("result " + key).trim() });
+    const key = f.tasks.keepResult(event, f.session, text);
+    await retrieve();
+    assert.ok(f.answers.at(-1).includes(key));
+    await retrieve(key, { ...base, sender_id: "stranger" });
+    f.ctx.provider = "other";
+    await retrieve(key);
+    assert.ok(!f.answers.includes(text));
+    f.ctx.provider = "channel";
+    await f.tasks.handleCommand(base, { name: "/btw", rest: "clear" });
+    await Promise.all([retrieve(key), retrieve(key)]);
+    await retrieve(key);
+    assert.equal(f.answers.filter(x => x === text).length, 1);
+    assert.equal(f.prompts.length + f.synthetic.length, 0);
+    const recalled = f.tasks.keepResult(event, f.session, "recalled-result");
+    f.tasks.attachmentRecalled(chat, "file_a");
+    await retrieve(recalled);
+    assert.ok(!f.answers.includes("recalled-result"));
+    const expired = f.tasks.keepResult(event, f.session, "old-result");
+    f.advance(31 * 60_000);
+    await retrieve(expired);
+    assert.ok(!f.answers.includes("old-result"));
+  }
+});
+
 test("H75-02 in-flight commands are not removable by stale waiting buttons", async t => {
   const f = fixture(t);
   f.busy();
@@ -488,9 +536,9 @@ test("H75-01 planning clarification supports direct chat text and cancellation w
     const f = fixture(t, engine);
     const service = engine === "codex" ? f.rt : f.rt[engine + "Bridge"];
     let selected = "";
-    service.askSide = async (_, { prompt }) => {
-      if (!prompt.includes("用户选择\n")) return JSON.stringify({ question: "几页？", choices: ["三页", "六页"] });
-      selected = prompt;
+    service.askSide = async (_, { onQuestion }) => {
+      const response = await onQuestion([{ id: "size", question: "几页？", options: [{ label: "三页" }, { label: "六页" }] }]);
+      selected = response.size.answers[0];
       return "建议做六页";
     };
     const first = f.tasks.handleCommand(base, parseCommand("/plan 准备演讲"), {});
@@ -499,7 +547,7 @@ test("H75-01 planning clarification supports direct chat text and cancellation w
     const detail = "  六页\n    保留示例：" + "内容".repeat(3050) + "\n  ";
     f.send(detail);
     await first;
-    assert.ok(selected.includes("用户选择\n" + detail));
+    assert.equal(selected, detail);
     assert.equal(f.normal.length + f.synthetic.length, 0);
     const second = f.tasks.handleCommand(base, parseCommand("/plan 准备另一场演讲"), {});
     await tick();

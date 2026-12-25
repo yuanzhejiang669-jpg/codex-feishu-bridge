@@ -117,7 +117,7 @@ function prepareProviderConfiguration(bot, raw, options) {
     const config = parseConfig(configPath);
     config.model = provider.model;
     config.model_provider = provider.id;
-    config.model_reasoning_effort = provider.reasoningPlan.effectiveEffort;
+    if (provider.reasoning) config.model_reasoning_effort = provider.reasoning;
     config.model_providers ||= {};
     config.model_providers[provider.id] = structuredClone(definition);
     const temporaryConfig = `${configPath}.cfb-${crypto.randomUUID()}.tmp`;
@@ -167,7 +167,7 @@ function prepareProviderConfiguration(bot, raw, options) {
   const config = parseConfig(configPath);
   config.model = provider.model;
   config.model_provider = provider.id;
-  config.model_reasoning_effort = provider.reasoningPlan.effectiveEffort;
+  if (provider.reasoning) config.model_reasoning_effort = provider.reasoning;
   config.model_providers ||= {};
   config.model_providers[provider.id] = {
     name: provider.name,

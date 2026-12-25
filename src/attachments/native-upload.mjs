@@ -37,6 +37,20 @@ export function checkOwnerUpload(file) {
   } catch { throw changed(); }
 }
 
+// One bridge representation per original upload within a submission.
+// Do not merge separate messages by name or content hash. Selected files
+// have already crossed the verified sender + real path boundary.
+export function uniqueUploads(items = []) {
+  const seen = new Set();
+  return items.filter(file => {
+    if (!checkOwnerUpload(file)) return true;
+    const identity = file[upload].target;
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
+}
+
 // On the base64 transports the JSON message itself must fit a JS string.
 // Account for binary expansion before allocating a large buffer. Never split
 // one user turn across several model requests or quietly omit an attachment.

@@ -294,6 +294,7 @@ function New-Check {
 
 $checks = @()
 $config = Read-Utf8Json -Path $instancesConfigPath
+$configurationKind = if (-not $config) { "unavailable" } elseif ($config.device.id -eq "example-device") { "template" } else { "instances" }
 if (-not $config) {
   $checks += New-Check -Group "配置" -Name "统一实例配置" -Status "bad" -Message "bridge.instances.json 不存在或无法解析。" -Path $instancesConfigPath -Impact "面板和自检无法使用集中配置。" -NextStep "恢复或重新生成 bridge.instances.json。"
   $config = [pscustomobject]@{
@@ -350,7 +351,7 @@ foreach ($relative in $requiredFiles) {
 if (Test-FilePath -Path $codexConfigPath) {
   $checks += New-Check -Group "Provider" -Name "Codex config.toml" -Status "ok" -Message "用户级 Codex 配置存在。" -Path $codexConfigPath
 } else {
-  $checks += New-Check -Group "Provider" -Name "Codex config.toml" -Status "bad" -Message "用户级 Codex 配置缺失。" -Path $codexConfigPath -Impact "Provider 和全局模型默认值无法确认。" -NextStep "恢复 C:\Users\yzjiang\.codex\config.toml。"
+  $checks += New-Check -Group "Provider" -Name "Codex config.toml" -Status "bad" -Message "用户级 Codex 配置缺失。" -Path $codexConfigPath -Impact "Provider 和全局模型默认值无法确认。" -NextStep ("请核对配置文件 {0}。" -f $codexConfigPath)
 }
 
 $envKeys = @(Get-EnvKeysFromToml -Path $codexConfigPath)
@@ -521,6 +522,7 @@ $report = [pscustomobject]@{
   generatedAt = (Get-Date).ToString("o")
   device = $config.device
   configPath = $instancesConfigPath
+  configurationKind = $configurationKind
   sourceRoot = $sourceRoot
   runtimeRoot = $runtimeRoot
   codexConfigPath = $codexConfigPath
@@ -542,7 +544,10 @@ if ($Json) {
   exit 0
 }
 
-Write-Host "Codex 飞书 Bridge 自检报告"
+Write-Host "Codex 飞书 Bridge 自检报告（脚本实例）"
+if ($configurationKind -eq "template") {
+  Write-Host "本次读取公开示例配置。下方实例检查结果仅对应模板，请到桌面端核对受管 Bot 状态。" -ForegroundColor Yellow
+}
 Write-Host ("生成时间：{0}" -f $report.generatedAt)
 Write-Host ("配置文件：{0}" -f $instancesConfigPath)
 Write-Host ("Bot：{0}/{1} 在线；active run：{2}；代理：{3}/{4} 在线" -f $summary.onlineBots, $summary.totalBots, $summary.activeRuns, $summary.proxiesOnline, $summary.totalProxies)

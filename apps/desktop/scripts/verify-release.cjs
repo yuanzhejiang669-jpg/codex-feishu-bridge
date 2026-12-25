@@ -19,6 +19,7 @@ const proxyLicensePath = path.join(outRoot, "win-unpacked", "resources", "proxy"
 const packagedResources = path.join(outRoot, "win-unpacked", "resources");
 const packagedEngine = path.join(packagedResources, "engine");
 const packagedNode = path.join(packagedResources, "tools", "node.exe");
+const packagedLark = path.join(packagedResources, "tools", "lark-cli.exe");
 const runtimeScripts = ["detect-codex.ps1", "resolve-codex-runtime.ps1"];
 
 function sha256(filePath) {
@@ -41,11 +42,15 @@ for (const required of [
   installerPath,
   unpackedPath,
   latestYmlPath,
+  packagedLark,
+  packagedNode,
+  path.join(packagedEngine, "codex-feishu-bridge.mjs"),
   proxyManifestPath,
   proxyLicensePath,
   ...runtimeScripts.map((name) => path.join(packagedResources, "scripts", name)),
 ]) {
-  if (!fs.existsSync(required)) throw new Error(`Release artifact is missing: ${required}`);
+  const info = fs.statSync(required, { throwIfNoEntry: false });
+  if (!info?.isFile() || !info.size) throw new Error(`Release artifact is missing or empty: ${required}`);
 }
 
 for (const name of runtimeScripts) {

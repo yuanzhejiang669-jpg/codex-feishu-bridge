@@ -305,7 +305,7 @@ test("v0.10.14 regressions: attachments Object.assign has zero self-recursion, /
     steerInFlight: null,
     client: {
       closed: false,
-      request: async (method, params) => { steerRequests.push({ method, params }); return { turnId: "turn-2" }; },
+      request: async (method, params) => { steerRequests.push({ method, params }); return { turnId: "turn-1" }; },
     },
   });
   await router.handleCommand({ chat_id: "c1", message_id: "m-steer", content: "/steer 转成png" }, { name: "/steer", rest: "转成png" });

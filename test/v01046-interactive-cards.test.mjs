@@ -285,15 +285,21 @@ test("v0.10.47 controller: end-to-end select_static switch, LRU retry, list/dele
   const controller = createInteractionFeatures(runtime);
   t.after(() => controller.dispose());
 
-  // LRU prompt cache keeps latest 200 and isolates by chatId
+  // Keep only the current retry per chat without global cross-chat eviction.
   for (let i = 1; i <= 205; i += 1) {
     controller.rememberRunPrompt(`om_${i}`, "oc_chat", `prompt #${i}`);
   }
+  for (let i = 1; i <= 205; i++) controller.rememberRunPrompt("om_other_" + i, "oc_" + i, "other");
   assert.equal(controller.getRunPrompt("om_1", "oc_chat"), "");
+  assert.equal(controller.getRunPrompt("om_204", "oc_chat"), "");
   assert.equal(controller.getRunPrompt("om_205", "oc_chat"), "prompt #205");
   assert.equal(controller.getRunPrompt("om_205", "oc_other"), "");
 
-  // End-to-end dropdown selection routes to `/switch 8`
+  // A list generated on this Bot binds the ordinal to that exact session.
+  await controller.sendSessionListCard({
+    chatId: "oc_chat", chatType: "p2p", sourceMessageId: "om_list",
+    markdownText: "8. 会话", switchOptions: [{ index: 8, title: "会话", target: "a0d4ef67" }],
+  });
   controller.routeSideEvent("card.action.trigger", {
     event_id: "evt_sel_8",
     action_tag: "select_static",
@@ -305,7 +311,7 @@ test("v0.10.47 controller: end-to-end select_static switch, LRU retry, list/dele
   });
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(enqueued.length, 1);
-  assert.deepEqual(JSON.parse(enqueued[0].content), { text: "/switch 8" });
+  assert.deepEqual(JSON.parse(enqueued[0].content), { text: "/switch a0d4ef67" });
 
   // Session list card uses select_static dropdown
   const listSent = await controller.sendSessionListCard({
@@ -314,13 +320,21 @@ test("v0.10.47 controller: end-to-end select_static switch, LRU retry, list/dele
     sourceMessageId: "om_src_1",
     markdownText: "**列表**\n1. 会话A\n2. 会话B",
     switchOptions: [
-      { index: 1, title: "会话A", current: true },
-      { index: 2, title: "会话B", current: false },
+      { index: 1, title: "会话A", current: true, target: "a1234567" },
+      { index: 2, title: "会话B", current: false, target: "b1234567" },
     ],
   });
   assert.equal(listSent, true);
   const sentCard = JSON.parse(lark.at(-1).data.content);
   assert.ok(sentCard.body.elements.some((el) => el.tag === "select_static"));
+
+  controller.routeSideEvent("card.action.trigger", {
+    event_id: "evt_old_list", action_tag: "select_static",
+    action_value: JSON.stringify({ bridge: RUN_BUTTON_MARKER, v: 1, run_message_id: "om_list", chat_id: "oc_chat", chat_type: "p2p", action: "switch_session" }),
+    option: "2", chat_id: "oc_chat", message_id: "om_list_card", operator_id: "ou_owner",
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(enqueued.length, 1, "stale card cannot switch to another list's session");
 
   // Delete preview card sends cleanly
   const delSent = await controller.sendDeletePreviewCard({

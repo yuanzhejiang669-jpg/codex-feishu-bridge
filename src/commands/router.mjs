@@ -1,3 +1,6 @@
+import { deliveryNotice } from "../attachments/delivery.mjs";
+import { completionLabel } from "../runtime/native-outcome.mjs";
+import { sessionPage } from "../sessions/list-page.mjs";
 import { sessionStatusLines, sessionListDate } from '../sessions/session-status.mjs';
 import { selectionNote } from "../sessions/local-title.mjs";
 import { taskHelp } from "./task-context.mjs";
@@ -6,6 +9,7 @@ import { INTERACTIVE_COMMANDS } from "./parser.mjs";
 import { codexEmptyCache, planCodexDeletion } from '../codex/deletion-plan.mjs';
 import { isOwnerDmContext } from "../sessions/access-control.mjs";
 import { requireSamePlan, historyCount } from '../sessions/delete-plan.mjs';
+import nativeOptions from "../config/native-options.cjs";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -22,7 +26,6 @@ import {
   formatCompactProviderCatalog,
   formatModelStatusSummary,
   formatProviderStatusSummary,
-  pickCompatibleEffort,
 } from "../feishu/cards/control-card-format.mjs";
 import {
   FAST_SERVICE_TIER,
@@ -275,6 +278,10 @@ export function createCommandRouter(deps = {}) {
         await sendText(chatId, "原任务已结束，补充要求没有转交给其他任务。" + steerFileHint(event), "expired-steer", messageId);
         return;
       }
+      if (command.name === "/status" && deps.interactionFeatures?.tasks?.retrieveResult) {
+        const pending = /^result(?: ([a-f0-9]{16}))?$/u.exec(command.rest);
+        if (pending) return await deps.interactionFeatures.tasks.retrieveResult(event, pending[1]);
+      }
       if (INTERACTIVE_COMMANDS.has(command.name) && deps.interactionFeatures?.tasks) {
         return await deps.interactionFeatures.tasks.handleCommand(event, command, recordChatScope(chatId, event));
       }
@@ -285,6 +292,10 @@ export function createCommandRouter(deps = {}) {
         return;
       }
       finishNotice = deps.interactionFeatures?.tasks?.watchCommand?.(event, command.name, command.rest);
+      if (CONFIG.engine === "codex" && ["/approve", "/deny"].includes(command.name)) {
+        const receipt = deps.answerCodexPrompt(event, command);
+        return await sendText(chatId, receipt, "codex-native-answer", messageId);
+      }
       const accessCtx = recordChatScope(chatId, event);
       if (command.name === "/cron") {
         await deps.handleCronCommand(event, command);
@@ -1201,24 +1212,32 @@ export function createCommandRouter(deps = {}) {
     }
   }
 
-  const cachedModelsByProvider = new Map();
-  const MODEL_LIST_TTL_MS = 5 * 60_000;
+  const MODEL_LIST_TTL_MS = nativeOptions.CATALOG_TTL_MS;
   const modelListCache = new Map();
   let catalogGeneration = 0;
 
-  async function getCachedProviderModels(targetSession, { forceRefresh = false } = {}) {
-    const settings = effectiveSessionSettings(targetSession);
+  function sourceKey(settings) {
+    return settings.accountAlias ? "account:" + settings.accountAlias : settings.provider || "openai";
+  }
+
+  function catalogIdentity(settings) {
     const provider = deps.findCodexProvider?.(settings.provider) || settings;
     const apiKey = provider.envKey ? process.env[provider.envKey] : provider.apiKey;
     const credHash = apiKey ? createHash("sha256").update(apiKey).digest("hex").slice(0, 12) : "";
-    const key = [provider.id || settings.provider, provider.baseUrl, credHash, catalogGeneration, settings.accountAlias].join("|");
+    return { provider, key: JSON.stringify([provider.id || settings.provider, provider.baseUrl, credHash,
+      provider.envKey, settings.accountAlias, catalogGeneration]) };
+  }
+
+  async function getCachedProviderModels(targetSession, { forceRefresh = false } = {}) {
+    const settings = effectiveSessionSettings(targetSession);
+    const { key, provider } = catalogIdentity(settings);
     const cached = !forceRefresh && modelListCache.get(key);
     const hit = Boolean(cached && Date.now() - cached.fetchedAt < MODEL_LIST_TTL_MS);
     const result = hit ? cached.result : await listCurrentProviderModels(targetSession);
-    if (!hit) modelListCache.set(key, { fetchedAt: Date.now(), result: { models: result.models, source: result.source } });
+    if (!hit && Array.isArray(result?.models) && result.models.length) {
+      modelListCache.set(key, { fetchedAt: Date.now(), result: { models: result.models, source: result.source } });
+    }
     const models = Array.isArray(result?.models) ? result.models : [];
-    const providerKey = settings.accountAlias || settings.provider || "openai";
-    if (models.length) cachedModelsByProvider.set(providerKey, models);
     return { result, hit, models, settings, provider };
   }
 
@@ -1228,13 +1247,9 @@ export function createCommandRouter(deps = {}) {
 
   function codexModelCardData(session, listedModels = null) {
     const settings = effectiveSessionSettings(session);
-    const providerKey = settings.accountAlias || settings.provider || "openai";
-    if (Array.isArray(listedModels) && listedModels.length) {
-      cachedModelsByProvider.set(providerKey, listedModels);
-    }
-    const sourceModels = Array.isArray(listedModels)
-      ? listedModels
-      : (cachedModelsByProvider.get(providerKey) || []);
+    const entry = modelListCache.get(catalogIdentity(settings).key);
+    const sourceModels = Array.isArray(listedModels) ? listedModels
+      : entry && Date.now() - entry.fetchedAt < MODEL_LIST_TTL_MS ? entry.result.models : [];
     const seen = new Set();
     const modelOptions = [];
     for (const item of sourceModels) {
@@ -1265,7 +1280,8 @@ export function createCommandRouter(deps = {}) {
         });
       }
     } catch {}
-    const liveCap = session?.liveReasoningCapabilities?.[`${providerKey}\0${settings.model}`];
+    const liveCap = { efforts: extractLiveEffortsFromModel(sourceModels.find(item => (item.id || item.model) === settings.model)) };
+    if (!liveCap.efforts.length) liveCap.efforts = settings.reasoningMapping?.liveEfforts;
     const cap = settings.reasoningMapping?.capability;
     const capEfforts = Array.isArray(liveCap?.efforts) && liveCap.efforts.length
       ? liveCap.efforts
@@ -1386,7 +1402,7 @@ export function createCommandRouter(deps = {}) {
     const explicitDefault = models.find((item) => item?.isDefault);
     if (explicitDefault) return explicitDefault;
     const general = models.filter((item) => !isUtilityCodexModelId(item?.id || item?.model));
-    if (!general.length) return models[0];
+    if (!general.length) return null;
     const scoreModel = (id) => {
       const lower = String(id || "").trim().toLowerCase();
       const match = lower.match(/^gpt-(\d+)(?:\.(\d+))?/);
@@ -1456,10 +1472,13 @@ export function createCommandRouter(deps = {}) {
     const persist = action === 'save';
     const isClear = ['clear', 'default', 'reset'].includes(action);
     const restArgs = persist ? args.slice(1) : [...args];
+    let explicitModel;
+    try { explicitModel = nativeOptions.takeProviderModel(restArgs); }
+    catch (error) { return sendText(chatId, error.message, "provider-form", messageId); }
     let requestedEffort = '';
     if (!isClear && restArgs.length >= 2) {
       const maybeEffort = normalizeReasoningEffort(restArgs[restArgs.length - 1]);
-      if (maybeEffort) {
+      if (maybeEffort && (REASONING_EFFORTS?.has(maybeEffort) || explicitModel || restArgs.length === 2 && !findCodexProvider(restArgs.join(" ")))) {
         requestedEffort = maybeEffort;
         restArgs.pop();
       }
@@ -1488,10 +1507,13 @@ export function createCommandRouter(deps = {}) {
           target.providerBundleOverride = bundle.id; target.modelOverride = bundle.model;
           if (bundle.reasoning) target.reasoningOverride = bundle.reasoning;
         }
-        if (persist) defaults = { values: { model_provider: provider.id,
+        if (explicitModel) {
+          if (bundle) throw new Error("模型组合与 --model 不能同时设置。");
+          target.modelOverride = explicitModel;
+        }
+        if (persist) defaults = { values: { model_provider: provider.id, ...(explicitModel && { model: explicitModel }),
           ...(bundle ? { model: bundle.model, ...(bundle.reasoning ? { model_reasoning_effort: bundle.reasoning } : {}) } : {}) }, account: savedAccount?.alias || '' };
       }
-      let autoModelNote = "";
       let catalogConfirmedModel = "";
       let listedForTarget = null;
       let catalogCacheHit = false;
@@ -1531,40 +1553,32 @@ export function createCommandRouter(deps = {}) {
                   await deps.testCurrentProviderModel(target, currentModel);
                   verifiedCurrent = true;
                   routerProbed = true;
-                } catch {}
+                } catch (cause) {
+                  const option = pickProviderFallbackModel(models);
+                  const error = nativeOptions.missingProviderModel(id, currentModel, option?.id || option?.model);
+                  error.cause = cause;
+                  throw error;
+                }
               }
             }
             if (currentModel && !matchedCurrent && !verifiedCurrent) {
               const fallbackModel = pickProviderFallbackModel(models);
               const nextModelId = fallbackModel?.id || fallbackModel?.model || "";
-              if (nextModelId) {
-                target.modelOverride = nextModelId;
-                catalogConfirmedModel = nextModelId;
-                const liveEfforts = extractLiveEffortsFromModel(fallbackModel);
-                let nextEffort = "";
-                if (!requestedEffort && liveEfforts.length && targetSettings.requestedReasoning && !liveEfforts.includes(targetSettings.requestedReasoning)) {
-                  nextEffort = liveEfforts.includes("high") ? "high" : (liveEfforts.includes("medium") ? "medium" : liveEfforts[0]);
-                  target.reasoningOverride = nextEffort;
-                }
-                if (persist && defaults?.values) {
-                  defaults.values.model = nextModelId;
-                  if (nextEffort) defaults.values.model_reasoning_effort = nextEffort;
-                }
-                if (liveEfforts.length) {
-                  rememberLiveReasoningEfforts(target, targetSettings.accountAlias || targetSettings.provider, nextModelId, liveEfforts, listedForTarget.source);
-                }
-                autoModelNote = `\n（原模型 \`${currentModel}\` 不适用于目标渠道/账号，已自动切换为 \`${nextModelId}\`${nextEffort ? ` / \`${nextEffort}\`` : ""}）`;
+              if (!explicitModel || listedForTarget?.source === "openai-account") {
+                throw nativeOptions.missingProviderModel(id, currentModel, nextModelId);
               }
             } else if (matchedCurrent) {
               catalogConfirmedModel = currentModel;
               const liveEfforts = extractLiveEffortsFromModel(matchedCurrent);
               if (liveEfforts.length) {
-                rememberLiveReasoningEfforts(target, targetSettings.accountAlias || targetSettings.provider, currentModel, liveEfforts, listedForTarget.source);
+                nativeOptions.requireCompatibleEffort(currentModel, requestedEffort || targetSettings.requestedReasoning, liveEfforts);
+                rememberLiveReasoningEfforts(target, sourceKey(targetSettings), currentModel, liveEfforts, listedForTarget.source);
               }
             }
           }
         } catch (error) {
-          if (effectiveSessionSettings(target).accountAlias || error?.code === "OPENAI_ACCOUNT_AUTH") throw error;
+          if (effectiveSessionSettings(target).accountAlias || ["OPENAI_ACCOUNT_AUTH", "NATIVE_MODEL_CONFLICT",
+            "NATIVE_EFFORT_CONFLICT"].includes(error?.code)) throw error;
         }
       }
       if (!isClear && requestedEffort) {
@@ -1592,8 +1606,8 @@ export function createCommandRouter(deps = {}) {
       }
       const switchTitle = switchBinding?.handoffMode === 'clean-handoff'
         ? (persist
-          ? '已通过跨渠道上下文承接切换至新渠道，并保存默认设置。'
-          : '已通过跨渠道上下文承接切换至新渠道，历史结论与工作区保留。')
+          ? '已通过跨渠道上下文承接切换至新渠道，并保存默认设置。下轮仅附有限的历史文字摘录。'
+          : '已通过跨渠道上下文承接切换至新渠道。下轮仅附有限的历史文字摘录，原生权限和附件上下文须重新确认。')
         : switchBinding?.handoffMode === 'restored-original'
           ? (persist
             ? '已切回原渠道并无损恢复原生会话，并保存默认设置。'
@@ -1601,7 +1615,7 @@ export function createCommandRouter(deps = {}) {
           : (persist
             ? '已接续当前会话，并保存默认设置。'
             : '已接续当前会话，历史与工作区保留。');
-      await sendProviderCardOrMarkdown(chatId, session, `${providerStatusMarkdown(session, switchTitle)}${autoModelNote}`, 'provider-set', messageId, chatType);
+      await sendProviderCardOrMarkdown(chatId, session, providerStatusMarkdown(session, switchTitle), 'provider-set', messageId, chatType);
       if (typeof log === "function" && typeof effectiveSessionSettings === "function") {
         const finalSettings = effectiveSessionSettings(session);
         log("INFO", "command completed", {
@@ -1889,36 +1903,19 @@ export function createCommandRouter(deps = {}) {
         return;
       }
       let cachedCatalog = null;
+      if (args.length > 2) throw new Error("模型或强度参数有多余内容，原设置未更改。");
       if (model.toLowerCase() !== "default" && typeof deps !== "undefined" && typeof deps.listCurrentProviderModels === "function") {
         cachedCatalog = await getCachedProviderModels(session);
       }
       await assertCurrentProviderModelAvailable(session, model, { listed: cachedCatalog?.result || null });
-      let autoEffortNote = "";
+      const cur = effectiveSessionSettings(session);
       if (effort) {
-        await validateReasoningSelectionLive(session, effectiveSessionSettings(session).provider, model, effort, { listed: cachedCatalog?.result || null });
+        await validateReasoningSelectionLive(session, cur.provider, model, effort, { listed: cachedCatalog?.result || null });
       } else if (model.toLowerCase() !== "default") {
-        const curSettings = effectiveSessionSettings(session);
-        const curEffort = curSettings.requestedReasoning;
-        if (curEffort) {
-          const providerKey = curSettings.accountAlias || curSettings.provider || "openai";
-          const cached = cachedModelsByProvider.get(providerKey) || [];
-          const matchedCached = cached.find((item) => (item.id || item.model) === model) || null;
-          const liveEfforts = extractLiveEffortsFromModel(matchedCached);
-          let allowedForTarget = liveEfforts;
-          if (!allowedForTarget.length && typeof mapReasoningEffort === "function" && typeof acceptedEfforts === "function" && MODEL_REASONING_REGISTRY) {
-            const mapping = mapReasoningEffort({ provider: curSettings.provider, model, effort: curEffort }, MODEL_REASONING_REGISTRY);
-            if (!mapping.supported) {
-              allowedForTarget = acceptedEfforts(mapping.capability, MODEL_REASONING_REGISTRY);
-            }
-          }
-          if (allowedForTarget.length) {
-            const compat = pickCompatibleEffort(curEffort, allowedForTarget);
-            if (compat.adjusted) {
-              effort = compat.effort;
-              autoEffortNote = `（原强度 \`${compat.previous}\` 不适用于 \`${model}\`，已自动调整为 \`${compat.effort}\`）`;
-            }
-          }
-        }
+        const matched = cachedCatalog?.models?.find(entry => (entry.id || entry.model) === model);
+        const levels = extractLiveEffortsFromModel(matched);
+        nativeOptions.requireCompatibleEffort(model, cur.requestedReasoning, levels);
+        rememberLiveReasoningEfforts(session, sourceKey(cur), model, levels, cachedCatalog?.result?.source);
       }
 
       if (model.toLowerCase() === "default") {
@@ -1943,7 +1940,7 @@ export function createCommandRouter(deps = {}) {
       await sendModelCardOrMarkdown(
         chatId,
         session,
-        modelStatusMarkdown(session, `${persist ? "已切换并保存全局默认模型设置。" : "已切换当前会话模型设置。"}${autoEffortNote}`),
+        modelStatusMarkdown(session, `${persist ? "已切换并保存全局默认模型设置。" : "已切换当前会话模型设置。"}`),
         "model-set",
         messageId,
         chatType,
@@ -1977,7 +1974,7 @@ export function createCommandRouter(deps = {}) {
         const matched = (listed.models || []).find((item) => (item.id || item.model) === cur.model) || null;
         const liveEfforts = extractLiveEffortsFromModel(matched);
         if (liveEfforts.length) {
-          rememberLiveReasoningEfforts(session, cur.accountAlias || cur.provider, cur.model, liveEfforts, listed.source || "live");
+          rememberLiveReasoningEfforts(session, sourceKey(cur), cur.model, liveEfforts, listed.source || "live");
           saveSessions();
         }
         liveLookup = { ok: true, source: listed.source, totalModels: (listed.models || []).length, matched };
@@ -2005,15 +2002,14 @@ export function createCommandRouter(deps = {}) {
 
   function normalizeReasoningEffort(value) {
     const text = String(value || "").trim().toLowerCase();
-    return REASONING_EFFORTS.has(text) ? text : "";
+    return nativeOptions.effortToken(text) ? text : "";
   }
 
   function extractLiveEffortsFromModel(modelEntry) {
     if (!modelEntry || !Array.isArray(modelEntry.supportedReasoningEfforts)) return [];
-    const validEfforts = REASONING_EFFORTS || new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
     return [...new Set(modelEntry.supportedReasoningEfforts
       .map((item) => String(typeof item === "string" ? item : item?.reasoningEffort || "").trim().toLowerCase())
-      .filter((e) => validEfforts.has(e)))];
+      .filter(nativeOptions.effortToken))];
   }
 
   function rememberLiveReasoningEfforts(session, providerKey, model, efforts, source = "live") {
@@ -2026,10 +2022,9 @@ export function createCommandRouter(deps = {}) {
 
   function validateReasoningSelection(provider, model, effort) {
     const mapping = mapReasoningEffort({ provider, model, effort }, MODEL_REASONING_REGISTRY);
-    if (!mapping.supported) {
-      throw new Error(`${mapping.capability.name} 不支持推理强度 ${mapping.requestedEffort}；可接受请求值：${acceptedEfforts(mapping.capability, MODEL_REASONING_REGISTRY).join("、") || "无"}`);
-    }
-    return mapping;
+    if (!nativeOptions.effortToken(effort)) throw new Error("推理强度参数格式无效");
+    return { ...mapping, requestedEffort: effort, effectiveEffort: effort,
+      mapped: false, supported: true, upstreamValue: "", reason: "native_unverified" };
   }
 
   async function validateReasoningSelectionLive(session, provider, model, effort, { listed = null } = {}) {
@@ -2046,7 +2041,7 @@ export function createCommandRouter(deps = {}) {
       const liveEfforts = extractLiveEffortsFromModel(matched);
       if (liveEfforts.length) {
         const cur = effectiveSessionSettings(session);
-        rememberLiveReasoningEfforts(session, cur.accountAlias || provider, model, liveEfforts, catalog.source || "live");
+        rememberLiveReasoningEfforts(session, sourceKey(cur), model, liveEfforts, catalog.source || "live");
         if (!liveEfforts.includes(normalized)) {
           throw new Error(`模型 ${model} 实时上游不支持推理强度 ${normalized}；实时支持档位：${liveEfforts.join("、")}`);
         }
@@ -2070,7 +2065,7 @@ export function createCommandRouter(deps = {}) {
     } else if (mapping?.mapped && mapping.upstreamValue && mapping.upstreamValue !== settings.requestedReasoning) {
       extraLines.push(`上游映射：实际参数 \`${mapping.effectiveEffort}\` → 上游语义 \`${mapping.upstreamValue}\``);
     }
-    const speedLabel = displayServiceTier(settings.serviceTier) || "标准";
+    const speedLabel = displayServiceTier(settings.serviceTier) || "原生设置";
     const sandboxLabel = CONFIG.codexSandbox || CONFIG.sandbox || "默认";
     return formatModelStatusSummary({
       notice,
@@ -2116,10 +2111,10 @@ export function createCommandRouter(deps = {}) {
         const srcLabel = liveLookup.source === "openai-account"
           ? "官方账号实时查询"
           : (liveLookup.source === "provider-api" ? "渠道实时接口" : "Codex app-server 实时查询");
-        liveLines.push(`实时上游支持档位：${liveEfforts.map((effort) => `\`${effort}\``).join("、")}（来源：${srcLabel}）· 优先作为生效依据`);
+        liveLines.push(`实时上游支持档位：${liveEfforts.map((effort) => `\`${effort}\``).join("、")}（来源：${srcLabel}）· 目录声明，未确认本轮服务端实际应用值`);
         if (liveTiers.length) liveLines.push(`实时速度档：${liveTiers.join("、")}`);
       } else {
-        liveLines.push(`实时渠道核验：\`${settings.model}\` 在当前渠道实时目录中可见（共 ${liveLookup.totalModels} 个模型；接口未返回档位元数据，下方使用本地规则表兜底）`);
+        liveLines.push(`实时渠道核验：\`${settings.model}\` 在当前渠道实时目录中可见（共 ${liveLookup.totalModels} 个模型；接口未返回档位元数据，下方本地规则仅供参考）`);
       }
     } else if (liveLookup?.ok && !liveLookup.matched && settings.model) {
       liveLines.push(`实时渠道核验：⚠️ \`${settings.model}\` 未出现在当前实时目录中（共 ${liveLookup.totalModels} 个模型）`);
@@ -2136,10 +2131,10 @@ export function createCommandRouter(deps = {}) {
       `状态：${capability.known ? `${review.stale ? "待复核" : "已收录"} · 核验 ${capability.verifiedAt} · 下次 ${review.reviewDueAt}` : "未收录 · 通用透传"}`,
       `可接受请求值：${supported.map((effort) => `\`${effort}\``).join("、")}`,
       "",
-      "实际效果（你的选择 → 模型实际效果）：",
+      "历史规则表仅供参考，飞桥不据此改写请求。",
       ...rows,
       "",
-      `当前映射：\`${settings.requestedReasoning}\` → \`${mapping.supported ? mapping.effectiveEffort : "不支持"}\` → \`${mapping.supported ? mapping.upstreamValue : "不支持"}\``,
+      `下次请求强度：\`${settings.requestedReasoning || "原生默认"}\`，服务端应用值未确认。`,
       capability.sourceUrl ? `来源：${capability.sourceUrl}` : "来源：暂无模型专属来源",
       capability.verificationNote ? `核验说明：${capability.verificationNote}` : "",
       `能力池版本：\`${MODEL_REASONING_REGISTRY.registryVersion}\``,
@@ -2732,9 +2727,12 @@ export function createCommandRouter(deps = {}) {
       });
       markSteerEntryDispatched(job, steerEntry);
       sending = true;
+      const expected = job.turnId;
       const result = await job.client.request("turn/steer", params, 60_000);
+      if (!result?.turnId || result.turnId !== expected) {
+        throw Object.assign(new Error("原生回执与目标回合不匹配，未改绑任务。"), { code: "NATIVE_ACK_UNKNOWN" });
+      }
       accepted = true;
-      job.turnId = result?.turnId || job.turnId;
 
       const session = sessions.chats[chatId]?.sessions?.find((item) => item.id === job.sessionId);
       if (session) {
@@ -2785,10 +2783,10 @@ export function createCommandRouter(deps = {}) {
         return;
       }
       if (steerEntry && steerEntry.state === "pending") steerEntry.state = "failed";
-      if (!selected && steerAttachments.length) {
-        await withAttachmentLock(chatId, () => addPendingAttachments(chatId, steerAttachments));
-      }
-      const detail = isActiveTurnRaceError(error)
+      const rejected = !sending || (error.method === "turn/steer" && typeof error.code === "number");
+      const restored = rejected && !selected && steerAttachments.length > 0;
+      if (restored) await withAttachmentLock(chatId, () => addPendingAttachments(chatId, steerAttachments));
+      const detail = rejected && isActiveTurnRaceError(error)
         ? `当前 ${ENGINE_LABEL} turn 已经结束或正在切换，未追加任何内容。`
         : inputReceipt(sending ? "sending" : "local", error) + " " + errorText(error).slice(0, 500);
       log("WARN", "explicit turn steer failed", {
@@ -2800,7 +2798,7 @@ export function createCommandRouter(deps = {}) {
       });
       await sendText(
         chatId,
-        detail + (!selected && steerAttachments.length ? " 附件已暂存，可在下一次 /steer 中重试。" : steerFileHint(event)),
+        detail + (restored ? " 附件已暂存，可在下一次 /steer 中重试。" : rejected ? steerFileHint(event) : " 请先核对原任务，未自动重发或转存。"),
         "steer-error",
         messageId,
       );
@@ -3164,7 +3162,7 @@ export function createCommandRouter(deps = {}) {
 
   async function sessionsListData(chatId, rest = "") {
     const mode = parseSessionsListMode(rest);
-    const fullList = await listChatSessionsSynced(chatId, { includeAllWorkspaces: mode === "all" });
+    const fullList = await listChatSessionsSynced(chatId, { includeAllWorkspaces: mode === "all", rememberView: true });
     const visibleItems = visibleSessionItemsForListMode(fullList, mode);
     const hiddenResidue = mode === "default" ? fullList.length - visibleItems.length : 0;
     const currentId = sessions.chats[chatId]?.currentSessionId || "";
@@ -3194,8 +3192,10 @@ export function createCommandRouter(deps = {}) {
     const lines = [`**Codex 会话列表（${countText}）**`, ""];
     if (mode === "all") lines.push("全部工作区，含侧边栏和镜像残留。跨渠道历史按会话合并列出。", "");
     if (mode === "residue") lines.push("模式：只看残留记录。", "");
+    const page = sessionPage(visibleItems, { rest, limit: CONFIG.listLimit, mode: mode === "default" ? "" : mode });
+    if (page.hint) lines.push(page.hint, "");
     let previousGroup = "";
-    visibleItems.forEach(({ session, index }) => {
+    page.items.forEach(({ session, index }) => {
       const marker = session._isCurrent || session.id === currentId ? " ← 当前" : "";
       const history = historyCount(session, 'codex');
       const thread = codexThreadLink(session.codexThreadId) + (history ? ` · 历史 ${history} 条` : "");
@@ -3217,8 +3217,9 @@ export function createCommandRouter(deps = {}) {
     lines.push("使用 `/switch <序号或ID>` 切换会话；使用 `/rename 新标题` 或 `/rename <序号> 新标题` 改名；使用 `/delete <序号或ID>`、`/delete 1 2 3`、`/delete 1-18`、`/delete 3-7 8-12` 删除会话；删除需按预览里的 `/confirm delete <序号或区间>` 确认；使用 `/new [标题]` 创建新会话。");
     return {
       markdown: lines.join("\n"),
-      switchOptions: visibleItems.map(({ session, index }) => ({
+      switchOptions: page.items.map(({ session, index }) => ({
         index,
+        target: session.codexThreadId ? codexThreadLink(session.codexThreadId) : session.id,
         title: `${session.title || "未命名会话"} (${session.id})`,
         current: Boolean(session._isCurrent || session.id === currentId),
       })),
@@ -3229,21 +3230,21 @@ export function createCommandRouter(deps = {}) {
     return (await sessionsListData(chatId, rest)).markdown;
   }
 
-  function formatAnswer(result, session) {
-    const settings = effectiveSessionSettings(session);
+  function formatAnswer(result, session, state) {
+    const owner = state?.event?.chat_type === "p2p" && deps.isOwnerDm?.(state.event.chat_id, state.event);
     const meta = [
       formatDuration(result.durationMs),
       result.tokens ? `${result.tokens} tokens` : "",
       result.mode ? `mode ${result.mode}` : "",
-      result.threadId ? `thread ${result.threadId}` : "",
-      settings.model || codexModelLabel,
-      settings.provider ? `provider ${settings.provider}` : "",
-      settings.serviceTier ? `speed ${displayServiceTier(settings.serviceTier)}` : "",
-      `会话 ${session.id}`,
+      owner && result.threadId ? `thread ${result.threadId}` : "",
+      owner && state?.meta?.selection,
+      owner && `会话 ${session.id}`,
     ].filter(Boolean).join(" · ");
     return [
-      `**${ENGINE_LABEL} 已完成**`,
+      `**${ENGINE_LABEL} ${completionLabel(state)}**`,
       "",
+      ...[state?.meta?.stopNotice, state?.meta?.nativePolicy, state?.meta?.modelReroute,
+        deliveryNotice(state?.attachmentDelivery, state?.inputStage, state?.fileReadNotice)].filter(Boolean),
       result.text,
       "",
       "---",

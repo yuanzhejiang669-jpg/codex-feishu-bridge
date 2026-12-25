@@ -1,8 +1,12 @@
+import { selectionReceipt } from "../runtime/native-selection.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import { createNativeJsonl, lineLimit } from "../runtime/native-jsonl.mjs";
+import { execBinding, acceptExecThread } from "./exec-session.mjs";
+import { uniqueUploads } from "../attachments/native-upload.mjs";
+import { attachmentSummary } from "../attachments/delivery.mjs";
 import { hasDuration } from "../config/env.mjs";
 import { sameResolvedPath } from "../config/paths.mjs";
 import { codexCloakBrowserArgs } from "../config/cloakbrowser.mjs";
@@ -21,11 +25,17 @@ import {
   commitThreadBinding,
 } from "./thread-continuity.mjs";
 import { probeAppServerModel } from "./model-probe.mjs";
-import { askCodexSide } from "./side-turn.mjs";
+import { processBinding } from "../runtime/native-identity.mjs";
+import { createNativePrompts } from "../runtime/native-prompts.mjs";
+import { codexPromptHandler } from "./native-requests.mjs";
+import { askCodexSide, codexProgress } from "./side-turn.mjs";
+import { applyPlanMode, rememberMode } from "./plan-mode.mjs";
+import { claimPlanExecution, planError, rejectSidePlan, watchPlanAbort } from "../runtime/native-plan.mjs";
+import { rerouteNotice } from "./event-view.mjs";
+import { threadPolicies, inheritFork, checkForkScope, respectStricterReply } from "./thread-policy.mjs";
 import { createSideThreads } from "./side-threads.mjs";
 import {
   receiveNativeInput,
-  nativeInputContext,
   markNativeInputSubmitting,
   acknowledgeNativeInput,
 } from "../sessions/native-inputs.mjs";
@@ -33,6 +43,7 @@ import { parseCodexCliVersion } from "./runtime-version.mjs";
 import { fetchOpenaiModelCatalog } from "../providers/openai-model-catalog.mjs";
 import {
   buildCrossProviderHandoff,
+  handoffMessages,
   extractPlainTurnsFromCodexRollout,
   isCrossProviderHistoryIncompatibleError,
   normalizePendingProviderHandoff,
@@ -134,8 +145,6 @@ export function createCodexRunner(deps = {}) {
   const markRunRecovering = (...args) => deps.markRunRecovering(...args);
   const markRunInterrupted = (...args) => deps.markRunInterrupted(...args);
   const ensureRunDone = (...args) => deps.ensureRunDone(...args);
-  const shouldRecoverCodexRun = (...args) => deps.shouldRecoverCodexRun(...args);
-  const recoveryEventFromFailure = (...args) => deps.recoveryEventFromFailure(...args);
   const renderRunCard = (...args) => deps.renderRunCard(...args);
   const goalStatusLabel = (...args) => deps.goalStatusLabel(...args);
   const goalMarkdown = (...args) => deps.goalMarkdown(...args);
@@ -153,12 +162,12 @@ export function createCodexRunner(deps = {}) {
           ...CONFIG.codexCli.argsPrefix,
           ...(provider ? ["-c", `model_provider=${JSON.stringify(provider)}`] : []),
           ...(accountAlias ? ["-c", 'cli_auth_credentials_store="ephemeral"'] : []),
-          ...(suppressMcp ? ["-c", "mcp_servers={}"] : []),
           ...cloakArgs,
         ],
       },
       codexHome: CONFIG.codexHome,
       workspace: CONFIG.workspace,
+      disableMcp: suppressMcp,
       sandbox: CONFIG.codexSandbox,
       cwd,
       label,
@@ -187,10 +196,15 @@ export function createCodexRunner(deps = {}) {
     const accountIdentity = settings.accountAlias ? openaiAccounts.readAccountAuth(openaiAccounts.accountsRoot(), settings.accountAlias).identity.key : '';
     const hash = value => crypto.createHash('sha256').update(value).digest('hex');
     const credentialIdentity = hash(credential + '\0' + accountIdentity);
+    const homeAuth = !settings.accountAlias && provider.requiresOpenaiAuth !== false && !provider.envKey;
+    const launchIdentity = processBinding([credentialIdentity, homeAuth && process.env.CODEX_API_KEY,
+      homeAuth && process.env.OPENAI_API_KEY, homeAuth && process.env.CODEX_ACCESS_TOKEN],
+      [homeAuth && CONFIG.codexHome && path.join(CONFIG.codexHome, 'auth.json'),
+        (session?.codexWorkspace || CONFIG.workspace) && path.join(session?.codexWorkspace || CONFIG.workspace, '.codex', 'config.toml')]);
     const codexConfigText = codexProviderConfig.readCodexConfigText();
     const cloakArgsKey = codexCloakBrowserArgs(codexConfigText, CONFIG, process.env).join('\0');
     return { cwd: CONFIG.workspace, codexHome: CONFIG.codexHome, provider: settings.provider,
-      accountAlias: settings.accountAlias, settings, credentialIdentity,
+      accountAlias: settings.accountAlias, settings, credentialIdentity: launchIdentity,
       configIdentity: hash(CONFIG.codexCli.command + '\0' + codexConfigText + '\0' + cloakArgsKey),
       verificationIdentity: hash(JSON.stringify(provider) + '\0' + credentialIdentity + '\0' + settings.accountAlias),
       environment: provider.envKey ? { [provider.envKey]: credential } : {} };
@@ -283,7 +297,7 @@ export function createCodexRunner(deps = {}) {
       params: { ...appServerStartParams(staged), model },
       save: saveSessions,
       targetAccount,
-      isBusy: sourceThreadIsBusy,
+      isBusy: sourceThreadIsBusy, isDeleted: deps.isCodexThreadDeletedForBridge,
       loadFallbackTurns: loadCodexFallbackTurns,
       targetKey: snapshot.verificationIdentity + ':' + model,
       deferNewThread: true,
@@ -315,6 +329,7 @@ export function createCodexRunner(deps = {}) {
 
   function sourceThreadIsBusy(threadId) {
     if ([...activeCodexJobs.values()].some(job => job.threadId === threadId)) return true;
+    if (typeof deps.registeredCodexHomeRegistry !== "function") return false;
     const registry = registeredCodexHomeRegistry();
     for (const binding of loadRegisteredBridgeBindings(stateDirsForCodexHome(registry, CONFIG.codexHome))) {
       if (binding.threadId !== threadId || sameResolvedPath(binding.stateDir, CONFIG.stateDir)) continue;
@@ -402,7 +417,7 @@ export function createCodexRunner(deps = {}) {
     }
   }
 
-  async function waitForAppServerNotification(client, predicate, timeoutMs) {
+  async function waitForAppServerNotification(client, predicate, timeoutMs, threadId = "") {
     const useDeadline = hasDuration(timeoutMs);
     const deadline = Date.now() + (useDeadline ? timeoutMs : 0);
     while (!useDeadline || Date.now() < deadline) {
@@ -412,7 +427,9 @@ export function createCodexRunner(deps = {}) {
         if (client.closed) break;
         continue;
       }
+      if (!appServerNotificationMatchesRun(message, threadId)) continue;
       if (message.method === "error") {
+        if (message.params?.willRetry === true) continue;
         throw errorFromFailure(classifyCodexFailure(message.params, "codex app-server error"));
       }
       if (predicate(message)) return message;
@@ -542,7 +559,6 @@ export function createCodexRunner(deps = {}) {
     const watchdog = createRunWatchdog("codex app-server compaction", () => {
       discardClient = true;
       void client.stop();
-      setTimeout(() => terminateProcessTree(client.child?.pid, true), 5000).unref?.();
     });
 
     try {
@@ -574,18 +590,30 @@ export function createCodexRunner(deps = {}) {
         (message) => {
           watchdog.touch();
           observeAppServerSessionEvent(session, message);
+          const { item, turn } = message.params || {};
+          if (message.method === "turn/completed" && (turn?.error || ["failed", "interrupted", "cancelled"].includes(turn?.status))) {
+            throw errorFromFailure(classifyCodexFailure(turn.error || turn.status, "Codex 未完成压缩"));
+          }
+          if (message.method === "item/completed" && item?.type === "contextCompaction" &&
+              (item.error || ["failed", "interrupted", "cancelled"].includes(item.status))) {
+            throw errorFromFailure(classifyCodexFailure(item.error || item.status, "Codex 未完成压缩"));
+          }
           if (message.method === "thread/compacted") {
             return !message.params?.threadId || message.params.threadId === threadId;
           }
           return message.method === "item/completed" && message.params?.item?.type === "contextCompaction";
         },
-        hasDuration(CONFIG.codexTimeoutMs) ? CONFIG.codexTimeoutMs : CONFIG.codexIdleTimeoutMs,
+        // The watchdog resets idle time on progress and owns the total limit.
+        0, threadId,
       );
 
-      if (watchdog.timedOut || !compacted) {
+      if (!compacted && !watchdog.timedOut) {
+        throw Object.assign(new Error("Codex 会话压缩请求已提交，未确认完成。"), { code: "NATIVE_ACK_UNKNOWN" });
+      }
+      if (watchdog.timedOut) {
         throw bridgeTimeoutError(
-          watchdog.reason || `codex app-server compaction idle timed out after ${Math.round(CONFIG.codexIdleTimeoutMs / 1000)}s`,
-          "idle",
+          watchdog.reason,
+          watchdog.reason.includes(" idle timed out ") ? "idle" : "total",
         );
       }
 
@@ -1096,10 +1124,10 @@ export function createCodexRunner(deps = {}) {
     const event = steer.event;
     const userContent = steer.userContent ?? userTextFromContent(event.content, event.message_type || event.msg_type);
     const messageId = steer.messageId || event.message_id || event.id || crypto.randomUUID();
-    let submitted = false;
+    let submitted = false, dispatched = false;
     const report = async error => {
       steer.outcome = "failed";
-      const receipt = inputReceipt("sending", error);
+      const receipt = inputReceipt(dispatched ? "sending" : "local", error);
       await sendMarkdown(run.chatId, [
         "**Codex goal 补充要求未确认**", receipt, "未自动重发，请先核对原会话。" + steerFileHint(event),
         truncateCardText(errorText(error), 500),
@@ -1125,13 +1153,11 @@ export function createCodexRunner(deps = {}) {
     }
     if (run.turnActive && run.currentTurnId) {
       try {
-        const result = await run.client.request(
-          "turn/steer",
-          appServerSteerParams(run.threadId, run.currentTurnId, event, userContent, inputOptions),
-          60_000,
-        );
-        if (!result?.turnId) throw new Error("未收到追加要求的回合标识");
-        run.currentTurnId = result.turnId;
+        const expected = run.currentTurnId;
+        const params = appServerSteerParams(run.threadId, expected, event, userContent, inputOptions);
+        dispatched = true;
+        const result = await run.client.request("turn/steer", params, 60_000);
+        if (!result?.turnId || result.turnId !== expected) throw Object.assign(new Error("追加回合标识未确认"), { code: "NATIVE_ACK_UNKNOWN" });
         submitted = true;
       } catch (error) {
         // A timeout may follow actual acceptance. Only the explicit native
@@ -1151,11 +1177,10 @@ export function createCodexRunner(deps = {}) {
 
     if (!submitted) {
       try {
-        const turn = await run.client.request(
-          "turn/start",
-          appServerTurnParams(run.threadId, event, userContent, run.session, inputOptions),
-          60_000,
-        );
+        dispatched = false;
+        const params = appServerTurnParams(run.threadId, event, userContent, run.session, inputOptions);
+        dispatched = true;
+        const turn = await run.client.request("turn/start", params, 60_000);
         if (!turn?.turn?.id) throw new Error("未收到补充要求的回合标识");
         run.currentTurnId = turn.turn.id;
         run.turnActive = Boolean(run.currentTurnId);
@@ -1229,7 +1254,6 @@ export function createCodexRunner(deps = {}) {
     const watchdog = createRunWatchdog("codex app-server goal", () => {
       discardClient = true;
       void client.stop();
-      setTimeout(() => terminateProcessTree(client.child?.pid, true), 5000).unref?.();
     });
 
     try {
@@ -1250,6 +1274,7 @@ export function createCodexRunner(deps = {}) {
         ? client.lastThreadModel.model : snapshot.settings.model;
       state.threadId = threadId;
       activeJob.threadId = threadId;
+      bindRunPrompts(activeJob, run.event, state, watchdog, () => run.updateCard?.());
 
       if (stoppedJobs.has(messageId) || stoppedJobs.has(run.rootMessageId)) {
         throw new Error("codex job stopped by user");
@@ -1416,6 +1441,7 @@ export function createCodexRunner(deps = {}) {
       }
       settleGoalRunReady(run, error);
     } finally {
+      activeJob.releasePrompts?.();
       watchdog.clear();
       run.done = true;
       const job = activeCodexJobs.get(chatId);
@@ -1564,10 +1590,36 @@ export function createCodexRunner(deps = {}) {
     return models.sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  const prompts = createNativePrompts({ sendMarkdown, owner: e => deps.isOwnerDm?.(e.chat_id, e) });
+  function attachPrompts(client, event, threadId, valid, waiting, label, onQuestion) {
+    if (!client.bindRequests || !event || !threadId) return;
+    return client.bindRequests(threadId, codexPromptHandler(prompts, {
+      event, label, valid, waiting, onQuestion,
+      onUnsupported: reason => {
+        void Promise.resolve().then(() => sendText(event.chat_id, reason,
+          "native-prompt-unavailable", event.message_id)).catch(() => {});
+      },
+    }));
+  }
+  function bindRunPrompts(job, event, state, watchdog, refresh, plan) {
+    const valid = p => activeCodexJobs.get(event.chat_id) === job && !job.client.closed &&
+      !stoppedJobs.has(job.messageId) && !stoppedJobs.has(job.rootMessageId) &&
+      (!job.turnId || !p.turnId || job.turnId === p.turnId) && (!plan || plan.isCurrent() && !plan.signal.aborted);
+    job.releasePrompts = attachPrompts(job.client, event, job.threadId, valid, (waiting, method) => {
+      plan?.onApproval(waiting);
+      if (plan && waiting && method !== "item/tool/requestUserInput") plan.onProgress("approval");
+      watchdog.pauseIdle(waiting);
+      state.pendingNativePrompts = Math.max(0, (state.pendingNativePrompts || 0) + (waiting ? 1 : -1));
+      if (valid({})) void Promise.resolve().then(refresh).catch(() => {});
+    }, "Codex", plan?.onQuestion);
+  }
+
   const sideThreads = createSideThreads();
+  const policies = threadPolicies();
   async function askSide(session, request) {
+    rejectSidePlan(request.kind);
     const snapshot = runtimeOptionsForSession(session);
-    const native = request.kind === "btw" || request.kind === "plan";
+    const native = request.kind === "btw";
     const cwd = native ? session.codexWorkspace || CONFIG.workspace : path.join(CONFIG.stateDir, "side-requests");
     if (!native) fs.mkdirSync(cwd, { recursive: true });
     const recap = request.kind === "recap";
@@ -1578,23 +1630,23 @@ export function createCodexRunner(deps = {}) {
     request.signal.throwIfAborted();
     const owner = request.ownerEvent;
     // Only an independently authenticated private question may reuse this Bot's
-    // existing tool configuration. Planning and passive previews stay isolated.
-    const inheritTools = request.kind === "btw" && ["danger-full-access", "workspace-write"].includes(CONFIG.codexSandbox) &&
+    // existing tool configuration. Passive previews stay isolated.
+    const inheritTools = request.kind === "btw" &&
       owner?.chat_type === "p2p" && deps.isOwnerDm?.(owner.chat_id, owner) === true;
-    if (native && session.codexThreadId && !sourceId) request.onFallback?.();
+    if (native && !request.continuation && !sourceId && (session.codexThreadId || request.needsParentHistory)) request.onFallback?.();
     const connect = () => startAppServerClient({ ...snapshot, cwd, disableMcp: !inheritTools, label: "codex-side" });
-    const reusable = request.kind === "btw" && request.onContinuation && owner?.chat_type === "p2p" &&
+    const reusable = native && request.onContinuation && owner?.chat_type === "p2p" &&
       deps.isOwnerDm?.(owner.chat_id, owner) === true;
-    const binding = JSON.stringify([session.id, owner?.chat_id, owner?.sender_id, cwd, snapshot.codexHome,
+    const binding = JSON.stringify([request.kind, session.id, owner?.chat_id, owner?.sender_id, cwd, snapshot.codexHome,
       snapshot.provider, snapshot.accountAlias, snapshot.configIdentity, snapshot.credentialIdentity,
-      snapshot.settings.model, snapshot.settings.reasoning, snapshot.settings.serviceTier, inheritTools, CONFIG.codexSandbox, CONFIG.disableMcp]);
+      snapshot.settings.model, snapshot.settings.reasoning, snapshot.settings.serviceTier, inheritTools, CONFIG.codexSandbox, CONFIG.codexApprovalPolicy, CONFIG.disableMcp]);
     if (request.continuation && (!reusable || request.continuation.binding !== binding ||
         request.continuation.closed || request.continuation.active)) throw new Error("expired");
     const client = reusable ? request.continuation || sideThreads.open(binding, connect, initializeAppServerClient) : connect();
     if (reusable) client.active = true;
     const close = () => reusable ? client.close() : client.stop();
     const stop = () => { void close().catch(() => {}); };
-    let retained = false;
+    let retained = false, releasePrompts;
     request.signal.addEventListener("abort", stop, { once: true });
     try {
       if (reusable) await client.ready;
@@ -1602,7 +1654,17 @@ export function createCodexRunner(deps = {}) {
       request.signal.throwIfAborted();
       if (request.kind === "quota") return await client.request("account/rateLimits/read", {}, 12000);
       const result = await askCodexSide(client, { ...request, ...snapshot.settings, provider: snapshot.provider, cwd,
-        native, sourceId, protocol: deps.appServerProtocol, inheritTools, sandbox: CONFIG.codexSandbox, disableMcp: CONFIG.disableMcp,
+        native, sourceId, parentScope: inheritTools ? policies.source(session, sourceId) : undefined,
+        protocol: deps.appServerProtocol, inheritTools, sandbox: CONFIG.codexSandbox, debugCards: CONFIG.debugCards,
+        approvalPolicy: CONFIG.codexApprovalPolicy, disableMcp: CONFIG.disableMcp,
+        onThread: inheritTools ? id => {
+          releasePrompts = attachPrompts(client, owner, id,
+            () => !request.signal.aborted && !client.closed && (!request.isCurrent || request.isCurrent()),
+            waiting => {
+              request.onApproval?.(waiting);
+              request.onProgress?.(waiting ? "approval" : "waiting");
+            }, "Codex 插问 " + (request.sideId || ""));
+        } : undefined,
         threadTier: deps.serviceTierForThreadSettings?.(snapshot.settings),
         turnTier: deps.serviceTierForTurnSettings?.(snapshot.settings),
         webSearch: deps.resolveCodexConfigValue?.("web_search") });
@@ -1613,6 +1675,7 @@ export function createCodexRunner(deps = {}) {
       request.onResult?.(result);
       return result;
     } finally {
+      releasePrompts?.();
       request.signal.removeEventListener("abort", stop);
       if (!retained) await close();
     }
@@ -1627,7 +1690,10 @@ export function createCodexRunner(deps = {}) {
         if (deps.isCodexThreadDeletedForBridge(threadId) || !(await loadCodexThreadResumeInfo(threadId)).resumeable) {
           throw new Error("源会话已变化，未创建分支。");
         }
-        return client.request("thread/fork", { ...params, threadId }, 60000);
+        const scope = policies.source(session, threadId);
+        const result = await client.request("thread/fork", inheritFork({ ...params, threadId }, scope), 60000);
+        checkForkScope(scope, result);
+        return result;
       });
       const id = fork?.thread?.id;
       if (!id || id === threadId) throw new Error("没有返回独立的原生分支");
@@ -1674,38 +1740,44 @@ export function createCodexRunner(deps = {}) {
     );
     if (session.codexThreadId && sameBinding) {
       const info = await loadCodexThreadResumeInfo(session.codexThreadId);
-      if (!info.resumeable) {
-        if (normalizePendingProviderHandoff(session.pendingProviderHandoff)) {
-          // Unmaterialized pre-created handoff thread: clear threadId so
-          // prepareThreadContinuation starts a live thread on the active client
-          // while preserving pendingProviderHandoff for the first turn.
-          session.codexThreadId = '';
-        } else {
-          markSessionResumeFailure(session, info);
-          throw errorFromFailure(missingRolloutFailureForThread(session.codexThreadId, info.reason || ''));
-        }
+      // A missing or warming state DB is not a negative thread/resume ACK.
+      // The native CLI may restore from the rollout and rebuild its index.
+      if (info?.archived || deps.isCodexThreadDeletedForBridge?.(session.codexThreadId)) {
+        markSessionResumeFailure(session, info);
+        throw errorFromFailure(missingRolloutFailureForThread(session.codexThreadId, "archived-or-deleted"));
       }
     }
+    const prior = sameBinding && policies.source(session, session.codexThreadId);
     const binding = await prepareThreadContinuation({ client, session,
-      params: appServerStartParams(session, options), save: saveSessions,
+      params: respectStricterReply(appServerStartParams(session, options), prior), save: saveSessions,
       targetAccount,
-      isBusy: sourceThreadIsBusy,
+      isBusy: sourceThreadIsBusy, isDeleted: deps.isCodexThreadDeletedForBridge,
       loadFallbackTurns: loadCodexFallbackTurns,
       targetKey: targetAccount ? `${targetProvider}:${targetAccount}` : targetProvider });
-    return commitThreadBinding(session, binding, saveSessions);
+    const id = commitThreadBinding(session, binding, saveSessions);
+    policies.remember(session, client, id);
+    return id;
   }
 
   async function runCodexAppServer(event, session, state = null, onState = null, options = {}) {
     const chatId = event.chat_id;
     const messageId = event.message_id || event.id || crypto.randomUUID();
     const startedAt = Date.now();
+    const plan = options.nativePlan;
+    const planning = plan?.action === "plan" ? plan : null;
     const inputId = event.retryOriginalMessageId || messageId;
-    const recoveryAttempt = Number(options.recoveryAttempt || 0);
-    const userContent = userTextFromContent(event.content, event.message_type || event.msg_type);
+    const userContent = planning?.prompt ?? userTextFromContent(event.content, event.message_type || event.msg_type);
     const liveState = state || createRunState(session, event, userContent);
     const poolWaitStartedAt = Date.now();
     const snapshot = runtimeOptionsForSession(session);
     options = { ...options, settings: snapshot.settings };
+    const planKey = plan && JSON.stringify([snapshot.provider, snapshot.accountAlias, snapshot.configIdentity,
+      snapshot.credentialIdentity, snapshot.settings.model, snapshot.settings.reasoning, snapshot.settings.serviceTier,
+      CONFIG.codexSandbox, CONFIG.codexApprovalPolicy, CONFIG.disableMcp]);
+    if (plan && (session.pendingProviderHandoff ||
+        (session.codexThreadId && ((session.codexThreadProvider && session.codexThreadProvider !== (snapshot.provider || 'openai')) ||
+          (session.codexThreadAccount || '') !== (snapshot.accountAlias || ''))) ||
+        (plan.cursor && (plan.cursor.id !== session.codexThreadId || plan.cursor.binding !== planKey)))) throw planError();
     const lease = await appServerPool.acquire(snapshot);
     const poolWaitMs = Date.now() - poolWaitStartedAt;
     const client = lease.client;
@@ -1733,11 +1805,11 @@ export function createCodexRunner(deps = {}) {
 
     const watchdog = createRunWatchdog("codex app-server", () => {
       void client.stop();
-      setTimeout(() => terminateProcessTree(client.child?.pid, true), 5000).unref?.();
     });
     let serviceTierPlan = null;
     let discardClient = false;
     let consumedProviderHandoff = null;
+    let unwatch, proposal;
 
     try {
       const settings = assertReasoningSupported(effectiveSessionSettings(session));
@@ -1783,17 +1855,23 @@ export function createCodexRunner(deps = {}) {
       const threadReadyAt = Date.now();
       watchdog.touch();
       liveState.threadId = threadId;
+      if (client.lastThreadPolicy?.id === threadId && client.lastThreadPolicy.notice) {
+        liveState.meta.nativePolicy = client.lastThreadPolicy.notice;
+      }
       activeJob.threadId = threadId;
+      planning?.bind(threadId);
+      bindRunPrompts(activeJob, event, liveState, watchdog, flushState, planning);
 
       if (stoppedJobs.has(messageId) || stoppedJobs.has(activeJob.rootMessageId)) {
         throw new Error("codex job stopped by user");
       }
-      const carried = nativeInputContext(session, inputId);
+      // A previous unsent or ambiguous record belongs to its original message.
+      // Only explicit retries reselect that message and its verified files.
       const pendingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
-      const inputEvent = { ...event, attachments: [...carried.attachments, ...(event.attachments || [])] };
-      const turnText = prependProviderHandoff(carried.text + userContent, pendingHandoff);
+      const inputEvent = event;
+      const turnText = prependProviderHandoff(userContent, pendingHandoff);
       activeJob.model = settings.model || (client.lastThreadModel?.id === threadId ? client.lastThreadModel.model : "");
-      const audioOptions = inputEvent.attachments.length
+      const audioOptions = inputEvent.attachments?.length
         ? await codexAudioOptions(client, activeJob.model, inputEvent.attachments, threadId) : {};
       if (stoppedJobs.has(messageId) || stoppedJobs.has(activeJob.rootMessageId)) {
         throw new Error("codex job stopped by user");
@@ -1801,23 +1879,39 @@ export function createCodexRunner(deps = {}) {
       const turnParams = appServerTurnParams(threadId, inputEvent, turnText, session, {
         ...options, ...audioOptions, onAttachments: label => { liveState.attachmentDelivery = label; },
       });
+      if (plan && pendingHandoff) throw planError();
+      await applyPlanMode(client, turnParams, plan, planKey, settings);
+      if (stoppedJobs.has(messageId) || stoppedJobs.has(activeJob.rootMessageId)) throw new Error("codex job stopped by user");
       markNativeInputSubmitting(session, inputId);
       saveSessions();
       activeJob.turnRequestSubmitted = true;
       liveState.inputStage = "sending";
+      planning?.onInputStage("sending");
       const turn = await client.request("turn/start", turnParams, 60_000);
+      if (!turn?.turn?.id) throw Object.assign(new Error("Codex 未确认回合标识，请先核对原会话。"), { code: "NATIVE_ACK_UNKNOWN" });
       liveState.inputStage = "accepted";
+      liveState.meta.selection = selectionReceipt(settings, turnParams,
+        client.lastThreadModel?.id === threadId ? client.lastThreadModel : null, "线程默认", "回合受理，传入", "", CONFIG.debugCards);
       if (pendingHandoff) {
         consumedProviderHandoff = pendingHandoff;
         session.pendingProviderHandoff = null;
       }
-      acknowledgeNativeInput(session, inputId, carried.messageIds);
+      acknowledgeNativeInput(session, inputId);
       saveSessions();
       const turnStartedAt = Date.now();
       watchdog.touch();
       markModelEvent(liveState, "model_thinking");
       const turnId = turn?.turn?.id || "";
       activeJob.turnId = turnId;
+      rememberMode(client, turnParams);
+      if (planning) {
+        planning.onProgress("waiting");
+        unwatch = watchPlanAbort(planning, async () => {
+          if (activeCodexJobs.get(chatId) !== activeJob || client.closed) return;
+          try { await client.request("turn/interrupt", { threadId, turnId }, 15000); }
+          catch { if (activeCodexJobs.get(chatId) === activeJob) await client.stop(); }
+        });
+      }
       log("INFO", "codex app-server turn accepted", {
         messageId,
         sessionId: session.id,
@@ -1865,6 +1959,16 @@ export function createCodexRunner(deps = {}) {
           continue;
         }
         watchdog.touch();
+        if (planning) {
+          const item = message.params?.item;
+          const phase = codexProgress(message.method, item);
+          if (phase) planning.onProgress(phase);
+          if (message.method === "model/rerouted") planning.onRestriction(rerouteNotice(message.params));
+          if (item && ["item/started", "item/completed"].includes(message.method)) {
+            planning.onTool(item, message.method === "item/completed");
+            if (message.method === "item/completed" && item.type === "plan") proposal = item.text;
+          }
+        }
         if (message.method === "turn/diff/updated") liveState.captureChange?.(message.params?.diff);
         if (!firstTextSeen && (
           (message.method === "item/agentMessage/delta" && message.params?.delta?.trim())
@@ -1914,7 +2018,7 @@ export function createCodexRunner(deps = {}) {
       }
 
       const durationMs = Date.now() - startedAt;
-      const finalText = resultTextFromState(liveState);
+      const finalText = proposal || resultTextFromState(liveState);
       if (!finalText) {
         const context = {
           messageId,
@@ -1947,6 +2051,7 @@ export function createCodexRunner(deps = {}) {
         mode: "app-server",
         threadId,
         threadResumeMs: threadReadyAt - initializedAt,
+        ...(planning && { planCursor: { id: threadId, revision: turnId, binding: planKey }, proposed: Boolean(proposal?.trim()) }),
       };
     } catch (error) {
       discardClient = true;
@@ -1967,7 +2072,7 @@ export function createCodexRunner(deps = {}) {
           liveState.errorMsg = failureDetailText(failure).slice(0, 1500);
           updateSessionFailure(liveState.session, failure);
         } else if (
-          !options.crossProviderHistoryFallbackAttempt
+          !plan && !activeJob.turnRequestSubmitted && !options.crossProviderHistoryFallbackAttempt
           && !liveState.blocks.some((block) => block.kind === "tool")
           && (failure.kind === "cross_provider_history_incompatible" || isCrossProviderHistoryIncompatibleError(error))
           && session.codexThreadId
@@ -1976,11 +2081,11 @@ export function createCodexRunner(deps = {}) {
           const currentSettings = effectiveSessionSettings(session);
           let handoff = consumedProviderHandoff || normalizePendingProviderHandoff(session.pendingProviderHandoff);
           if (!handoff) {
-            const fallbackTurns = (Array.isArray(session.messages) ? session.messages.length : 0) < 2
+            const fallbackTurns = handoffMessages(session).length < 2
               ? await loadCodexFallbackTurns(brokenThreadId)
               : [];
             handoff = buildCrossProviderHandoff({
-              messages: session.messages,
+              messages: handoffMessages(session),
               initialGoal: session.initialGoal,
               fallbackTurns,
               fromProvider: session.codexThreadProvider || 'previous',
@@ -2024,7 +2129,9 @@ export function createCodexRunner(deps = {}) {
             crossProviderHistoryFallbackAttempt: true,
             rootMessageId: activeJob.rootMessageId,
           });
-        } else if (shouldRetryWithoutServiceTier(failure, serviceTierPlan, { ...options, hasExecutedTools: liveState.blocks.some(block => block.kind === "tool") })) {
+        } else if (!activeJob.turnRequestSubmitted && shouldRetryWithoutServiceTier(failure, serviceTierPlan, {
+          ...options, inputStage: liveState.inputStage, hasExecutedTools: liveState.blocks.some(block => block.kind === "tool"),
+        })) {
           const fallbackFailure = serviceTierFallbackFailure(failure, serviceTierPlan);
           markRunRecovering(liveState, fallbackFailure, 1);
           if (state) await flushState();
@@ -2044,24 +2151,9 @@ export function createCodexRunner(deps = {}) {
             serviceTierFallbackAttempt: true,
             rootMessageId: activeJob.rootMessageId,
           });
-        } else if (shouldRecoverCodexRun(failure, recoveryAttempt)) {
-          stats.recovered += 1;
-          markRunRecovering(liveState, failure, recoveryAttempt + 1);
-          if (state) await flushState();
-          log("WARN", "attempting codex stream recovery", {
-            messageId,
-            sessionId: session.id,
-            attempt: recoveryAttempt + 1,
-            kind: failure.kind,
-            detail: failure.detail.slice(0, 1000),
-          });
-          await lease.release({ discard: true, reason: "stream-recovery" });
-          const recoveryEvent = recoveryEventFromFailure(event, liveState, failure, recoveryAttempt + 1);
-          return await runCodexAppServer(recoveryEvent, session, liveState, onState, {
-            recoveryAttempt: recoveryAttempt + 1,
-            rootMessageId: activeJob.rootMessageId,
-          });
         }
+        // A transport break is not a rejection. Never create another turn
+        // from the user's input, tool output or a truncated answer.
         markRunError(liveState, error);
       }
       if (state) {
@@ -2069,6 +2161,8 @@ export function createCodexRunner(deps = {}) {
       }
       throw error;
     } finally {
+      unwatch?.();
+      activeJob.releasePrompts?.();
       watchdog.clear();
       const job = activeCodexJobs.get(chatId);
       if (job?.pid === client.child?.pid) activeCodexJobs.delete(chatId);
@@ -2114,28 +2208,37 @@ export function createCodexRunner(deps = {}) {
   }
 
   async function runCodex(event, session, state = null, onState = null, options = {}) {
-    if (CONFIG.engine === 'antigravity') return antigravityBridge.run(event, session, state, onState, undefined, options);
-    if (CONFIG.engine === 'claude') return claudeBridge.run(event, session, state, onState, undefined, options);
+    const plan = options.nativePlan || claimPlanExecution(event);
+    if (plan) {
+      if (!deps.isOwnerDm?.(event.chat_id, event) || event.chat_type !== "p2p" || session.pendingProviderHandoff) throw planError();
+      if (activeGoalRuns?.has(event.chat_id) || activeCodexJobs.has(event.chat_id)) throw planError();
+      options = { ...options, nativePlan: plan };
+    }
+    if (CONFIG.engine === 'antigravity') return antigravityBridge.run(event, session, state, onState, plan?.prompt, options);
+    if (CONFIG.engine === 'claude') return claudeBridge.run(event, session, state, onState, plan?.prompt, options);
     await providerSwitcher.recover(session);
+    if (plan && goalStatusIsActive(normalizeGoal(session.lastGoal)?.status) &&
+        (await getAppServerGoal(session))?.status === "active") throw planError();
+    if (plan && !["app-server", "auto"].includes(CONFIG.runMode) && !effectiveSessionSettings(session).accountAlias) throw planError("PLAN_MODE");
     const inputId = event.retryOriginalMessageId || event.message_id || event.id;
-    receiveNativeInput(session, inputId, userTextFromContent(event.content, event.message_type || event.msg_type), event.attachments || []);
+    receiveNativeInput(session, inputId, plan?.prompt ?? userTextFromContent(event.content, event.message_type || event.msg_type), event.attachments || []);
     saveSessions();
     const selectedAccount = effectiveSessionSettings(session).accountAlias;
     if (selectedAccount || CONFIG.runMode === "app-server" || CONFIG.runMode === "auto") {
       try {
-        return await runCodexAppServer(event, session, state, onState);
+        return await runCodexAppServer(event, session, state, onState, options);
       } catch (error) {
         const failure = classifyCodexFailure(error);
-        // A rejected login or incomplete fork cannot accept this request.
+        // A failed preflight cannot accept this request.
         // Never silently attach it to the next unrelated message.
         // An explicit turn/start RPC rejection also returns the input to 'received'.
         // A transport timeout stays 'submitting' because acceptance is unknown.
-        if (["auth", "fork_history_missing"].includes(failure.kind) && session.pendingNativeInputs?.some(input =>
+        if (session.pendingNativeInputs?.some(input =>
           input.messageId === inputId && input.state === 'received')) {
           acknowledgeNativeInput(session, inputId);
           saveSessions();
         }
-        const canFallback = !selectedAccount && CONFIG.runMode === "auto" && !session.codexThreadId && !error.nativeTurnSubmitted && failure.kind === "app_server";
+        const canFallback = !selectedAccount && !plan && CONFIG.runMode === "auto" && !session.codexThreadId && !error.nativeTurnSubmitted && failure.kind === "app_server";
         if (!canFallback) throw error;
         if (["auth", "quota", "rate_limit", "user_stop"].includes(failure.kind)) throw error;
         log("WARN", "app-server mode failed; falling back to codex exec", {
@@ -2164,35 +2267,50 @@ export function createCodexRunner(deps = {}) {
     const chatId = event.chat_id;
     const messageId = event.message_id || event.id || crypto.randomUUID();
     const outFile = path.join(outputDir, `${Date.now()}-${safeFilePart(messageId)}.txt`);
-    const prompt = buildPrompt(event, session);
     const settings = assertReasoningSupported(effectiveSessionSettings(session));
+    const bound = await execBinding(session, settings, {
+      workspace: CONFIG.workspace, load: loadCodexThreadResumeInfo,
+      deleted: deps.isCodexThreadDeletedForBridge, busy: sourceThreadIsBusy,
+    });
+    const selected = uniqueUploads(event.attachments || []);
+    const prompt = buildPrompt({ ...event, attachments: selected }, bound.threadId ? { ...session, history: [] } : session);
     const serviceTierPlan = serviceTierPlanForExecSettings(settings);
     const serviceTier = serviceTierPlan.serviceTier;
 
     const args = [
       "exec",
       "-C",
-      CONFIG.workspace,
+      bound.cwd,
       "--skip-git-repo-check",
-      "--sandbox",
-      CONFIG.codexSandbox,
-      "-c",
-      "approval_policy=\"never\"",
+      ...(CONFIG.codexSandbox ? ["--sandbox", CONFIG.codexSandbox] : []),
+      ...(CONFIG.codexApprovalPolicy ? ["-c", "approval_policy=" + JSON.stringify(CONFIG.codexApprovalPolicy)] : []),
       "--json",
       "--output-last-message",
       outFile,
     ];
     if (settings.model) args.push("-m", settings.model);
-    if (settings.provider) args.push("-c", `model_provider="${settings.provider}"`);
-    if (settings.reasoning) args.push("-c", `model_reasoning_effort="${settings.reasoning}"`);
-    if (serviceTier) args.push("-c", `service_tier="${serviceTier}"`);
-    const { inlineImages } = partitionVisionAttachments(event.attachments);
+    if (settings.provider) args.push("-c", "model_provider=" + JSON.stringify(settings.provider));
+    if (settings.reasoning) args.push("-c", "model_reasoning_effort=" + JSON.stringify(settings.reasoning));
+    if (serviceTier) args.push("-c", "service_tier=" + JSON.stringify(serviceTier));
+    if (CONFIG.disableMcp) {
+      const disabled = await withConfigClient(client => client.mcpDisabledFor(bound.cwd), session);
+      for (const key of Object.keys(disabled)) {
+        if (!/^[a-zA-Z0-9_-]+$/.test(key)) {
+          throw Object.assign(new Error("当前 MCP 名称无法用 Codex exec 的参数安全禁用。"), { code: "NATIVE_MCP_POLICY" });
+        }
+        args.push("-c", "mcp_servers." + key + ".enabled=false");
+      }
+    } else args.push(...codexCloakBrowserArgs(codexProviderConfig.readCodexConfigText(), CONFIG, process.env));
+    if (bound.threadId) args.push("resume");
+    const { inlineImages } = partitionVisionAttachments(selected, { engine: "codex" });
+    const modes = new Map();
     for (const { attachment } of inlineImages) {
       args.push("--image", attachment.path);
+      modes.set(attachment, "原生图片");
     }
-    if (CONFIG.disableMcp) args.push("-c", "mcp_servers={}");
-    else args.push(...codexCloakBrowserArgs(codexProviderConfig.readCodexConfigText(), CONFIG, process.env));
+    if (state && selected.length) state.attachmentDelivery = attachmentSummary(selected, modes);
     args.push("--");
+    if (bound.threadId) args.push(bound.threadId);
     // codex exec accepts the complete UTF-8 prompt via stdin. Do not put it
     // in argv, or substitute instructions asking the model to open a file.
     args.push("-");
@@ -2218,9 +2336,10 @@ export function createCodexRunner(deps = {}) {
     markNativeInputSubmitting(session, inputId);
     saveSessions();
     const child = spawn(CONFIG.codexCli.command, finalArgs, {
-      cwd: CONFIG.workspace,
+      cwd: bound.cwd,
       env: {
         ...process.env,
+        ...(CONFIG.codexHome && { CODEX_HOME: CONFIG.codexHome }),
         CODEX_FEISHU_BRIDGE: "1",
       },
       windowsHide: true,
@@ -2242,6 +2361,7 @@ export function createCodexRunner(deps = {}) {
       startedAt,
       sessionId: session.id,
       mode: "exec",
+      threadId: bound.threadId,
       clearGeneration: 0,
       pendingSteerEntries: [],
       steerInFlight: null,
@@ -2249,56 +2369,85 @@ export function createCodexRunner(deps = {}) {
 
     let timedOut = false;
     let timeoutReason = "";
-    let stdoutRaw = "";
-    const stderrChunks = [];
+    let stdoutRaw = "", lastAnswer = "", threadId = "", stderr = "";
+    let failure, completed = false, started = false, escalationTimer;
     const watchdog = createRunWatchdog("codex exec", (reason) => {
       timedOut = true;
       timeoutReason = reason;
       terminateProcessTree(child.pid, false);
-      setTimeout(() => terminateProcessTree(child.pid, true), 5000).unref?.();
+      escalationTimer = setTimeout(() => {
+        if (child.exitCode === null && !child.signalCode) terminateProcessTree(child.pid, true);
+      }, 5000);
+      escalationTimer.unref?.();
     });
 
     child.stderr.on("data", (chunk) => {
       watchdog.touch();
-      stderrChunks.push(chunk);
+      stderr = (stderr + chunk.toString("utf8")).slice(-3000);
     });
 
     const flushState = async () => {
-      if (state && onState) await onState(state);
+      if (state && onState) {
+        try { await onState(state); }
+        catch { log("WARN", "exec card projection failed", { messageId }); }
+      }
     };
-
+    const frames = createNativeJsonl("codex", lineLimit(process.env.CODEX_FEISHU_APP_SERVER_MAX_LINE_BYTES));
+    // Drain independently of card I/O. Keep just the binding, final answer
+    // and usage, never the entire private tool/reasoning event stream.
+    const receive = chunk => {
+      watchdog.touch();
+      if (failure) return;
+      try {
+        for (const item of frames.read(chunk)) {
+          if (item.type === "thread.started") {
+            if (threadId && threadId !== item.thread_id) {
+              throw Object.assign(new Error("Codex exec 返回多个线程。"), { code: "NATIVE_ACK_UNKNOWN" });
+            }
+            if (!threadId) {
+              acceptExecThread(session, bound, item.thread_id, saveSessions);
+              threadId = item.thread_id;
+              const job = activeCodexJobs.get(chatId);
+              if (job?.pid === child.pid) job.threadId = threadId;
+              stdoutRaw = JSON.stringify({ type: item.type, thread_id: threadId }) + "\n";
+            }
+          } else if (item.type === "turn.started") {
+            started = true;
+            if (state) {
+              state.inputStage = "accepted";
+              if (state.meta) state.meta.selection = selectionReceipt(settings,
+                { model: settings.model, effort: settings.reasoning, serviceTier }, null, "", "exec 启动参数", "", CONFIG.debugCards);
+            }
+            if (threadId && session.pendingProviderHandoff) {
+              session.pendingProviderHandoff = null;
+              saveSessions();
+            }
+          } else if (item.type === "turn.completed") {
+            completed = true;
+            stdoutRaw += JSON.stringify({ type: item.type, usage: item.usage });
+          } else if (item.type === "turn.failed") {
+            failure = new Error(errorText(item.error, "Codex exec 返回 turn.failed"));
+          } else if (item.type === "item.completed" && item.item?.type === "agent_message" &&
+              item.item.phase !== "commentary" && item.item.moderation?.moderated !== true) {
+            lastAnswer = item.item.text || lastAnswer;
+          }
+          if (state && reduceCodexJsonEvent(state, item)) void flushState();
+        }
+      } catch (error) { failure = error; }
+    };
+    child.stdout.on("data", receive);
+    child.stdout.on("end", () => receive(null));
     if (state) {
       markRunPhase(state, "model_thinking", { connection: "connected" });
-      await flushState();
+      void flushState();
     }
-
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const streamPromise = (async () => {
-      for await (const line of rl) {
-        watchdog.touch();
-        stdoutRaw += `${line}\n`;
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        let parsed;
-        try {
-          parsed = JSON.parse(trimmed);
-        } catch {
-          continue;
-        }
-        if (state && parsed.type === "turn.started") state.inputStage = "accepted";
-        if (state && reduceCodexJsonEvent(state, parsed)) {
-          await flushState();
-        }
-      }
-    })();
 
     let closeResult;
     try {
       closeResult = await closePromise;
-      await streamPromise.catch(() => {});
     } finally {
       watchdog.clear();
-      rl.close();
+      clearTimeout(escalationTimer);
       activeChildren.delete(child.pid);
       const job = activeCodexJobs.get(chatId);
       if (job?.pid === child.pid) activeCodexJobs.delete(chatId);
@@ -2308,7 +2457,7 @@ export function createCodexRunner(deps = {}) {
     if (inputError && !timedOut && closeResult.code === 0) throw inputError;
     let finalText = "";
     try {
-      finalText = fs.readFileSync(outFile, "utf8").trim();
+      finalText = fs.readFileSync(outFile, "utf8");
     } catch {
       finalText = "";
     }
@@ -2322,9 +2471,9 @@ export function createCodexRunner(deps = {}) {
       }
       throw timeoutError;
     }
+    if (failure && !stoppedJobs.has(messageId)) throw failure;
     if (closeResult.code !== 0) {
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      const tail = (stderr || stdoutRaw || "").slice(-3000);
+      const tail = stderr;
       if (state) {
         if (stoppedJobs.has(messageId)) {
           markRunInterrupted(state);
@@ -2336,6 +2485,10 @@ export function createCodexRunner(deps = {}) {
       throw new Error(`codex exec failed (${closeResult.code}): ${tail}`);
     }
 
+    if (!threadId || !started || !completed) {
+      throw Object.assign(new Error("Codex exec 未确认完整回合。"), { code: "NATIVE_ACK_UNKNOWN" });
+    }
+    if (!finalText.trim()) finalText = lastAnswer;
     const durationMs = Date.now() - startedAt;
     const tokens = state?.meta?.inputTokens !== undefined || state?.meta?.outputTokens !== undefined
       ? `${state.meta.inputTokens || 0}↑ ${state.meta.outputTokens || 0}↓`
@@ -2348,9 +2501,12 @@ export function createCodexRunner(deps = {}) {
     acknowledgeNativeInput(session, inputId);
     if (session.pendingProviderHandoff) session.pendingProviderHandoff = null;
     saveSessions();
-    await syncCodexSidebarThread({ event, session, outFile, stdoutRaw });
+    if (!bound.threadId) {
+      try { await syncCodexSidebarThread({ event, session, outFile, stdoutRaw }); }
+      catch { log("WARN", "finished exec turn, sidebar sync failed", { messageId }); }
+    }
     return {
-      text: finalText || extractFinalTextFromJsonl(stdoutRaw) || "(Codex 没有返回内容)",
+      text: finalText || "(Codex 没有返回内容)",
       durationMs,
       tokens,
     };
@@ -2373,6 +2529,7 @@ export function createCodexRunner(deps = {}) {
 
   return {
     startAppServerClient,
+    answerCodexPrompt: prompts.answer,
     askSide,
     forkCodexSession,
     runtimeOptionsForSession,

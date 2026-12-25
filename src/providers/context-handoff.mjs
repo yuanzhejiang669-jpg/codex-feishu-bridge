@@ -11,7 +11,10 @@ export function formatProviderAccountLabel(provider, account = '') {
 
 export function normalizePendingProviderHandoff(value) {
   if (!value || typeof value !== 'object') return null;
-  const text = typeof value.text === 'string' ? value.text.trim() : '';
+  const pending = typeof value.text === 'string' ? value.text.trim() : '';
+  // Old handoffs carried account names and unverified permission claims.
+  // Replace only the exact Bridge-generated envelope, never a user turn.
+  const text = pending.replace(/^\[跨渠道会话上下文承接\]\r?\n本飞书会话刚从渠道 [^\r\n]+\r?\n以下为切换前的历史纯文本对话摘录[^\r\n]*/u, handoffHeader);
   if (!text) return null;
   return {
     fromProvider: cleanString(value.fromProvider),
@@ -101,11 +104,18 @@ function truncateText(text, maxLen) {
   return `${normalized.slice(0, head).trimEnd()}\n…（中间省略 ${normalized.length - keep} 字）…\n${normalized.slice(normalized.length - tail).trimStart()}`;
 }
 
+const handoffHeader = '[跨渠道会话上下文承接]\n以下是切换前的部分对话原文，仅作历史参考。';
+
+export function handoffMessages(session) {
+  return Array.isArray(session?.messages) ? session.messages.filter(item => !item?.awaitingAcceptance) : [];
+}
+
 function normalizeTurns(turns) {
   if (!Array.isArray(turns)) return [];
   const out = [];
   for (const item of turns) {
     if (!item || typeof item !== 'object') continue;
+    if (item.awaitingAcceptance) continue;
     const rawRole = String(item.role || '').trim().toLowerCase();
     const role = rawRole === 'assistant' || rawRole === 'model' ? 'assistant' : (rawRole === 'user' ? 'user' : '');
     if (!role) continue;
@@ -154,13 +164,7 @@ export function buildCrossProviderHandoff({
     && recentSlice.some((item) => item.role === 'user' && item.content.startsWith(firstUserText.slice(0, 80))),
   );
 
-  const fromLabel = formatProviderAccountLabel(fromProvider, fromAccount);
-  const toLabel = formatProviderAccountLabel(toProvider, toAccount);
-  const headerLines = [
-    '[跨渠道会话上下文承接]',
-    `本飞书会话刚从渠道 ${fromLabel} 切换至 ${toLabel}。工作区文件、工具权限与会话目标保持不变。`,
-    '以下为切换前的历史纯文本对话摘录（已自动去除旧渠道底层 ID 与加密思考签名）。请无缝承接上下文直接回应用户最新消息，无需重复复述此交接说明。',
-  ];
+  const headerLines = [handoffHeader];
   if (firstUserText && !recentHasFirstUser) {
     headerLines.push('', '### 初始目标', firstUserText);
   }

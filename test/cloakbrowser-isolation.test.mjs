@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { parse as parseToml } from 'smol-toml';
 import { applyCloakBrowserIsolationToMcpConfig, codexCloakBrowserArgs, resolveCloakBrowserDirs, shouldOverrideCloakBrowserPath } from '../src/config/cloakbrowser.mjs';
-import { createClaudeBridge } from '../src/claude/bridge-runner.mjs';
+import { createClaudeBridge, claudeMcpConfigs } from '../src/claude/bridge-runner.mjs';
 import { nativeMcpServers } from '../src/antigravity/bridge-runner.mjs';
 import { processEnvironment } from '../apps/desktop/src/main/services/supervisor.cjs';
 
@@ -100,6 +100,24 @@ test('desktop injects instance-local paths only for a managed Bot and preserves 
   assert.equal(explicit.PLAYWRIGHT_MCP_OUTPUT_DIR, 'preserved-output');
 });
 
+test('Claude host honors both disable switches and leaves workspace loading to the CLI', t => {
+  const root = fixture(t);
+  const config = { claudeHome: path.join(root, 'home'), claudeToolsRoot: path.join(root, 'shared'), stateDir: root };
+  const project = path.join(root, 'project');
+  for (const dir of [config.claudeToolsRoot, project]) fs.mkdirSync(dir);
+  const original = JSON.stringify({ mcpServers: { one: { command: 'one' },
+    two: { command: 'two', disabled: true }, three: { command: 'three', enabled: false } } });
+  const file = path.join(config.claudeToolsRoot, '.mcp.json');
+  fs.writeFileSync(file, original);
+  fs.writeFileSync(path.join(project, '.mcp.json'), JSON.stringify({ mcpServers: { native: { command:'native' } } }));
+  const items = claudeMcpConfigs(config, project);
+  assert.deepEqual(items.map(s => Object.keys(JSON.parse(s).mcpServers)), [['one']]);
+  assert.deepEqual(claudeMcpConfigs({ ...config, disableMcp: true }, project), []);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  fs.writeFileSync(file, '{"mcpServers":');
+  assert.throws(() => claudeMcpConfigs(config, project), { code: 'NATIVE_CONFIG_INVALID' });
+});
+
 for (const shared of [false, true]) {
   for (const external of [false, true]) {
     test('Claude isolates every MCP layer; shared=' + shared + ', external=' + external, async (t) => {
@@ -130,13 +148,20 @@ for (const shared of [false, true]) {
         const value = JSON.parse(raw);
         assert.equal(value.mcpServers.cloakbrowser.env.PLAYWRIGHT_MCP_USER_DATA_DIR, dirs.userDataDir);
         assert.equal(value.mcpServers.cloakbrowser.env.PLAYWRIGHT_MCP_OUTPUT_DIR, dirs.outputDir);
-        assert.equal(value.mcpServers.other.command, 'other-' + index);
+        if (index < 2) assert.equal(value.mcpServers.other.command, 'other-' + index);
+        else {
+          // The project owns this other command. Only isolate the browser profile.
+          assert.equal(value.mcpServers.other, undefined);
+          assert.equal(JSON.parse(fs.readFileSync(files[2])).mcpServers.other.command, 'other-2');
+        }
       }
       assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), originals);
       const custom = { mcpServers: { cloakbrowser: { command: 'custom', env: { PLAYWRIGHT_MCP_USER_DATA_DIR: '/custom/profile', PLAYWRIGHT_MCP_OUTPUT_DIR: '/custom/output' } } } };
       fs.writeFileSync(files[2], JSON.stringify(custom));
       await bridge.run({ chat_id: 'fixture', content: 'fixture' }, session, null);
-      assert.equal(launched.mcpConfigs[2], files[2]);
+      assert.equal(launched.mcpConfigs.length, 2);
+      assert.deepEqual(JSON.parse(fs.readFileSync(files[2])), custom);
+      assert.ok(!launched.mcpConfigs.includes(files[2]), 'let the CLI decide project trust');
     });
   }
 }
@@ -151,10 +176,16 @@ test('Antigravity isolates the merged MCP definition before expanding inherited-
     fs.writeFileSync(file, JSON.stringify({ mcpServers: { cloakbrowser: { command: 'layer-' + index, env: { PLAYWRIGHT_MCP_USER_DATA_DIR: '${CLAUDE_CONFIG_DIR}/browser-profiles/cloakbrowser', KEEP: 'yes' } } } }));
   }
   const dirs = resolveCloakBrowserDirs(config, {});
+  assert.deepEqual(nativeMcpServers(config, null, {}), [], 'Native config wins over a duplicate shared server');
+  fs.writeFileSync(files[1], '{}');
   let result = nativeMcpServers(config, null, {})[0];
-  assert.equal(result.command, 'layer-2');
+  assert.equal(result.command, 'layer-0', 'Only the explicit shared file can supply host settings');
+  assert.ok(!JSON.stringify(result).includes('layer-2'));
   assert.deepEqual(Object.fromEntries(result.env.map(item => [item.name, item.value])), { PLAYWRIGHT_MCP_USER_DATA_DIR: dirs.userDataDir, KEEP: 'yes', PLAYWRIGHT_MCP_OUTPUT_DIR: dirs.outputDir });
   fs.writeFileSync(files[2], JSON.stringify({ mcpServers: { cloakbrowser: { command: 'custom', env: { PLAYWRIGHT_MCP_USER_DATA_DIR: '/custom/profile', PLAYWRIGHT_MCP_OUTPUT_DIR: '/custom/output' } } } }));
+  result = nativeMcpServers(config, null, {})[0];
+  assert.equal(result.command, 'layer-0');
+  config.antigravityMcpConfig = files[2];
   result = nativeMcpServers(config, null, {})[0];
   assert.equal(result.env[0].value, '/custom/profile');
 });

@@ -1,10 +1,12 @@
 import {
   chatIdOf,
+  deliveryKey,
   eventIdOf,
   messageContentOf,
   messageIdOf,
   messageTypeOf,
 } from "../feishu/events.mjs";
+import { createDownloadLimiter } from "./download-limiter.mjs";
 import { canSkipMessageEnrich } from "../feishu/message-enrich.mjs";
 import { messageParts } from "../feishu/message-content.mjs";
 import { extractCardContent } from "../feishu/card-content.mjs";
@@ -19,29 +21,6 @@ export const ATTACHMENT_ONLY_MESSAGE_TYPES = Object.freeze(new Set([
 
 const DEFAULT_PER_CHAT_DOWNLOAD_CONCURRENCY = 4;
 const DEFAULT_ACK_DEBOUNCE_MS = 1_500;
-
-function createPerChatLimiter(limit) {
-  const max = Math.max(1, Math.min(8, Math.floor(Number(limit) || DEFAULT_PER_CHAT_DOWNLOAD_CONCURRENCY)));
-  let active = 0;
-  const queue = [];
-  const next = () => {
-    while (active < max && queue.length) {
-      const task = queue.shift();
-      active += 1;
-      Promise.resolve()
-        .then(task.fn)
-        .then(task.resolve, task.reject)
-        .finally(() => {
-          active -= 1;
-          next();
-        });
-    }
-  };
-  return (fn) => new Promise((resolve, reject) => {
-    queue.push({ fn, resolve, reject });
-    next();
-  });
-}
 
 export function hasMessageAttachments(event, reader = {}) {
   const type = messageTypeOf(event);
@@ -83,7 +62,7 @@ export function createAttachmentIntake(deps = {}) {
     onPendingReceipt = null,
     watchUploads = null,
     stats = null,
-    perChatConcurrency = DEFAULT_PER_CHAT_DOWNLOAD_CONCURRENCY,
+    perChatConcurrency = CONFIG?.perChatDownloadConcurrency ?? DEFAULT_PER_CHAT_DOWNLOAD_CONCURRENCY,
     ackDebounceMs = null,
   } = deps;
 
@@ -106,7 +85,10 @@ export function createAttachmentIntake(deps = {}) {
   function limiterForChat(chatId) {
     const key = String(chatId || "__global__");
     if (!limitersByChat.has(key)) {
-      limitersByChat.set(key, createPerChatLimiter(perChatConcurrency));
+      const limiter = createDownloadLimiter(perChatConcurrency, DEFAULT_PER_CHAT_DOWNLOAD_CONCURRENCY, () => {
+        if (limitersByChat.get(key) === limiter) limitersByChat.delete(key);
+      });
+      limitersByChat.set(key, limiter);
     }
     return limitersByChat.get(key);
   }
@@ -230,11 +212,11 @@ export function createAttachmentIntake(deps = {}) {
     state.timer.unref?.();
   }
 
-  async function ingestAttachmentEvent(rawEvent) {
+  async function ingestAttachmentEvent(rawEvent, forwardText = onTextFallback) {
     const messageId = messageIdOf(rawEvent);
-    const dedupeId = eventIdOf(rawEvent) || messageId;
+    const dedupeId = deliveryKey(rawEvent, "", messageId);
     if (!messageId) {
-      log("WARN", "attachment event missing message_id", rawEvent);
+      log("WARN", "attachment event missing message_id", { eventId: eventIdOf(rawEvent) });
       return;
     }
     if (isMessageRecalled(messageId)) {
@@ -295,11 +277,11 @@ export function createAttachmentIntake(deps = {}) {
 
         const msgType = messageTypeOf(event);
         const text = userTextFromContent(event.content, msgType);
-        if (text.trim() && !isAttachmentOnlyEvent(event, deps) && typeof onTextFallback === "function") {
+        if (text.trim() && !isAttachmentOnlyEvent(event, deps) && typeof forwardText === "function") {
           activeHandle?.finish?.();
           activeHandle = null;
           // Intake has already claimed this ID and looked up the message.
-          await onTextFallback({ ...event, _alreadyRemembered: true });
+          await forwardText({ ...event, _alreadyRemembered: true });
           return;
         }
 
@@ -396,6 +378,7 @@ export function createAttachmentIntake(deps = {}) {
   function dispose() {
     for (const finish of receiving.values()) finish();
     receiving.clear();
+    limitersByChat.clear();
     for (const state of ackStateByChat.values()) {
       if (state.timer) clearTimeout(state.timer);
     }

@@ -53,8 +53,8 @@ const INPUTS = {
   steer: ["补充要求", "追加到正在运行的任务，任务结束后自动失效。", "追加要求", "例如，把结论放到第一页"],
   btw: ["临时插问", "独立回答，主任务继续。", "提问", "例如，这次改动会影响哪些人？"],
   follow: ["继续插问", "接着这条插问和原附件聊，主任务继续。", "继续提问", "例如，能举个例子吗？"],
-  plan: ["先做计划", "先预览方案，确认后再交给当前会话执行。", "生成计划", "希望完成什么？有什么限制？"],
-  adjust: ["调整方案", "提交后重新规划，旧方案将失效。", "更新计划", "例如，保留第一步，换掉第二步"],
+  plan: ["先做计划", "在当前会话规划，沿用原生审批。批准退出计划可能直接开始执行。", "生成计划", "希望完成什么？有什么限制？"],
+  adjust: ["调整方案", "只提交这次修改和新增附件，旧确认按钮失效。", "更新计划", "例如，保留第一步，换掉第二步"],
   goal: ["持续执行", "先核对目标，确认后交给当前引擎执行，可能持续消耗额度。", "预览目标", "写下目标与完成条件"],
   answer: ["需要你选择", "只回复这次提问，不授权工具操作。", "回复", "输入你的选择"],
 };
@@ -64,7 +64,8 @@ export function taskForm(kind, id, description = "", event = null, engine = "cod
   const question = kind === "btw" || kind === "follow";
   const materials = acceptsMaterials(kind);
   const scope = engine === "claude" ? "可结合图片和资料文字。Claude 插问不联网、不调用工具，无法直接播放音视频或打开仅提供路径的文件。"
-    : "可参考已有对话、读文件并按渠道能力联网。仍共用工作区，明确要求修改会影响实际文件。";
+    : "可参考已有对话、读文件并按渠道能力联网。仍共用工作区，明确要求修改会影响实际文件。" +
+      (engine === "antigravity" ? "独立插问可能单独请求授权。要让主任务执行，请用「追加要求」。" : "");
   return card(chatInput ? title + " · 等待输入" : title, [
     ...(description ? [{ tag: "div", text: plain(sliceSafeUtf16(description, 1800) + (description.length > 1800 ? "…（预览）" : "")) }] : []),
     noteMd(question ? note + scope : note),
@@ -119,8 +120,8 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
   // This card knows which files were selected. Only the actual submission
   // can confirm whether the client continued or forked the conversation.
   const title = ordinary ? `普通聊天 · 已暂存 ${ready} 份附件`
-    : kind === "follow" && prior > 0 && ready === rows.length
-      ? `继续插问 · 上次 ${prior} 份 · 新增 ${ready - prior} 份`
+    : ["follow", "adjust"].includes(kind) && prior > 0 && ready === rows.length
+      ? `${kind === "adjust" ? "调整方案" : "继续插问"} · 上次 ${prior} 份 · 新增 ${ready - prior} 份`
       : INPUTS[kind][0] + " · " + (rows.length ? `已接收 ${ready} 份附件` : "未选附件");
   const note = failed ? "有附件无法使用，请移除后按需重发。"
     : ready < rows.length ? "正在接收，完成后自动更新。"
@@ -144,7 +145,8 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
       noteMd("还没提交。发普通文字会带上暂存附件。移除只取消选用，原消息和文件保留。发 /queue files 可重看。"),
       buttonRow([btn(`移除全部（${ready} 份）`, "file_clear", token + "." + revision)]),
     ] : [
-      noteMd(note + "\n" + (kind === "follow" && prior
+      noteMd(note + "\n" + (kind === "adjust" ? "只提交新增内容。移除不清除原会话历史，需要排除旧资料请新建会话。"
+      : kind === "follow" && prior
       ? "续接时只提交新增附件。另开分支会重新提交保留的附件。"
       : "接收表示已下载。提交后可查看附件方式，是否读到内容以实际结果为准。") +
       "回到上方卡片点「" + INPUTS[kind][2] + "」，或在聊天框发送要求。"),
@@ -232,19 +234,22 @@ export function sideFailureCard(title, text) {
 
 export function planCard(event, plan) {
   const btn = buttons(event);
-  const view = card("计划待确认", [
+  const ready = plan.proposed !== false;
+  const view = card(ready ? "计划待确认" : "规划回复", [
     markdown(plan.text),
     ...(plan.fileNotice ? [noteMd(plan.fileNotice.length > 900 ? sliceSafeUtf16(plan.fileNotice, 900) +
       "…（发送 /plan full 查看完整附件说明）" : plan.fileNotice)] : []),
-    ...(plan.files?.length ? [{ tag: "hr" }, noteMd(`含 ${plan.files.length} 份附件，确认时会再次核对。`),
+    ...(plan.files?.length ? [{ tag: "hr" }, noteMd(`本次计划含 ${plan.files.length} 份附件，确认时核对原件，不再附加。`),
       { tag: "div", text: plain(attachmentPreview(plan.files)) }] : []),
-    noteMd("确认后按当前权限和渠道执行。30 分钟内有效，切换会话或提交新任务后请重新规划。"),
-    buttonRow([btn("确认执行", "plan_ok", plan.id, "primary_filled"),
+    noteMd(ready
+      ? "确认后只向原会话发送「确认执行」，工具仍按原生权限处理。发 /plan full 核对全文。30 分钟内有效，切换会话或提交新任务后失效。"
+      : "当前没有可确认的执行方案。可点「调整方案」在原会话继续，或发 /plan full 核对全文。"),
+    buttonRow([...(ready ? [btn("确认执行", "plan_ok", plan.id, "primary_filled")] : []),
       btn("调整方案", "plan_edit", plan.id), btn("取消计划", "plan_cancel", plan.id)]),
   ]);
   if (Buffer.byteLength(JSON.stringify(view), "utf8") > 28000) {
     view.body.elements[0] = { tag: "div", text: plain(sliceSafeUtf16(plan.text, 1800) +
-      "…\n（计划预览。发送 /plan full 查看全文，确认执行时提交完整方案。）") };
+      "…\n（发送 /plan full 查看全文。）") };
   }
   return view;
 }

@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { AppServerClient } from "../src/codex/app-server-client.mjs";
 import { createAppServerPool } from "../src/codex/app-server-pool.mjs";
-import { resolveDefaultTools } from "../src/config/env.mjs";
+import { parseToolEnv, resolveDefaultTools } from "../src/config/env.mjs";
 import { terminateProcessTree } from "../src/runtime/process-runner.mjs";
 
 const workspace = process.cwd();
@@ -13,7 +13,7 @@ const pool = createAppServerPool({
   maxSize: 1,
   idleTtlMs: 60_000,
   createClient: () => new AppServerClient({
-    tool: resolveDefaultTools().codexCli,
+    tool: parseToolEnv("CODEX_CLI_BIN", resolveDefaultTools().codexCli),
     codexHome: path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), ".codex")),
     workspace,
     activeChildren,

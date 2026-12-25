@@ -2,17 +2,16 @@ const { saveRegistrationSecret } = require("./lark-secret-store.cjs");
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { readCatalog, listOfficialClaudeProviders, EFFORTS } = require('./claude-providers.cjs');
+const { readCatalog, listOfficialClaudeProviders, effortToken } = require('./claude-providers.cjs');
 const { publicPermissionPolicy } = require('./permission-policy.cjs');
 const sourceEngineRoot = process.resourcesPath && fs.existsSync(path.join(process.resourcesPath, 'engine', 'src', 'claude', 'defaults.cjs'))
   ? path.join(process.resourcesPath, 'engine') : path.resolve(__dirname, '../../../../..');
-const { readClaudeEngineDefaults } = require(path.join(sourceEngineRoot, 'src', 'claude', 'defaults.cjs'));
+const { readClaudeEngineDefaults, CLAUDE_PERMISSION_MODES, validModel, applyModelSettings } = require(path.join(sourceEngineRoot, 'src', 'claude', 'defaults.cjs'));
 
 const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$/;
-const CLAUDE_PERMISSION_MODES = new Set(['bypassPermissions', 'manual']);
 
 function normalizeClaudePermissionMode(rawMode) {
-  const mode = String(rawMode || 'bypassPermissions').trim() || 'bypassPermissions';
+  const mode = String(rawMode || '').trim();
   if (!CLAUDE_PERMISSION_MODES.has(mode)) throw new Error('Claude 权限模式无效');
   return mode;
 }
@@ -26,17 +25,15 @@ function providerReference(raw, options) {
     : null;
   if (official) {
     if (!official.credentialAvailable) throw new Error(`Claude 官方账号 ${id} 的凭据不可用，请重新登录`);
-    const models = Array.isArray(official.models) ? official.models : [];
     const defaultModel = defaults.model
       && (!defaults.modelProvider || defaults.modelProvider === official.id)
-      && (!models.length || models.includes(defaults.model))
       ? defaults.model
       : '';
-    const model = String(raw.model || raw.provider?.model || defaultModel || official.model || 'opus').trim();
-    if (!model || /[\r\n\0]/.test(model)) throw new Error('Claude 默认模型不能为空');
-    const defaultReasoning = EFFORTS.has(defaults.reasoning) ? defaults.reasoning : '';
-    const reasoning = String(raw.reasoning || raw.provider?.reasoning || defaultReasoning || official.effort || 'high');
-    if (!EFFORTS.has(reasoning)) throw new Error('Claude 思考强度无效');
+    const model = String(raw.model ?? raw.provider?.model ?? (defaultModel || official.model || '')).trim();
+    if (model && !validModel(model)) throw new Error('Claude 默认模型格式无效');
+    const defaultReasoning = (!defaults.reasoningProvider || defaults.reasoningProvider === id) && effortToken(defaults.reasoning) ? defaults.reasoning : '';
+    const reasoning = String(raw.reasoning ?? raw.provider?.reasoning ?? (defaultReasoning || official.effort || ''));
+    if (reasoning && !effortToken(reasoning)) throw new Error('Claude 思考强度无效');
     return {
       mode: 'claude',
       id,
@@ -57,14 +54,13 @@ function providerReference(raw, options) {
   if (!env[provider.envKey]) throw new Error(`Claude Provider ${id} 的密钥不可用`);
   const defaultModel = defaults.model
     && (!defaults.modelProvider || defaults.modelProvider === provider.id)
-    && provider.models.includes(defaults.model)
     ? defaults.model
     : '';
-  const model = String(raw.model || raw.provider?.model || defaultModel || provider.model);
-  if (!provider.models.includes(model)) throw new Error('Claude 模型不在该渠道已发现的列表中');
-  const defaultReasoning = EFFORTS.has(defaults.reasoning) ? defaults.reasoning : '';
-  const reasoning = String(raw.reasoning || raw.provider?.reasoning || defaultReasoning || provider.effort || 'high');
-  if (!EFFORTS.has(reasoning)) throw new Error('Claude 思考强度无效');
+  const model = String(raw.model || raw.provider?.model || defaultModel || provider.model || '').trim();
+  if (!validModel(model)) throw new Error('Claude 默认模型格式无效');
+  const defaultReasoning = (!defaults.reasoningProvider || defaults.reasoningProvider === id) && effortToken(defaults.reasoning) ? defaults.reasoning : '';
+  const reasoning = String(raw.reasoning ?? raw.provider?.reasoning ?? (defaultReasoning || provider.effort || ''));
+  if (reasoning && !effortToken(reasoning)) throw new Error('Claude 思考强度无效');
   return { mode: 'claude', id, name: provider.name, model, reasoning, authMode: 'api-key', envKey: provider.envKey,
     baseUrl: provider.baseUrl, wireApi: 'anthropic-messages' };
 }
@@ -110,8 +106,7 @@ async function createClaudeBot(raw, credentials, options, helpers) {
     fs.mkdirSync(preview.bot.workspace, { recursive: true });
     fs.mkdirSync(preview.bot.claudeHome, { recursive: true });
     fs.mkdirSync(profileHome, { recursive: true });
-    fs.writeFileSync(settingsFile, JSON.stringify({ model: provider.model,
-      modelSettings: { [provider.model]: { effortLevel: provider.reasoning || 'high' } } }, null, 2)+'\n', { encoding: 'utf8', flag: 'wx' });
+    fs.writeFileSync(settingsFile, JSON.stringify(applyModelSettings({}, provider.model, provider.reasoning), null, 2)+'\n', { encoding: 'utf8', flag: 'wx' });
     settingsCreated = true;
     await (options.runLarkCli || helpers.runLarkCli)(options.larkCliPath,
       ['profile', 'add', '--name', preview.bot.profile, '--app-id', appId, '--brand', preview.bot.brand, '--app-secret-stdin'],

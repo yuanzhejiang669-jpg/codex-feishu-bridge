@@ -46,7 +46,7 @@ export function buildSyntheticEvent({ source, anchor, chatType, senderOpenId, se
   return {
     synthetic: true,
     synthetic_source: source,
-    ...(source === "card" && sessionGuard && { sessionGuard }),
+    ...((source === "card" || source === "doc_comment") && sessionGuard && { sessionGuard }),
     ...(source === "card" && sessionGuard && chatType === "p2p" && literal && { literalPrompt: true }),
     ...(source === "card" && sessionGuard && planInputId && { planInputId }),
     ...(source === "cron" && chatType === "p2p" && sessionGuard && planInputId && { sessionGuard, planInputId }),

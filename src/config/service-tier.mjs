@@ -42,7 +42,7 @@ export function createServiceTierPolicy({ findProvider = () => null } = {}) {
         serviceTier,
         phase,
         policy: requiresOpenaiAuth ? "openai-auth" : "direct-passthrough",
-        autoFallback: !requiresOpenaiAuth,
+        autoFallback: !requiresOpenaiAuth && provider?.serviceTierAutoFallback === true,
         requiresOpenaiAuth,
         directPassthrough,
       };
@@ -65,7 +65,7 @@ export function createServiceTierPolicy({ findProvider = () => null } = {}) {
       serviceTier,
       phase,
       policy: "auto-third-party",
-      autoFallback: true,
+      autoFallback: provider?.serviceTierAutoFallback === true,
       requiresOpenaiAuth,
       directPassthrough,
     };
@@ -76,7 +76,8 @@ export function createServiceTierPolicy({ findProvider = () => null } = {}) {
   }
 
   function shouldRetryWithoutServiceTier(failure, tierPlan, options = {}) {
-    if (options.disableServiceTier || options.serviceTierFallbackAttempt || options.hasExecutedTools) return false;
+    if (options.disableServiceTier || options.serviceTierFallbackAttempt || options.hasExecutedTools ||
+        (options.inputStage && options.inputStage !== "local")) return false;
     if (!tierPlan?.serviceTier || !tierPlan.autoFallback) return false;
     const item = normalizeFailure(failure) || classifyCodexFailure(failure);
     if (!["unknown", "bad_request"].includes(item.kind)) {
@@ -102,7 +103,7 @@ export function createServiceTierPolicy({ findProvider = () => null } = {}) {
   function serviceTierForProviderDetail(provider) {
     if (provider?.requiresOpenaiAuth) return "service_tier 官方鉴权";
     if (provider?.serviceTierPassthrough) return "service_tier 直接透传";
-    return "service_tier 自动尝试";
+    return "service_tier 按请求传递";
   }
 
   function serviceTierForThreadSettings(settings, options = {}) {

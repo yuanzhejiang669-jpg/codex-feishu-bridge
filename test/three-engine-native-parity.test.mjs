@@ -88,7 +88,7 @@ function makeAcpMock(handler, { capabilities = { sessionCapabilities: { resume: 
   return { child, requests, send };
 }
 
-test('Antigravity ACP uses session/resume, set_config_option(model), auto-approves always-proceed, and handles >16MiB lines in O(N)', async () => {
+test('Antigravity ACP uses session/resume, set_config_option(model), respects explicit server permission callbacks in always-proceed, and handles >16MiB lines in O(N)', async () => {
   assert.ok(AGY_MAX_LINE >= 128 * 1024 * 1024);
   const mock = makeAcpMock();
   const client = new AntigravityAcpClient({
@@ -97,7 +97,7 @@ test('Antigravity ACP uses session/resume, set_config_option(model), auto-approv
     provider: { id: 'official', mode: 'official' },
     permissionMode: 'always-proceed',
     spawnProcess: () => mock.child,
-    onPermission: () => { throw new Error('always-proceed must auto-approve without invoking interactive prompt'); },
+    onPermission: request => request.sessionId === 'desktop-conv-1',
   });
 
   await client.openSession({ sessionId: 'desktop-conv-1', model: 'claude-opus-5-5', effort: 'high', mode: 'always-proceed' });
@@ -108,15 +108,15 @@ test('Antigravity ACP uses session/resume, set_config_option(model), auto-approv
   assert.deepEqual(mock.requests[2].params, { sessionId: 'desktop-conv-1', configId: 'model', value: 'claude-opus-5-5' });
   assert.deepEqual(mock.requests[3].params, { sessionId: 'desktop-conv-1', configId: 'thought_level', value: 'high' });
 
-  // Verify always-proceed auto-approves even if server emits session/request_permission
+  // Explicit approval only authorizes this request, never an allow_always grant.
   mock.send({
     id: 'perm-auto-1',
     method: 'session/request_permission',
-    params: { options: [{ optionId: 'opt-always', kind: 'allow_always' }, { optionId: 'opt-once', kind: 'allow_once' }] },
+    params: { sessionId: 'desktop-conv-1', options: [{ optionId: 'opt-always', kind: 'allow_always' }, { optionId: 'opt-once', kind: 'allow_once' }] },
   });
   await new Promise((r) => setImmediate(r));
   const permReply = mock.requests.find((r) => r.id === 'perm-auto-1');
-  assert.deepEqual(permReply?.result?.outcome, { outcome: 'selected', optionId: 'opt-always' });
+  assert.deepEqual(permReply?.result?.outcome, { outcome: 'selected', optionId: 'opt-once' });
 
   // Verify >16MiB multi-chunk JSON event frames cleanly in linear time without error
   const big = 'y'.repeat(18 * 1024 * 1024);
@@ -176,7 +176,7 @@ test('Antigravity /model shows real active ID, /model list shows clean base mode
 
   // Seed antigravity-runtime.json so /model & /status know the real active ID with zero subprocesses
   fs.writeFileSync(path.join(stateDir, 'antigravity-runtime.json'), JSON.stringify({
-    provider: 'official',
+    provider: 'official', observedAt: new Date(Date.now() - 1000).toISOString(),
     models: {
       currentModelId: 'gemini-4-neon-high',
       availableModels: [
@@ -264,6 +264,8 @@ test('Antigravity /model shows real active ID, /model list shows clean base mode
 
   // 2) /model list shows clean base models (NOT Cartesian product) with ● highlight
   await bridge.handleCommand(ownerDm, { name: '/model', rest: 'list' });
+  assert.equal(probeClients, 0, 'fresh runtime catalog is reusable');
+  await bridge.handleCommand(ownerDm, { name: '/model', rest: 'refresh' });
   assert.equal(probeClients, 1);
   assert.match(replies.at(-1), /● `gemini-4-neon`/);
   assert.match(replies.at(-1), /`claude-opus-5-5`/);
@@ -338,13 +340,13 @@ test('Codex parser supports /effort and passes unknown native /skills through; p
   assert.equal(protocol.resumeParams({ codexThreadId: 't1' }).cwd, 'C:\\default-ws');
 });
 
-test('Claude defaults to bypassPermissions, raises line limit to >=128MiB, fixes /effort clear, highlights /model list, and lists native ~/.claude sessions in /list all', async (t) => {
+test('Claude inherits permissions unless explicitly configured, raises line limit to >=128MiB, fixes /effort clear, highlights /model list, and lists native ~/.claude sessions in /list all', async (t) => {
   assert.ok(CLAUDE_MAX_LINE >= 128 * 1024 * 1024);
   const fullArgs = claudeArguments({ sessionId: '11111111-1111-4111-8111-111111111111', model: 'claude-opus-5-5', permissionMode: 'bypassPermissions' });
   assert.equal(fullArgs[fullArgs.indexOf('--permission-mode') + 1], 'bypassPermissions');
   assert.ok(fullArgs.includes('--dangerously-skip-permissions'));
 
-  // Verify ClaudeCliClient auto-approves can_use_tool in bypassPermissions mode
+  // Unexpected native approvals must still reach the user and accept a denial.
   const written = [];
   const bypassClient = new ClaudeCliClient({
     command: 'claude',
@@ -352,11 +354,11 @@ test('Claude defaults to bypassPermissions, raises line limit to >=128MiB, fixes
     home: os.tmpdir(),
     provider: { model: 'claude-opus-5-5', baseUrl: 'https://example.invalid', apiKey: 'k' },
     permissionMode: 'bypassPermissions',
-    onPermission: () => { throw new Error('bypassPermissions must auto-approve'); },
+    onPermission: () => false,
   });
   bypassClient.child = { stdin: { writable: true, writableEnded: false, write: (line) => written.push(JSON.parse(line)) } };
   await bypassClient.handleControl({ request_id: 'req-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } } });
-  assert.equal(written[0]?.response?.response?.behavior, 'allow');
+  assert.equal(written[0]?.response?.response?.behavior, 'deny');
 
   // Fixture for Claude commands + native ~/.claude /list all
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cfb-claude-parity-'));
@@ -435,8 +437,8 @@ test('Claude defaults to bypassPermissions, raises line limit to >=128MiB, fixes
   const ownerDm = { chat_id: 'oc_dm_owner', chat_type: 'p2p', sender_id: 'ou_owner123', message_id: 'c1' };
   const groupEvt = { chat_id: 'oc_group_1', chat_type: 'group', sender_id: 'ou_owner123', message_id: 'c2' };
 
-  // Default permissionMode falls back to bypassPermissions even when omitted in bot.json
-  assert.equal(bridge.settings(sharedStore.getSession(ownerDm.chat_id, sharedStore.shared.accessContextForEvent(ownerDm))).permissionMode, 'bypassPermissions');
+  // Omitting the mode leaves the native policy intact.
+  assert.equal(bridge.settings(sharedStore.getSession(ownerDm.chat_id, sharedStore.shared.accessContextForEvent(ownerDm))).permissionMode, '');
 
   // /effort xhigh -> /effort clear succeeds cleanly
   await bridge.handleCommand(ownerDm, { name: '/effort', rest: 'xhigh' });

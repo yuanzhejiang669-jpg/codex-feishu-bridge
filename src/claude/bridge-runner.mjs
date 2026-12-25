@@ -1,3 +1,6 @@
+import { scheduleTimeout, cancelTimeout } from "../runtime/duration-timer.mjs";
+import { checkPlan, planError, rejectSidePlan, watchPlanAbort } from "../runtime/native-plan.mjs";
+import { claudeSelection } from "../runtime/native-selection.mjs";
 import { sessionListDate, resetThreadUsage } from '../sessions/session-status.mjs';
 import { selectionNote } from "../sessions/local-title.mjs";
 import crypto from 'node:crypto';
@@ -5,14 +8,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ClaudeCliClient, probeClaudeCapabilities } from './cli-client.mjs';
 import claudeAccounts from './accounts.cjs';
-import { wrapCodeBlock } from '../feishu/cards/primitives.mjs';
-import { binaryEncoder } from '../attachments/native-upload.mjs';
+import { claudeStopNotice, claudeRerouteNotice } from '../runtime/native-outcome.mjs';
+import { sessionPage } from '../sessions/list-page.mjs';
+import { processBinding } from '../runtime/native-identity.mjs';
+import { createNativePrompts, withPendingPrompt } from '../runtime/native-prompts.mjs';
+import { binaryEncoder, isOwnerUpload, uniqueUploads } from '../attachments/native-upload.mjs';
 import { appendFileMentions } from './file-mentions.mjs';
-import { attachmentSummary } from '../attachments/delivery.mjs';
+import { attachmentSummary, observeFileReads } from '../attachments/delivery.mjs';
 import {
   VISION_IMAGE_MIME_TYPES,
   formatAttachmentFailurePromptNote,
-  formatDemotedVisionNotice,
   partitionVisionAttachments,
   verifiedBinaryFormat,
 } from '../attachments/vision-guard.mjs';
@@ -27,15 +32,15 @@ import { countClaudeNativeSessions, listClaudeNativeSessions } from './native-se
 import {
   appendNativeLineage,
   buildCrossProviderHandoff,
+  handoffMessages,
   extractPlainTurnsFromClaudeTranscript,
   findClaudeTranscriptFile,
-  isCrossProviderHistoryIncompatibleError,
-  isMissingResumeSessionError,
   lineageSessionIds,
   normalizePendingProviderHandoff,
   prependProviderHandoff,
 } from '../providers/context-handoff.mjs';
 import claudeDefaults from './defaults.cjs';
+import defaults from '../config/engine-defaults.cjs';
 const { claudeDataRootFromConfig, readClaudeEngineDefaults } = claudeDefaults;
 import {
   STEER_CANCELLED_BY_CLEARQUEUE_REPLY,
@@ -47,20 +52,44 @@ import {
   removeSteerEntry,
 } from '../runtime/steer-generation.mjs';
 
-function prepareClaudeMcpConfig(filePath, config, env = process.env) {
-  if (!filePath || !fs.existsSync(filePath)) return '';
-  if (config.disableMcp) return filePath;
-  let parsed;
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim();
-    if (!raw) return filePath;
-    parsed = JSON.parse(raw);
-  } catch { return filePath; }
-  const { mcp, changed } = applyCloakBrowserIsolationToMcpConfig(parsed, resolveCloakBrowserDirs(config, env));
-  return changed ? JSON.stringify(mcp) : filePath;
+// Claude Code discovers the working directory's .mcp.json itself. Do not
+// promote project commands to an explicitly trusted host configuration.
+// Only override the isolated browser profile when its template needs it.
+export function claudeMcpConfigs(config, workspace, env = process.env) {
+  if (config.disableMcp) return [];
+  const project = path.join(workspace, '.mcp.json');
+  const host = [config.claudeToolsRoot, config.claudeHome].filter(Boolean).map(dir => path.join(dir, '.mcp.json'));
+  const configs = [];
+  for (const file of new Set([...host, project])) {
+    const local = file === project;
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    } catch (error) {
+      if (error.code === 'ENOENT' || local) continue;
+      throw Object.assign(new Error('无法读取受管 Claude MCP 配置，未提交。'), { code: 'NATIVE_CONFIG_INVALID' });
+    }
+    const entries = parsed?.mcpServers;
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+      if (!local) configs.push(file);
+      continue;
+    }
+    // Managed disable switches are Bridge settings. Passing a disabled
+    // entry verbatim to 2.1.355 still starts its process.
+    let filtered = false;
+    if (!local) {
+      const active = Object.entries(entries).filter(([, server]) => server?.disabled !== true && server?.enabled !== false);
+      filtered = active.length !== Object.keys(entries).length;
+      if (filtered) parsed = { ...parsed, mcpServers: Object.fromEntries(active) };
+      if (!active.length) continue;
+    }
+    const { mcp, changed } = applyCloakBrowserIsolationToMcpConfig(parsed, resolveCloakBrowserDirs(config, env));
+    if (local) {
+      if (changed) configs.push(JSON.stringify({ mcpServers: { cloakbrowser: mcp.mcpServers.cloakbrowser } }));
+    } else configs.push(changed || filtered ? JSON.stringify(mcp) : file);
+  }
+  return configs;
 }
-
-const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 
 function contextUsageScore(usage) {
   if (!usage || typeof usage !== 'object') return null;
@@ -94,46 +123,54 @@ export function extractClaudeContextWindow(result, activeModel = '') {
 }
 
 export function claudeContent(text, attachments = [], options = {}) {
-  const { inlineImages, demotedImages, limits } = partitionVisionAttachments(attachments, { ...options, engine: "claude" });
-  const inlineByPath = new Set(inlineImages.map(x => x.attachment.path));
+  attachments = uniqueUploads(attachments);
+  const { inlineImages, demotedImages } = partitionVisionAttachments(attachments, { ...options, engine: "claude" });
+  const inlineByFile = new Map(inlineImages.map(x => [x.attachment, x.mimeType]));
   const demotedByPath = new Map(demotedImages.map((entry) => [entry.attachment?.path, entry.reason]));
   const content = [];
   if (options.nativeCommand && options.context) content.push({ type: 'text', text: options.context });
   if (text && !options.nativeCommand) content.push({ type: 'text', text });
-  if (attachments.length) content.push({ type: 'text', text: '[附件信息]\n' + JSON.stringify(attachments.map((item) => {
-    const demotedReason = demotedByPath.get(item.path);
-    return {
-      name: item.fileName || item.name || item.file_name || path.basename(item.path || ''),
-      type: demotedReason ? 'file' : item.type,
-      path: item.path,
-      ...(item.duration ? { duration: item.duration } : {}),
-      ...(item.mimeType ? { mimeType: item.mimeType } : {}),
-      ...(demotedReason ? { inlineVision: false, demotedReason } : {}),
-    };
-  }), null, 2) });
-  const demotedNotice = formatDemotedVisionNotice(demotedImages, limits);
-  if (demotedNotice) content.push({ type: 'text', text: demotedNotice });
+  const metadataIndex = content.length;
   const encode = binaryEncoder();
   const modes = new Map();
   const references = [];
   for (const file of attachments) {
-    if (verifiedBinaryFormat(file)?.mimeType !== 'application/pdf') {
-      if (!demotedByPath.has(file.path) && !inlineByPath.has(file.path)) references.push(file);
-      continue;
-    }
-    modes.set(file, "原生文档");
-    content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: encode(file) } });
-  }
-  for (const { attachment, mimeType } of inlineImages) {
-    modes.set(attachment, Object.values(VISION_IMAGE_MIME_TYPES).includes(mimeType)
-      ? "原生图片" : "原生图片，可能转码");
-    content.push({ type: 'image', source: { type: 'base64', media_type: mimeType,
-      data: encode(attachment) } });
+    const mime = inlineByFile.get(file);
+    if (mime) {
+      modes.set(file, Object.values(VISION_IMAGE_MIME_TYPES).includes(mime) ? "原生图片" : "原生图片，可能转码");
+      content.push({ type: 'image', source: { type: 'base64', media_type: mime, data: encode(file) } });
+    } else if (verifiedBinaryFormat(file)?.mimeType === 'application/pdf') {
+      modes.set(file, "原生文档");
+      content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: encode(file) } });
+    } else if (!demotedByPath.has(file.path)) references.push(file);
   }
   // In stream-json a trailing image can prevent the CLI from expanding
   // file mentions. Keep references last, except for a native slash command.
   appendFileMentions(content, references, modes);
-  options.onAttachments?.(attachmentSummary(attachments, modes, options));
+  // The quoted native mention already contains the local path. Keep a
+  // companion path for editable originals, never duplicate that mention.
+  const paths = attachments.filter(file => file?.path && modes.get(file) !== '原生引用');
+  if (paths.length) {
+    const info = paths.map(item => {
+      const reason = demotedByPath.get(item.path);
+      const name = item.fileName || item.name || item.file_name || path.basename(item.path);
+      // Native base64 blocks carry no path. Keep the editable original
+      // address once. Preserve a different user-supplied display name.
+      if (isOwnerUpload(item) && modes.has(item)) {
+        const base = path.basename(item.path);
+        return { path: item.path, ...(base !== name && base.replace(/^\d+-/, '') !== name && { name }) };
+      }
+      return {
+        name,
+        type: reason ? 'file' : item.type, path: item.path,
+        ...(item.duration && { duration: item.duration }),
+        ...(item.mimeType && { mimeType: item.mimeType }),
+        ...(reason && { inlineVision: false, demotedReason: reason }),
+      };
+    });
+    content.splice(metadataIndex, 0, { type: 'text', text: '[附件信息]\n' + JSON.stringify(info, null, paths.every(isOwnerUpload) ? 0 : 2) });
+  }
+  options.onAttachments?.(attachmentSummary(attachments, modes, { ...options, demotedImages }));
   // Claude Code 2.1.352 dispatches a slash command from the final block.
   // Appending the attachment metadata/image after /goal silently ran a
   // normal prompt. The literal command and all selected blocks stay intact.
@@ -164,11 +201,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     else if (pendingAttachments?.add) pendingAttachments.add(chatId, items);
   };
   const cleanupPendingForChat = (chatId) => (pendingAttachments?.cleanup ? pendingAttachments.cleanup(chatId) : []);
-  const permissions = new Map();
-  const permissionTimers = new Set();
+  const permissions = createNativePrompts({ sendMarkdown,
+    owner: e => isOwnerDmContext(accessContextFor(e)) });
   const commandJobs = new Set();
   const listViews = new Map();
   const warmSessions = new Map();
+  // Claude can restore the transcript's last plan mode even after a process
+  // restart. Only restore a mode actually observed for this exact binding.
+  const planModes = new WeakMap();
   const WARM_SESSION_LIMIT = 1;
   const backgroundSessions = new Map();
   const IDLE_TTL_MS = config.claudeIdleTtlMs !== undefined
@@ -177,21 +217,22 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   const BG_FLUSH_QUIET_MS = Math.max(100, Number(config.claudeBackgroundFlushQuietMs ?? 3_500) || 3_500);
   const BG_RESULT_FLUSH_MS = Math.max(50, Number(config.claudeBackgroundResultFlushMs ?? 250) || 250);
   const BG_EMPTY_SETTLE_MS = Math.max(200, Number(config.claudeBackgroundEmptySettleMs ?? 3_000) || 3_000);
-  const BG_MAX_MS = Math.max(5_000, Number(config.claudeBackgroundMaxMs ?? (4 * 60 * 60_000)) || (4 * 60 * 60_000));
+  const BG_MAX_MS = Number(config.claudeBackgroundMaxMs || 0);
 
-  function claudeSessionFingerprint(session, selected, nativeHome, workspace, mcpConfigs) {
-    return JSON.stringify([
-      session?.id || '',
-      session?.claudeSessionId || '',
-      selected?.provider || '',
-      selected?.model || '',
-      selected?.reasoning || '',
-      selected?.permissionMode || '',
-      nativeHome || '',
-      workspace || '',
-      config.disableMcp ? '1' : '0',
-      mcpConfigs,
+  function claudeProcessBinding(provider, home, workspace, configs = []) {
+    return processBinding([provider.id, provider.authMode, provider.baseUrl, provider.auth, provider.authHome,
+      provider.apiKey, provider.oauthToken, config.claudeCli?.command, config.claudeToolsRoot, config.claudeHome,
+      config.disableMcp, configs], [
+      ...(provider.authHome ? [path.join(provider.authHome, '.credentials.json')] : []),
+      ...(home ? [path.join(home, 'settings.json'), path.join(home, '.credentials.json')] : []),
+      ...(workspace ? ['.mcp.json', '.claude/settings.json', '.claude/settings.local.json'].map(x => path.join(workspace, x)) : []),
+      ...configs.filter(x => path.isAbsolute(x)),
     ]);
+  }
+
+  function claudeSessionFingerprint(session, selected, binding) {
+    return JSON.stringify([binding, session?.id, session?.claudeSessionId || '', selected.model,
+      selected.reasoning, selected.permissionMode]);
   }
 
   const transcriptPathCache = new Map();
@@ -230,12 +271,39 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     return maxMtime;
   }
 
+  function planRevision(home, id) {
+    const stamp = nativeClaudeTranscriptStamp(home, id);
+    const file = transcriptPathCache.get(`${home}\0${id}`);
+    if (!file || !stamp) return stamp;
+    // Claude 2.1.355 appends last-prompt, routing and cost bookkeeping
+    // when retiring a warm client. Plain mtime would reject its own plan.
+    // Skip only verified footer records. Unknown appends invalidate the card.
+    const fd = fs.openSync(file, 'r');
+    try {
+      const { size, dev, ino } = fs.fstatSync(fd);
+      const buf = Buffer.alloc(Math.min(size, 65536));
+      const from = size - buf.length;
+      if (fs.readSync(fd, buf, 0, buf.length, from) !== buf.length) throw planError();
+      let end = buf.length;
+      while (end > 0 && buf[end - 1] === 10) {
+        const start = end === 1 ? 0 : buf.lastIndexOf(10, end - 2) + 1;
+        const normal = JSON.stringify({ type: 'mode', mode: 'normal', sessionId: id });
+        if (!/^\{"type":"(?:last-prompt|api-request-route|cost-state)",/.test(buf.toString('utf8', start, start + 48)) &&
+            buf.toString('utf8', start, Math.min(end - 1, start + 160)) !== normal) break;
+        end = start;
+      }
+      if (from && end < 4096) return stamp;
+      const hash = crypto.createHash('sha256').update(buf.subarray(Math.max(0, end - 4096), end)).digest('hex');
+      return [dev, ino, from + end, hash].join('/');
+    } finally { fs.closeSync(fd); }
+  }
+
   async function retireWarmSession(chatId, _reason = 'retired') {
     const entry = warmSessions.get(chatId);
     if (!entry) return false;
     warmSessions.delete(chatId);
     entry.retired = true;
-    clearTimeout(entry.timer);
+    cancelTimeout(entry.timer);
     entry.timer = null;
     try { await entry.client.close?.(); } catch {}
     return true;
@@ -271,7 +339,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     if (!entry) return;
     clearTimeout(entry.flushTimer);
     clearTimeout(entry.settleTimer);
-    clearTimeout(entry.maxTimer);
+    cancelTimeout(entry.maxTimer);
     entry.flushTimer = null;
     entry.settleTimer = null;
     entry.maxTimer = null;
@@ -421,12 +489,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       entry.settleTimer?.unref?.();
     };
 
-    client.onPermission = (request) => (selected.permissionMode === 'bypassPermissions' ? true : requestPermission(event, request));
+    client.onPermission = (request) => requestPermission(event, request, session);
     client.onEvent = (item) => {
       if (entry.retired || backgroundSessions.get(chatId) !== entry) return;
       entry.lastEventAt = Date.now();
       if (item.type === 'permission_cancelled') {
-        for (const [token, pending] of permissions) if (pending.id === item.id) { pending.resolve(false); permissions.delete(token); }
+        permissions.cancelWhere(p => p.event === event && p.context?.id === item.id);
         return;
       }
       if (item.type === 'compacted') {
@@ -502,7 +570,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       }
     };
 
-    entry.maxTimer = setTimeout(() => {
+    if (BG_MAX_MS > 0) entry.maxTimer = scheduleTimeout(() => {
       if (backgroundSessions.get(chatId) === entry) {
         void retireBackgroundSession(chatId, 'background-timeout', { interrupt: true, flush: true });
       }
@@ -546,7 +614,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       timer: null,
       retired: false,
     };
-    entry.timer = setTimeout(() => {
+    entry.timer = scheduleTimeout(() => {
       if (warmSessions.get(chatId) === entry) {
         void retireWarmSession(chatId, 'idle-ttl');
       }
@@ -578,7 +646,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       if (currentId) seen.add(currentId);
       for (const archivedId of lineageSessionIds(item.claudeSessionLineage)) seen.add(archivedId);
     }
-    return listClaudeNativeSessions({ claudeHome: config.claudeDesktopHome, limit: 100 })
+    return listClaudeNativeSessions({ claudeHome: config.claudeDesktopHome, limit: Infinity })
       .filter((item) => item.sessionId && !seen.has(item.sessionId));
   }
 
@@ -590,7 +658,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       if (currentId) seen.add(currentId);
       for (const archivedId of lineageSessionIds(item.claudeSessionLineage)) seen.add(archivedId);
     }
-    return countClaudeNativeSessions({ claudeHome: config.claudeDesktopHome, excludeIds: seen, limit: 100 });
+    return countClaudeNativeSessions({ claudeHome: config.claudeDesktopHome, excludeIds: seen, limit: Infinity });
   }
 
   function prepareClaudeCrossProviderHandoff(session, targetProviderId, fromProviderHint = '') {
@@ -633,12 +701,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       at: Date.now(),
     });
     let fallbackTurns = [];
-    if ((Array.isArray(session.messages) ? session.messages.length : 0) < 2) {
+    if (handoffMessages(session).length < 2) {
       const transcriptFile = findClaudeTranscriptFile(oldHome, oldSessionId);
       if (transcriptFile) fallbackTurns = extractPlainTurnsFromClaudeTranscript(transcriptFile);
     }
     session.pendingProviderHandoff = buildCrossProviderHandoff({
-      messages: session.messages,
+      messages: handoffMessages(session),
       initialGoal: session.initialGoal,
       fallbackTurns,
       fromProvider: sourceProvider,
@@ -655,24 +723,33 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const accessCtx = accessContextFor(event);
     const chat = getChatState(event.chat_id, accessCtx);
     const trimmed = String(target || '').trim();
-    const direct = chat.sessions.find((s) => s.id === trimmed || s.claudeSessionId === trimmed);
+    if (!trimmed) return null;
+    const matches = chat.sessions.filter((s) => s.id === trimmed || s.claudeSessionId === trimmed);
+    if (matches.length > 1) return null;
+    const direct = matches[0];
     if (direct) return { kind: 'bridge', session: direct };
     if (/^[1-9]\d*$/.test(trimmed)) {
       const view = listViews.get(viewKey(event));
       if (view && Date.now() - view.at < 5 * 60_000 && Array.isArray(view.items)) {
         const entry = view.items[Number(trimmed) - 1];
         if (entry) {
-          if (entry.kind === 'native') return { kind: 'native', native: entry.native };
+          if (entry.kind === 'native') {
+            const native = collectNativeClaudeSessions(chat, accessCtx)
+              .find(item => item.sessionId === entry.native.sessionId && item.claudeHome === entry.native.claudeHome);
+            return native ? { kind: 'native', native } : null;
+          }
           const found = chat.sessions.find((s) => s.id === entry.id);
           if (found) return { kind: 'bridge', session: found };
         }
       }
+      if (view) return null;
       const fallback = chat.sessions[Number(trimmed) - 1];
       if (fallback) return { kind: 'bridge', session: fallback };
       if (trimmed.length < 6) return null;
     }
-    const nativeMatch = collectNativeClaudeSessions(chat, accessCtx)
-      .find((item) => item.sessionId === trimmed || item.sessionId.startsWith(trimmed));
+    const nativeMatches = collectNativeClaudeSessions(chat, accessCtx)
+      .filter((item) => item.sessionId === trimmed || item.sessionId.startsWith(trimmed));
+    const nativeMatch = nativeMatches.length === 1 && nativeMatches[0];
     if (nativeMatch) return { kind: 'native', native: nativeMatch };
     return null;
   }
@@ -709,7 +786,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     onBeforeDelete: retireWarmMatching,
   });
   const capabilityCache = new Map();
-  const CAPABILITY_CACHE_TTL_MS = 60 * 60_000;
+  const CAPABILITY_CACHE_TTL_MS = 5 * 60_000;
 
   function claudeAccountsDir() {
     if (config.claudeAccountsRoot) return path.resolve(config.claudeAccountsRoot);
@@ -739,14 +816,15 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   async function probeCapabilities(definition, { forceRefresh = false } = {}) {
     if (!definition) throw new Error('Claude 渠道未找到');
-    const credSecret = definition.envKey ? String(process.env[definition.envKey] || '') : String(definition.oauthToken || definition.authHome || '');
-    const credHash = credSecret ? crypto.createHash('sha256').update(credSecret).digest('hex').slice(0, 12) : '';
-    const cacheKey = `${definition.id}\0${definition.authMode || 'api-key'}\0${definition.baseUrl || ''}\0${credHash}`;
+    const payload = resolveProviderRuntimePayload(definition);
+    const cacheKey = claudeProcessBinding(payload, config.claudeHome, config.workspace);
+    for (const [key, entry] of capabilityCache) {
+      if (entry.fetchedAt > Date.now() || Date.now() - entry.fetchedAt >= CAPABILITY_CACHE_TTL_MS) capabilityCache.delete(key);
+    }
     const cached = capabilityCache.get(cacheKey);
     if (!forceRefresh && cached && Date.now() - cached.fetchedAt < CAPABILITY_CACHE_TTL_MS) {
       return { ...cached, fromCache: true };
     }
-    const payload = resolveProviderRuntimePayload(definition);
     const probed = await probeCapabilitiesImpl({
       command: config.claudeCli?.command,
       cwd: config.workspace,
@@ -754,6 +832,10 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       provider: payload,
       environment: process.env,
     });
+    const current = providers().find(item => item.id === definition.id);
+    if (!current || claudeProcessBinding(resolveProviderRuntimePayload(current), config.claudeHome, config.workspace) !== cacheKey) {
+      throw new Error('探测期间 Claude 渠道或登录状态发生变化，请重新刷新');
+    }
     const entry = { ...probed, fetchedAt: Date.now() };
     capabilityCache.set(cacheKey, entry);
     if (definition.authMode === 'official') {
@@ -796,22 +878,21 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         },
         onClosed: (child) => { activeChildren.delete(child.pid); if (activeJobs.get(event.chat_id)?.pid === child.pid) activeJobs.delete(event.chat_id); },
       });
-      const result = await client.run([{ type: 'text', text: 'Reply only OK.' }]);
+      const result = await client.run([{ type: 'text', text: 'ping' }]);
       return { text: String(result.result || '').slice(0, 200), durationMs: Date.now() - started };
     } });
 
   function botConfiguration() {
     if (!config.claudeBotConfig) return {};
-    return JSON.parse(fs.readFileSync(config.claudeBotConfig, 'utf8').replace(/^\uFEFF/, ''));
+    return defaults.readSettings(config.claudeBotConfig);
   }
 
   function providers() {
     const apiProviders = [];
-    if (config.claudeProviderCatalog && fs.existsSync(config.claudeProviderCatalog)) {
-      try {
-        const catalog = JSON.parse(fs.readFileSync(config.claudeProviderCatalog, 'utf8').replace(/^\uFEFF/, ''));
-        if (Array.isArray(catalog.providers)) apiProviders.push(...catalog.providers);
-      } catch {}
+    if (config.claudeProviderCatalog) {
+      const catalog = defaults.readSettings(config.claudeProviderCatalog, { providers: [] });
+      if (!Array.isArray(catalog.providers)) throw defaults.configError();
+      apiProviders.push(...catalog.providers);
     }
     const accRoot = claudeAccountsDir();
     const officialAccounts = accRoot ? claudeAccounts.listAccountProviders(accRoot, process.env) : [];
@@ -822,44 +903,80 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   function settings(session) {
     const bot = botConfiguration();
     const dataRoot = claudeDataRootFromConfig(config);
-    const engineDefaults = dataRoot ? readClaudeEngineDefaults(dataRoot) : null;
-    const botTs = Date.parse(bot?.configurationChangedAt || '') || 0;
-    const defTs = Date.parse(engineDefaults?.updatedAt || '') || 0;
-    const botNewer = botTs > 0 && defTs > 0 && botTs > defTs;
-    const defaultProviderId = (!botNewer && engineDefaults?.provider)
-      ? engineDefaults.provider
-      : (bot.provider?.id || config.claudeProviderId);
-    const providerId = session?.providerOverride || defaultProviderId;
+    const selected = defaults.activeDefaults(bot, readClaudeEngineDefaults(dataRoot), session?.providerOverride, config.claudeProviderId);
+    const providerId = selected.provider;
     const provider = providers().find((item) => item.id === providerId);
     if (!provider) throw new Error(`Claude Provider 未配置：${providerId || '请选择渠道'}`);
-    const modelDefaultsApply = !botNewer && Boolean(engineDefaults?.model)
-      && (!engineDefaults.modelProvider || engineDefaults.modelProvider === provider.id)
-      && (!Array.isArray(provider.models) || !provider.models.length || provider.models.includes(engineDefaults.model));
-    const effortDefaultsApply = !botNewer && Boolean(engineDefaults?.reasoning) && EFFORTS.has(engineDefaults.reasoning);
-    const model = session?.modelOverride || (modelDefaultsApply ? engineDefaults.model : '') || bot.provider?.model || provider.model;
-    const effort = session?.reasoningOverride || (effortDefaultsApply ? engineDefaults.reasoning : '') || bot.provider?.reasoning || provider.effort || 'high';
-    if (!EFFORTS.has(effort)) throw new Error('Claude 思考强度无效');
+    const sameBotSource = !bot.provider?.id || bot.provider.id === provider.id;
+    const model = session?.modelOverride || selected.model || (sameBotSource && bot.provider?.model) || provider.model;
+    const effort = session?.reasoningOverride || selected.reasoning || (sameBotSource ? bot.provider?.reasoning ?? provider.effort : provider.effort) || '';
+    if (effort && !claudeDefaults.effortToken(effort)) throw new Error('Claude 思考强度无效');
     return { model, provider: provider.id, reasoning: effort, requestedReasoning: effort,
-      permissionMode: bot.claude?.permissionMode || config.claudePermissionMode || 'bypassPermissions',
+      permissionMode: bot.claude?.permissionMode || config.claudePermissionMode || '',
       reasoningMapping: { supported: true, mapped: false }, serviceTier: '', accountAlias: '' };
   }
 
-  async function requestPermission(event, request) {
-    const token = crypto.randomBytes(6).toString('hex');
-    let resolve;
-    const answer = new Promise((done) => { resolve = done; });
-    const pending = { ...request, chatId: event.chat_id, senderId: event.sender_id || '', token, resolve };
-    permissions.set(token, pending);
-    const timer = setTimeout(() => { permissions.delete(token); resolve(false); }, 30 * 60_000);
-    timer.unref?.(); permissionTimers.add(timer);
-    try {
-      await sendMarkdown(event.chat_id, `Claude Code 申请调用 **${request.toolName}**\n\n`
-        + `参数：\n${wrapCodeBlock(JSON.stringify(request.input, null, 2).slice(0, 5000), 'json')}\n\n`
-        + `允许本次调用：\`/approve ${token}\`\n拒绝：\`/deny ${token}\``, `claude-permission-${token}`, event.message_id);
-      return await answer;
-    } finally {
-      clearTimeout(timer); permissionTimers.delete(timer); permissions.delete(token);
+  function reportClaudeEvent(item, { onProgress, onTool, onSearch, onInputStage, onRestriction }) {
+    if (['model_progress', 'text_delta', 'tool_start'].includes(item.type)) onInputStage?.('accepted');
+    switch (item.type) {
+      case 'initialized': onProgress?.('waiting'); break;
+      case 'model_progress': onProgress?.('working'); break;
+      case 'text_delta': onProgress?.('generating'); break;
+      case 'upstream_silent': onProgress?.('silent'); break;
+      case 'api_retry': onProgress?.('retry'); break;
+      case 'api_error': onProgress?.('upstream_error'); break;
+      case 'model_refusal': onRestriction?.(claudeRerouteNotice(item)); break;
+      case 'compacting_started': onProgress?.('compacting'); break;
+      case 'compacted': onProgress?.('waiting'); break;
+      case 'tool_start':
+        onTool?.({ type: 'dynamicToolCall', id: item.id, tool: item.name }, false);
+        if (item.name === 'WebSearch') {
+          onProgress?.('searching');
+          onSearch?.();
+        } else onProgress?.(['Read', 'Glob', 'Grep'].includes(item.name) ? 'reading' : 'tool');
+        break;
+      case 'tool_end':
+        onTool?.({ type: 'dynamicToolCall', id: item.id, tool: item.name, success: !item.error }, true);
+        onProgress?.(item.error ? 'toolFailed' : 'toolDone'); break;
     }
+  }
+
+  async function requestPermission(event, request, session, plan) {
+    const id = session.id;
+    const name = String(request.toolName || '工具').replace(/[^a-zA-Z0-9_.:-]/g, '') || '工具';
+    const signal = plan ? (request.signal ? AbortSignal.any([plan.signal, request.signal]) : plan.signal) : request.signal;
+    const bound = { event, signal, context: { id: request.id },
+      valid: () => (!plan || plan.isCurrent()) && getSession(event.chat_id, accessContextFor(event))?.id === id &&
+        (!request.sessionId || !session.claudeSessionId || session.claudeSessionId === request.sessionId) };
+    if (signal?.aborted || !bound.valid()) return false;
+    if (request.toolName !== 'AskUserQuestion') {
+      const exit = request.toolName === 'ExitPlanMode';
+      const title = exit ? 'Claude Code 申请退出计划模式，允许后可能立即执行' : 'Claude Code 申请调用 **' + name + '**';
+      return permissions.ask({ ...bound, title, details: request.input || {} });
+    }
+    // Claude keys answers by the complete original question. One pending
+    // control request may contain several questions. Do not serialize an
+    // allow/deny decision as an answer or accept arbitrary tool overrides.
+    const questions = request.input?.questions;
+    if (!Array.isArray(questions) || !questions.length ||
+        questions.some(q => !q || typeof q.question !== 'string' || !q.question.trim() || q.isSecret || q.type === 'password') ||
+        new Set(questions.map(q => q.question)).size !== questions.length) return false;
+    if (plan?.onQuestion) {
+      const items = questions.map((q, i) => ({ ...q, id: String(i) }));
+      const replies = await plan.onQuestion(items, signal);
+      if (signal.aborted || !bound.valid()) return false;
+      return { answers: Object.fromEntries(items.map(q => [q.question, replies[q.id]?.answers?.[0]])) };
+    }
+    const answers = Object.create(null);
+    for (const [index, q] of questions.entries()) {
+      const value = await permissions.ask({ ...bound, input: true,
+        title: 'Claude Code 等待答复（' + (index + 1) + '/' + questions.length + '）' +
+          (q.multiSelect ? '，多项请用英文逗号分隔' : ''),
+        details: { question: q.question, options: q.options } });
+      if (typeof value !== 'string' || !bound.valid()) return false;
+      answers[q.question] = value;
+    }
+    return { answers };
   }
 
   async function run(event, session, state, onState, contentOverride, options = {}) {
@@ -871,12 +988,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     }
   }
 
-  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onRecap, hasRecentText, onInputStage, onAttachments,
-    ownerEvent, continuation, onContinuation, selectedFiles = attachments, previousCount = 0 }) {
+  async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onTool, onRecap, hasRecentText, onInputStage, onAttachments,
+    ownerEvent, continuation, onContinuation, selectedFiles = attachments,
+    onRestriction, onPartial, onRead, onSelection, sideInput, needsParentHistory = false }) {
+    rejectSidePlan(kind);
     const selected = settings(session);
     const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
     const recap = kind === 'recap';
-    const native = kind === 'btw' || kind === 'plan' ||
+    const native = kind === 'btw' ||
       (recap && (session.claudeSessionId ? session.claudeSessionProvider : session.claudeForkProvider) === selected.provider);
     const source = native && !session.pendingProviderHandoff &&
       (!session.claudeSessionProvider || session.claudeSessionProvider === selected.provider)
@@ -885,44 +1004,37 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     if (recap) {
       if (!source && hasRecentText === false) throw new Error('RECAP_EMPTY');
       onRecap?.(nativeRecap ? 'claude' : 'recent');
-    } else if (native && (session.claudeSessionId || session.claudeForkFrom) && !source) onFallback?.();
+    } else if (native && !continuation && !source && (session.claudeSessionId || session.claudeForkFrom || needsParentHistory)) onFallback?.();
     // Interactive /btw isn't available in stream-json. Resume a non-persistent
     // fork to include prior tool results without granting the question any tools.
     const workspace = session.claudeWorkspace || config.workspace;
     const home = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
-    const eligible = kind === 'btw' && onContinuation && ownerEvent && isOwnerDmContext(accessContextFor(ownerEvent));
+    const owner = ownerEvent?.chat_type === 'p2p' && isOwnerDmContext(accessContextFor(ownerEvent));
+    const eligible = kind === 'btw' && onContinuation && owner && !session.pendingProviderHandoff;
     const binding = eligible && crypto.createHash('sha256').update(JSON.stringify([
-      claudeSessionFingerprint(session, selected, home, workspace, []), provider.baseUrl, provider.authHome,
-      provider.apiKey, provider.oauthToken, ownerEvent.chat_id, ownerEvent.sender_id,
+      kind, claudeSessionFingerprint(session, selected, claudeProcessBinding(provider, home, workspace)), ownerEvent.chat_id, ownerEvent.sender_id,
     ])).digest('hex');
     if (continuation && (!eligible || continuation.closed || continuation.binding !== binding ||
         continuation.client.turnActive || session.pendingProviderHandoff)) throw new Error('expired');
+    const trackRead = observeFileReads(selectedFiles, onRead);
     const report = item => {
-      if (['model_progress', 'text_delta', 'tool_start'].includes(item.type)) onInputStage?.('accepted');
-      switch (item.type) {
-        case 'initialized': onProgress?.('waiting'); break;
-        case 'model_progress': onProgress?.('working'); break;
-        case 'text_delta': onProgress?.('generating'); break;
-        case 'upstream_silent': onProgress?.('silent'); break;
-        case 'api_retry': onProgress?.(item.delayMs > 0 ? 'retry' : 'silent'); break;
-        case 'compacting_started': onProgress?.('compacting'); break;
-        case 'compacted': onProgress?.('waiting'); break;
-        case 'tool_start':
-          if (item.name === 'WebSearch') {
-            onProgress?.('searching');
-            onSearch?.();
-          } else onProgress?.(['Read', 'Glob', 'Grep'].includes(item.name) ? 'reading' : 'tool');
-          break;
-        case 'tool_end': onProgress?.(item.error ? 'toolFailed' : 'toolDone'); break;
+      trackRead(item);
+      if (item.type === 'initialized') {
+        onSelection?.(claudeSelection(selected, client, item, false, config.debugCards));
       }
+      reportClaudeEvent(item, { onProgress, onTool, onSearch, onInputStage, onRestriction });
     };
+    const denySidePermission = async () => false;
+    const separate = kind === 'btw' && eligible && typeof sideInput === 'string';
     const client = continuation?.client || createClient({
       command: config.claudeCli.command, cwd: workspace, home,
       toolHome: config.claudeHome, provider, sessionId: crypto.randomUUID(), resume: false, forkFrom: source,
-      model: selected.model, effort: selected.reasoning, permissionMode: 'plan',
-      persistSession: false, disableMcp: true, tools: kind === 'plan' ? 'Read,Glob,Grep,WebSearch' : '', keepAlive: false,
-      idleTimeoutMs: config.codexIdleTimeoutMs,
-      onPermission: async () => false,
+      model: selected.model, effort: selected.reasoning, permissionMode: '',
+      persistSession: false, keepAlive: false,
+      disableMcp: true, tools: '',
+      totalTimeoutMs: config.codexTimeoutMs, idleTimeoutMs: config.codexIdleTimeoutMs,
+      apiTimeoutMs: config.claudeApiTimeoutMs, upstreamTimeoutMs: config.claudeUpstreamTimeoutMs,
+      onPermission: denySidePermission,
       onEvent: report,
       onStarted: child => activeChildren.set(child.pid, { child, label: 'Claude side' }),
       onClosed: child => activeChildren.delete(child.pid),
@@ -932,23 +1044,28 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     signal.addEventListener('abort', stop, { once: true });
     try {
       signal.throwIfAborted();
+      const input = separate ? sideInput : (continuation || source) && inheritedPrompt ? inheritedPrompt : prompt;
       const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
-        : claudeContent((continuation || source) && inheritedPrompt ? inheritedPrompt : prompt, attachments, { toolFree: kind === 'btw', onAttachments });
+        : claudeContent(input, attachments, { toolFree: kind === 'btw', onAttachments });
       onProgress?.(continuation || source ? 'restoring' : 'connecting');
       onInputStage?.('sending');
+      if (continuation) onSelection?.(claudeSelection(selected, client, null, true, config.debugCards));
       const response = await (nativeRecap ? client.runTurn(content, { dispatchCommand: true })
-        : continuation ? client.runTurn(content, { onEvent: report }) : client.runTurn ? client.runTurn(content) : client.run(content));
+        : continuation ? client.runTurn(content, { onEvent: report, onPermission: denySidePermission }) : client.runTurn ? client.runTurn(content) : client.run(content));
       onInputStage?.(response.stop_reason === 'refusal' ? 'refused' : 'accepted');
+      const notice = claudeStopNotice(response);
+      if (notice) onPartial?.(notice);
       const { result } = response;
       if (nativeRecap && /unknown (?:slash )?command|not available in (?:print|non-interactive) mode/i.test(result)) {
         throw new Error('RECAP_UNSUPPORTED');
       }
-      // The native stream stays tool-free and non-persistent. For text-only
-      // questions the existing overlay history suffices; do not park a process.
-      // Retire it before carrying more history than Claude's /btw overlay.
-      if (eligible && client.runTurn && selectedFiles.length && previousCount < 20 &&
+      // Retain the live no-tools stream for an explicit follow-up, including
+      // pure text. Card expiry, clear, cancellation and identity checks still
+      // own its lifetime. The terminal overlay window is not a session limit.
+      if (eligible && client.runTurn &&
           !signal.aborted && !client.closed && response.stop_reason !== 'refusal' && result?.trim()) {
         client.onEvent = () => {};
+        client.onPermission = async () => false;
         retained = onContinuation({
           binding, client, get closed() { return client.closed || client.stopped; },
           async close() { await client.close?.(); },
@@ -964,7 +1081,15 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   async function runInternal(event, session, state, onState, contentOverride, options = {}) {
     if (session.engine && session.engine !== 'claude') throw new Error('该会话属于其他内核，请新建 Claude 会话');
+    const plan = options.nativePlan;
+    const planning = plan?.action === 'plan' ? plan : null;
     const selected = settings(session);
+    if (plan && (session.pendingProviderHandoff || backgroundSessions.has(event.chat_id) ||
+        (session.claudeSessionId && session.claudeSessionProvider && session.claudeSessionProvider !== selected.provider) ||
+        (!planning && selected.permissionMode === 'plan'))) throw planError();
+    if (plan && !isOwnerDmContext(accessContextFor(event))) throw Object.assign(new Error('未核验规划用户。'), { code: 'SIDE_POLICY' });
+    const configuredMode = selected.permissionMode;
+    if (planning) selected.permissionMode = 'plan';
     const definition = providers().find((item) => item.id === selected.provider);
     const runtimeProvider = resolveProviderRuntimePayload(definition, selected.model);
     const forkFrom = !session.claudeSessionId && session.claudeForkFrom || '';
@@ -989,9 +1114,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const text = contentOverride ?? userText(event.content, event.message_type || event.msg_type);
     const nativeHome = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
     const workspace = sharedSessions ? session.claudeWorkspace || config.workspace : config.workspace;
-    const sharedMcpFile = config.claudeToolsRoot ? path.join(config.claudeToolsRoot, '.mcp.json') : '';
-    const mcpConfigs = [...new Set([sharedMcpFile, path.join(config.claudeHome, '.mcp.json'), path.join(workspace, '.mcp.json')].filter(Boolean))]
-      .map((file) => prepareClaudeMcpConfig(file, config)).filter(Boolean);
+    const mcpConfigs = claudeMcpConfigs(config, workspace);
     if (config.larkCli && event) {
       updateFeishuToolContext({ ...config, workspace }, event);
     }
@@ -999,27 +1122,55 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const finished = new Promise((resolve) => { resolveFinished = resolve; });
     const dispatchCommand = /^\/[\w:-]+(?:\s|$)/u.test(text);
     const isCompactCommand = dispatchCommand && /^\/compact(?:\s|$)/u.test(text);
-    const desiredFingerprint = claudeSessionFingerprint(session, selected, nativeHome, workspace, mcpConfigs);
+    const processKey = claudeProcessBinding(runtimeProvider, nativeHome, workspace, mcpConfigs);
+    const previous = !configuredMode && planModes.get(session);
+    const restore = previous && previous.id === session.claudeSessionId && previous.binding === processKey &&
+      previous.revision === planRevision(nativeHome, session.claudeSessionId) ? previous.mode : '';
+    if (restore && !planning) selected.permissionMode = restore;
+    if (plan?.action === 'execute' && !configuredMode && !restore) throw planError();
+    const captureMode = planning && !configuredMode && !restore;
+    const desiredFingerprint = claudeSessionFingerprint(session, selected, processKey);
+    const checkCursor = () => {
+      if (plan) checkPlan(plan, session.claudeSessionId, plan.cursor && planRevision(nativeHome, session.claudeSessionId), processKey);
+    };
+    checkCursor();
+    let exitApproved = false;
     let client;
     let reusedWarm = false;
     let releaseSession = null;
 
     const turnOnSession = (id) => {
+      if (plan && (!id || (plan.cursor && id !== plan.cursor.id) || (session.claudeSessionId && id !== session.claudeSessionId))) throw planError();
       if (forkFrom && (!id || id === forkFrom)) throw new Error('Claude 未创建独立分支');
       session.claudeForkFrom = '';
       session.claudeForkProvider = '';
       session.engine = 'claude';
       session.claudeSessionId = id;
       session.claudeSessionProvider = selected.provider;
+      planning?.bind(id);
       saveSessions();
     };
-    const turnOnPermission = (request) => (selected.permissionMode === 'bypassPermissions' ? true : requestPermission(event, request));
+    const turnOnPermission = request => withPendingPrompt(state, schedule, async () => {
+      planning?.onApproval(true);
+      if (planning && request.toolName !== 'AskUserQuestion') planning.onProgress('approval');
+      try {
+        const decision = await requestPermission(event, request, session, planning);
+        if (planning && request.toolName === 'ExitPlanMode' && decision === true) exitApproved = true;
+        return decision;
+      } finally { planning?.onApproval(false); }
+    });
+    const trackRead = observeFileReads(planning?.selectedFiles || event.attachments, notice => { if (state) state.fileReadNotice = notice; });
     const turnOnEvent = (item) => {
+      trackRead(item);
+      if (planning) {
+        if (item.type === 'initialized' && item.permissionMode && item.permissionMode !== 'plan' && !exitApproved) throw planError('PLAN_MODE');
+        reportClaudeEvent(item, planning);
+      }
       if (state && ['model_progress', 'text_delta', 'tool_start'].includes(item.type)) state.inputStage = 'accepted';
       if (item.type === 'tool_end') state?.captureChange?.(item);
       if (item.type === 'rate_limit') state?.captureLimit?.(item.info);
       if (item.type === 'permission_cancelled') {
-        for (const [token, pending] of permissions) if (pending.id === item.id) { pending.resolve(false); permissions.delete(token); }
+        permissions.cancelWhere(p => p.event === event && p.context?.id === item.id);
       }
       if (item.type === 'compacted') {
         session.lastCompactedAt = item.at;
@@ -1032,7 +1183,13 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         saveSessions();
       }
       if (!state) return;
-      if (item.type === 'api_retry') {
+      if (['model_progress', 'text_delta', 'tool_start', 'result', 'api_retry'].includes(item.type)) delete state.meta.pendingApiError;
+      if (item.type === 'api_error') {
+        delete state.meta.upstreamRetry;
+        state.meta.pendingApiError = item.message + '，等待原生引擎报告后续状态。';
+      } else if (item.type === 'model_refusal') {
+        state.meta.modelReroute = claudeRerouteNotice(item);
+      } else if (item.type === 'api_retry') {
         delete state.meta.upstreamSilent;
         state.meta.upstreamRetry = { statusCode: item.statusCode, attempt: item.attempt,
           maxRetries: item.maxRetries, delayMs: item.delayMs, at: Date.now(), provider: definition.name || selected.provider };
@@ -1053,6 +1210,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       } else if (item.type === 'initialized') {
         state.threadId = item.sessionId;
         state.meta.engine = 'claude'; state.meta.model = item.model || selected.model;
+        state.meta.selection = claudeSelection(selected, client, item, reusedWarm, config.debugCards);
         writeJsonFileAtomicSync(path.join(config.stateDir, 'claude-runtime.json'), {
           engine: 'claude', pid: client.child?.pid, sessionId: item.sessionId,
           version: item.version, model: item.model, permissionMode: item.permissionMode,
@@ -1169,6 +1327,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
             : (session.updatedAt ?? null);
           const mismatches = [];
           if (isCompactCommand) mismatches.push('compact');
+          if (captureMode) mismatches.push('inspectMode');
           if (warm.fingerprint !== desiredFingerprint) mismatches.push('fingerprint');
           if (warm.sessionId !== session.id) mismatches.push('sessionId');
           if (warm.nativeSessionId !== session.claudeSessionId) mismatches.push('nativeSessionId');
@@ -1180,7 +1339,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           if (warmValid) {
             warmSessions.delete(event.chat_id);
             warm.retired = true;
-            clearTimeout(warm.timer);
+            cancelTimeout(warm.timer);
             warm.timer = null;
             client = warm.client;
             reusedWarm = true;
@@ -1210,14 +1369,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         client = createClient({ command: config.claudeCli.command, cwd: workspace,
           home: nativeHome, toolHome: config.claudeHome, provider: runtimeProvider,
           sessionId, resume: Boolean(session.claudeSessionId), forkFrom, model: selected.model, effort: selected.reasoning,
-          permissionMode: selected.permissionMode, disableMcp: config.disableMcp, keepAlive: IDLE_TTL_MS > 0,
-          allowedTools: ['Read', 'Glob', 'Grep', 'LS', 'Skill', 'mcp__feishu_bridge__current_conversation'],
-          additionalDirectories: [config.claudeToolsRoot, workspace !== config.workspace ? config.workspace : ''].filter((dir) => dir && fs.existsSync(dir)),
+          permissionMode: captureMode ? '' : selected.permissionMode, disableMcp: config.disableMcp, keepAlive: IDLE_TTL_MS > 0,
+          // --allowedTools pre-approves matching calls. The native policy owns this decision.
+          additionalDirectories: [config.claudeToolsRoot].filter((dir) => dir && fs.existsSync(dir)),
           mcpConfigs: mcpConfigs.concat(config.larkCli ? [feishuMcpConfiguration({ ...config, workspace }, event)] : []),
           totalTimeoutMs: config.codexTimeoutMs, idleTimeoutMs: config.codexIdleTimeoutMs,
           upstreamTimeoutMs: config.claudeUpstreamTimeoutMs ?? 0,
           upstreamNoticeMs: config.claudeUpstreamNoticeMs ?? (3 * 60_000),
-          apiTimeoutMs: config.claudeApiTimeoutMs ?? (20 * 60_000),
+          apiTimeoutMs: config.claudeApiTimeoutMs ?? 0,
           dispatchCommand,
           onSession: turnOnSession,
           onPermission: turnOnPermission,
@@ -1241,10 +1400,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const supportsWarm = IDLE_TTL_MS > 0 && typeof client.runTurn === 'function' && typeof client.close === 'function';
     const pendingHandoff = normalizePendingProviderHandoff(session.pendingProviderHandoff);
     let runSucceeded = false;
-    let shouldRetryCrossProvider = false;
+    let restoreMode = restore;
+    const unwatch = watchPlanAbort(planning, () => client.interrupt());
     try {
       if (state) {
         state.meta.engine = 'claude';
+        if (reusedWarm) state.meta.selection = claudeSelection(selected, client, null, true, config.debugCards);
         if (reusedWarm && session.claudeSessionId) state.threadId = session.claudeSessionId;
         markPhase(state, 'model_thinking', { connection: reusedWarm ? 'connected' : 'starting' });
         schedule();
@@ -1256,70 +1417,56 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const payload = dispatchCommand
         ? claudeContent(text, event.attachments, { nativeCommand: true, context: prependProviderHandoff(failurePromptNote, pendingHandoff), onAttachments })
         : claudeContent(fullText, event.attachments, { onAttachments });
+      checkCursor();
+      if (captureMode) {
+        const reported = await client.enterPlanMode(planning.signal);
+        // "manual" is the CLI argument for the "default" init event. A
+        // process-wide bypass is never reconstructed from an observed mode.
+        const mode = reported === 'default' ? 'manual' : reported;
+        if (claudeDefaults.CLAUDE_PERMISSION_MODES.has(mode) && !['plan', 'bypassPermissions'].includes(mode)) restoreMode = mode;
+      }
+      if (planning && (!planning.isCurrent() || planning.signal.aborted)) throw planError();
+      if (planning && reusedWarm) planning.bind(session.claudeSessionId);
       if (state) state.inputStage = 'sending';
+      planning?.onInputStage('sending');
       const result = supportsWarm
         ? await client.runTurn(payload, { dispatchCommand, onEvent: turnOnEvent, onPermission: turnOnPermission, onSession: turnOnSession })
         : await client.run(payload);
       if (state) state.inputStage = result.stop_reason === 'refusal' ? 'refused' : 'accepted';
+      planning?.signal.throwIfAborted();
       if (result.stop_reason === 'refusal' && !result.result) throw Object.assign(new Error('模型拒绝回答'), { code: 'MODEL_REFUSAL' });
       if (pendingHandoff) session.pendingProviderHandoff = null;
       session.claudeSessionProvider = selected.provider;
       session.updatedAt = Date.now();
       saveSessions();
       runSucceeded = true;
-      if (state) { ensureDone(state, result.result || ''); state.meta.durationMs = Date.now() - startedAt; await flush(); }
+      if (state) { state.meta.stopNotice = claudeStopNotice(result);
+        ensureDone(state, result.result || ''); state.meta.durationMs = Date.now() - startedAt; await flush(); }
       return { text: result.result || '(Claude 没有返回文字)', durationMs: Date.now() - startedAt,
+        ...(planning && { planCursor: { id: session.claudeSessionId, binding: processKey,
+          revision: planRevision(nativeHome, session.claudeSessionId) },
+          proposed: Boolean(restoreMode || (configuredMode && configuredMode !== 'plan')),
+          partial: exitApproved ? '你已在原生审批中允许退出计划模式，请核对执行结果。飞桥不会再次提交执行。' :
+            claudeStopNotice(result) || (!result.result?.trim() ? '未收到方案正文。' : '') }),
         tokens: `${state?.meta?.inputTokens || 0}↑ ${state?.meta?.outputTokens || 0}↓` };
     } catch (error) {
-      const canFallback = !options.crossProviderHistoryFallbackAttempt
-        && error?.code !== 'USER_STOP'
-        && Boolean(session.claudeSessionId)
-        && (isCrossProviderHistoryIncompatibleError(error) || isMissingResumeSessionError(error));
-      if (canFallback) {
-        shouldRetryCrossProvider = true;
-        const oldSessionId = session.claudeSessionId;
-        session.claudeSessionLineage = appendNativeLineage(session.claudeSessionLineage, {
-          sessionId: oldSessionId,
-          provider: session.claudeSessionProvider || 'previous',
-          home: nativeHome,
-          at: Date.now(),
-        });
-        let fallbackTurns = [];
-        if ((Array.isArray(session.messages) ? session.messages.length : 0) < 2) {
-          const transcriptFile = findClaudeTranscriptFile(nativeHome, oldSessionId);
-          if (transcriptFile) fallbackTurns = extractPlainTurnsFromClaudeTranscript(transcriptFile);
-        }
-        session.pendingProviderHandoff = pendingHandoff || buildCrossProviderHandoff({
-          messages: session.messages,
-          initialGoal: session.initialGoal,
-          fallbackTurns,
-          fromProvider: session.claudeSessionProvider || 'previous',
-          toProvider: selected.provider,
-          sourceNativeId: '',
-          sourceHome: nativeHome,
-        });
-        resetThreadUsage(session);
-        session.claudeSessionId = '';
-        session.claudeSessionProvider = '';
-        saveSessions();
-        log?.('WARN', 'retrying Claude turn on clean session after cross-provider history incompatibility', {
-          sessionId: session.id,
-          oldSessionId,
-          provider: selected.provider,
-          error: String(error?.message || error).slice(0, 400),
-        });
-      } else {
-        if (error && typeof error === 'object') error.engine = 'claude';
-        if (state) { if (error.code === 'USER_STOP') markInterrupted(state); else markError(state, error); await flush(); }
-        throw error;
-      }
+      // The SDK may report a history error after writing stdin or running
+      // tools. Preserve the binding. Only explicit channel switches migrate it.
+      if (error && typeof error === 'object') error.engine = 'claude';
+      if (state) { if (error.code === 'USER_STOP') markInterrupted(state); else markError(state, error); await flush(); }
+      throw error;
     } finally {
+      unwatch();
+      if (planning && restoreMode && !exitApproved && session.claudeSessionId === sessionId) {
+        try {
+          planModes.set(session, { id: sessionId, binding: processKey, mode: restoreMode,
+            revision: planRevision(nativeHome, sessionId) });
+        } catch { planModes.delete(session); }
+      } else if (runSucceeded || configuredMode) planModes.delete(session);
       clearTimeout(flushTimer);
       if (activeJobs.get(event.chat_id)?.client === client) activeJobs.delete(event.chat_id);
       resolveFinished?.();
-      for (const [token, pending] of permissions) if (pending.sessionId === sessionId) {
-        permissions.delete(token); pending.resolve(false);
-      }
+      permissions.cancelWhere(p => p.event === event);
       const hasBgTasks = Boolean(client?.hasBackgroundTasks?.());
       if (runSucceeded && supportsWarm && !isCompactCommand && !client.closed && !client.stopped && session.claudeSessionId && hasBgTasks) {
         parkBackgroundSession({
@@ -1328,34 +1475,28 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           client,
           selected,
           nativeHome,
-          fingerprint: claudeSessionFingerprint(session, selected, nativeHome, workspace, mcpConfigs),
+          fingerprint: claudeSessionFingerprint(session, selected, processKey),
           releaseSession,
           replyMessageId: event.message_id || event.id,
           event,
         });
-      } else if (runSucceeded && supportsWarm && !isCompactCommand && !client.closed && !client.stopped && session.claudeSessionId) {
+      } else if (runSucceeded && !exitApproved && supportsWarm && !isCompactCommand && !client.closed && !client.stopped && session.claudeSessionId) {
         // Release cross-Bot session lease immediately before parking warm!
         releaseSession?.();
         parkWarmSession({
           chatId: event.chat_id,
           session,
           client,
-          fingerprint: claudeSessionFingerprint(session, selected, nativeHome, workspace, mcpConfigs),
+          fingerprint: claudeSessionFingerprint(session, selected, processKey),
           nativeHome,
           nativeStamp: nativeClaudeTranscriptStamp(nativeHome, session.claudeSessionId),
         });
       } else {
         releaseSession?.();
-        if (supportsWarm && !client.closed) {
+        if ((supportsWarm || captureMode) && !client.closed) {
           await client.close();
         }
       }
-    }
-    if (shouldRetryCrossProvider) {
-      return await runInternal(event, session, state, onState, contentOverride, {
-        ...options,
-        crossProviderHistoryFallbackAttempt: true,
-      });
     }
   }
 
@@ -1369,10 +1510,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     if (await sessionDeletion.handle(event, command, reply)) return true;
     if (await commands.handle(event, command, reply)) return true;
     if (['/approve', '/deny'].includes(command.name)) {
-      const pending = permissions.get(command.rest.trim());
-      if (!pending || pending.chatId !== chatId || (pending.senderId && pending.senderId !== event.sender_id)) {
-        await reply('该工具请求不存在、已过期，或不属于当前用户。');
-      } else { pending.resolve(command.name === '/approve'); permissions.delete(pending.token); await reply(command.name === '/approve' ? '已允许本次工具调用。' : '已拒绝本次工具调用。'); }
+      await reply(permissions.answer(event, command));
       return true;
     }
     if (command.name === '/new') {
@@ -1409,6 +1547,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       ];
       listViews.set(viewKey(event), { ids: chat.sessions.map((s) => s.id), items: merged, at: Date.now() });
       sessionDeletion.rememberList(event, merged);
+      const page = sessionPage(merged, { rest: command.rest, limit: config.listLimit, mode: showAll ? 'all' : '' });
       const heading = showAll
         ? '**Claude 全部会话（共享库 + 本机原生 CLI）**\n\n'
         : (sharedSessions ? '**Claude 共享会话库 · 所有 Claude Bot 可切换续接**\n\n' : '');
@@ -1417,8 +1556,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         : '';
       const listText = heading
         + (merged.length
-          ? merged.map((entry, i) => `${i + 1}. ${entry.label}`).join('\n')
+          ? page.items.map((entry, i) => `${page.start + i + 1}. ${entry.label}`).join('\n')
           : '当前作用域下暂无会话，可直接发送消息或使用 `/new` 创建。')
+        + (page.hint ? "\n\n" + page.hint : "")
         + nativeHint
         + '\n\n使用 `/switch 序号或ID` 切换；`/rename 新标题` 或 `/rename 序号 新标题` 改名；`/new [标题]` 创建会话；`/delete 序号或ID` 预览删除，支持 `1 2`、`1-3`；按预览中的 `/confirm delete 序号或区间` 确认。';
       const sentAsCard = merged.length > 0 && await getInteractionFeatures()?.sendSessionListCard?.({
@@ -1426,8 +1566,9 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         chatType: event.chat_type || '',
         sourceMessageId: messageId,
         markdownText: listText,
-        switchOptions: merged.map((entry, idx) => ({
-          index: idx + 1,
+        switchOptions: page.items.map((entry, idx) => ({
+          index: page.start + idx + 1,
+          target: entry.kind === 'native' ? entry.native.sessionId : entry.id,
           title: String(entry.label || '').replace(/^当前\s*·\s*/, ''),
           current: Boolean(entry.current),
         })),
@@ -1643,16 +1784,14 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     backgroundSessions.clear();
     for (const entry of warmSessions.values()) {
       entry.retired = true;
-      clearTimeout(entry.timer);
+      cancelTimeout(entry.timer);
       entry.timer = null;
       try { entry.client.close?.(); } catch {}
     }
     warmSessions.clear();
     listViews.clear();
     sessionDeletion.close();
-    for (const pending of permissions.values()) pending.resolve(false);
-    permissions.clear();
-    for (const timer of permissionTimers) clearTimeout(timer);
+    permissions.cancelWhere(() => true);
   }
   return { run, settings, askSide, handleCommand, stopBackground, hasBackground, backgroundTaskCount, retireWarm, hasWarm, syncWarmSessionStamp, close };
 }

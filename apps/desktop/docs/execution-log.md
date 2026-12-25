@@ -1,5 +1,11 @@
 # Codex Feishu Bridge Desktop Execution Log
 
+## 2026-12-24 · Unreleased local audit
+
+Follow-up tests used an isolated renderer, simulated IPC, synthetic account stores and a CLI with a local endpoint. They covered delayed catalog and log responses, incomplete recovery, roster checks and the scope of global provider removal. See the [regression guide](../../../docs/native-regression-guide.md) for the distinction between local evidence and an installed upgrade.
+
+See [working tree changes](unreleased-native-parity.md). This entry records source changes and isolated checks only. No installed-client replacement, release, account migration or device synchronization was requested. Older entries are historical evidence.
+
 This file is append-only. A node is complete only after its acceptance checks pass.
 
 ## Node 0 - Project boundary and reference baseline
@@ -1943,3 +1949,7 @@ Adversarial review for the three most likely failures after three months:
 - Exercised an isolated command against a loopback provider. One simulated approval let the CLI return the expected echo. Denial returned a distinct reason. Planning stayed read-only.
 - Added coverage for one-shot approval lifetimes, account-bound catalogs, failed steps, restricted sandbox settings, overload retries, incomplete turns and provider error labels.
 - Compared the three installed CLIs with synthetic attachments. The loopback checks do not verify live provider availability, real Feishu delivery or an installed upgrade.
+
+## 2026-12-25 · 0.10.94 side conversations
+
+The Windows loopback comparison used Codex 0.179.0, Claude Code 2.1.355 and Antigravity 1.6.3. Each CLI received four new image blocks over 24 turns. Claude also completed 24 text turns on one explicit branch. A concurrent Antigravity run initially produced four results for five questions. The native log reported a SQLite checkpoint conflict. After limiting the critical section to the same parent copy, five groups of five questions each delivered all corresponding result cards in the test transport. These checks used simulated providers and Feishu actions. See [release notes](release-0.10.94.md).

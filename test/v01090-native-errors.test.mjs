@@ -41,6 +41,23 @@ test("H90-05 failed or interrupted native turns without a separate error never c
   assert.equal(codexTurnFailure({ status: "interrupted" }).kind, "turn_interrupted");
   assert.equal(codexTurnFailure({ status: "failed" }).kind, "turn_failed");
 });
+test("ACP fork errors retain their stage without leaking diagnostics or overriding HTTP errors", () => {
+  for (const [extra, kind, side] of [
+    [{}, "fork_failed", "fork_failed"], [{ statusCode: 403 }, "provider_denied", "denied"],
+    [{ statusCode: 401 }, "auth", "auth"], [{ statusCode: 503 }, "upstream_http", "service"],
+  ]) {
+    const err = Object.assign(new Error("failed to fork trajectory: PRIVATE_ID"), {
+      code: "ANTIGRAVITY_RPC_ERROR", engine: "antigravity", ...extra,
+    });
+    const record = classifyCodexFailure(err);
+    assert.equal(record.kind, kind);
+    assert.equal(record.recoverable, false);
+    assert.equal(sideFailure(err), side);
+    if (!extra.statusCode) assert.equal(record.detail, "");
+    assert.doesNotMatch(sideNotice(side, "restoring", "diagnostic"), /PRIVATE_ID/);
+  }
+});
+
 test("H90-06 native errors distinguish engine, unavailable channel, quota, auth and permission", () => {
   for (const [engine, message, kind, side] of [
     ["codex", "The 'test' model is not supported when using Codex with a ChatGPT account.", "model_unavailable", "model"],
@@ -240,4 +257,54 @@ test("H90-04 workspace-write side thread respects the sandbox, rejects extra gra
     await assert.rejects(askCodexSide(client, request), /环境或来源/);
   }
   assert.equal(calls.length, count);
+});
+
+test("H94-04 ACP serializes only same-profile parent copies and never blocks unrelated prompts", async () => {
+  const sent = [];
+  function instance(home) {
+    const c = new AntigravityAcpClient({ geminiDir: home });
+    c.write = msg => sent.push([c, msg]);
+    return c;
+  }
+  const a = instance("same"), b = instance("same"), c = instance("elsewhere");
+  const rpc = (client, id) => client.request("session/fork", { sessionId: id });
+  const finish = ([client, message]) => client.processMessage({ id: message.id, result: { sessionId: "ok" } });
+  const one = rpc(a, "parent"), two = rpc(b, "parent"), other = rpc(c, "parent");
+  const third = rpc(b, "sibling"), input = a.request("session/prompt", { sessionId: "running" });
+  assert.deepEqual(sent.map(([, msg]) => msg.params.sessionId), ["parent", "parent", "sibling", "running"]);
+  for (const pair of sent.slice(1)) finish(pair);
+  await Promise.all([other, third, input]);
+  assert.equal(sent.length, 4, "the second parent copy is still waiting");
+  finish(sent[0]);
+  await one;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 5);
+  assert.equal(sent.at(-1)[0], b);
+  finish(sent[4]);
+  await two;
+});
+
+test("H94-04 ACP a cancelled waiter cannot pass a pending fork and a failed copy is never retried", async () => {
+  const sent = [];
+  function instance() {
+    const c = new AntigravityAcpClient({ geminiDir: "isolated" });
+    c.write = msg => sent.push([c, msg]);
+    return c;
+  }
+  const a = instance(), b = instance(), c = instance();
+  const fork = client => client.request("session/fork", { sessionId: "busy" });
+  const active = fork(a), stopped = fork(b), next = fork(c);
+  b.interrupt();
+  await assert.rejects(stopped, { code: "USER_STOP" });
+  assert.equal(sent.length, 1);
+  a.processMessage({ id: sent[0][1].id, error: { code: -32603, message: "failed to fork trajectory" } });
+  await assert.rejects(active, e => sideFailure(e) === "fork_failed" && e.rpcCode === -32603);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1][0], c);
+  c.processMessage({ id: sent[1][1].id, result: { sessionId: "branch" } });
+  assert.deepEqual(await next, { sessionId: "branch" });
+  const prompt = a.request("session/prompt", { sessionId: "busy" });
+  a.processMessage({ id: sent[2][1].id, error: { code: -32603, message: "failed to fork trajectory" } });
+  await assert.rejects(prompt, { code: "ANTIGRAVITY_RPC_ERROR" });
 });

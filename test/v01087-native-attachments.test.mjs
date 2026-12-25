@@ -9,6 +9,7 @@ import { detectAttachmentFormatFromBuffer, partitionVisionAttachments } from "..
 import { createAttachmentManager } from "../src/feishu/attachments.mjs";
 import { codexAudioOptions } from "../src/codex/audio-input.mjs";
 import { createAppServerProtocol } from "../src/codex/app-server-protocol.mjs";
+import { codexPrimary } from "./fixtures/plan-runner.mjs";
 import { askCodexSide } from "../src/codex/side-turn.mjs";
 import { setGoalWithFiles } from "../src/codex/goal-input.mjs";
 import { ClaudeCliClient } from "../src/claude/cli-client.mjs";
@@ -107,17 +108,24 @@ test("H87-01 plan, btw and goals use the selected model before publishing, inclu
   const file = uploads(t)("test.opus", "OggS\0fixture");
   for (const kind of ["plan", "btw", "goal", "steer"]) {
     const stages = [], methods = [];
+    let draft = kind === "plan";
     const client = {
       request: async (method, p) => {
         methods.push(method);
-        if (method === "thread/start") return { thread: { id: "a" }, modelProvider: "test", model: "voice" };
+        if (method === "thread/start") return { thread: { id: "a" }, modelProvider: kind === "plan" ? "fixture" : "test", model: "voice" };
         if (method === "model/list") return withAudio;
         if (method === "thread/goal/set") return { goal: { status: p.status } };
         assert.equal(p.input[1].type, "audio");
         assert.ok(p.input[0].text.startsWith(objective));
         return { turnId: "turn", turn: { id: "turn" } };
       },
-      nextNotification: async () => ({ method: "turn/completed", params: { threadId: "a", turn: { id: "turn", status: "completed" } } }),
+      nextNotification: async () => {
+        if (draft) {
+          draft = false;
+          return { method: "item/completed", params: { threadId: "a", turnId: "turn", item: { type: "plan", text: "ok" } } };
+        }
+        return { method: "turn/completed", params: { threadId: "a", turn: { id: "turn", status: "completed" } } };
+      },
     };
     const opts = { attachments: [file], onAttachments: s => stages.push(s) };
     if (kind === "goal" || kind === "steer") {
@@ -125,7 +133,8 @@ test("H87-01 plan, btw and goals use the selected model before publishing, inclu
         { objective }, opts, { ...protocol, ...opts, ensureLive() {}, validate: a => a });
       assert.deepEqual(methods, ["model/list", "thread/goal/set", kind === "goal" ? "turn/start" : "turn/steer", "thread/goal/set"]);
     } else {
-      await askCodexSide(client, { ...opts, kind, provider: "test", prompt: objective, protocol });
+      if (kind === "plan") await codexPrimary(t, client, { ...opts, model: "voice", prompt: objective });
+      else await askCodexSide(client, { ...opts, kind, provider: "test", prompt: objective, protocol });
       assert.deepEqual(methods, ["thread/start", "model/list", "turn/start"]);
     }
     assert.match(stages[0], /原生音频/);
@@ -195,8 +204,8 @@ test("H87-02 ACP gates original audio, video and embedded documents on each hand
     let label;
     const links = antigravityContent("test", a, { promptCapabilities, onAttachments:s => {label=s;} });
     assert.equal(links.filter(b => b.type === "resource_link").length, files.length);
-    assert.match(label, /仅路径/);
-    assert.doesNotMatch(label, /原生/);
+    assert.match(label, /原生引用，ACP 传路径/);
+    assert.doesNotMatch(label, /原生视频|原生文档|原生音频|已读取/);
   }
 });
 

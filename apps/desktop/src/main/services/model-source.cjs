@@ -1,13 +1,12 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { execFileSync } = require("node:child_process");
 const { readManagedBots } = require("./bot-setup.cjs");
 const { inspectManagedBots, startManagedBot, stopManagedBot } = require("./supervisor.cjs");
 const { isTrustedCodexHome, trustCodexHome } = require("./trusted-codex-homes.cjs");
 const { accountState } = require("./openai-accounts.cjs");
 const TOML = require("smol-toml");
-const { inspectProviderCapacity } = require("./provider-capacity.cjs");
+const { clientVersion, inspectProviderCapacity } = require("./provider-capacity.cjs");
 const { reasoningRegistry } = require("./reasoning-effort.cjs");
 const { desktopFetch } = require("./proxy-fetch.cjs");
 
@@ -197,25 +196,14 @@ async function probeCodexLiveCapabilities(raw = {}, options = {}) {
   const reasoningMod = require(path.join(engineRoot, "src", "config", "model-reasoning.cjs"));
   const accountsMod = require(path.join(engineRoot, "src", "codex", "openai-accounts.cjs"));
   const catalogMod = await import(pathToFileURL(path.join(engineRoot, "src", "providers", "openai-model-catalog.mjs")).href);
-  const canonicalEfforts = new Set(reasoningRegistry().canonicalEfforts || ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
-
-  const detectCliVersion = () => {
-    if (options.clientVersion) return String(options.clientVersion);
-    if (!options.codexPath || !fs.existsSync(options.codexPath)) return "0.118.0";
-    try {
-      const out = execFileSync(options.codexPath, ["--version"], { encoding: "utf8", timeout: 5_000, windowsHide: true });
-      return String(out || "").match(/(\d+\.\d+\.\d+)/)?.[1] || "0.118.0";
-    } catch {
-      return "0.118.0";
-    }
-  };
+  const { effortToken } = require(path.join(engineRoot, "src", "config", "native-options.cjs"));
 
   const enrichModels = (models = [], providerId = "openai") => models.map((item) => {
     const id = String(item?.id || item?.model || "").trim();
     const rawEfforts = Array.isArray(item?.supportedReasoningEfforts)
       ? [...new Set(item.supportedReasoningEfforts
         .map((entry) => String(typeof entry === "string" ? entry : entry?.reasoningEffort || "").trim().toLowerCase())
-        .filter((e) => canonicalEfforts.has(e)))]
+        .filter(effortToken))]
       : [];
     const fallbackCap = reasoningMod.resolveCapability({ provider: providerId, model: id });
     const fallbackEfforts = reasoningMod.acceptedEfforts(fallbackCap);
@@ -236,7 +224,7 @@ async function probeCodexLiveCapabilities(raw = {}, options = {}) {
       : await accountsMod.accountTokens(root, accountAlias, { codexPath: options.codexPath });
     const catalog = await catalogMod.fetchOpenaiModelCatalog({
       tokens,
-      clientVersion: detectCliVersion(),
+      clientVersion: await clientVersion(options),
       timeoutMs: Number(options.timeoutMs || 20_000),
       fetchImpl: options.fetchImpl || desktopFetch,
     });
@@ -256,18 +244,22 @@ async function probeCodexLiveCapabilities(raw = {}, options = {}) {
     if (configFile && fs.existsSync(configFile)) {
       parsedConfig = TOML.parse(fs.readFileSync(configFile, "utf8").replace(/^\uFEFF/, ""));
     }
-  } catch {}
+  } catch {
+    throw new Error("无法解析所选 Codex Home 的配置，未查询其他账号");
+  }
   const providerId = String(raw.providerId || parsedConfig.model_provider || "openai").trim() || "openai";
   const providerDef = parsedConfig.model_providers?.[providerId] || null;
 
-  if (providerId === "openai" || !providerDef?.base_url) {
+  if (providerId === "openai") {
     const authFile = targetHome ? path.join(targetHome, "auth.json") : "";
     if (authFile && fs.existsSync(authFile)) {
-      const auth = JSON.parse(fs.readFileSync(authFile, "utf8").replace(/^\uFEFF/, ""));
+      let auth;
+      try { auth = JSON.parse(fs.readFileSync(authFile, "utf8").replace(/^\uFEFF/, "")); }
+      catch { throw new Error("所选 Codex Home 的登录信息不可读，请检查原账号"); }
       const identity = accountsMod.authIdentity(auth);
       const catalog = await catalogMod.fetchOpenaiModelCatalog({
         tokens: { accessToken: auth.tokens.access_token, chatgptAccountId: identity.accountId },
-        clientVersion: detectCliVersion(),
+        clientVersion: await clientVersion(options),
         timeoutMs: Number(options.timeoutMs || 20_000),
         fetchImpl: options.fetchImpl || desktopFetch,
       });
@@ -282,21 +274,27 @@ async function probeCodexLiveCapabilities(raw = {}, options = {}) {
     throw new Error("未检测到 OpenAI 官方登录凭据，请先绑定官方账号或配置第三方 Provider");
   }
 
-  const baseUrl = String(raw.baseUrl || providerDef.base_url || "").trim().replace(/\/+$/, "");
-  const envKey = String(raw.envKey || providerDef.env_key || "").trim();
-  const apiKey = String(raw.apiKey || (envKey ? (options.envValue?.(envKey) || process.env[envKey] || "") : "")).trim();
-  if (!baseUrl || !apiKey) throw new Error(`无法查询 ${providerId} 实时模型：缺少 Base URL 或密钥（${envKey || "apiKey"}）`);
+  const baseUrl = String(raw.baseUrl || providerDef?.base_url || "").trim().replace(/\/+$/, "");
+  const envKey = String(providerDef?.env_key || "").trim();
+  if (!baseUrl) throw new Error(`渠道 ${providerId} 缺少 Base URL，未查询其他账号`);
+  // A transient URL can use an explicitly supplied test credential only.
+  const savedUrl = String(providerDef?.base_url || "").trim().replace(/\/+$/, "");
+  const useSaved = baseUrl === savedUrl && envKey && (!raw.envKey || raw.envKey === envKey);
+  const apiKey = String(raw.apiKey || (useSaved ? (options.envValue?.(envKey) || process.env[envKey] || "") : "")).trim();
+  if (!apiKey) throw new Error(`无法查询 ${providerId} 实时模型，请核对该渠道的地址和密钥`);
   const resp = await (options.fetchImpl || desktopFetch)(`${baseUrl}/models`, {
-    method: "GET",
+    method: "GET", redirect: "error",
     headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
     signal: AbortSignal.timeout(Number(options.timeoutMs || 20_000)),
   });
-  const text = await resp.text();
-  if (!resp.ok) throw new Error(`GET /models 失败（HTTP ${resp.status}）：${text.replaceAll(apiKey, "[redacted]").slice(0, 300)}`);
-  const body = JSON.parse(text);
-  const items = Array.isArray(body?.data) ? body.data : (Array.isArray(body?.models) ? body.models : []);
+  if (!resp.ok) throw new Error(`渠道 ${providerId} 查询模型失败（HTTP ${resp.status}）`);
+  let body;
+  try { body = JSON.parse(await resp.text()); }
+  catch { throw new Error("渠道的模型目录格式无效"); }
+  const items = Array.isArray(body?.data) ? body.data : body?.models;
+  if (!Array.isArray(items)) throw new Error("渠道的模型目录格式无效，缺少 data 或 models 数组");
   const rawModels = items.map((item) => ({
-    id: String(item?.id || item?.slug || "").trim(),
+    id: String(typeof item === "string" ? item : item?.id || item?.slug || "").trim(),
     displayName: String(item?.display_name || item?.name || item?.id || "").trim(),
     supportedReasoningEfforts: Array.isArray(item?.supported_reasoning_levels)
       ? item.supported_reasoning_levels.map((l) => (typeof l === "string" ? l : l?.effort)).filter(Boolean)
@@ -305,6 +303,7 @@ async function probeCodexLiveCapabilities(raw = {}, options = {}) {
         : (Array.isArray(item?.reasoning_efforts) ? item.reasoning_efforts : [])),
     defaultReasoningEffort: String(item?.default_reasoning_level || item?.defaultReasoningEffort || "").trim(),
   }));
+  if (items.length && !rawModels.some(item => item.id)) throw new Error("渠道的模型目录缺少有效模型 ID");
   return {
     source: "provider-api",
     providerId,

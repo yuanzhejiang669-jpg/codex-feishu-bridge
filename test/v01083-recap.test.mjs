@@ -41,17 +41,19 @@ function codex({ historyError, answer, failed } = {}) {
   }) };
 }
 
-test("H83-04 Codex recap only reads recent text and requests one isolated structured answer", async () => {
+test("H83-04 Codex recap reads recent text and preserves the isolated answer without prescribing JSON", async () => {
   const f = codex();
-  assert.match(await f.run(), /决定[\s\S]+下一步[\s\S]+检查/);
+  assert.equal(await f.run(), JSON.stringify({ summary: "决定", next_action: "检查" }));
   assert.deepEqual(f.calls.map(x => x.method), ["thread/turns/list", "thread/start", "turn/start"]);
   const [read, start, turn] = f.calls.map(x => x.params);
   assert.deepEqual(read, { limit: 8, sortDirection: "desc", itemsView: "summary", threadId: "source" });
   assert.equal(start.ephemeral && start.isolatedDynamicTools, true);
   assert.equal(start.config.web_search, "disabled");
   assert.equal(start.sandbox, "read-only");
-  assert.equal(turn.outputSchema.properties.summary.maxLength, 700);
-  assert.equal(turn.outputSchema.properties.next_action.maxLength, 200);
+  assert.equal(Object.hasOwn(turn, "outputSchema"), false);
+  assert.equal(Object.hasOwn(start, "baseInstructions"), false);
+  assert.equal(Object.hasOwn(start, "developerInstructions"), false);
+  assert.deepEqual(turn.input[0].text.split("\n").map((s, i) => i ? JSON.parse(s).history.length : s), ["recap", 16]);
   assert.match(turn.input[0].text, /turn-7.*reply-7.*turn-0/);
   assert.match(turn.input[0].text, /secret: 示例 cookie: 字段说明/);
   assert.doesNotMatch(turn.input[0].text, /turn-8|NEVER|fallback/);
@@ -64,10 +66,14 @@ test("H83-04 unsupported read can use recent text, auth failures or bad response
   await f.run();
   assert.deepEqual(f.routes, ["recent"]);
   assert.match(f.calls.at(-1).params.input[0].text, /fallback/);
+  for (const answer of ["invalid", JSON.stringify({ summary: "x".repeat(701), next_action: null }), "完整回顾".repeat(2000)]) {
+    const trial = codex({ answer });
+    assert.equal(await trial.run(), answer);
+    assert.equal(trial.calls.filter(x => x.method === "turn/start").length, 1);
+  }
   for (const [options, reason] of [
-    [{ historyError: new Error("401") }, "auth"], [{ answer: "invalid" }, "format"],
+    [{ historyError: new Error("401") }, "auth"],
     [{ failed: { codexErrorInfo: "usageLimitExceeded" } }, "quota"],
-    [{ answer: JSON.stringify({ summary: "x".repeat(701), next_action: null }) }, "format"],
   ]) {
     const trial = codex(options);
     await assert.rejects(trial.run(), error => sideFailure(error) === reason);

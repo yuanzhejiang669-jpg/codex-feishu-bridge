@@ -1,5 +1,19 @@
 import { spawn } from "node:child_process";
 
+// Keep escalation tied to the original ChildProcess object. A late timer
+// must not act on a PID the OS may already have assigned to another program.
+export function escalateChild(child, terminate, delayMs = 5000) {
+  const pid = child?.pid;
+  const alive = () => pid && pid === child.pid && child.exitCode == null && child.signalCode == null;
+  if (!alive()) return;
+  const timer = setTimeout(() => {
+    if (alive()) terminate(pid, true);
+  }, delayMs);
+  timer.unref?.();
+  child.once?.("exit", () => clearTimeout(timer));
+  child.once?.("close", () => clearTimeout(timer));
+}
+
 export function createProcessRunner({
   activeChildren,
   workspace,
@@ -40,7 +54,7 @@ export function createProcessRunner({
             timedOut = true;
             if (child.pid !== undefined) {
               terminateProcessTree(child.pid, false);
-              setTimeout(() => terminateProcessTree(child.pid, true), 5000).unref?.();
+              escalateChild(child, terminateProcessTree);
             }
           }, options.timeoutMs)
         : null;

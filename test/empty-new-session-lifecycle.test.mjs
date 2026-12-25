@@ -14,6 +14,37 @@ import { createSharedClaudeSessionStore } from "../src/claude/shared-sessions.mj
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CODEX_THREAD_ID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
+test("Codex listing uses the original ordinal across page changes and rejects ambiguous native ID prefixes", async t => {
+  const h = makeCodexHarness();
+  t.after(h.cleanup);
+  for (let i = 0; i < 109; i++) {
+    const id = "ab12cd34-5678-7012-8866-" + String(i).padStart(12, "0");
+    const template = h.dbRows.get(h.existingThreadId);
+    h.dbRows.set(id, { ...template, title: "测试记录-" + i, id, created_at_ms: i + 10, updated_at_ms: i + 11 });
+  }
+  const rendered = await h.router.sessionsMarkdown(h.chatId, "all 2");
+  assert.match(rendered, /第 2\/2 页/);
+  assert.match(rendered, /101\. /);
+  assert.doesNotMatch(rendered, /\n1\. /);
+  const last = (await h.inventory.findSessionEntry(h.chatId, "101")).entry;
+  assert.ok(last.codexThreadId.startsWith("ab12cd34-"));
+  assert.equal(await h.inventory.findSessionEntry(h.chatId, "ab12cd34"), null);
+  h.dbRows.get(last.codexThreadId).updated_at_ms = Date.now();
+  assert.equal((await h.inventory.findSessionEntry(h.chatId, "101")).entry.codexThreadId, last.codexThreadId);
+  h.dbRows.delete(last.codexThreadId);
+  assert.equal(await h.inventory.findSessionEntry(h.chatId, "101"), null);
+});
+
+test("a delayed or absent local Codex DB record cannot implicitly replace a bound session", async t => {
+  const h = makeCodexHarness();
+  t.after(h.cleanup);
+  const initial = h.store.getSession(h.chatId).id;
+  h.dbRows.clear();
+  await h.inventory.syncChatSessionsWithCodex(h.chatId);
+  assert.equal(h.store.getSession(h.chatId).id, initial);
+  assert.equal(h.store.getSession(h.chatId).codexThreadId, h.existingThreadId);
+});
+
 function makeCodexHarness({ keepEmptySessionMs = 0, mirror = false } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "empty-session-codex-"));
   const stateDir = path.join(tmpDir, "state");

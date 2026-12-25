@@ -782,6 +782,9 @@ export function createFormulaImageService({
             timeout: Math.max(1_000, deadline - Date.now()),
           });
           scheduledImages += 1;
+          // Uploads finish in arbitrary order. Record the source once at its
+          // display position, including when that upload later falls back.
+          sources.push(...formulaSources(plan));
           const slot = { kind: "upload", plan, block: null };
           rawSlots.push(slot);
           handedOffToUpload = true;
@@ -799,11 +802,9 @@ export function createFormulaImageService({
                 title: plan.mode === "block" ? "公式" : "公式密集段落",
                 source: plan.formulas.map((item) => item.latex.trim()).filter(Boolean).join("\n\n"),
               };
-              sources.push(...plan.formulas.map((item) => item.latex.trim()).filter(Boolean));
               rendered += 1;
             } catch (error) {
               failed += 1;
-              sources.push(...formulaSources(plan));
               slot.block = { kind: "text", content: formulaFallbackText(plan) };
               log("WARN", "formula rendering failed; using readable fallback", {
                 mode: plan.mode,

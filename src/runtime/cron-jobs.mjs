@@ -1,10 +1,11 @@
 import fs from "node:fs";
+import { redactDiagnostics } from "../logging/secret-values.mjs";
 import { writeJsonFileAtomicSync } from "../utils/json.mjs";
 
 export const CRON_LIMITS = Object.freeze({
   maxJobs: 20,
   minIntervalMinutes: 10,
-  maxIntervalMinutes: 7 * 24 * 60,
+  maxIntervalMinutes: Math.floor(8.64e15 / 60_000), // JavaScript Date range, not a CLI policy
   catchUpMs: 6 * 60 * 60 * 1000,
   tickMs: 20_000,
   maxFiresPerTick: 3,
@@ -72,12 +73,12 @@ export function parseCronAdd(input, nowMs = Date.now()) {
     const time = parseTime(m[2], m[3]);
     return time ? finish({ kind: "weekly", weekday: WEEKDAY_BY_CHAR[m[1]], ...time }, m[4]) : { error: "时间无效，请用 00:00–23:59" };
   }
-  m = text.match(/^每\s*(\d{1,4})?\s*(分钟|小时)(?:\r\n|\s)([\s\S]+)$/);
+  m = text.match(/^每\s*(\d+)?\s*(分钟|小时)(?:\r\n|\s)([\s\S]+)$/);
   if (m) {
     const count = m[1] ? Number(m[1]) : 1;
     const minutes = m[2] === "小时" ? count * 60 : count;
     if (minutes < CRON_LIMITS.minIntervalMinutes) return { error: `间隔太短，最短 ${CRON_LIMITS.minIntervalMinutes} 分钟` };
-    if (minutes > CRON_LIMITS.maxIntervalMinutes) return { error: "间隔太长，最长 7 天" };
+    if (!Number.isSafeInteger(minutes) || minutes > CRON_LIMITS.maxIntervalMinutes || !Number.isFinite(new Date(nowMs + minutes * 60_000).getTime())) return { error: "间隔超出本机可表示的日期范围" };
     return finish({ kind: "interval", minutes }, m[3]);
   }
   m = text.match(new RegExp(String.raw`^(今天|明天|后天)\s*${TIME}(?:\r\n|\s)([\s\S]+)$`));
@@ -326,19 +327,19 @@ export function startCronScheduler({ cronJobs, fire, tickMs = CRON_LIMITS.tickMs
             await fire(job);
             fired += 1;
           } catch (error) {
-            const message = String(error?.message || error).slice(0, 200);
+            const message = redactDiagnostics(error?.message || error).slice(0, 200);
             status = `failed: ${message}`;
             log("WARN", "cron job fire failed", { jobId: job.id, chatId: job.chatId, error: message });
           }
           try {
             cronJobs.markResult(job.id, status);
           } catch (error) {
-            log("ERROR", "cron result write failed", { jobId: job.id, status, error: String(error) });
+            log("ERROR", "cron result write failed", { jobId: job.id, status, error: redactDiagnostics(error) });
           }
         }
       }
     } catch (error) {
-      log("ERROR", "cron scheduler tick failed", { error: String(error?.stack || error) });
+      log("ERROR", "cron scheduler tick failed", { error: redactDiagnostics(error?.stack || error) });
     } finally {
       running = false;
     }

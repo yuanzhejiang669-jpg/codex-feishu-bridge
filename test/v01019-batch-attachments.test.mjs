@@ -216,16 +216,20 @@ test("v0.10.19: vision guardrail gracefully demotes >10 images, >totalBytes, or 
     assert.equal(partTotal.demotedImages.length, 2);
     assert.equal(partTotal.demotedImages[0].reason, "total_size_limit");
 
-    // Antigravity: no throw, first 10 inline image blocks + 2 resource_link + demotion text note
-    const agBlocks = antigravityContent("看这些图", files, { maxImages: 10, maxSingleBytes: 10_000, maxTotalBytes: 100_000 });
+    // A configured limit keeps the originals. Report it separately in the UI.
+    let agNote, clNote;
+    const agBlocks = antigravityContent("看这些图", files, { onAttachments: value => { agNote = value; }, promptCapabilities: { image: true }, maxImages: 10, maxSingleBytes: 10_000, maxTotalBytes: 100_000 });
     assert.equal(agBlocks.filter((b) => b.type === "image").length, 10);
     assert.equal(agBlocks.filter((b) => b.type === "resource_link").length, 2);
-    assert.match(agBlocks[0].text, /图片附件降级保留/);
+    assert.equal(agBlocks[0].text, "看这些图");
+    assert.match(agNote, /2 张图片未直传.*直传张数/);
 
-    // Claude: no throw, first 10 inline image blocks + demotion notice + full path metadata
-    const clBlocks = claudeContent("看这些图", files, { maxImages: 10, maxSingleBytes: 10_000, maxTotalBytes: 100_000 });
+    // Claude also keeps the address metadata, with no instructions in user text.
+    const clBlocks = claudeContent("看这些图", files, { onAttachments: value => { clNote = value; }, maxImages: 10, maxSingleBytes: 10_000, maxTotalBytes: 100_000 });
     assert.equal(clBlocks.filter((b) => b.type === "image").length, 10);
-    assert.ok(clBlocks.some((b) => b.type === "text" && b.text.includes("图片附件降级保留")));
+    assert.equal(clBlocks[0].text, "看这些图");
+    assert.equal(clBlocks.filter(b => b.type === "text").length, 2);
+    assert.match(clNote, /2 张图片未直传.*直传张数/);
 
     // A thirteenth small image is not demoted merely because of its index.
     // The explicit count and byte budgets are checked above.

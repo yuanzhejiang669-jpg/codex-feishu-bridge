@@ -21,6 +21,8 @@ function fixture() {
   const engineRoot = path.join(root, "engine");
   const sharedTarget = path.join(engineRoot, "src", "codex", "model-source.cjs");
   fs.mkdirSync(path.dirname(sharedTarget), { recursive: true });
+  fs.mkdirSync(path.join(engineRoot, "src", "utils"), { recursive: true });
+  fs.copyFileSync(path.resolve(__dirname, "../../../src/utils/atomic-write.cjs"), path.join(engineRoot, "src", "utils", "atomic-write.cjs"));
   fs.copyFileSync(path.resolve(__dirname, "..", "..", "..", "src", "codex", "model-source.cjs"), sharedTarget);
   fs.copyFileSync(path.resolve(__dirname, "..", "..", "..", "src", "codex", "openai-accounts.cjs"), path.join(path.dirname(sharedTarget), "openai-accounts.cjs"));
   fs.mkdirSync(defaultCodexHome, { recursive: true });

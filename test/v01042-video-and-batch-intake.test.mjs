@@ -518,9 +518,9 @@ test("v0.10.42: all three engines receive video metadata, mimeType, and local pa
 
     // Antigravity
     const agBlocks = antigravityContent("帮我分析这个视频", attachments);
-    assert.match(agBlocks[0].text, /\[本地媒体附件\]/);
-    assert.match(agBlocks[0].text, /read_file/);
-    assert.match(agBlocks[0].text, /clip\.mp4/);
+    assert.equal(agBlocks[0].text, "帮我分析这个视频");
+    assert.equal(agBlocks.filter(block => block.type === "resource_link").length, 1);
+    assert.match(agBlocks[1].uri, /clip\.mp4/);
     const link = agBlocks.find((b) => b.type === "resource_link");
     assert.ok(link);
     assert.equal(link.mimeType, "video/mp4");

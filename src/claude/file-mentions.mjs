@@ -13,8 +13,15 @@ function textMention(file) {
     const buf = Buffer.allocUnsafe(4096);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
     const bytes = buf.subarray(0, n);
-    if (!n || bytes.includes(0) || bytes.subarray(0, 5).toString() === "%PDF-") return "";
-    try { new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: n === buf.length }); }
+    if (!n || bytes.subarray(0, 5).toString() === "%PDF-") return "";
+    // 2.1.355 expands UTF-16LE with BOM. BE, UTF-32 and legacy code pages
+    // can lose text at the CLI, so leave those originals for native tools.
+    const le = bytes[0] === 0xff && bytes[1] === 0xfe;
+    if (le) {
+      if (n < 4 || fs.fstatSync(fd).size % 2) return "";
+      for (let i = 2; i < n; i += 2) if (!bytes[i] && !bytes[i + 1]) return "";
+    } else if (bytes.includes(0)) return "";
+    try { new TextDecoder(le ? "utf-16le" : "utf-8", { fatal: true }).decode(bytes, { stream: n === buf.length }); }
     catch { return ""; }
     return '@"' + file.path + '"';
   } finally { fs.closeSync(fd); }

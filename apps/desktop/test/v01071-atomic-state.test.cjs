@@ -55,11 +55,56 @@ test("H68-05 / H71-01 partial recovery retries a transient marker lock without r
   assert.equal(readRecoveryMarker(root, true).recoveryId, "retry-only");
   move.mock.restore();
   const permanentlyBusy = t.mock.method(fs, "renameSync", () => { throw ioError("EBUSY"); });
-  await assert.rejects(restoreUpdateBots(root, async () => { throw Error("offline"); }), { code: "EBUSY" });
-  assert.equal(permanentlyBusy.mock.callCount(), 12); // four bounded batches of three atomic rename attempts
+  await assert.rejects(restoreUpdateBots(root, async () => { throw Error("offline"); }), {
+    code: "EBUSY",
+    failedBotNames: ["manual"],
+    message: /^本轮未恢复 manual。恢复名单更新失败（EBUSY），请核对在线状态和原名单。$/,
+  });
+  assert.equal(permanentlyBusy.mock.callCount(), 12);
   assert.deepEqual(readRecoveryMarker(root, true).botNames, ["manual"]);
   assert.deepEqual(fs.readdirSync(root), [path.basename(markerPath(root))]);
 });
+
+for (const phase of ["after-sync", "between-renames"]) {
+  test("H68-05 recovery respects a new batch " + phase, async t => {
+    const root = folder(t);
+    const starts = [];
+    writeRecoveryMarker(root, ["manual", "unavailable"], "old", { recoveryId: "first", exclusive: true });
+    let replacement;
+    function replaceBatch() {
+      replacement = writeRecoveryMarker(root, ["new-manual"], "next", { recoveryId: "second" });
+    }
+    let changed = false;
+    if (phase === "after-sync") {
+      const sync = fs.fsyncSync;
+      t.mock.method(fs, "fsyncSync", fd => {
+        sync(fd);
+        if (!changed) {
+          changed = true;
+          replaceBatch();
+        }
+      });
+    } else {
+      const rename = fs.renameSync;
+      t.mock.method(fs, "renameSync", (from, to) => {
+        if (!changed && to === markerPath(root)) {
+          changed = true;
+          replaceBatch();
+          throw ioError("EPERM");
+        }
+        return rename(from, to);
+      });
+    }
+    await assert.rejects(restoreUpdateBots(root, async name => {
+      starts.push(name);
+      if (name === "unavailable") throw Error("not started");
+    }), /恢复记录已变化/);
+    assert.equal(changed, true);
+    assert.deepEqual(starts, ["manual", "unavailable"]);
+    assert.deepEqual(readRecoveryMarker(root, true), replacement);
+    assert.deepEqual(fs.readdirSync(root), [path.basename(markerPath(root))]);
+  });
+}
 
 test("H68-05 / S26 longer marker contention retries persistence only and preserves a replacement marker", async t => {
   const root = folder(t);
@@ -281,4 +326,28 @@ test("H71-03 / S27 upgrade inspection never treats broken or BOM-only run data a
   }
   writeAtomicFile(active, '\uFEFF{"runs":{"current":{},"done":null}}');
   assert.equal(inspect().active, 1);
+});
+
+test("H68-05 a sharing violation lasting 1.35 seconds retries the marker only", async t => {
+  const root = folder(t);
+  writeRecoveryMarker(root, ["available", "pending"], "mock", { recoveryId: "same-batch", exclusive: true });
+  const rename = fs.renameSync;
+  let first = null;
+  const starts = [];
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === markerPath(root)) {
+      first ??= performance.now();
+      if (performance.now() - first < 1350) throw ioError("EPERM");
+    }
+    return rename(from, to);
+  });
+  await restoreUpdateBots(root, async name => {
+    starts.push(name);
+    if (name === "pending") throw Error("offline");
+  });
+  assert.notEqual(first, null);
+  assert.deepEqual(starts, ["available", "pending"]);
+  const saved = readRecoveryMarker(root, true);
+  assert.equal(saved.recoveryId, "same-batch");
+  assert.deepEqual(saved.botNames, ["pending"]);
 });

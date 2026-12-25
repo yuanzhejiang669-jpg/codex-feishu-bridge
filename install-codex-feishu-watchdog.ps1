@@ -7,7 +7,16 @@ param(
   [string]$TaskName = "",
   [string]$EventKeys = "im.message.receive_v1",
   [int]$CodexTimeoutSeconds = 0,
-  [int]$CodexIdleTimeoutSeconds = 3600,
+  [int]$CodexIdleTimeoutSeconds = 0,
+  [ValidateSet("read-only", "workspace-write", "danger-full-access")]
+  [string]$Sandbox,
+  [ValidateSet("app-server", "auto", "exec")]
+  [string]$RunMode,
+  [ValidatePattern("^[A-Za-z0-9][A-Za-z0-9_.-]*$")]
+  [string]$Reasoning,
+  [int]$MaxConcurrent,
+  [switch]$EnableMcp,
+  [switch]$DisableMcp,
   [int]$WatchdogTimeoutSeconds = 180,
   [switch]$Uninstall
 )
@@ -62,17 +71,26 @@ $author = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $startBoundary = (Get-Date).Date.ToString("yyyy-MM-ddTHH:mm:ss")
 $workingDirectory = $PSScriptRoot
 $profileArg = $LarkProfile.Trim()
+$timeoutArg = if ($PSBoundParameters.ContainsKey("CodexTimeoutSeconds")) { [string]$CodexTimeoutSeconds } else { "inherit" }
+$idleArg = if ($PSBoundParameters.ContainsKey("CodexIdleTimeoutSeconds")) { [string]$CodexIdleTimeoutSeconds } else { "inherit" }
+$mcpArg = if ($DisableMcp) { "off" } elseif ($EnableMcp) { "on" } else { "inherit" }
+$concurrentArg = if ($PSBoundParameters.ContainsKey("MaxConcurrent")) { [string]$MaxConcurrent } else { "inherit" }
 $argumentParts = @(
   "`"$hiddenLauncher`"",
   "`"$Workspace`"",
   "`"$safeName`"",
   "`"$profileArg`"",
-  $CodexTimeoutSeconds,
-  $CodexIdleTimeoutSeconds,
+  $timeoutArg,
+  $idleArg,
   $WatchdogTimeoutSeconds,
   "`"$EventKeys`"",
   "`"$CodexHome`"",
-  "`"$DesktopCodexHome`""
+  "`"$DesktopCodexHome`"",
+  "`"$Sandbox`"",
+  "`"$RunMode`"",
+  "`"$Reasoning`"",
+  $concurrentArg,
+  $mcpArg
 )
 $arguments = $argumentParts -join " "
 

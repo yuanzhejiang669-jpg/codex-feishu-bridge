@@ -57,9 +57,11 @@ test("previews one or many Bots sharing one isolated Codex Home", () => {
     assert.equal(new Set(preview.bots.map((bot) => bot.codexHome)).size, 1);
     assert.equal(new Set(preview.bots.map((bot) => bot.workspace)).size, 3);
     assert.equal(previewWorkspaceFactory(input(1), value).bots.length, 1);
-    assert.equal(preview.factory.reasoning, "medium");
+    assert.equal(preview.factory.reasoning, "");
+    assert.equal(previewWorkspaceFactory({ ...input(1), reasoning: "medium" }, value).factory.reasoning, "medium");
     assert.equal(previewWorkspaceFactory({ ...input(1), reasoning: "minimal" }, value).factory.reasoning, "minimal");
-    assert.throws(() => previewWorkspaceFactory({ ...input(1), reasoning: "super" }, value), /推理强度/);
+    assert.doesNotThrow(() => previewWorkspaceFactory({ ...input(1), reasoning: "super" }, value));
+    assert.throws(() => previewWorkspaceFactory({ ...input(1), reasoning: "super\n--flag" }, value), /推理强度/);
   } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
@@ -72,7 +74,7 @@ test("creates a secret-free persistent queue and selected Provider config", () =
     assert.equal(queueText.includes("secret"), false);
     const configText = fs.readFileSync(path.join(state.factory.codexHome, "config.toml"), "utf8");
     assert.match(configText, /model_provider = "company"/);
-    assert.match(configText, /service_tier = "standard"/);
+    assert.doesNotMatch(configText, /^(?:service_tier|model_reasoning_effort)\s*=/m);
     assert.match(configText, /env_key = "COMPANY_API_KEY"/);
     assert.equal(configText.includes("secret"), false);
   } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
@@ -87,11 +89,11 @@ test("maps workspace reasoning for the selected model and records both values", 
       reasoning: "medium",
     }, value);
     const configText = fs.readFileSync(path.join(state.factory.codexHome, "config.toml"), "utf8");
-    assert.match(configText, /model_reasoning_effort = "high"/);
+    assert.match(configText, /model_reasoning_effort = "medium"/);
     assert.equal(state.factory.reasoning, "medium");
-    assert.equal(state.factory.reasoningPlan.effectiveEffort, "high");
+    assert.equal(state.factory.reasoningPlan.effectiveEffort, "medium");
     assert.equal(state.factory.providerReference.reasoning, "medium");
-    assert.equal(state.factory.providerReference.effectiveReasoning, "high");
+    assert.equal(state.factory.providerReference.effectiveReasoning, "medium");
   } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
@@ -183,6 +185,54 @@ test("registers queued Bots one at a time and persists progress", async () => {
     assert.equal(botConfig.provider.mode, "global");
     assert.equal(JSON.stringify(botConfig).includes("secret"), false);
   } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
+});
+
+test("H93-11 queue contention retries only persistence and never duplicates registration", async t => {
+  const value = fixture();
+  t.after(() => fs.rmSync(value.root, { recursive: true, force: true }));
+  const { bots: [bot] } = createWorkspaceFactoryQueue(input(1), value);
+  const file = path.join(value.dataRoot, "workspace-factory.json");
+  let launches = 0;
+  const moves = { registering: 0, created: 0 };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === file) {
+      const status = JSON.parse(fs.readFileSync(from, "utf8")).bots[0].status;
+      if (++moves[status] === 1) throw Object.assign(Error("busy"), { code: "EPERM" });
+    }
+    return rename(from, to);
+  });
+  const result = await registerFactoryBot(bot.name, {
+    dataRoot: value.dataRoot,
+    registerBot: async record => {
+      launches++;
+      const configPath = path.join(value.root, "bot.json");
+      fs.writeFileSync(configPath, JSON.stringify(record));
+      return { ...record, configPath };
+    },
+  });
+  assert.equal(launches, 1);
+  assert.equal(result.status, "complete");
+  assert.equal(readWorkspaceFactoryQueue(value.dataRoot).bots[0].status, "created");
+  assert.deepEqual(moves, { registering: 2, created: 2 });
+  assert.deepEqual(fs.readdirSync(value.dataRoot), [path.basename(file)]);
+});
+
+test("H93-11 a failed replacement preserves the previous queue without temporary files", t => {
+  const value = fixture();
+  t.after(() => fs.rmSync(value.root, { recursive: true, force: true }));
+  const file = path.join(value.dataRoot, "workspace-factory.json");
+  fs.mkdirSync(value.dataRoot, { recursive: true });
+  const previous = JSON.stringify({ schemaVersion: 1, bots: [{ name: "old", status: "failed" }] });
+  fs.writeFileSync(file, previous);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === file) throw Object.assign(Error("blocked"), { code: "EPERM" });
+    return rename(from, to);
+  });
+  assert.throws(() => createWorkspaceFactoryQueue(input(1), value), { code: "EPERM" });
+  assert.equal(fs.readFileSync(file, "utf8"), previous);
+  assert.deepEqual(fs.readdirSync(value.dataRoot), [path.basename(file)]);
 });
 
 test("blocks conflicts and inline Provider secrets", () => {

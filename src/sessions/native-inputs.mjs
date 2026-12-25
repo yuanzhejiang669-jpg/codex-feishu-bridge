@@ -11,7 +11,7 @@ export function receiveNativeInput(session, messageId, text, attachments = []) {
 export function nativeInputContext(session, messageId) {
   const pending = (session.pendingNativeInputs || []).filter(x => x.messageId !== messageId && x.state === 'received');
   return {
-    text: pending.length ? '此前尚未提交给模型的用户信息（仅补充上下文；不要重放已完成的工具，本轮以最后一条消息为准）：\n' + pending.map(x => x.text).join('\n\n') + '\n\n本轮消息：\n' : '',
+    text: pending.length ? '此前尚未提交的用户信息\n' + pending.map(x => x.text).join('\n\n') + '\n\n本轮消息：\n' : '',
     attachments: pending.flatMap(x => x.attachments || []),
     messageIds: pending.map(x => x.messageId),
   };

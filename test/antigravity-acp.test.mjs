@@ -47,6 +47,37 @@ function fixture(handler, extra = {}) {
   return { client, child, requests, send, events };
 }
 
+test('ACP checks target and terminal evidence, preserving partial output without replay', async t => {
+  const parent = fixture((req, send) => {
+    if (req.method === 'initialize') {
+      send({ id: req.id, result: { agentCapabilities: { sessionCapabilities: { fork: {} } } } }); return true;
+    }
+    if (req.method !== 'session/fork') return false;
+    send({ id: req.id, result: { sessionId: 'parent' } }); return true;
+  });
+  t.after(() => parent.client.close());
+  await assert.rejects(parent.client.openSession({ forkFrom: 'parent' }), { code: 'ANTIGRAVITY_SESSION_MISMATCH' });
+  for (const result of [{}, { stopReason: 'end_turn', sessionId: 'foreign' }, { stopReason: 'max_tokens' },
+    { stopReason: 'max_turn_requests' }, { stopReason: 'future_reason' }]) {
+    const f = fixture((req, send) => {
+      if (req.method !== 'session/prompt') return false;
+      send({ method: 'session/update', params: { sessionId: 'native-session', update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } } } });
+      send({ id: req.id, result }); return true;
+    });
+    t.after(() => f.client.close());
+    await f.client.openSession({});
+    const prompt = f.client.prompt([{ type: 'text', text: 'hello' }]);
+    if (!result.stopReason || result.sessionId) await assert.rejects(prompt, { code: 'NATIVE_ACK_UNKNOWN' });
+    else {
+      const final = await prompt;
+      assert.equal(final.text, 'partial');
+      assert.equal(!!final.unconfirmedStop, result.stopReason === 'future_reason');
+    }
+    assert.equal(f.requests.filter(r => r.method === 'session/prompt').length, 1);
+  }
+});
+
 test('native ACP load suppresses history replay, streams split UTF-8, and reports context', async () => {
   const f = fixture((request, send, child) => {
     if (request.method === 'session/load') {
@@ -809,11 +840,79 @@ test('Antigravity bridge detects automatic compaction via transcript CHECKPOINT 
   assert.match(replies.at(-1), /当前会话：.*会话创建：.*线程文件大小：.*当前窗口：.*上次压缩：.*会话库：/s);
   assert.doesNotMatch(replies.at(-1), /上次压缩：未压缩/);
 
-  // Case 2: Without transcript.jsonl, sharp usage_update drop (508,851 -> 67,551) still marks compaction
+  // Case 2: Preserve the observation without inventing a timestamp for an unconfirmed compaction.
   chat.currentSessionId = 'autoB';
-  const beforeB = Date.now();
   const stateB = { meta: { compactedAt: null, contextUsage: null } };
   await bridge.run({ ...dmEvt, content: '继续' }, sessionB, stateB);
-  assert.ok(Number(sessionB.lastCompactedAt) >= beforeB);
+  assert.equal(sessionB.lastCompactedAt, null);
+  assert.match(stateB.meta.compactionNotice, /下降，未确认压缩/);
   assert.equal(stateB.meta.compactedAt, sessionB.lastCompactedAt);
+});
+
+test('H92-04 ACP only a live pending ask_question requires a text response, never an unrelated pending tool or replay', async t => {
+  let index = 0;
+  const f = fixture((req, send) => {
+    const update = (id, name, status, sessionId = 'native-session') => send({
+      method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call_update', name, status, toolCallId: id } }
+    });
+    if (req.method === 'session/load') update('old', 'ask_question', 'pending');
+    if (req.method !== 'session/prompt') return false;
+    index++;
+    if (index === 1) {
+      update('other', 'ask_question', 'pending', 'sibling');
+      update('ordinary', 'read_file', 'pending');
+    } else if (index === 2) update('waiting', 'ask_question', 'pending');
+    else update('waiting', 'ask_question', 'completed');
+    send({ id: req.id, result: { stopReason: 'end_turn', awaitingAnswer: index === 1 } });
+    return true;
+  });
+  t.after(() => f.client.close());
+  await f.client.openSession({ sessionId: 'native-session' });
+  for (const expected of [false, true, false]) {
+    const result = await f.client.prompt([{ type: 'text', text: 'unchanged' }]);
+    assert.equal(result.awaitingAnswer, expected);
+    assert.equal(f.client.pendingQuestions.size, expected ? 1 : 0);
+  }
+});
+
+test('H92-04 ACP main question binds one live worker to its sender, holding synthetic and mixed inputs', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cfb-agy-question-'));
+  fs.mkdirSync(path.join(root, 'state'));
+  const bot = path.join(root, 'bot.json');
+  fs.writeFileSync(bot, JSON.stringify({ engine: 'antigravity', provider: { id: 'official' } }));
+  const session = { id: 'main', engine: 'antigravity', messages: [] };
+  const chat = { currentSessionId: session.id, sessions: [session] };
+  const origin = { chat_id: 'chat', chat_type: 'p2p', sender_id: 'owner', message_id: 'one', content: 'question' };
+  const turns = [];
+  let created = 0;
+  const bridge = createAntigravityBridge({
+    config: { stateDir: path.join(root, 'state'), logDir: root, workspace: root, antigravityDataRoot: root,
+      antigravityHome: root, antigravityBotConfig: bot, antigravityCli: { command: 'fixture' } },
+    getSession: () => session, getChatState: () => chat, getChats: () => ({ chat }),
+    saveSessions() {}, userText: x => x, activeChildren: new Map(), activeJobs: new Map(),
+    appendText() {}, reduceEvent() {}, markPhase() {}, ensureDone() {}, markInterrupted() {}, markError() {},
+    createClient(opts) {
+      created++;
+      return fixture((req, send) => {
+        if (req.method !== 'session/prompt') return false;
+        turns.push(req.params.prompt);
+        const post = update => send({ method: 'session/update', params: { sessionId: 'native-session', update } });
+        post({ sessionUpdate: 'tool_call_update', name: 'ask_question', status: turns.length === 1 ? 'pending' : 'completed', toolCallId: 'q' });
+        post({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: turns.length === 1 ? 'Which?' : 'Result' } });
+        send({ id: req.id, result: { stopReason: 'end_turn' } });
+        return true;
+      }, opts).client;
+    },
+  });
+  t.after(async () => { await bridge.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }); });
+  const state = { meta: {} };
+  await bridge.run(origin, session, state);
+  assert.equal(state.meta.awaitingAnswer, true);
+  assert.equal(bridge.hasBackground('chat'), true);
+  for (const extra of [{ sender_id: 'other' }, { synthetic: true }, { attachments: [{ type: 'image' }] }]) {
+    await assert.rejects(bridge.run({ ...origin, ...extra }, session), e => classifyCodexFailure(e).kind === 'native_question');
+  }
+  await bridge.run({ ...origin, message_id: 'two', content: '  A \r\n' }, session);
+  assert.equal(created, 1);
+  assert.deepEqual(turns, [[{ type: 'text', text: 'question' }], [{ type: 'text', text: '  A \r\n' }]]);
 });

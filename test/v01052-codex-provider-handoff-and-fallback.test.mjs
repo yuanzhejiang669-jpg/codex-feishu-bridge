@@ -247,13 +247,17 @@ test('v0.10.52: /provider keeps already-verified out-of-catalog model without re
   assert.doesNotMatch(sent.at(-1), /不适用于目标渠道/);
 });
 
-test('v0.10.52: /provider fallback skips utility models like codex-auto-review and picks latest general model', async (t) => {
+test('v0.10.52: /provider keeps binding and suggests a general model instead of switching without consent', async (t) => {
   const { router, session, sent, probed } = makeProviderRouterHarness(t, { probeResult: 'fail' });
   await router.handleProviderCommand('chat-1', 'codexes-api', 'msg-3');
+  assert.equal(session.providerOverride, 'openai');
+  assert.equal(session.modelOverride, 'gpt-6.3-astra');
+  assert.deepEqual(probed, ['gpt-6.3-astra']);
+  assert.match(sent.at(-1), /--model gpt-6\.2-astra/);
+  await router.handleProviderCommand('chat-1', 'codexes-api --model gpt-6.2-astra', 'msg-4');
   assert.equal(session.providerOverride, 'codexes-api');
   assert.equal(session.modelOverride, 'gpt-6.2-astra');
   assert.deepEqual(probed, ['gpt-6.3-astra']);
-  assert.match(sent.at(-1), /已自动切换为 `gpt-6\.2-astra`/);
   assert.doesNotMatch(sent.at(-1), /codex-auto-review/);
 });
 

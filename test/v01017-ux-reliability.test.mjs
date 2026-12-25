@@ -201,10 +201,10 @@ test('H90-03 ACP accepts a terminal status in the first tool event and records a
   }]);
   const state = { blocks: [], meta: {}, phases: [], terminal: 'running' };
   await bridge.run({ chat_id: 'chat-1', sender_id: 'ou_1', chat_type: 'p2p', message_id: 'm1', content: 'test' }, session, state, async () => {});
-  assert.deepEqual(state.blocks.filter(b => b.tool).map(b => b.tool.status), ['error', 'error']);
+  assert.deepEqual(state.blocks.filter(b => b.tool).map(b => b.tool.status), ['failed', 'cancelled']);
 });
 
-test('Antigravity 401 auto-retry: closes stale warm client, strips error chunk, and succeeds transparently on fresh client', async (t) => {
+test('Antigravity 401 closes the stale client and resumes only on a new user input', async (t) => {
   let firstClientPrompts = 0;
   const { bridge, session, createdClients, doneCalls, errorCalls } = createStubAntigravityBridge(t, [
     async (client) => {
@@ -230,10 +230,14 @@ test('Antigravity 401 auto-retry: closes stale warm client, strips error chunk, 
   assert.equal(createdClients.length, 1);
   assert.equal(createdClients[0].closed, false, 'Turn 1 client should be parked in warm pool');
 
-  // Turn 2 reuses warm client 0 -> hits 401 -> auto-closes client 0 -> spawns client 1 -> succeeds cleanly!
+  // A 401 after dispatch must not silently create a third turn.
   const event2 = { chat_id: 'chat-1', sender_id: 'ou_1', chat_type: 'p2p', message_id: 'm2', content: 'follow up question' };
   const state2 = { blocks: [], meta: {}, phases: [], terminal: 'running' };
-  const r2 = await bridge.run(event2, session, state2, async () => {});
+  await assert.rejects(bridge.run(event2, session, state2, async () => {}), { code: 'ANTIGRAVITY_AUTH_401', retried401: false });
+  assert.equal(createdClients.length, 1, 'No implicit replay even if another client is available');
+  assert.equal(state2.inputStage, 'accepted');
+  const nextState = { blocks: [], meta: {}, phases: [], terminal: 'running' };
+  const r2 = await bridge.run({ ...event2, message_id: 'explicit-new-turn' }, session, nextState, async () => {});
   assert.equal(r2.text, '重连后正常回复');
   assert.equal(createdClients.length, 2);
   assert.equal(createdClients[0].closed, true, 'Stale 401 warm client must be closed');
@@ -241,13 +245,13 @@ test('Antigravity 401 auto-retry: closes stale warm client, strips error chunk, 
   assert.equal(createdClients[1].openCalls[0].sessionId, 'native-conv-0', 'Fresh client must resume same conversation');
   assert.match(JSON.stringify(createdClients[1].prompts[0]), /follow up question/);
   assert.equal(state2.blocks.some((b) => String(b.content || '').includes('UNAUTHENTICATED')), false, '401 chunk must be stripped from card blocks');
-  assert.equal(state2.phases.some((p) => p.phase === 'reconnecting'), true);
+  assert.equal(state2.phases.some((p) => p.phase === 'reconnecting'), false);
   assert.equal(state2.meta.upstreamRetry, undefined, 'upstreamRetry metadata cleared on success');
-  assert.equal(errorCalls.length, 0);
+  assert.equal(errorCalls.length, 1);
   assert.equal(doneCalls.length, 2);
 });
 
-test('Antigravity 401 auto-retry after tools sends continuation prompt instead of re-running original prompt', async (t) => {
+test('Antigravity 401 after tools never synthesizes a continuation prompt', async (t) => {
   const { bridge, session, createdClients } = createStubAntigravityBridge(t, [
     async (client) => {
       client.onEvent({ type: 'tool_call', update: { toolCallId: 't1', name: 'run_command', args: { cmd: 'ls' } } });
@@ -263,10 +267,15 @@ test('Antigravity 401 auto-retry after tools sends continuation prompt instead o
 
   const event = { chat_id: 'chat-1', sender_id: 'ou_1', chat_type: 'p2p', message_id: 'm1', content: 'run deployment script' };
   const state = { blocks: [], meta: {}, phases: [], terminal: 'running' };
-  const res = await bridge.run(event, session, state, async () => {});
-  assert.equal(res.text, '基于已完成工具继续回答');
+  await assert.rejects(bridge.run(event, session, state, async () => {}), { code: 'ANTIGRAVITY_AUTH_401', retried401: false });
+  assert.equal(createdClients.length, 1, 'No implicit replay even if another client is available');
+  assert.equal(state.inputStage, 'accepted');
+  assert.equal(createdClients[0].prompts.length, 1);
+  const manual = await bridge.run({ ...event, message_id: 'm2', content: '只汇报结果' }, session,
+    { blocks: [], meta: {}, phases: [], terminal: 'running' }, async () => {});
+  assert.equal(manual.text, '基于已完成工具继续回答');
   assert.equal(createdClients.length, 2);
-  assert.match(JSON.stringify(createdClients[1].prompts[0]), /不要重复执行已完成的操作/);
+  assert.match(JSON.stringify(createdClients[1].prompts[0]), /只汇报结果/);
   assert.doesNotMatch(JSON.stringify(createdClients[1].prompts[0]), /run deployment script/);
 });
 
@@ -287,11 +296,11 @@ test('Antigravity persistent 401 or non-401 ACP error fails visibly as error and
   const state = { blocks: [], meta: {}, phases: [], terminal: 'running' };
   await assert.rejects(
     bridge.run(event, session, state, async () => {}),
-    (err) => err.code === 'ANTIGRAVITY_AUTH_401' && err.engine === 'antigravity' && err.retried401 === true,
+    (err) => err.code === 'ANTIGRAVITY_AUTH_401' && err.engine === 'antigravity' && err.retried401 === false,
   );
-  assert.equal(createdClients.length, 2, 'Retries 401 exactly once');
+  assert.equal(createdClients.length, 1, 'No prompt replay on a 401');
   assert.equal(createdClients[0].closed, true);
-  assert.equal(createdClients[1].closed, true, 'Failed retry client must be closed and never parked');
+  assert.equal(createdClients[0].prompts.length, 1, 'No retry on the same client');
   assert.equal(doneCalls.length, 0, 'Must never mark 401 as done');
   assert.equal(errorCalls.length, 1);
   assert.equal(state.terminal, 'error');

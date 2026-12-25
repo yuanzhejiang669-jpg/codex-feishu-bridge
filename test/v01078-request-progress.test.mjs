@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
 import { createRequestProgress } from "../src/commands/request-progress.mjs";
+import { mockPlanRunner } from "./fixtures/plan-runner.mjs";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { askCodexSide } from "../src/codex/side-turn.mjs";
 import { sessionStamp } from "../src/commands/task-context.mjs";
@@ -43,6 +44,7 @@ function setup(t, engine = "codex") {
       return { code: 0, data: { message_id: id } };
     },
   };
+  mockPlanRunner(runtime);
   const tasks = createTaskInteractions(runtime);
   t.after(() => tasks.dispose());
   const run = (name = "/btw", rest = "PRIVATE_PROMPT") => tasks.handleCommand(owner, { name, rest });

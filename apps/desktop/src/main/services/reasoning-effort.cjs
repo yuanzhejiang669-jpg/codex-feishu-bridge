@@ -30,31 +30,24 @@ function resolveModelCapabilities({ provider = "", model = "" } = {}) {
 }
 
 const REASONING_EFFORTS = Object.freeze(reasoningRegistry().canonicalEfforts);
-const ALL_REASONING_EFFORTS = Object.freeze([
-  ...REASONING_EFFORTS,
-  ...(reasoningRegistry().extendedEfforts || []),
-]);
+const validToken = value => /^[a-z0-9][a-z0-9._-]*$/.test(value);
 
-function normalizeReasoningEffort(value, fallback = "medium") {
+function normalizeReasoningEffort(value, fallback = "") {
   const normalized = String(value || fallback).trim().toLowerCase() || fallback;
-  if (!ALL_REASONING_EFFORTS.includes(normalized)) {
-    throw new Error(`推理强度只支持：${ALL_REASONING_EFFORTS.join("、")}`);
-  }
+  if (normalized && !validToken(normalized)) throw new Error("推理强度参数格式无效");
   return normalized;
 }
 
 function resolveReasoningSelection({ provider = "", model = "", effort = "" } = {}) {
   const requestedEffort = normalizeReasoningEffort(effort);
   const result = sharedReasoningModule().mapReasoningEffort({ provider, model, effort: requestedEffort });
-  if (!result.supported) {
-    const available = sharedReasoningModule().acceptedEfforts(result.capability).join("、") || "无";
-    throw new Error(`${result.capability.name} 不支持推理强度 ${requestedEffort}；可接受请求值：${available}`);
-  }
+  // Only the native interface can tell whether a provider will accept
+  // this effort. Persist the request verbatim, not the historical estimate.
   return {
-    requestedEffort: result.requestedEffort,
-    effectiveEffort: result.effectiveEffort,
-    upstreamValue: result.upstreamValue,
-    mapped: result.mapped,
+    requestedEffort,
+    effectiveEffort: requestedEffort,
+    upstreamValue: "",
+    mapped: false,
     capabilityId: result.capability.id,
     capabilityName: result.capability.name,
     capabilityKnown: result.capability.known,

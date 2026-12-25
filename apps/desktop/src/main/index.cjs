@@ -90,6 +90,7 @@ const { createUpdaterService } = require("./services/updater.cjs");
 const { assessUpdateSupport } = require("./services/update-support.cjs");
 const { createLinuxReleaseUpdater } = require("./services/linux-release-updater.cjs");
 const {
+  inspectUpdateRecovery,
   readRecoveryMarker,
   restoreUpdateBots,
   writeRecoveryMarker,
@@ -159,7 +160,7 @@ let recoverySupervisor = null;
 let updaterService = null;
 let protocolProxyService = null;
 let proxyStoppedForQuit = false;
-let desktopSettings = { launchAtLogin: false, closeToTray: true, releaseWindowInTray: false, ownerOpenId: "", idleTimeoutMinutes: 60, error: "" };
+let desktopSettings = { launchAtLogin: false, closeToTray: true, releaseWindowInTray: false, ownerOpenId: "", idleTimeoutMinutes: 0, error: "" };
 const desktopStartup = createDesktopStartup(app);
 let providerCredentialStore = null;
 let claudeCredentialStore = null;
@@ -649,14 +650,14 @@ async function applyPendingProviderConfiguration() {
   }
 }
 
-function modelSourceOptions() {
+function modelSourceOptions(snapshot = currentState) {
   return {
     dataRoot: managedDataRoot(),
     localAppData: runtimeLocalAppData(),
     codexHomeRoot: codexHomeRoot(),
     defaultCodexHome: path.join(app.getPath("home"), ".codex"),
-    engineRoot: currentState?.engine?.engineRoot || "",
-    codexPath: currentState?.codex?.runtimePath || "",
+    engineRoot: snapshot?.engine?.engineRoot || "",
+    codexPath: snapshot?.codex?.runtimePath || "",
     envValue: (name) => process.env[name] || "",
     supervisorOptions: supervisorOptions(),
   };
@@ -896,8 +897,17 @@ function detectorScriptPath() {
 
 const COLD_CACHE_TTL_MS = 10 * 60_000;
 let coldStateCache = null;
+let stateRead = 0;
+let publishedRead = 0;
+let invalidatedThrough = 0;
+
+function invalidateColdState() {
+  invalidatedThrough = stateRead;
+  coldStateCache = null;
+}
 
 async function loadState({ force = false } = {}) {
+  const readId = ++stateRead;
   const desktopRoot = path.join(__dirname, "..", "..");
   const userHome = app.getPath("home");
   const defaultCodexHome = path.join(userHome, ".codex");
@@ -919,6 +929,7 @@ async function loadState({ force = false } = {}) {
     const claudeCapabilities = inspectClaudeCapabilities(claudeOptions());
     const antigravityCapabilities = inspectClaudeCapabilities(antigravityOptions());
     cold = {
+      revision: readId,
       at: Date.now(),
       codex,
       bridge,
@@ -932,7 +943,6 @@ async function loadState({ force = false } = {}) {
       antigravityCapabilities,
       modelSources: null,
     };
-    coldStateCache = cold;
   }
 
   const managedBots = await inspectManagedBotsAsync(managedDataRoot(), runtimeLocalAppData());
@@ -944,7 +954,7 @@ async function loadState({ force = false } = {}) {
   }
   const capabilityHomes = cold.capabilityHomes;
   const secureStorage = inspectSecureStorage(safeStorage, process.platform);
-  currentState = {
+  const nextState = {
     claude: cold.claude,
     claudeProviders: inspectClaudeProviders(managedDataRoot()),
     claudeAccounts: claudeAccountState({ dataRoot: managedDataRoot(), engineRoot: cold.engine?.engineRoot || '', env: process.env }),
@@ -984,6 +994,7 @@ async function loadState({ force = false } = {}) {
       permissionPolicy: publicPermissionPolicy(),
       dataSchema: inspectDataSchema(managedDataRoot()),
       startupError,
+      updateRecovery: inspectUpdateRecovery(managedDataRoot()),
       recovery: recoverySupervisor?.snapshot() || {},
       coordinator: operationCoordinator.snapshot(),
       workspaceFactory: readWorkspaceFactoryQueue(managedDataRoot()),
@@ -997,11 +1008,19 @@ async function loadState({ force = false } = {}) {
     },
   };
   if (!useColdCache || !cold.modelSources) {
-    cold.modelSources = await listDesktopModelSources({ ...modelSourceOptions(), managedBots });
+    cold.modelSources = await listDesktopModelSources({ ...modelSourceOptions(nextState), managedBots });
   }
-  currentState.modelSources = cold.modelSources;
-  currentState.compatibility = assessCompatibility(currentState);
-  return currentState;
+  nextState.modelSources = cold.modelSources;
+  nextState.compatibility = assessCompatibility(nextState);
+  // Publish one complete snapshot. A warm poll may finish while a fresh
+  // channel catalog is loading, but cannot overwrite the newer generation.
+  if (currentState && (cold.revision <= invalidatedThrough
+    || cold.revision < (coldStateCache?.revision || 0)
+    || (cold === coldStateCache && readId < publishedRead))) return currentState;
+  coldStateCache = cold;
+  publishedRead = readId;
+  currentState = nextState;
+  return nextState;
 }
 
 function cancelTrayWindowReleaseTimer() {
@@ -1663,6 +1682,7 @@ if (!singleInstance) {
     ));
     ipcMain.handle("desktop:apply-global-provider-removal", async (_event, input) => {
       assertStartupReady();
+      if (!input?.expectedRevision) throw new Error("缺少渠道删除预览，请重新预览后确认");
       const result = await applyGlobalProviderRemoval(input, providerManagerOptions());
       await loadState({ force: true });
       return result;
@@ -1966,7 +1986,7 @@ if (!singleInstance) {
       const codexHome = path.join(app.getPath("home"), ".codex");
       try {
         const repair = repairStaleStoreCodexConfig(codexHome);
-        if (repair?.repaired) coldStateCache = null;
+        if (repair?.repaired) invalidateColdState();
       } catch {}
       return probeMcpHealth({
         dataRoot: managedDataRoot(),
@@ -1999,7 +2019,7 @@ if (!singleInstance) {
     ipcMain.handle("desktop:android-phone-configure-mcp", async (_event, input) => {
       assertStartupReady();
       const result = configureAndroidMcp(input || {}, androidPhoneOptions());
-      coldStateCache = null;
+      invalidateColdState();
       await loadState({ force: true });
       return result;
     });

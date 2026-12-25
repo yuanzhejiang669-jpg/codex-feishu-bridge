@@ -156,10 +156,60 @@ export function resolveLarkConfigAppId(profile, options = {}) {
   }
 }
 
+// Never treat an absent preference as a request to change the CLI's model,
+// effort, permission or lifetime. Chat/rollout writer locks stay independent.
+export function nativeRunOptions(env = process.env) {
+  const measured = key => {
+    if (!String(env[key] ?? "").trim()) return 0;
+    const ms = parseDurationMs(env[key], NaN);
+    if (!Number.isSafeInteger(ms)) throw new Error(key + " 须为毫秒数或带 ms、s、m、h 的时长。");
+    return ms;
+  };
+  const positive = (key, fallback) => {
+    const raw = env[key];
+    if (raw == null || String(raw).trim() === "") return fallback;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n <= 0) throw new Error(key + " 须为正整数，留空使用原生调度。");
+    return n;
+  };
+  const maxConcurrent = positive("CODEX_FEISHU_MAX_CONCURRENT", Infinity);
+  // Legacy zero means no explicit upload override. Reject malformed limits
+  // instead of silently allowing an unlimited private-owner transfer.
+  const limit = key => String(env[key] ?? "").trim() === "0" ? undefined : positive(key);
+  for (const key of ["MAX_INLINE_VISION_IMAGES", "MAX_SINGLE_VISION_IMAGE_BYTES", "MAX_TOTAL_VISION_IMAGE_BYTES",
+    "APP_SERVER_MAX_LINE_BYTES", "CLAUDE_MAX_LINE_BYTES", "ANTIGRAVITY_MAX_LINE_BYTES"]) limit("CODEX_FEISHU_" + key);
+  const disabled = String(env.CODEX_FEISHU_DISABLE_MCP ?? "").trim().toLowerCase();
+  if (disabled && !["0", "1", "true", "false", "on", "off", "yes", "no"].includes(disabled)) {
+    throw new Error("CODEX_FEISHU_DISABLE_MCP 无法识别，请明确使用 0 或 1。");
+  }
+  return {
+    runMode: normalizeRunMode(env.CODEX_FEISHU_RUN_MODE || "app-server"),
+    codexSandbox: env.CODEX_FEISHU_SANDBOX || undefined,
+    codexApprovalPolicy: env.CODEX_FEISHU_APPROVAL_POLICY || undefined,
+    codexModel: env.CODEX_FEISHU_MODEL || "",
+    codexReasoning: env.CODEX_FEISHU_REASONING || "",
+    codexTimeoutMs: measured("CODEX_FEISHU_CODEX_TIMEOUT_MS"),
+    codexIdleTimeoutMs: measured("CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS"),
+    claudeBackgroundMaxMs: measured("CODEX_FEISHU_CLAUDE_BACKGROUND_TIMEOUT_MS"),
+    antigravityBackgroundTimeoutMs: measured("CODEX_FEISHU_ANTIGRAVITY_BACKGROUND_TIMEOUT_MS"),
+    claudeApiTimeoutMs: measured("CODEX_FEISHU_CLAUDE_API_TIMEOUT_MS"),
+    claudeUpstreamTimeoutMs: measured("CODEX_FEISHU_CLAUDE_UPSTREAM_TIMEOUT_MS"),
+    claudeUpstreamNoticeMs: parseDurationMs(env.CODEX_FEISHU_CLAUDE_UPSTREAM_NOTICE_MS, 3 * 60_000),
+    appServerPoolSize: positive("CODEX_FEISHU_APP_SERVER_POOL_SIZE", maxConcurrent),
+    disableMcp: ["1", "true", "on", "yes"].includes(disabled),
+    maxConcurrent,
+    maxPendingAttachments: limit("CODEX_FEISHU_MAX_PENDING_ATTACHMENTS"),
+    maxFileAttachmentBytes: limit("CODEX_FEISHU_MAX_FILE_ATTACHMENT_BYTES"),
+    maxFileDeliveryBytes: limit("CODEX_FEISHU_MAX_FILE_DELIVERY_BYTES"),
+    maxMediaAttachmentBytes: limit("CODEX_FEISHU_MAX_MEDIA_ATTACHMENT_BYTES"),
+  };
+}
+
 export function normalizeRunMode(value) {
   const mode = String(value || "").trim().toLowerCase();
   if (["exec", "cli"].includes(mode)) return "exec";
   if (["app-server", "appserver", "native", "native-app"].includes(mode)) return "app-server";
   if (["auto", "fallback"].includes(mode)) return "auto";
-  return "app-server";
+  if (!mode) return "app-server";
+  throw new Error("CODEX_FEISHU_RUN_MODE 无法识别，请核对 app-server、exec 或 auto。");
 }

@@ -2,8 +2,9 @@ const { writeAtomicFile } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const DEFAULT_IDLE_TIMEOUT_MINUTES = 60;
-const MAX_IDLE_TIMEOUT_MINUTES = 1440;
+const DEFAULT_IDLE_TIMEOUT_MINUTES = 0;
+// Long delays are split by the engine. Preserve exact milliseconds.
+const MAX_IDLE_TIMEOUT_MINUTES = Math.floor(Number.MAX_SAFE_INTEGER / 60_000);
 
 const DEFAULT_SETTINGS = Object.freeze({
   launchAtLogin: false,

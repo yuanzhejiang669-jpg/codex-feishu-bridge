@@ -11,11 +11,12 @@ import { createAttachmentManager } from "../src/feishu/attachments.mjs";
 import { createAttachmentIntake } from "../src/attachments/intake.mjs";
 import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
 import { createEventDispatcher } from "../src/runtime/event-dispatcher.mjs";
+import { mockPlanRunner } from "./fixtures/plan-runner.mjs";
 import { createInteractionFeatures } from "../src/runtime/interaction-features.mjs";
 import { createCommandRouter } from "../src/commands/router.mjs";
 import { parseEventCommand, prepareCardEvent } from "../src/feishu/card-content.mjs";
 import { canSkipMessageEnrich } from "../src/feishu/message-enrich.mjs";
-import { chatIdOf, messageIdOf, eventIdOf } from "../src/feishu/events.mjs";
+import { chatIdOf, deliveryKey, messageIdOf, eventIdOf } from "../src/feishu/events.mjs";
 import { createCardActionHandler } from "../src/feishu/card-actions.mjs";
 import { createAppServerProtocol } from "../src/codex/app-server-protocol.mjs";
 import { createClaudeBridge, claudeContent } from "../src/claude/bridge-runner.mjs";
@@ -47,6 +48,8 @@ const commands = { btw: "/btw ", follow: "/side ", plan: "/plan ", adjust: "/pla
   goal: "/goal ", steer: "/steer ", cron: "/cron add 每30分钟 ", ordinary: "" };
 
 function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
+  // Positive image cases model the installed ACP initialize response.
+  if (engine === "antigravity") promptCapabilities = { image: true, ...promptCapabilities };
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "cfb85-modes-"));
   const session = { id:"s85", engine, messages: [] };
   const state = { sessions:[session], current:session.id };
@@ -57,6 +60,7 @@ function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
     ownerOpenId:owner.sender_id, ownerUnionId:owner.sender_union_id, features:{cardButtons:true, cronJobs:true} };
   const send = async (_,text)=>{ sent.push(text); };
   let seq=0, ask=false, answerToken, steerFiles;
+  const nativeAnswers = [];
   const next=()=>"om_test_"+ ++seq;
   const rt = {
     CONFIG:cfg,activeCodexJobs:new Map(),activeGoalRuns:new Map(),getSession:()=>session,
@@ -108,12 +112,19 @@ function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
   const bridge=engine==="claude"?createClaudeBridge(bridgeArgs):engine==="antigravity"?createAntigravityBridge(bridgeArgs):null;
   if(bridge)rt[engine+"Bridge"]=bridge;
   (bridge||rt).askSide=async (_,opts)=>{
-    if(ask){ask=false;return JSON.stringify({question:"如何核对？",choices:["分组","逐项"]});}
+    if (ask) {
+      ask = false;
+      const choice = await opts.onQuestion([{ id: "check", question: "如何核对？", options: [{ label: "分组" }, { label: "逐项" }] }]);
+      assert.ok(choice.check.answers[0].trim());
+      nativeAnswers.push(choice.check.answers[0]);
+      return "待补充附件的草案";
+    }
     capture(opts.prompt,opts.attachments);
     return "已核对";
   };
   rt.appServerSteerParams=protocol.steerParams;
   rt.attachmentIntake=createAttachmentIntake({...rt,ackDebounceMs:60000});
+  mockPlanRunner(rt);
   const interaction=rt.interactionFeatures=createInteractionFeatures(rt);
   const tasks=interaction.tasks;
   rt.handleCronCommand=interaction.handleCronCommand;
@@ -121,7 +132,7 @@ function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
   tasks.beforeSteer=async (e,files)=>{await verifySteer(e,files);steerFiles=e.attachments;};
   const router=createCommandRouter(rt);
   const ordinary=handler.runInNewContext({...rt,bridgeRuntime:rt,stats:{events:0,commands:0},prepareCardEvent,canSkipMessageEnrich,
-    chatIdOf,messageIdOf,eventIdOf,rememberEvent:()=>false,parseEventCommand,attachSenderUnionId:async e=>e,redactSecrets:v=>v,
+    chatIdOf,messageIdOf,eventIdOf,deliveryKey,rememberEvent:()=>false,parseEventCommand,attachSenderUnionId:async e=>e,redactSecrets:v=>v,
     handleCommand:router.handleCommand,capture,rememberRecalledMessage(){},cleanupClearedDownloads(){}});
   const dispatcher=rt.eventDispatcher=createEventDispatcher({
     chatIdOf,messageIdOf,eventIdOf,log:rt.log,parseCommand:e=>parseEventCommand(e,rt.parseCommand),
@@ -169,7 +180,7 @@ function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
     assert.deepEqual(errors,[]);
     assert.ok(ok(),"missing expected dispatch: "+sent.join("|"));
   }
-  const idle=(count=0)=>until(()=>dispatcher.activeJobs===0 && dispatcher.independentJobs===count && dispatcher.pendingCount===0);
+  const idle=(count=0)=>until(()=>dispatcher.activeJobs===count && dispatcher.independentJobs===count && dispatcher.pendingCount===0);
   async function open(mode,slash=false) {
     if(mode==="steer"){
       const client={runtime:{agentCapabilities:{promptCapabilities}},steer:wire=>capture(wire[0].text,steerFiles,wire),request:async (method,p)=>{
@@ -206,7 +217,13 @@ function fixture(t, engine, { nativeFiles, promptCapabilities } = {}) {
       emit("/cron run "+jobs[0].id,"text");await idle();
     }
   }
-  return {open,finish,emit,idle,until,fill,click,button,store,calls,downloads,recalled,cards,sent,errors,rawByContent,
+  function literal(mode, text) {
+    if (mode !== "answer") return text;
+    assert.equal(nativeAnswers.length, 1);
+    assert.equal(text, "", "the later attachment turn must not repeat the answer");
+    return nativeAnswers[0];
+  }
+  return {open,finish,emit,idle,until,fill,click,button,store,calls,downloads,recalled,cards,sent,errors,rawByContent,literal,
     command:mode=>mode==="answer"?"/plan answer "+answerToken+" ":commands[mode]};
 }
 
@@ -225,7 +242,7 @@ for(const engine of ["codex","claude","antigravity"]) {
       await f.finish(mode, false);
       assert.equal(f.calls.length, 1, f.sent.join("|"));
       const [{ text, files, blocks }] = f.calls;
-      assert.ok(text.includes(question));
+      assert.ok(f.literal(mode,text).includes(question));
       assert.deepEqual(Array.from(files, file => fs.readFileSync(file.path)), [...nativeFiles.values()]);
       const raw = blocks.filter(b => ["audio", "resource", "document"].includes(b.type))
         .map(b => Buffer.from(b.source?.data || b.resource?.blob || b.data || b.url.split(",")[1], "base64"));
@@ -249,7 +266,7 @@ for(const engine of ["codex","claude","antigravity"]) {
       await f.finish(mode, false);
       assert.equal(f.calls.length, 1, f.sent.join("|"));
       const [{ text, files, blocks }] = f.calls;
-      assert.ok(text.includes(question));
+      assert.ok(f.literal(mode,text).includes(question));
       assert.ok(!text.includes(sentinel));
       assert.equal(files.length, 4);
       assert.deepEqual(Array.from(files).slice(0, 3).map(f => fs.readFileSync(f.path)), [...nativeFiles.values()]);
@@ -279,7 +296,7 @@ for(const engine of ["codex","claude","antigravity"]) {
       assert.equal(f.calls.length, 1, f.sent.join("|"));
       assert.equal(f.downloads.length, 13);
       const [{ text, files, blocks }] = f.calls;
-      assert.ok(text.includes(question));
+      assert.ok(f.literal(mode,text).includes(question));
       assert.doesNotMatch(text, /!\[Image\]\(img_|图片附件降级保留/);
       assert.equal(new Set(files.map(file => file.path)).size, 13);
       assert.equal(blocks.filter(b => ["image", "localImage"].includes(b.type)).length, 13);
@@ -329,13 +346,13 @@ for(const engine of ["codex","claude","antigravity"]) {
         assert.equal(f.store.cleanup(chat).length,0,info);
         assert.deepEqual(f.downloads.slice().sort(),keys.slice().sort(),info);
         const {text,files,blocks}=f.calls[0];
-        assert.ok(text.includes(question),JSON.stringify(text).slice(-600));
+        assert.ok(f.literal(mode,text).includes(question),JSON.stringify(text).slice(-600));
         assert.doesNotMatch(text,/\[Rich text message\]|!\[Image\]\(img_|<file key=|img_cover/);
         assert.deepEqual(Array.from(files,f=>f.type),types);
         // Cron persists only local relative paths, not Feishu keys.
         if(mode!=="cron")assert.deepEqual(Array.from(files,f=>f.fileKey),keys);
         assert.equal(blocks.filter(b=>["image","localImage"].includes(b.type)).length,2,info);
-        assert.ok(blocks.some(b=>b.type==="text" && b.text.includes(question)),info);
+        assert.equal(blocks.some(b=>b.type==="text" && b.text.includes(question)), mode!=="answer",info);
         const nonImages=Array.from(files).filter(x=>x.type!=="image");
         if(engine==="antigravity"){
           const links=blocks.filter(b=>b.type==="resource_link");
@@ -376,7 +393,7 @@ for (const engine of ["codex", "claude", "antigravity"]) {
         await f.finish(mode, false);
         assert.equal(f.calls.length, 1, f.sent.join(" / "));
         const { text, files, blocks } = f.calls[0];
-        assert.match(text, /示例问题/);
+        assert.match(f.literal(mode,text), /示例问题/);
         assert.doesNotMatch(text, /!\[Image\]\(img_|\[Rich text message\]|<file key/);
         assert.equal(f.downloads.length, 6);
         assert.equal(new Set(f.downloads).size, 6);

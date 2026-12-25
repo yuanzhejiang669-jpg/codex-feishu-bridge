@@ -96,7 +96,7 @@ test("v0.10.62: downloadImageAttachments adds real image extension from magic by
   assert.deepEqual(claudeImages.map((b) => b.source.media_type), ["image/jpeg", "image/png", "image/webp"]);
 
   // Antigravity emits native ACP image blocks with accurate mimeType
-  const agBlocks = antigravityContent("看这三张图", attachments);
+  const agBlocks = antigravityContent("看这三张图", attachments, { promptCapabilities: { image: true } });
   const agImages = agBlocks.filter((b) => b.type === "image");
   assert.equal(agImages.length, 3);
   assert.deepEqual(agImages.map((b) => b.mimeType), ["image/jpeg", "image/png", "image/webp"]);

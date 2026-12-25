@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   antigravityTranscriptPath,
   buildCrossProviderHandoff,
+  handoffMessages,
   extractPlainTurnsFromAntigravityTranscript,
   extractPlainTurnsFromClaudeTranscript,
   extractPlainTurnsFromCodexRollout,
@@ -20,6 +21,27 @@ import { createSharedClaudeSessionStore } from '../src/claude/shared-sessions.mj
 import { createClaudeBridge } from '../src/claude/bridge-runner.mjs';
 import { createAntigravityBridge } from '../src/antigravity/bridge-runner.mjs';
 import { createSessionInventory } from '../src/sessions/inventory.mjs';
+
+test('current and failed requests are absent from handoffs, equal past messages remain', () => {
+  const inventory = createSessionInventory({ CONFIG: {}, saveSessions() {} });
+  const session = inventory.createSessionData('handoff');
+  const accept = inventory.appendHistory(session, 'user', 'repeat', { awaitAcceptance: true });
+  assert.equal(buildCrossProviderHandoff(session), null);
+  accept();
+  inventory.appendHistory(session, 'assistant', 'returned');
+  inventory.appendHistory(session, 'user', 'never sent', { awaitAcceptance: true });
+  const acceptNext = inventory.appendHistory(session, 'user', 'repeat', { awaitAcceptance: true });
+  const afterRestart = inventory.normalizeSessionData(JSON.parse(JSON.stringify(session)));
+  assert.equal(handoffMessages(afterRestart).length, 2);
+  const payload = prependProviderHandoff('repeat', buildCrossProviderHandoff(afterRestart));
+  assert.equal(payload.match(/repeat/g).length, 2);
+  assert.doesNotMatch(payload, /never sent/);
+  acceptNext();
+  assert.equal(handoffMessages(session).length, 3);
+  const legacy = normalizePendingProviderHandoff({ text: '[跨渠道会话上下文承接]\n本飞书会话刚从渠道 old (local@example.test) 切换至 new。\n以下为切换前的历史纯文本对话摘录。\n[用户]\n原文' });
+  assert.doesNotMatch(legacy.text, /local@example/);
+  assert.ok(legacy.text.endsWith('[用户]\n原文'));
+});
 
 function makeTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -47,8 +69,9 @@ test('context-handoff builds clean plain-text handoff, preserves initialGoal, an
   });
   assert.ok(handoff);
   assert.equal(handoff.sourceKind, 'session-messages');
-  assert.match(handoff.text, /codexes-api/);
-  assert.match(handoff.text, /openai \(openai-demo@example\.com\)/);
+  assert.equal(handoff.fromProvider, 'codexes-api');
+  assert.equal(handoff.toAccount, 'openai-demo@example.com');
+  assert.doesNotMatch(handoff.text, /codexes-api|openai-demo@example\.com|工具权限与会话目标保持不变/);
   assert.match(handoff.text, /Build the v0\.10\.36 upgrade cleanly/);
   assert.match(handoff.text, /turn-45-payload/);
   assert.doesNotMatch(handoff.text, /turn-5-payload/);
@@ -216,7 +239,7 @@ test('shared-sessions allows migrating homeField during cross-provider unbind an
   assert.match(reloaded.pendingProviderHandoff.text, /sidebar result/);
 });
 
-test('Claude bridge performs clean cross-provider handoff, A->B->A restore, /list lineage collapse, and signature-error recovery', async (t) => {
+test('Claude bridge performs clean cross-provider handoff, A->B->A restore, /list lineage collapse, and no implicit replay after a signature error', async (t) => {
   const dir = makeTempDir(t, 'cfb-claude-handoff-');
   const claudeHome = path.join(dir, 'claude-home');
   const desktopHome = path.join(dir, 'desktop-claude');
@@ -317,22 +340,22 @@ test('Claude bridge performs clean cross-provider handoff, A->B->A restore, /lis
   const baseEvent = { chat_id: 'chat-1', chat_type: 'p2p', sender_id: 'ou_owner', message_id: 'm1' };
 
   // 1. Switch prov-a -> prov-b -> prov-c before speaking (preserves A context, targets C)
-  await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'prov-b' });
+  await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'prov-b --model claude-b' });
   assert.equal(session.claudeSessionId, '');
   assert.ok(session.pendingProviderHandoff);
   assert.equal(session.pendingProviderHandoff.fromProvider, 'prov-a');
-  await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'prov-c' });
+  await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'prov-c --model claude-c' });
   assert.equal(session.pendingProviderHandoff.fromProvider, 'prov-a');
   assert.equal(session.pendingProviderHandoff.toProvider, 'prov-c');
 
   // 2. Switch back prov-c -> prov-a before speaking (lossless restore)
-  await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'prov-a' });
+  await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'prov-a --model claude-a' });
   assert.equal(session.claudeSessionId, oldNativeId);
   assert.equal(session.pendingProviderHandoff, null);
-  assert.match(replies.at(-1), /无损恢复原生会话/);
+  assert.match(replies.at(-1), /恢复原生会话绑定.*续接确认/);
 
   // 3. Switch prov-a -> prov-b and send a real turn -> resume:false + handoff injected, then consumed
-  await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'prov-b' });
+  await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'prov-b --model claude-b' });
   assert.equal(session.claudeSessionId, '');
   assert.equal(session.claudeSessionLineage.length, 1);
 
@@ -349,16 +372,20 @@ test('Claude bridge performs clean cross-provider handoff, A->B->A restore, /lis
   assert.equal(session.claudeSessionProvider, 'prov-b');
   assert.ok(session.claudeSessionId);
 
-  // 4. Legacy session encountering Invalid signature auto-recovers once on a clean session
+  // 4. A post-dispatch signature error cannot justify re-running a task in another session.
   failOnceWithSignature = true;
   const previousBId = session.claudeSessionId;
-  const recovered = await bridge.run({ ...baseEvent, content: 'Retry after signature error' }, session, null, null);
+  await assert.rejects(bridge.run({ ...baseEvent, content: 'Retry after signature error' }, session, null, null),
+    /Invalid .signature/);
+  assert.equal(clientCalls.length, 2);
+  assert.equal(clientCalls[1].opts.resume, true);
+  assert.equal(session.claudeSessionId, previousBId);
+  const recovered = await bridge.run({ ...baseEvent, message_id: 'm3', content: 'explicit follow-up' }, session, null, null);
   assert.equal(recovered.text, 'ok-reply');
   assert.equal(clientCalls.length, 3);
-  assert.equal(clientCalls[1].opts.resume, true);
-  assert.equal(clientCalls[2].opts.resume, false);
-  assert.notEqual(session.claudeSessionId, previousBId);
-  assert.match(clientCalls[2].payload[0].text, /Alpha conclusion/);
+  assert.equal(clientCalls[2].opts.resume, true);
+  assert.equal(session.claudeSessionId, previousBId);
+  assert.equal(clientCalls[2].payload[0].text, 'explicit follow-up');
 });
 
 test('Antigravity bridge allows mid-session /provider switching with transcript fallback, A->B->A restore, and /list collapse', async (t) => {
@@ -472,7 +499,7 @@ test('Antigravity bridge allows mid-session /provider switching with transcript 
   assert.equal(session.antigravityHome, desktopGemini);
   assert.equal(session.antigravityAppDataDir, 'antigravity');
   assert.equal(session.pendingProviderHandoff, null);
-  assert.match(replies.at(-1), /无损恢复原生会话/);
+  assert.match(replies.at(-1), /恢复原生会话绑定.*续接确认/);
 
   // 3. Switch to gemini-api-1 again and send a turn -> opens clean session (sessionId === '') and injects handoff once
   await bridge.handleCommand(baseEvent, { name: '/provider', rest: 'gemini-api-1' });

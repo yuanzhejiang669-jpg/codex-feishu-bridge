@@ -8,7 +8,7 @@ import { createAntigravityBridge, detectAntigravityResultError } from '../src/an
 import { createLarkClient, isTransientLarkError } from '../src/feishu/lark-cli.mjs';
 import { splitText } from '../src/feishu/cards/primitives.mjs';
 
-function createStubBridge(t, clientHandlers, { errorStallMs = 60 } = {}) {
+function createStubBridge(t, clientHandlers, { errorStallMs = 60, sendMarkdown = async () => {}, isOwnerDm } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cfb-v01024-agy-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
@@ -63,7 +63,7 @@ function createStubBridge(t, clientHandlers, { errorStallMs = 60 } = {}) {
     resetSession: () => session,
     saveSessions: () => {},
     userText: (c) => String(c || ''),
-    sendMarkdown: async () => {},
+    sendMarkdown, isOwnerDm,
     activeChildren,
     activeJobs,
     appendText: (state, text) => {
@@ -164,7 +164,28 @@ test('v0.10.24: detectAntigravityResultError supports both plain U+26A0 and emoj
   assert.equal(detectAntigravityResultError('\u26A0\uFE0F 注意：不要修改系统分区。'), null);
 });
 
-test('v0.10.24: streaming 401 deadlock breaks after stall window, closes hung client without USER_STOP, strips error chunk, and auto-retries cleanly', async (t) => {
+test('ACP first foreground client shows the pending native approval and handles withdrawal', async t => {
+  const state = { blocks: [], meta: {}, phases: [], terminal: 'running' };
+  const signal = new AbortController();
+  const event = { chat_id: 'chat-1', sender_id: 'ou_1', chat_type: 'p2p', message_id: 'm1', content: 'test' };
+  let ticket;
+  const { bridge, session } = createStubBridge(t, [async c => {
+    const answer = c.onPermission({ signal: signal.signal, sessionId: c.sessionId, toolCall: { name: 'read_file', rawInput: { path: 'example' } } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(ticket);
+    assert.equal(state.pendingNativePrompts, 1);
+    signal.abort();
+    assert.equal(await answer, false);
+    assert.equal(state.pendingNativePrompts, 0);
+    c.onEvent({ type: 'permission_unavailable', sessionId: c.sessionId });
+    return { stopReason: 'end_turn', text: 'complete' };
+  }], { isOwnerDm: () => true, sendMarkdown: async (_, text) => { ticket = text.match(/\/approve (\w+)/)?.[1]; } });
+  await bridge.run(event, session, state, async () => {});
+  assert.match(state.meta.approvalNotice, /单次授权/);
+  await bridge.close();
+});
+
+test('v0.10.24: streaming 401 deadlock breaks after stall window, closes hung client without USER_STOP, strips error chunk, and waits for a separate input', async (t) => {
   const { bridge, session, createdClients, doneCalls, errorCalls } = createStubBridge(t, [
     async (client) => new Promise((_resolve, reject) => {
       client.pendingReject = reject;
@@ -182,8 +203,11 @@ test('v0.10.24: streaming 401 deadlock breaks after stall window, closes hung cl
 
   const event = { chat_id: 'chat-1', sender_id: 'ou_1', chat_type: 'p2p', message_id: 'm1', content: '搞好了吗' };
   const state = { blocks: [], meta: {}, phases: [], terminal: 'running' };
-  const result = await bridge.run(event, session, state, async () => {});
-
+  await assert.rejects(bridge.run(event, session, state, async () => {}), { code: 'ANTIGRAVITY_AUTH_401', retried401: false });
+  assert.equal(createdClients.length, 1, 'No implicit replay even if another client is available');
+  assert.equal(state.inputStage, 'accepted');
+  const nextState = { blocks: [], meta: {}, phases: [], terminal: 'running' };
+  const result = await bridge.run({ ...event, message_id: 'explicit-new-turn' }, session, nextState, async () => {});
   assert.equal(result.text, '自动重连后回复成功');
   assert.equal(createdClients.length, 2);
   assert.equal(createdClients[0].stopped, false, 'Error-stall recovery must NOT mark client.stopped (reserved for USER_STOP)');
@@ -193,13 +217,13 @@ test('v0.10.24: streaming 401 deadlock breaks after stall window, closes hung cl
   assert.equal(createdClients[1].openCalls[0].sessionId, 'native-conv-0');
   assert.match(JSON.stringify(createdClients[1].prompts[0]), /搞好了吗/);
   assert.equal(state.blocks.some((b) => String(b.content || '').includes('UNAUTHENTICATED')), false, 'Stalled 401 chunk must be stripped');
-  assert.equal(state.phases.some((p) => p.phase === 'reconnecting'), true);
+  assert.equal(state.phases.some((p) => p.phase === 'reconnecting'), false);
   assert.equal(state.meta.upstreamRetry, undefined);
-  assert.equal(errorCalls.length, 0);
+  assert.equal(errorCalls.length, 1);
   assert.equal(doneCalls.length, 1);
 });
 
-test('v0.10.24: streaming 401 deadlock after tool execution retries with continuation prompt instead of repeating tools', async (t) => {
+test('v0.10.24: streaming 401 deadlock after tool execution does not submit another request', async (t) => {
   const { bridge, session, createdClients } = createStubBridge(t, [
     async (client) => new Promise(() => {
       // Even a client whose prompt() ignores fail() completely must still unblock via stall race!
@@ -214,12 +238,16 @@ test('v0.10.24: streaming 401 deadlock after tool execution retries with continu
 
   const event = { chat_id: 'chat-1', sender_id: 'ou_1', chat_type: 'p2p', message_id: 'm2', content: '执行发布' };
   const state = { blocks: [], meta: {}, phases: [], terminal: 'running' };
-  const result = await bridge.run(event, session, state, async () => {});
-
+  await assert.rejects(bridge.run(event, session, state, async () => {}), { code: 'ANTIGRAVITY_AUTH_401', retried401: false });
+  assert.equal(createdClients.length, 1, 'No implicit replay even if another client is available');
+  assert.equal(state.inputStage, 'accepted');
+  assert.equal(createdClients[0].prompts.length, 1);
+  const result = await bridge.run({ ...event, message_id: 'm3', content: '只汇报结果' }, session,
+    { blocks: [], meta: {}, phases: [], terminal: 'running' }, async () => {});
   assert.equal(result.text, '继续汇报部署结果');
   assert.equal(createdClients.length, 2);
   assert.equal(createdClients[0].closed, true);
-  assert.match(JSON.stringify(createdClients[1].prompts[0]), /不要重复执行已完成的操作/);
+  assert.match(JSON.stringify(createdClients[1].prompts[0]), /只汇报结果/);
   assert.doesNotMatch(JSON.stringify(createdClients[1].prompts[0]), /执行发布/);
 });
 
@@ -239,11 +267,11 @@ test('v0.10.24: persistent 401 deadlock and non-401 deadlock fail fast with stru
   const state1 = { blocks: [], meta: {}, phases: [], terminal: 'running' };
   await assert.rejects(
     persistent.bridge.run(event, persistent.session, state1, async () => {}),
-    (err) => err.code === 'ANTIGRAVITY_AUTH_401' && err.engine === 'antigravity' && err.retried401 === true,
+    (err) => err.code === 'ANTIGRAVITY_AUTH_401' && err.engine === 'antigravity' && err.retried401 === false,
   );
-  assert.equal(persistent.createdClients.length, 2);
+  assert.equal(persistent.createdClients.length, 1);
   assert.equal(persistent.createdClients[0].closed, true);
-  assert.equal(persistent.createdClients[1].closed, true);
+  assert.equal(persistent.createdClients[0].prompts.length, 1);
   assert.equal(persistent.doneCalls.length, 0);
   assert.equal(persistent.errorCalls.length, 1);
   assert.equal(state1.terminal, 'error');

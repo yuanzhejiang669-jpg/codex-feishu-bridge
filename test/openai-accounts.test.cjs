@@ -131,6 +131,7 @@ test("real /provider handler persists account selection independently in two con
     applyDefaults: defaults => { for (const pair of Object.entries(defaults.values)) writes.push(pair); accounts.setDefaultAccount(context.CONFIG.codexHome, defaults.account); },
     restoreDefaults: () => {},
   });
+  context.nativeOptions = require("../src/config/native-options.cjs");
   const handler = vm.runInNewContext(`(${sourceFunction("handleProviderCommand")})`, context);
   await handler("one", a.alias, "m1"); await handler("two", b.alias, "m2");
   assert.equal(sessions.one.openaiAccountOverride, a.alias); assert.equal(sessions.two.openaiAccountOverride, b.alias); assert.equal(writes.length, 0);

@@ -5,6 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { createCardActionHandler, parseRunButtonAction } from "../src/feishu/card-actions.mjs";
+import { mockPlanRunner } from "./fixtures/plan-runner.mjs";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { createCommandRouter } from "../src/commands/router.mjs";
 import { createChangeCollector, parseChanges, gitChanges, changeText } from "../src/commands/changes.mjs";
@@ -57,9 +58,11 @@ function fixture(t, engine = "codex") {
       assert.equal(data.receive_id, cid);
       assert.ok(Buffer.byteLength(data.content) <= 28000);
       f.cards.push(JSON.parse(data.content));
+      return { code: 0 };
     },
     log() {},
   };
+  mockPlanRunner(rt);
   const tasks = f.tasks = createTaskInteractions(rt, {
     now: () => tick,
     enqueueSynthetic: options => f.queued.push(buildSyntheticEvent(options)),
@@ -168,7 +171,8 @@ for (const engine of engines) {
     assert.ok(f.tasks.matches(f.queued[0], f.session));
     f.settings.provider = "other";
     assert.equal(f.tasks.matches(f.queued[0], f.session), false);
-    assert.match(JSON.parse(f.queued[0].content).text, /课题/);
+    assert.equal(JSON.parse(f.queued[0].content).text, "确认执行");
+    assert.equal(f.questions[0].prompt, "为课题做一份报告");
   });
 
   test(engine + " H84-09 repeated plan edits and confirmation keep every literal user block in order", async t => {
@@ -185,14 +189,9 @@ for (const engine of engines) {
     const last = f.questions.at(-1);
     await f.click(button(f.cards.at(-1).body.elements, "确认执行"));
     assert.equal(f.queued.length, 1);
-    for (const text of [last.prompt, last.inheritedPrompt, JSON.parse(f.queued[0].content).text]) {
-      let offset = 0;
-      for (const value of inputs) {
-        const index = text.indexOf(value, offset);
-        assert.ok(index >= offset, "missing or reordered original / revision");
-        offset = index + value.length;
-      }
-    }
+    assert.deepEqual(f.questions.map(q => q.prompt), inputs);
+    assert.equal(last.inheritedPrompt, undefined);
+    assert.equal(JSON.parse(f.queued[0].content).text, "确认执行");
   });
 
   test(engine + " · fork keeps files shared without copying parent delete targets or the goal", async t => {
@@ -244,7 +243,8 @@ test("H84-09 huge plans keep actionable previews, full inspection and the exact 
   assert.equal(f.queued.length, 0);
   await f.click(button(card.body.elements, "确认执行"));
   const text = JSON.parse(f.queued[0].content).text;
-  assert.ok(text.includes(request) && text.includes(plan));
+  assert.equal(f.questions[0].prompt, request);
+  assert.equal(text, "确认执行");
 });
 
 test("H84-10 a native length rejection offers a one-shot private send, preserving literal slash text", async t => {
@@ -440,7 +440,8 @@ for (const engine of ["codex", "claude", "antigravity"]) {
     const confirm = button(f.cards.at(-1).body.elements, "确认执行");
     assert.ok(!JSON.stringify(confirm).includes(text));
     await f.click(confirm);
-    assert.ok(JSON.parse(f.queued.at(-1).content).text.includes(text));
+    assert.equal(f.questions.at(-1).prompt, text);
+    assert.equal(JSON.parse(f.queued.at(-1).content).text, "确认执行");
   });
 }
 
@@ -496,7 +497,7 @@ test("model quota and context stay distinct; unknown balances never turn into 0"
   assert.notEqual(sessionStamp(s, { model: "a" }), sessionStamp(s, { model: "b" }));
 });
 
-test("Codex planning is explicitly ephemeral with no tool roots; Claude fork has a fresh session id", async () => {
+test("Codex passive previews are ephemeral, plan cannot enter that route, Claude forks have fresh ids", async () => {
   const calls = [];
   const cli = { request: async (method, params) => {
     calls.push({ method, params });
@@ -504,16 +505,18 @@ test("Codex planning is explicitly ephemeral with no tool roots; Claude fork has
   }};
   const notifications = [
     { method: "item/completed", params: { threadId: "other", item: { type: "agentMessage", text: "Do not mix" } } },
-    { method: "item/completed", params: { threadId: "s", item: { type: "plan", text: "plan contents" } } },
+    { method: "item/completed", params: { threadId: "s", item: { type: "agentMessage", text: "visible contents" } } },
     { method: "turn/completed", params: { threadId: "s", turn: { id: "t", status: "completed" } } },
   ];
   cli.nextNotification = () => notifications.shift();
-  assert.equal(await askCodexSide(cli, { kind: "plan", model: "m", provider: "test", prompt: "Question" }), "plan contents");
+  await assert.rejects(askCodexSide(cli, { kind: "plan", model: "m", provider: "test", prompt: "Question" }), { code: "PLAN_MODE" });
+  assert.equal(calls.length, 0);
+  assert.equal(await askCodexSide(cli, { kind: "explain", model: "m", provider: "test", prompt: "Question" }), "visible contents");
   const start = calls[0].params;
   assert.equal(start.ephemeral, true);
   assert.equal(start.isolatedDynamicTools, true);
   assert.deepEqual([start.dynamicTools, start.environments, start.selectedCapabilityRoots], [[], [], []]);
-  assert.equal(calls[1].params.collaborationMode.mode, "plan");
+  assert.equal(calls[1].params.collaborationMode, undefined);
   const forkFrom = randomUUID(), sessionId = randomUUID();
   const args = claudeArguments({ model: "test", forkFrom, sessionId });
   assert.ok(args.includes("--fork-session"));
@@ -596,24 +599,28 @@ test("H74-01 replacement plan is invalidated by cancel, and a consumed text form
   assert.equal(f.queued.length, 0);
 });
 
-test("H74-02 all engines can issue a structured choice without tool permission, then only the agreed plan is executable", async t => {
+test("H74-02 a native question can collect a choice without granting tools or starting another plan turn", async t => {
   for (const engine of engines) {
     const f = fixture(t, engine);
     let count = 0;
-    f.service = async ({ prompt }) => {
-      if (++count === 1) return JSON.stringify({ question:"准备几页？", choices:["十页","六页"] });
-      assert.ok(prompt.includes("用户选择\n六页"));
+    f.service = async ({ prompt, inheritedPrompt, onQuestion }) => {
+      count++;
+      assert.equal(inheritedPrompt, undefined);
+      assert.equal(prompt, "论文汇报");
+      const response = await onQuestion([{ id: "length", question: "准备几页？",
+        options: [{ label: "十页" }, { label: "六页" }] }]);
+      assert.deepEqual(response.length, { answers: ["六页"] });
       return "汇报共六页。";
     };
     const p = f.cmd("/plan 论文汇报");
     await new Promise(resolve => setImmediate(resolve));
     await f.click(button(f.cards.at(-1).body.elements, "选项 2"));
     await p;
-    assert.equal(count, 2);
+    assert.equal(count, 1);
     assert.equal(f.queued.length, 0);
     await f.click(button(f.cards.at(-1).body.elements, "确认执行"));
     assert.equal(f.queued.length, 1);
-    assert.match(JSON.parse(f.queued[0].content).text, /共六页/);
+    assert.equal(JSON.parse(f.queued[0].content).text, "确认执行");
   }
 });
 

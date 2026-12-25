@@ -1,4 +1,5 @@
 import { api, escapeHtml, formatIpcError } from "../ipc.js";
+import { CODEX_HINTS, effortOptions, lookupClaudeEfforts, updateEffortSelectOptions } from "../effort-options.js";
 import { engineLabel, store } from "../state.js";
 import { openConfirmModal } from "./confirm-modal.js";
 import { showToast } from "./toast.js";
@@ -94,8 +95,8 @@ function defaultBatchValues(engine, state) {
       baseIndex: 1,
       providerId: provider?.id || "",
       model: provider?.model || "",
-      reasoning: provider?.effort || "high",
-      permissionMode: "bypassPermissions",
+      reasoning: provider?.effort || "",
+      permissionMode: "",
     };
   }
   if (engine === "antigravity") {
@@ -110,7 +111,7 @@ function defaultBatchValues(engine, state) {
       providerId: provider?.id || "official",
       model: provider?.model || "",
       reasoning: provider?.effort || "",
-      permissionMode: "always-proceed",
+      permissionMode: "",
     };
   }
   const provider = state?.providerCatalog?.providers?.[0];
@@ -122,9 +123,9 @@ function defaultBatchValues(engine, state) {
     count: 4,
     baseIndex: 1,
     providerId: provider?.id || "",
-    model: state?.providerCatalog?.selectedModel || "gpt-5.6-sol",
-    reasoning: "high",
-    permissionMode: "danger-full-access",
+    model: state?.providerCatalog?.selectedModel || "",
+    reasoning: "",
+    permissionMode: "",
   };
 }
 
@@ -150,7 +151,7 @@ function renderEnginePicker() {
 }
 
 function renderProviderFieldsForEngine(engine, state, defaults = {}) {
-  const efforts = ["low", "medium", "high", "xhigh", "max"];
+  const efforts = ["none", "low", "medium", "high", "xhigh", "max"];
   if (engine === "claude") {
     const allClaude = state?.claudeProviders?.allProviders || [
       ...(state?.claudeProviders?.officialAccounts || []),
@@ -160,7 +161,7 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
     const selectedId = defaults.providerId || providers[0]?.id || "";
     const selectedProv = providers.find((item) => item.id === selectedId) || providers[0];
     const model = defaults.model ?? selectedProv?.model ?? "";
-    const reasoning = defaults.reasoning || selectedProv?.effort || "high";
+    const reasoning = defaults.reasoning ?? selectedProv?.effort ?? "";
     const models = Array.isArray(selectedProv?.models) ? selectedProv.models : [];
     return `
       <div class="field">
@@ -170,20 +171,25 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
         </select>
       </div>
       <div class="field">
-        <label for="wiz-model">默认模型 <span class="req-mark">*</span></label>
-        <input class="input" id="wiz-model" name="model" list="wiz-claude-model-list" value="${escapeHtml(model)}" required placeholder="例如 claude-opus-5-5 或 opus" />
+        <label for="wiz-model">默认模型（官方账号可留空）</label>
+        <input class="input" id="wiz-model" name="model" list="wiz-claude-model-list" value="${escapeHtml(model)}" placeholder="官方账号留空使用原生设置" />
         <datalist id="wiz-claude-model-list">${models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}</datalist>
       </div>
       <div class="field">
         <label for="wiz-reasoning">默认思考强度</label>
         <select class="select" id="wiz-reasoning" name="reasoning">
-          ${efforts.map((effort) => `<option value="${effort}" ${effort === reasoning ? "selected" : ""}>${effort}</option>`).join("")}
+          ${effortOptions(lookupClaudeEfforts(model, selectedProv?.modelCapabilities), reasoning)}
         </select>
       </div>
       <div class="field">
-        <label for="wiz-perm">权限模式（默认完全授权）</label>
+        <label for="wiz-perm">权限模式</label>
         <select class="select" id="wiz-perm" name="permissionMode">
-          <option value="bypassPermissions" selected>完全授权（bypassPermissions）</option>
+          <option value="" selected>沿用 Claude Code 设置</option>
+          <option value="acceptEdits">允许编辑（acceptEdits）</option>
+          <option value="auto">原生自动审批（需 CLI 支持）</option>
+          <option value="plan">规划模式（plan）</option>
+          <option value="dontAsk">拒绝需审批的操作（dontAsk）</option>
+          <option value="bypassPermissions">完全授权（bypassPermissions）</option>
           <option value="manual">交互审批（manual）</option>
         </select>
       </div>
@@ -208,14 +214,15 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
       <div class="field">
         <label for="wiz-reasoning">默认思考强度（可选）</label>
         <select class="select" id="wiz-reasoning" name="reasoning">
-          <option value="" ${!reasoning ? "selected" : ""}>原生默认</option>
-          ${efforts.map((effort) => `<option value="${effort}" ${effort === reasoning ? "selected" : ""}>${effort}</option>`).join("")}
+          ${effortOptions(efforts, reasoning)}
         </select>
       </div>
       <div class="field">
-        <label for="wiz-perm">权限模式（默认完全授权）</label>
+        <label for="wiz-perm">权限模式</label>
         <select class="select" id="wiz-perm" name="permissionMode">
-          <option value="always-proceed" selected>完全授权（always-proceed）</option>
+          <option value="" selected>沿用 Antigravity 设置</option>
+          <option value="auto">原生自动审批（需 CLI 支持）</option>
+          <option value="always-proceed">完全授权（always-proceed）</option>
           <option value="default">交互审批（default）</option>
           <option value="accept-edits">自动接受编辑（accept-edits）</option>
           <option value="plan">只规划（plan）</option>
@@ -241,7 +248,7 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
       <div class="field">
         <label for="wiz-reasoning">默认思考强度</label>
         <select class="select" id="wiz-reasoning" name="reasoning">
-          ${efforts.map((effort) => `<option value="${effort}" ${effort === (defaults.reasoning || "high") ? "selected" : ""}>${effort}</option>`).join("")}
+          ${effortOptions(CODEX_HINTS, defaults.reasoning)}
         </select>
       </div>
     `;
@@ -255,7 +262,7 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
         <option value="global">继承全局 Codex 配置（~/.codex）</option>
         ${spaces.map((sp) => `<option value="space:${escapeHtml(sp.bots?.[0]?.name || "")}">加入已有隔离空间：${escapeHtml(sp.spaceName)}</option>`).join("")}
       </select>
-      <span class="field-hint">Codex 默认采用完全授权沙箱策略，可选继承全局配置或已有隔离空间。</span>
+      <span class="field-hint">Codex 使用所选工作区的原生沙箱与审批配置。Bot 启动参数优先。</span>
     </div>
   `;
 }
@@ -473,13 +480,13 @@ function collectSinglePayload(form) {
   } else if (selectedEngine === "claude") {
     payload.providerId = String(raw.providerId || "").trim();
     payload.model = String(raw.model || "").trim();
-    payload.reasoning = String(raw.reasoning || "high").trim();
-    payload.permissionMode = String(raw.permissionMode || "bypassPermissions").trim();
+    payload.reasoning = String(raw.reasoning || "").trim();
+    payload.permissionMode = String(raw.permissionMode || "").trim();
   } else {
     payload.providerId = String(raw.providerId || "official").trim();
     payload.model = String(raw.model || "").trim();
     payload.reasoning = String(raw.reasoning || "").trim();
-    payload.permissionMode = String(raw.permissionMode || "always-proceed").trim();
+    payload.permissionMode = String(raw.permissionMode || "").trim();
   }
   return { payload, credentials: { appId: String(raw.appId || "").trim(), appSecret: String(raw.appSecret || "").trim() } };
 }
@@ -594,7 +601,8 @@ export function renderCreateWizard() {
       ];
       const prov = allClaude.find((p) => p.id === wizProv.value);
       if (prov) {
-        if (wizModel) wizModel.value = prov.model || prov.models?.[0] || "";
+        if (wizModel) wizModel.value = prov.model || "";
+        updateEffortSelectOptions(backdrop.querySelector("#wiz-reasoning"), lookupClaudeEfforts(prov.model, prov.modelCapabilities), prov.effort || "");
         if (wizDatalist) {
           wizDatalist.innerHTML = (prov.models || []).map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
         }

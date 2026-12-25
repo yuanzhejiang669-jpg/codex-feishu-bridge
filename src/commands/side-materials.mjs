@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { deliveryKey } from "../feishu/events.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { canSkipMessageEnrich } from "../feishu/message-enrich.mjs";
@@ -11,7 +12,7 @@ export { attachmentFingerprint };
 // Only an owner's own upload event can create an input reference.
 export const cancelBtw = /^cancel(?: ([a-f0-9]{16}))?$/;
 export const isBtwControl = command => ["/btw", "/side"].includes(command?.name) &&
-  (command.rest === "clear" || cancelBtw.test(command.rest));
+  (command.rest === "clear" || cancelBtw.test(command.rest) || /^result [a-f0-9]{16}$/u.test(command.rest));
 const limitHint = downloadLimitNotice + "。请拆分原件或提供可信工作区路径。";
 const fileError = (platformLimit = false) => Object.assign(new Error(platformLimit ? limitHint :
   "附件已撤回、失效或读取不完整。请重新发送附件和要求。"), { code: "SIDE_INPUT", platformLimit });
@@ -49,7 +50,7 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
     const count = partitionVisionAttachments(files, { engine: runtime.CONFIG.engine }).demotedImages.length;
     if (!count) return;
     try {
-      await runtime.sendText(event.chat_id, count + " 张图片因格式、数量或大小限制只提供文件路径，未直接传入视觉通道。原文件保留。",
+      await runtime.sendText(event.chat_id, count + " 张图片因格式、数量或大小限制未直接传入视觉通道。原件保留，引用或路径以本轮回执为准。",
         "attachment-vision-notice", event.message_id);
     } catch {
       runtime.log?.("WARN", "attachment vision notice failed", { messageId: event.message_id, count });
@@ -298,7 +299,7 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
   function stage(event, form, verify, notify) {
     if (!accepts(form?.kind) || !runtime.downloadAllAttachments) return;
     if (!onlyFiles(event)) return;
-    if (!event._alreadyRemembered && runtime.rememberEvent?.(event.event_id || event.message_id, event.message_id)) return async () => {};
+    if (!event._alreadyRemembered && runtime.rememberEvent?.(deliveryKey(event), event.message_id)) return async () => {};
     // Reserve a position synchronously, even if downloads finish out of order.
     const part = track(form, Promise.resolve().then(async () => {
       const source = await verify();

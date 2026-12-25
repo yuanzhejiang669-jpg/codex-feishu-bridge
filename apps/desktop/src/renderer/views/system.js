@@ -85,12 +85,12 @@ export function renderSystemView(container, actions = {}) {
   const ownerHintText = !settings.ownerOpenId && settings.autoBoundOwnerOpenId
     ? `已通过首次私聊自动绑定：${settings.autoBoundOwnerOpenId}${/^on_/.test(settings.autoBoundOwnerOpenId) ? "（跨 Bot 统一 Union ID）" : ""}（留空将继续沿用自动绑定；如需显式指定请填写 on_ 开头的 Union ID）。`
     : "留空则自动通过首次私聊绑定跨 Bot 统一 Union ID；如需手动覆盖建议填写 on_ 开头的 Union ID（全引擎通用），保存后同步至所有共享库并重载空闲 Bot。";
-  const currentIdleTimeoutMinutes = Number.isInteger(settings.idleTimeoutMinutes) ? settings.idleTimeoutMinutes : 60;
+  const currentIdleTimeoutMinutes = Number.isInteger(settings.idleTimeoutMinutes) ? settings.idleTimeoutMinutes : 0;
   const idleTimeoutPresets = [
-    { value: 60, label: "60 分钟（默认）" },
+    { value: 60, label: "60 分钟" },
     { value: 120, label: "120 分钟（2 小时）" },
     { value: 240, label: "240 分钟（4 小时）" },
-    { value: 0, label: "关闭（永不自动中止，仅手动 /stop）" },
+    { value: 0, label: "关闭（默认，沿用原生超时）" },
   ];
   const hasCustomIdleTimeout = !idleTimeoutPresets.some((item) => item.value === currentIdleTimeoutMinutes);
 
@@ -158,7 +158,7 @@ export function renderSystemView(container, actions = {}) {
               ${idleTimeoutPresets.map((item) => `<option value="${item.value}" ${currentIdleTimeoutMinutes === item.value ? "selected" : ""}>${escapeHtml(item.label)}</option>`).join("")}
               ${hasCustomIdleTimeout ? `<option value="${currentIdleTimeoutMinutes}" selected>自定义：${currentIdleTimeoutMinutes} 分钟</option>` : ""}
             </select>
-            <span class="field-hint">Codex / Claude Code / Antigravity 统一生效；单轮总时长不限，仅连续无任何进展超过该时长才自动中止，Claude 超过 3 分钟无新流式事件仅在卡片提醒不强杀；修改后将自动滚动重载空闲 Bot。</span>
+            <span class="field-hint">适用于三种引擎。关闭时飞桥不会因静默结束任务，原生超时和手动 /stop 仍然生效。保存后仅重载空闲 Bot。</span>
           </div>
 
           <form id="sys-owner-form" class="field">
@@ -387,7 +387,7 @@ export function renderSystemView(container, actions = {}) {
       await api.setSettings({ idleTimeoutMinutes: minutes });
       showToast(
         minutes === 0
-          ? "已关闭三引擎空闲自动中止（仅手动 /stop），空闲 Bot 将自动重载"
+          ? "已关闭飞桥空闲自动中止，保留原生限制。空闲 Bot 将自动重载"
           : `已将三引擎空闲自动中止设为 ${minutes} 分钟，空闲 Bot 将自动重载`,
         "ok",
       );

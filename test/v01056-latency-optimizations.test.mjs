@@ -271,6 +271,10 @@ test("Antigravity probeModelsReadOnly returns before slow close finishes and bri
     },
   });
   const ev = { chat_id: "oc_1", chat_type: "p2p", sender_id: "ou_1", message_id: "om_1" };
+  // A configured but missing bot file must not switch to the official account.
+  await assert.rejects(bridge.handleCommand(ev, { name: "/model", rest: "list" }), { code: "NATIVE_CONFIG_INVALID" });
+  assert.equal(createCalls, 0);
+  fs.writeFileSync(path.join(dir, "bot.json"), JSON.stringify({ engine:"antigravity", provider:{id:"official"} }));
   await bridge.handleCommand(ev, { name: "/model", rest: "list" });
   assert.equal(createCalls, 1);
   assert.equal(closed, false, "/model list returned without blocking on slow client.close()");

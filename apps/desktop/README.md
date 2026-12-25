@@ -1,8 +1,14 @@
 # 飞桥 FeiBridge Desktop
 
+MCP diagnostics report each engine separately. A configured URL has not been tested remotely. The migration assistant skips disabled entries and settings that lack an equivalent in the target. See [MCP configuration and access](../../docs/configuration-and-security.md#跨引擎-mcp-与项目权限).
+
 **Prefer the engine’s native behavior.** The desktop client manages local Bots and credentials. Bridge routes each request to the selected session and shows progress and results in Feishu. The [integration guide](../../docs/architecture.md#native-integration) explains which actions use a native interface, which need an adapter, and which run locally in Bridge.
 
+In [v0.10.94](docs/release-0.10.94.md), a live side conversation accepts new input on the same branch. Start a new side question for more recent main-session context. Normal parameter receipts stay hidden unless card diagnostics are enabled. Plans, revisions, and confirmations still use the same primary native session. See [planning, approvals and recovery](../../docs/native-input-contract.md).
+
 Follow the [seven maintenance principles](../../docs/audit-and-upgrade-checklist.md#core-principles) when changing a control. Check the target session, permissions and attachments before comparing speed. [Measure delivery](../../docs/audit-and-upgrade-checklist.md#latency-checks) through the moment text appears on the device. An API acknowledgement alone cannot establish that time.
+
+The [earlier local builds](docs/unreleased-native-parity.md) separate user preferences, native acknowledgments and provider observations. Preserve explicit sandbox, channel and approval settings. Run [the native checks](../../docs/native-regression-guide.md) separately from the desktop build. Staging the engine does not upgrade an installed Bot.
 
 The **[v0.10.90 release notes](docs/release-0.10.90.md)** explain model selection, one-time Antigravity approvals and Codex turn status. The direct launcher respects explicit sandbox and MCP settings.
 
@@ -55,6 +61,8 @@ See also the release notes for [v0.10.68](docs/release-0.10.68.md), [v0.10.67](d
 The v0.10.85 release targets Windows and Ubuntu x64. The packaged app is the recommended installation. Root-level PowerShell scripts and the web control panel remain available for advanced use.
 
 ## User workflow
+
+An unavailable account stays visible. A missing channel, a failed probe and an empty model list have separate outcomes. On switching Bots the drawer discards late log and health replies. Inspect the full list of referenced Bots, isolated configurations and proxy changes before confirming global channel removal. Refresh the preview if a file or the target list changes. The desktop preserves the key in this action.
 
 1. Download the installer for your platform from the [latest stable GitHub release](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases/latest).
 2. Launch **飞桥** (FeiBridge) from the normal OS application entry.

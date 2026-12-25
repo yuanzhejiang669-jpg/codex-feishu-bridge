@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
+import { writeJsonFileAtomicSync } from '../utils/json.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { redactSecrets, registerInjectedSecrets } from '../logging/secret-values.mjs';
+import { redactDiagnostics, registerInjectedSecrets } from '../logging/secret-values.mjs';
 
 export function feishuToolContextPath(stateDir, chatId) {
   if (!stateDir || !chatId) return '';
@@ -16,14 +17,10 @@ export function updateFeishuToolContext(config, event) {
   const file = feishuToolContextPath(config?.stateDir, event?.chat_id);
   if (!file) return '';
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const temp = `${file}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(temp, `${JSON.stringify({
-      chatId: event.chat_id,
-      messageId: event.message_id || event.id || '',
+    writeJsonFileAtomicSync(file, {
+      chatId: event.chat_id, messageId: event.message_id || event.id || '',
       workspace: config.workspace || '',
-    })}\n`, 'utf8');
-    fs.renameSync(temp, file);
+    }, { space: 0 });
     return file;
   } catch {
     return '';
@@ -31,12 +28,14 @@ export function updateFeishuToolContext(config, event) {
 }
 
 export function feishuMcpConfiguration(config, event) {
-  const contextFile = updateFeishuToolContext(config, event);
+  // A side request has its own immutable recipient and request id. Sharing
+  // the warm foreground file would steal the next main-turn reply context.
+  const contextFile = config.independentRequest ? '' : updateFeishuToolContext(config, event);
   return JSON.stringify({ mcpServers: { feishu_bridge: { command: process.execPath,
     args: [fileURLToPath(import.meta.url)], env: { CFB_FEISHU_TOOL_CONTEXT: JSON.stringify({
       chatId: event.chat_id, messageId: event.message_id || event.id || '', profile: config.larkProfile,
       larkProfileHome: config.larkProfileHome || '',
-      workspace: config.workspace, larkCli: config.larkCli, maxBytes: config.maxFileAttachmentBytes || 50 * 1024 * 1024,
+      workspace: config.workspace, larkCli: config.larkCli, maxBytes: config.maxFileDeliveryBytes || config.maxFileAttachmentBytes || undefined,
       ...(contextFile ? { contextFile } : {}),
     }) } } } });
 }
@@ -53,7 +52,7 @@ export function feishuTools() {
 }
 
 function safeError(error) {
-  return redactSecrets(error?.message || error).replace(/Bearer\s+[^\s"\\]+/gi, 'Bearer [redacted]').slice(0, 1800);
+  return redactDiagnostics(error?.message || error).replace(/Bearer\s+[^\s"\\]+/gi, 'Bearer [redacted]').slice(0, 1800);
 }
 
 function runCli(tool, args, cwd, options = {}) {
@@ -68,7 +67,7 @@ function runCli(tool, args, cwd, options = {}) {
     });
     let stdout = ''; let stderr = ''; let settled = false;
     const finish = (error, value) => { if (settled) return; settled = true; clearTimeout(timer); error ? reject(error) : resolve(value); };
-    const timer = setTimeout(() => { child.kill(); finish(new Error('飞书文件投递超时')); }, 180_000);
+    const timer = setTimeout(() => { child.kill(); finish(new Error('飞书文件投递超时，送达情况未确认。请先核对原会话，避免重复发送。')); }, 180_000);
     timer.unref?.();
     child.stdout.on('data', (value) => { stdout = (stdout + value).slice(-2 * 1024 * 1024); });
     child.stderr.on('data', (value) => { stderr = (stderr + value).slice(-100_000); });
@@ -90,18 +89,16 @@ function findValue(value, key) {
 
 function resolveLiveContext(context) {
   if (!context?.contextFile) return context;
-  try {
-    const live = JSON.parse(fs.readFileSync(context.contextFile, 'utf8').replace(/^\uFEFF/, ""));
-    if (live && typeof live === 'object') {
-      return {
-        ...context,
-        ...(live.chatId ? { chatId: live.chatId } : {}),
-        ...(live.messageId !== undefined ? { messageId: live.messageId } : {}),
-        ...(live.workspace ? { workspace: live.workspace } : {}),
-      };
-    }
-  } catch {}
-  return context;
+  let live;
+  try { live = JSON.parse(fs.readFileSync(context.contextFile, 'utf8').replace(/^\uFEFF/, "")); }
+  catch { throw new Error('当前飞书回执上下文不可读，未发送。'); }
+  if (live?.chatId !== context.chatId || typeof live.messageId !== 'string' ||
+      !context.workspace || !live.workspace || path.resolve(live.workspace) !== path.resolve(context.workspace)) {
+    throw new Error('飞书会话或工作区已变化，未发送。');
+  }
+  // A warm worker can refresh the origin message only. Never accept a new
+  // recipient, credential set, workspace or Lark executable from the file.
+  return { ...context, messageId: live.messageId };
 }
 
 export async function callFeishuTool(name, input, context, options = {}) {
@@ -119,8 +116,12 @@ export async function callFeishuTool(name, input, context, options = {}) {
   const stat = fs.statSync(file);
   if (!stat.isFile()) throw new Error('投递路径必须是文件');
   if (stat.size > ctx.maxBytes) throw new Error(`文件超过 ${Math.floor(ctx.maxBytes / 1024 / 1024)} MiB 投递上限`);
-  const digest = crypto.createHash('sha256').update(ctx.chatId).update(ctx.messageId || '')
-    .update(file).update(fs.readFileSync(file)).digest('hex').slice(0, 36);
+  const hash = crypto.createHash('sha256').update(JSON.stringify([ctx.chatId, ctx.messageId || '', file]));
+  for await (const bytes of fs.createReadStream(file)) hash.update(bytes);
+  const checked = fs.statSync(file);
+  if (checked.size !== stat.size || checked.mtimeMs !== stat.mtimeMs || checked.ino !== stat.ino ||
+      fs.realpathSync(file) !== file) throw new Error('投递文件在校验期间发生变化，未发送。');
+  const digest = hash.digest('hex').slice(0, 36);
   const args = ['im', '+messages-send', '--as', 'bot', '--chat-id', ctx.chatId,
     '--file', path.basename(file), '--idempotency-key', `cfb-file-${digest}`, '--format', 'json'];
   const reply = await (options.runCli || runCli)(
@@ -130,7 +131,9 @@ export async function callFeishuTool(name, input, context, options = {}) {
     { spawnProcess: options.spawnProcess, larkProfileHome: ctx.larkProfileHome || '' },
   );
   const messageId = findValue(reply, 'message_id');
-  if (reply.ok === false || (reply.code != null && Number(reply.code) !== 0) || !messageId) throw new Error(`飞书未确认文件投递：${safeError(JSON.stringify(reply))}`);
+  const returnedChat = findValue(reply, 'chat_id');
+  if (!reply || reply.ok === false || (reply.code != null && Number(reply.code) !== 0)
+      || !/^om_[A-Za-z0-9_-]+$/.test(messageId) || (returnedChat && returnedChat !== ctx.chatId)) throw new Error(`飞书未确认文件投递：${safeError(JSON.stringify(reply))}`);
   return { delivered: true, chat_id: ctx.chatId, message_id: messageId, file_name: path.basename(file), bytes: stat.size };
 }
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import fs from "node:fs";
 import katex from "katex";
 import MarkdownIt from "markdown-it";
 import { chromium } from "playwright-core";
@@ -70,4 +71,61 @@ test("formula layout adversarial browser regressions", { skip: !executablePath }
     assert.equal(result.stats.failed, 1);
     assert.deepEqual(result.sources, [String.raw`\invalidFormulaCommand`]);
   });
+});
+
+test("H66-10 S06 out-of-order uploads and an upload failure preserve formula positions, sources and a following message", { skip: !executablePath }, async t => {
+  const original = Array.from({ length: 6 }, (_, i) => "\\frac{" + (i + 1) + "}{a+b}");
+  const blocks = original.map(formula => ({ kind: "text", content: "\\[" + formula + "\\]" }));
+  const paths = [], completed = [];
+  let pages = 0;
+  const started = performance.now();
+  const ready = Promise.withResolvers(), release = Promise.withResolvers();
+  const service = createFormulaImageService({
+    loadDeps: async () => ({
+      katex, markdown,
+      chromium: { launch: async options => {
+        const browser = await chromium.launch(options);
+        const open = browser.newPage.bind(browser);
+        browser.newPage = (...args) => { pages++; return open(...args); };
+        return browser;
+      } },
+    }),
+    async uploadImage(file) {
+      const n = paths.push(file);
+      assert.ok(fs.statSync(file).size > 0);
+      if (n === 1) {
+        ready.resolve();
+        await release.promise;
+      }
+      completed.push(n);
+      if (n === 2) release.resolve();
+      if (n === 3) throw new Error("synthetic upload rejection");
+      return "img_" + n;
+    },
+  });
+  t.after(() => service.close());
+  const first = service.enrichBlocks(blocks);
+  const failsafe = setTimeout(() => release.resolve(), 10_000);
+  try {
+    await Promise.race([first, ready.promise]);
+    const next = await service.enrichBlocks([{ kind: "text", content: "next message" }]);
+    assert.equal(next.blocks[0].content, "next message");
+    assert.equal(completed.length, 0);
+    const result = await first;
+    t.diagnostic(JSON.stringify({ pages, completed, ms: Math.round(performance.now() - started),
+      sources: result.sources, remaining: paths.filter(file => fs.existsSync(file)).length }));
+    assert.equal(pages, 1);
+    assert.equal(result.stats.rendered, 5);
+    assert.equal(result.stats.failed, 1);
+    assert.equal(completed[0], 2);
+    assert.equal(result.blocks[2].kind, "text");
+    assert.match(result.blocks[2].content, /LaTeX/);
+    assert.deepEqual(result.blocks.map(b => b.imgKey), ["img_1", "img_2", undefined, "img_4", "img_5", "img_6"]);
+    assert.deepEqual(result.sources, original);
+    assert.ok(paths.every(file => !fs.existsSync(file)));
+  } finally {
+    release.resolve();
+    clearTimeout(failsafe);
+    await first;
+  }
 });

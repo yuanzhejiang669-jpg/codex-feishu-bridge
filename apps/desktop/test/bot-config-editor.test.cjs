@@ -106,11 +106,26 @@ test("updateManagedBotConfig updates Claude settings.json retaining max effort a
   assert.equal(rolledBackNative.model, "claude-opus-5-5");
 });
 
-test("supervisor defaults missing Claude permissionMode to bypassPermissions", (t) => {
+test("supervisor leaves a missing Claude permission mode to the CLI", (t) => {
   const { root } = createFixture(t);
   const env = processEnvironment(
     { dataRoot: root, localAppData: root, nodePath: process.execPath, larkCliPath: "lark", platform: "win32" },
     { name: "claude-1", engine: "claude", claudeHome: path.join(root, "claude-homes", "claude-1"), configPath: path.join(root, "bot.json") },
   );
-  assert.equal(env.CLAUDE_FEISHU_PERMISSION_MODE, "bypassPermissions");
+  assert.equal(env.CLAUDE_FEISHU_PERMISSION_MODE, process.env.CLAUDE_FEISHU_PERMISSION_MODE);
+});
+
+test("editing Bot permissions round-trips native choices, including inheritance and dontAsk", async t => {
+  const { root } = createFixture(t);
+  for (const [name, engine, modes] of [
+    ["claude-1", "claude", ["manual", "dontAsk", "acceptEdits", "auto", "plan", "bypassPermissions", ""]],
+    ["antigravity-1", "antigravity", ["default", "accept-edits", "auto", "plan", "always-proceed", ""]],
+  ]) {
+    for (const permissionMode of modes) {
+      const options = { dataRoot: root, inspectBots: async () => [{ name, engine, online: false, activeRunCount: 0 }] };
+      await updateManagedBotConfig({ name, permissionMode }, options);
+      const after = JSON.parse(fs.readFileSync(path.join(root, "managed-bots", name, "bot.json"), "utf8"));
+      assert.equal(after[engine].permissionMode, permissionMode);
+    }
+  }
 });

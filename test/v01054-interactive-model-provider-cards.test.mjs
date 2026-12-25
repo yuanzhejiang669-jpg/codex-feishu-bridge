@@ -505,7 +505,7 @@ test('v0.10.54: Antigravity bridge sends model/provider cards and supports /prov
   assert.equal(providerCards.length, 1);
   assert.deepEqual(providerCards[0].providers.map((p) => p.id), ['official', 'alt-gemini']);
 
-  await bridge.handleCommand(event, { name: '/provider', rest: 'save alt-gemini high' });
+  await bridge.handleCommand(event, { name: '/provider', rest: 'save alt-gemini --model gemini-3-pro high' });
   const saved = JSON.parse(fs.readFileSync(botConfigPath, 'utf8'));
   assert.equal(saved.provider.id, 'alt-gemini');
   assert.equal(saved.provider.model, 'gemini-3-pro');
@@ -668,10 +668,13 @@ test('v0.10.55: unified control card layout (2+2 / 3+2 mobile rows, clean labels
   await bridge.handleCommand(ev, { name: '/model', rest: 'list' });
   assert.ok(agyCards[0].collapsibleTitle.includes('展开完整模型目录'));
   assert.match(agyCards[0].markdownText, /当前会话：`统一测试` \(a2\)/);
-  await bridge.handleCommand(ev, { name: '/model', rest: 'claude-opus-5-5' });
+  const before = { ...session };
+  await assert.rejects(bridge.handleCommand(ev, { name: '/model', rest: 'claude-opus-5-5' }), /设置未更改/);
+  assert.deepEqual(session, before);
+  await bridge.handleCommand(ev, { name: '/model', rest: 'claude-opus-5-5 high' });
   assert.equal(session.modelOverride, 'claude-opus-5-5');
-  assert.equal(session.reasoningOverride, 'high', 'switching from xhigh to high-max model auto-adapts reasoningOverride');
-  assert.match(agyCards.at(-1).markdownText, /已自动调整为 `high`/);
+  assert.equal(session.reasoningOverride, 'high');
+  assert.doesNotMatch(agyCards.at(-1).markdownText, /已自动调整/);
 
   // 6. Summary formatters produce uniform required lines
   const sModel = formatModelStatusSummary({

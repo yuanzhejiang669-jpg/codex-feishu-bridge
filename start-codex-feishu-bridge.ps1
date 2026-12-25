@@ -4,13 +4,13 @@ param(
   [string]$Workspace = "",
   [string]$CodexHome = "",
   [string]$DesktopCodexHome = "",
-  [string]$Sandbox = "danger-full-access",
+  [string]$Sandbox = "",
   [ValidateSet("app-server", "auto", "exec")]
   [string]$RunMode = "app-server",
   [string]$Reasoning = "",
   [string]$EventKeys = "im.message.receive_v1",
   [int]$CodexTimeoutSeconds = 0,
-  [int]$CodexIdleTimeoutSeconds = 3600,
+  [int]$CodexIdleTimeoutSeconds = 0,
   [int]$ListLimit = 100,
   [int]$MaxConcurrent = 1,
   [int]$CardThrottleMs = 400,
@@ -264,29 +264,51 @@ if ($resolvedLarkProfile) {
 } else {
   Remove-Item Env:CODEX_FEISHU_LARK_PROFILE -ErrorAction SilentlyContinue
 }
-$env:CODEX_FEISHU_SANDBOX = $Sandbox
-$env:CODEX_FEISHU_RUN_MODE = $RunMode
-if ($EventKeys.Trim()) {
+if ($Sandbox) { $env:CODEX_FEISHU_SANDBOX = $Sandbox }
+# Explicit switches win. Do not overwrite inherited user preferences with
+# launcher defaults (including a configured MCP opt-out or time budget).
+if ($PSBoundParameters.ContainsKey("RunMode") -or -not $env:CODEX_FEISHU_RUN_MODE) {
+  $env:CODEX_FEISHU_RUN_MODE = $RunMode
+}
+if ($PSBoundParameters.ContainsKey("EventKeys") -or -not $env:CODEX_FEISHU_EVENT_KEYS) {
   $env:CODEX_FEISHU_EVENT_KEYS = $EventKeys.Trim()
-} else {
-  Remove-Item Env:CODEX_FEISHU_EVENT_KEYS -ErrorAction SilentlyContinue
 }
-if ($Reasoning.Trim()) {
+if ($PSBoundParameters.ContainsKey("Reasoning")) {
   $env:CODEX_FEISHU_REASONING = $Reasoning.Trim()
-} else {
-  Remove-Item Env:CODEX_FEISHU_REASONING -ErrorAction SilentlyContinue
 }
-$env:CODEX_FEISHU_CODEX_TIMEOUT_MS = [string]($CodexTimeoutSeconds * 1000)
-$env:CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS = [string]($CodexIdleTimeoutSeconds * 1000)
-$env:CODEX_FEISHU_LIST_LIMIT = [string]$ListLimit
-$env:CODEX_FEISHU_DISABLE_MCP = if ($DisableMcp) { "1" } else { "0" }
-$env:CODEX_FEISHU_MAX_CONCURRENT = [string]$MaxConcurrent
-$env:CODEX_FEISHU_CARD_MODE = if ($NoCard) { "0" } else { "1" }
-$env:CODEX_FEISHU_CARD_THROTTLE_MS = [string]$CardThrottleMs
-$env:CODEX_FEISHU_CARD_DEBUG = if ($DebugCards) { "1" } else { "0" }
-$env:CODEX_FEISHU_SHOW_FINAL_STEPS = if ($HideFinalSteps) { "0" } else { "1" }
-$env:CODEX_FEISHU_REPLY_TO_MESSAGE = if ($ReplyToMessage) { "1" } else { "0" }
-$env:CODEX_FEISHU_REPLY_IN_THREAD = if ($ThreadReply -and -not $NoThreadReply) { "1" } else { "0" }
+if ($PSBoundParameters.ContainsKey("CodexTimeoutSeconds") -or -not $env:CODEX_FEISHU_CODEX_TIMEOUT_MS) {
+  $env:CODEX_FEISHU_CODEX_TIMEOUT_MS = [string]([long]$CodexTimeoutSeconds * 1000)
+}
+if ($PSBoundParameters.ContainsKey("CodexIdleTimeoutSeconds") -or -not $env:CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS) {
+  $env:CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS = [string]([long]$CodexIdleTimeoutSeconds * 1000)
+}
+if ($PSBoundParameters.ContainsKey("ListLimit") -or -not $env:CODEX_FEISHU_LIST_LIMIT) {
+  $env:CODEX_FEISHU_LIST_LIMIT = [string]$ListLimit
+}
+if ($PSBoundParameters.ContainsKey("DisableMcp") -or $PSBoundParameters.ContainsKey("EnableMcp") -or -not $env:CODEX_FEISHU_DISABLE_MCP) {
+  $env:CODEX_FEISHU_DISABLE_MCP = if ($DisableMcp) { "1" } else { "0" }
+}
+if ($PSBoundParameters.ContainsKey("MaxConcurrent")) {
+  $env:CODEX_FEISHU_MAX_CONCURRENT = [string]$MaxConcurrent
+}
+if ($PSBoundParameters.ContainsKey("NoCard") -or -not $env:CODEX_FEISHU_CARD_MODE) {
+  $env:CODEX_FEISHU_CARD_MODE = if ($NoCard) { "0" } else { "1" }
+}
+if ($PSBoundParameters.ContainsKey("CardThrottleMs") -or -not $env:CODEX_FEISHU_CARD_THROTTLE_MS) {
+  $env:CODEX_FEISHU_CARD_THROTTLE_MS = [string]$CardThrottleMs
+}
+if ($PSBoundParameters.ContainsKey("DebugCards") -or -not $env:CODEX_FEISHU_CARD_DEBUG) {
+  $env:CODEX_FEISHU_CARD_DEBUG = if ($DebugCards) { "1" } else { "0" }
+}
+if ($PSBoundParameters.ContainsKey("HideFinalSteps") -or $PSBoundParameters.ContainsKey("ShowFinalSteps") -or -not $env:CODEX_FEISHU_SHOW_FINAL_STEPS) {
+  $env:CODEX_FEISHU_SHOW_FINAL_STEPS = if ($HideFinalSteps) { "0" } else { "1" }
+}
+if ($PSBoundParameters.ContainsKey("ReplyToMessage") -or -not $env:CODEX_FEISHU_REPLY_TO_MESSAGE) {
+  $env:CODEX_FEISHU_REPLY_TO_MESSAGE = if ($ReplyToMessage) { "1" } else { "0" }
+}
+if ($PSBoundParameters.ContainsKey("ThreadReply") -or $PSBoundParameters.ContainsKey("NoThreadReply") -or -not $env:CODEX_FEISHU_REPLY_IN_THREAD) {
+  $env:CODEX_FEISHU_REPLY_IN_THREAD = if ($ThreadReply -and -not $NoThreadReply) { "1" } else { "0" }
+}
 $env:CODEX_FEISHU_STATE_DIR = $stateDir
 $env:CODEX_FEISHU_LOG_DIR = $logDir
 
@@ -386,12 +408,12 @@ Write-Host "Desktop Codex home: $(if ($env:CODEX_FEISHU_DESKTOP_CODEX_HOME) { $e
 Write-Host "Codex CLI: $($env:CODEX_CLI_BIN)"
 Write-Host "Run mode: $($env:CODEX_FEISHU_RUN_MODE)"
 Write-Host "Sandbox: $($env:CODEX_FEISHU_SANDBOX)"
-Write-Host "Reasoning: $(if ($env:CODEX_FEISHU_REASONING) { $env:CODEX_FEISHU_REASONING } else { 'Codex config or default medium' })"
+Write-Host "Reasoning: $(if ($env:CODEX_FEISHU_REASONING) { $env:CODEX_FEISHU_REASONING } else { 'native default' })"
 Write-Host "Event keys: $($env:CODEX_FEISHU_EVENT_KEYS)"
-Write-Host "Codex total timeout: $(if ($CodexTimeoutSeconds -gt 0) { "$CodexTimeoutSeconds seconds" } else { 'disabled' })"
-Write-Host "Codex idle timeout: $(if ($CodexIdleTimeoutSeconds -gt 0) { "$CodexIdleTimeoutSeconds seconds" } else { 'disabled' })"
+Write-Host "Total timeout (ms or duration, 0 = native): $($env:CODEX_FEISHU_CODEX_TIMEOUT_MS)"
+Write-Host "Idle timeout (ms or duration, 0 = native): $($env:CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS)"
 Write-Host "List limit: $($env:CODEX_FEISHU_LIST_LIMIT)"
-Write-Host "MCP: $(if ($env:CODEX_FEISHU_DISABLE_MCP -eq '0') { 'enabled' } else { 'disabled' })"
+Write-Host "MCP: $(if ($env:CODEX_FEISHU_DISABLE_MCP.Trim() -in @('0','false','off','no','')) { 'enabled' } elseif ($env:CODEX_FEISHU_DISABLE_MCP.Trim() -in @('1','true','on','yes')) { 'disabled' } else { 'invalid setting' })"
 Write-Host "Card throttle: $($env:CODEX_FEISHU_CARD_THROTTLE_MS)ms"
 Write-Host "Final steps: $($env:CODEX_FEISHU_SHOW_FINAL_STEPS)"
 Write-Host "Main log: $(Join-Path $logDir 'codex-feishu-bridge.log')"

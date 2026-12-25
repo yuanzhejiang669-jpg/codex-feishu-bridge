@@ -9,6 +9,9 @@ const ROOT_FILES = [
   "codex-feishu-bridge.mjs",
   "register-codex-feishu-bot.mjs",
   "control-panel.mjs",
+  "scripts/check-audit-receipt.mjs",
+  "scripts/check-native-protocols.mjs",
+  "scripts/smoke-native-inputs.mjs",
   "scripts/smoke-app-server.mjs",
   "scripts/smoke-formula-renderer.mjs",
 ];

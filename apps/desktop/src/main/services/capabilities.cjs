@@ -14,6 +14,7 @@ function parseMcpServers(configText, configPath = "") {
       name,
       configPath,
       configSection: `[mcp_servers.${name}]`,
+      disabled: raw?.enabled === false || raw?.disabled === true,
       command,
       commandPath,
       entryPath,

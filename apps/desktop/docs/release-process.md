@@ -1,23 +1,21 @@
 # Desktop Release Process
 
-GitHub Releases is the stable Windows, macOS, and Ubuntu distribution channel. Windows artifacts are unsigned unless a certificate is configured; macOS artifacts are intentionally unsigned and not notarized.
+For maintenance work, first identify the authorized scope. A source-only check ends with isolated tests and artifact verification. Publishing, installing, restarting active instances or accessing another device requires separate authorization. Verify [CLI contracts and native input comparisons](../../../docs/native-regression-guide.md) with the exact tested versions. Report failed, skipped and unverified evidence separately. A packaging smoke test cannot establish Feishu client behavior.
+
+The current [stable release workflow](../../../.github/workflows/release-desktop.yml) targets Windows and Ubuntu. Linux revision tags have a separate prerelease job. macOS builds require independent verification. Windows artifacts are unsigned unless a certificate is configured. The macOS packaging instructions assume unsigned, unnotarized builds.
 
 ## Release contract
 
-1. Update `apps/desktop/package.json` and `package-lock.json` to the same semantic version.
-2. Update the implementation plan and execution log.
-3. Run `npm run check` and `npm run dist:win` from `apps/desktop`; the clean GitHub workflow also runs `npm run dist:mac` on macOS and `npm run dist:linux` on Ubuntu.
-4. Verify Windows `latest.yml` and NSIS assets, macOS x64/arm64 DMG/ZIP assets, and the Ubuntu amd64 `.deb`, including bundled tools, engine dependencies and checksums.
-5. Commit and push the release source.
-6. Create and push the matching tag, for example `v0.7.5`.
-7. `.github/workflows/release-desktop.yml` builds and tests on clean Windows, macOS, and Ubuntu runners, then publishes only after all three jobs pass.
-8. Verify the GitHub Release is public, latest, and contains the required Windows, macOS, and Ubuntu assets.
-9. Fast-forward the old Windows device repository to the released source without overwriting unrelated local modifications, run the root checks, and restart only affected idle script-managed Bots.
-10. Restart affected idle script-managed Bots on the current device; never interrupt the Bot carrying the release task.
-11. Upgrade the installed Windows client from the verified stable Release and verify the installed version, persistent data, and managed-Bot recovery.
-12. Confirm the local repository, `origin/main`, old-device repository, stable Release, and installed Windows client all match the intended release before reporting completion.
+Apply only the steps covered by the current authorization. Keep source work, publication and device deployment separate.
 
-Windows keeps `Codex-Feishu-Bridge-Setup-<version>.exe`. macOS publishes `Codex-Feishu-Bridge-<version>-mac-<arch>.dmg` and `.zip` for `x64` and `arm64`. Ubuntu publishes `Codex-Feishu-Bridge-<version>-linux-amd64.deb`.
+1. For an authorized release, align the desktop package and lockfile versions. Update the implementation plan and execution log.
+2. Run the root and desktop checks, then the authorized platform builds. The current stable workflow runs `npm run dist:win` and `npm run dist:linux`.
+3. For Windows, run `scripts/verify-release.cjs` in the desktop package before distribution. Verify that `resources/tools/lark-cli.exe`, `resources/tools/node.exe` and the engine entry are present and nonempty. Installing dependencies with lifecycle scripts disabled can leave these executables absent even when packaging succeeds.
+4. Verify Windows `latest.yml` and NSIS assets and the Ubuntu amd64 package, bundled tools, engine dependencies and checksums. Identify the exact build by commit and hashes.
+5. With explicit publication authorization, push the reviewed source and corresponding tag. Verify both stable jobs before confirming the published assets.
+6. For separately authorized device upgrades, verify the target, active runs, installed version, persistent data and managed Bot recovery. Never interrupt the Bot carrying the task. Record each device separately. Unavailable devices and untested versions stay unverified.
+
+Windows uses `Codex-Feishu-Bridge-Setup-<version>.exe`. Ubuntu uses `Codex-Feishu-Bridge-<version>-linux-amd64.deb`. Separate macOS builds produce `Codex-Feishu-Bridge-<version>-mac-<arch>.dmg` and `.zip` for `x64` and `arm64`.
 
 ## Ubuntu installation and maintenance
 
@@ -32,15 +30,17 @@ The Windows updater compares the packaged application version with the latest st
 
 ## macOS installation and maintenance
 
-- Public GitHub artifacts are unsigned. On first launch, use Finder's Open command or System Settings > Privacy & Security to approve the application. Do not claim Apple notarization.
-- Reach the physical Mac through its verified Tailscale address and SSH identity for managed internal upgrades and verification.
+- For a verified unsigned build, on first launch, use Finder's Open command or System Settings > Privacy & Security to approve the application. Do not claim Apple notarization.
+- When separately authorized, reach the physical Mac through its verified Tailscale address and SSH identity for managed internal upgrades and verification.
 - Inspect every managed Bot's `active-runs.json` before replacing the application or restarting a Bridge process.
-- Use the verified GitHub arm64 artifact or transfer reviewed source directly when GitHub access is unavailable.
+- Use a verified arm64 artifact from the separate build, or transfer reviewed source with explicit authorization.
 - Build, install, and verify on the physical Apple Silicon Mac. Keep persistent data outside the application bundle.
-- Confirm all six managed Bots, Provider environments, Profiles, Codex Homes, MCP servers, and Skills after any affected update.
+- Confirm the inventoried managed Bots, Provider environments, Profiles, Codex Homes, MCP servers, and Skills after any affected update.
 - The macOS in-app updater remains outside the supported distribution contract; installation and managed upgrades are explicit operations.
 
 ## Runtime safety
+
+Count a manual Bot in the recovery roster if it was running before the update. An outstanding recovery marker is visible in desktop state, including malformed markers. Use the [receipt checker](../../../docs/native-regression-guide.md) to compare the originally recorded plan against the completed Windows verification output. A successful installer exit alone cannot certify a rollout. An empty roster needs separate first-install checks.
 
 - Downloading an update does not stop a Bot.
 - Installation is refused while any client-managed Bot has an active task.

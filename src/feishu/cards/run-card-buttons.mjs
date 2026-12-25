@@ -81,8 +81,9 @@ export function runCardButtonElements(state, config) {
   const usage = state.meta?.contextUsage;
   const nearlyFull = Number(usage?.percent) >= 85 || (usage?.contextWindow > 0 && usage.usedTokens >= 0.85 * usage.contextWindow);
   const bound = controls ? { ...base, scope: "run" } : base;
+  const resubmit = ["sending", "accepted", "refused"].includes(state.inputStage) && state.attachmentStage !== "rejected";
   const firstBtn = !stopped && isFailedOrStopped && state.retryable === true
-    ? ["重试", "primary_filled", { ...bound, action: "retry" }]
+    ? [resubmit ? "重新提交" : "重试", resubmit ? "danger" : "primary_filled", { ...bound, action: "retry" }]
     : [stopped ? "继续执行" : "继续", controls?.changeId || nearlyFull ? "default" : "primary_filled", { ...bound, action: "continue" }];
   const infoId = failed && controls?.rememberFailure?.(state.failure);
 

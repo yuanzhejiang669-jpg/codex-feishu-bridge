@@ -1,20 +1,18 @@
+import { scheduleTimeout, cancelTimeout } from "../runtime/duration-timer.mjs";
+import { redactDiagnostics } from '../logging/secret-values.mjs';
+import claudeDefaults from './defaults.cjs';
+import { claudeLimitCode } from '../runtime/native-outcome.mjs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
 import readline from 'node:readline';
 import { hasNativeFileMentions } from './file-mentions.mjs';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
 
-const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-export const DEFAULT_MAX_LINE_BYTES = 128 * 1024 * 1024;
-export const MAX_ALLOWED_LINE_BYTES = 450 * 1024 * 1024;
-
-function resolveMaxLineBytes(value) {
-  const envRaw = process.env.CODEX_FEISHU_CLAUDE_MAX_LINE_BYTES;
-  const parsed = Number(value ?? (envRaw ? Number(envRaw) : DEFAULT_MAX_LINE_BYTES));
-  const candidate = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_LINE_BYTES;
-  return Math.min(MAX_ALLOWED_LINE_BYTES, Math.max(64 * 1024, Math.floor(candidate)));
-}
+import { createNativeJsonl, lineLimit } from "../runtime/native-jsonl.mjs";
+export { DEFAULT_MAX_LINE_BYTES, MAX_ALLOWED_LINE_BYTES } from "../runtime/native-jsonl.mjs";
 
 function extractUsageInputTokens(usage) {
   if (!usage || typeof usage !== 'object') return null;
@@ -24,15 +22,17 @@ function extractUsageInputTokens(usage) {
   return Number.isFinite(total) && total > 0 ? total : null;
 }
 
-export const DEFAULT_CLAUDE_API_TIMEOUT_MS = 20 * 60_000;
+// Zero means leave Claude's own API timeout policy intact.
+export const DEFAULT_CLAUDE_API_TIMEOUT_MS = 0;
 export const DEFAULT_CLAUDE_UPSTREAM_NOTICE_MS = 3 * 60_000;
 
 export function claudeEnvironment(environment, { home, provider, toolHome = home, apiTimeoutMs = DEFAULT_CLAUDE_API_TIMEOUT_MS }) {
   const env = { ...environment };
   for (const key of Object.keys(env)) {
-    if (/^(ANTHROPIC_|CLAUDE_PROVIDER_|CLAUDE_ACCOUNT_)/.test(key)
+    if (key === 'ANTHROPIC_MODEL') continue; // CLI preference, never a credential or a routing key.
+    if (/^(ANTHROPIC_|CLAUDE_PROVIDER_|CLAUDE_ACCOUNT_)/i.test(key)
         || ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
-          'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_EFFORT_LEVEL'].includes(key)) delete env[key];
+          'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CONFIG_DIR'].includes(key)) delete env[key];
   }
   const resolvedApiTimeoutMs = Number(apiTimeoutMs);
   if (Number.isFinite(resolvedApiTimeoutMs) && resolvedApiTimeoutMs > 0) {
@@ -46,7 +46,6 @@ export function claudeEnvironment(environment, { home, provider, toolHome = home
     env.CLAUDE_CONFIG_DIR = oauthToken ? home : authHome;
     env.CFB_CLAUDE_BOT_HOME = toolHome;
     if (oauthToken) env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
-    env.CLAUDE_CODE_MAX_RETRIES ??= '2';
     env.PYTHONUTF8 ??= '1';
     env.PYTHONIOENCODING ??= 'utf-8';
     return env;
@@ -56,8 +55,6 @@ export function claudeEnvironment(environment, { home, provider, toolHome = home
   env.CFB_CLAUDE_BOT_HOME = toolHome;
   env.ANTHROPIC_BASE_URL = String(provider.baseUrl).replace(/\/+$/, '').replace(/\/v1$/, '');
   env[provider.auth === 'x-api-key' ? 'ANTHROPIC_API_KEY' : 'ANTHROPIC_AUTH_TOKEN'] = provider.apiKey;
-  env.ANTHROPIC_DEFAULT_HAIKU_MODEL = provider.model;
-  env.CLAUDE_CODE_MAX_RETRIES ??= '2';
   env.PYTHONUTF8 ??= '1';
   env.PYTHONIOENCODING ??= 'utf-8';
   return env;
@@ -78,7 +75,7 @@ export function normalizeClaudeModelCapabilities(models = []) {
     const value = String(item.value || '').trim();
     const resolvedModel = String(item.resolvedModel || '').trim();
     const supportedEffortLevels = Array.isArray(item.supportedEffortLevels)
-      ? item.supportedEffortLevels.map((e) => String(e || '').trim().toLowerCase()).filter((e) => EFFORTS.has(e))
+      ? item.supportedEffortLevels.map((e) => String(e || '').trim().toLowerCase()).filter(claudeDefaults.effortToken)
       : [];
     const cap = {
       value,
@@ -86,7 +83,7 @@ export function normalizeClaudeModelCapabilities(models = []) {
       displayName: String(item.displayName || value || resolvedModel).trim(),
       description: String(item.description || '').trim(),
       supportsEffort: item.supportsEffort !== false,
-      supportedEffortLevels: supportedEffortLevels.length ? supportedEffortLevels : [...EFFORTS],
+      supportedEffortLevels: item.supportsEffort === false ? [] : [...new Set(supportedEffortLevels)],
       supportsAdaptiveThinking: item.supportsAdaptiveThinking === true,
       supportsThinkingOff: item.supportsThinkingOff === true,
       supportsFastMode: item.supportsFastMode === true,
@@ -110,15 +107,13 @@ export function normalizeClaudeModelCapabilities(models = []) {
 export function lookupClaudeModelCapability(modelId, modelCapabilities = {}) {
   const target = String(modelId || '').trim();
   if (!target || !modelCapabilities || typeof modelCapabilities !== 'object') return null;
-  if (modelCapabilities[target]) return modelCapabilities[target];
+  if (Object.hasOwn(modelCapabilities, target)) return modelCapabilities[target];
   const lower = target.toLowerCase();
   for (const [key, cap] of Object.entries(modelCapabilities)) {
     if (key.toLowerCase() === lower) return cap;
   }
-  for (const alias of ['opus', 'fable', 'sonnet', 'haiku']) {
-    if (lower.includes(alias) && modelCapabilities[alias]) return modelCapabilities[alias];
-  }
-  return modelCapabilities.default || null;
+  // A family substring or the default model cannot vouch for a custom id.
+  return null;
 }
 
 export async function probeClaudeCapabilities({
@@ -139,16 +134,17 @@ export async function probeClaudeCapabilities({
   ];
   return new Promise((resolve, reject) => {
     const child = spawnProcess(command, args, {
-      cwd: os.tmpdir(),
+      cwd: cwd || os.tmpdir(),
       env,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    const requestId = `cap-${crypto.randomUUID()}`;
     let settled = false;
     let exited = false;
     let stderr = '';
     const secrets = [provider?.apiKey, provider?.oauthToken].filter(Boolean);
-    const redact = (value) => secrets.reduce((acc, s) => acc.replaceAll(s, '[redacted]'), String(value || ''));
+    const redact = (value) => secrets.reduce((acc, s) => acc.replaceAll(s, '[redacted]'), redactDiagnostics(value));
     const finalize = (error, result) => {
       if (error) reject(error);
       else resolve(result);
@@ -162,23 +158,23 @@ export async function probeClaudeCapabilities({
         finalize(error, result);
         return;
       }
-      try { child.kill?.('SIGKILL'); } catch {}
-      try { if (child.pid) terminateProcessTree(child.pid, true); } catch {}
-      // Once control_response succeeded, resolve immediately without blocking 400ms on OS exit reaping.
-      if (!error && result) {
-        finalize(null, result);
-        return;
-      }
-      let done = false;
-      const doneOnce = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(exitWait);
+      // The probe owns its working directory on Windows. Wait for exit
+      // before handing control back to a caller that can release that dir.
+      // Only signal this process handle. No user turn was started.
+      const reap = setTimeout(() => {
+        if (child.exitCode == null && child.signalCode == null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, 300);
+      reap.unref?.();
+      const released = () => {
+        clearTimeout(reap);
+        child.off('exit', released);
+        child.off('close', released);
         finalize(error, result);
       };
-      const exitWait = setTimeout(doneOnce, 400);
-      exitWait.unref?.();
-      child.once('close', doneOnce);
+      child.once('exit', released);
+      child.once('close', released);
     };
     const finish = (error, result) => {
       if (settled) return;
@@ -190,6 +186,7 @@ export async function probeClaudeCapabilities({
     }, Math.max(2000, Number(timeoutMs) || 15_000));
     timer.unref?.();
 
+    child.stdin?.on?.('error', () => finish(new Error('Claude CLI 能力探测输入通道已关闭')));
     child.stderr?.on('data', (chunk) => {
       stderr = (stderr + chunk.toString('utf8')).slice(-4096);
     });
@@ -199,7 +196,7 @@ export async function probeClaudeCapabilities({
       if (!trimmed) return;
       let msg;
       try { msg = JSON.parse(trimmed); } catch { return; }
-      if (msg?.type !== 'control_response') return;
+      if (msg?.type !== 'control_response' || msg.response?.request_id !== requestId) return;
       const resp = msg.response || {};
       if (resp.subtype !== 'success') {
         finish(new Error(redact(resp.error || 'Claude CLI initialize 返回失败')));
@@ -231,7 +228,7 @@ export async function probeClaudeCapabilities({
     try {
       child.stdin.write(`${JSON.stringify({
         type: 'control_request',
-        request_id: `cap-${crypto.randomUUID()}`,
+        request_id: requestId,
         request: { subtype: 'initialize' },
       })}\n`);
     } catch (error) {
@@ -240,15 +237,15 @@ export async function probeClaudeCapabilities({
   });
 }
 
-export function claudeArguments({ sessionId, resume, forkFrom = '', model, effort = 'high', permissionMode = 'manual',
+export function claudeArguments({ sessionId, resume, forkFrom = '', model, effort = '', permissionMode = '',
   mcpConfigs = [], disableMcp = false, allowedTools = [], tools, additionalDirectories = [], persistSession = true }) {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(sessionId || '')) throw new Error('Claude session ID 无效');
-  if (!model || /[\r\n\0]/.test(model)) throw new Error('Claude 模型无效');
-  if (!EFFORTS.has(effort)) throw new Error('Claude 思考强度无效');
-  if (!['manual', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'].includes(permissionMode)) throw new Error('Claude 权限模式无效');
+  if (model && !claudeDefaults.validModel(model)) throw new Error('Claude 模型无效');
+  if (effort && !claudeDefaults.effortToken(effort)) throw new Error('Claude 思考强度无效');
+  if (!claudeDefaults.CLAUDE_PERMISSION_MODES.has(permissionMode)) throw new Error('Claude 权限模式无效');
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
-    '--include-partial-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', permissionMode,
-    '--model', model, '--effort', effort, resume ? '--resume' : '--session-id', sessionId];
+    '--include-partial-messages', '--permission-prompt-tool', 'stdio', ...(permissionMode ? ['--permission-mode', permissionMode] : []),
+    ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []), resume ? '--resume' : '--session-id', sessionId];
   if (forkFrom) {
     if (resume || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(forkFrom) || forkFrom === sessionId) {
       throw new Error('Claude 分支源无效');
@@ -273,29 +270,74 @@ function toolResultText(content) {
 function apiRetryEvent(message) {
   const error = message.error || {};
   const text = typeof error === 'string' ? error : String(error.message || JSON.stringify(error));
-  const status = Number(message.error_status || message.status_code || message.statusCode || error.status || error.status_code
+  const status = Number(message.api_error_status || message.error_status || message.status_code || message.statusCode || error.status || error.status_code
     || text.match(/(?:API Error:|HTTP|"status"\s*:)\s*(\d{3})/i)?.[1]) || null;
-  return { type: 'api_retry', statusCode: status,
+  const retry = message.subtype === 'api_retry' || message.willRetry === true || message.will_retry === true ||
+    (message.willRetry !== false && message.will_retry !== false && Number(message.retry_delay_ms ?? message.retryInMs) > 0);
+  return { type: retry ? 'api_retry' : 'api_error', statusCode: status,
     attempt: Math.max(0, Number(message.attempt ?? message.retryAttempt) || 0),
     maxRetries: Math.max(0, Number(message.max_retries ?? message.maxRetries) || 0),
     delayMs: Math.max(0, Number(message.retry_delay_ms ?? message.retryInMs) || 0),
     message: status ? `上游 API 返回 HTTP ${status}` : '上游 API 请求失败' };
 }
 
+// A generated config can contain other servers' credentials. Do not expose
+// its JSON or chat context in a command line. Files live only for this child.
+function launchWithMcpFiles(client, env) {
+  const created = [];
+  let dir;
+  const release = () => {
+    if (!dir) return;
+    for (const file of created) {
+      try { fs.unlinkSync(file); } catch (error) {
+        if (error.code !== 'ENOENT') {
+          try { client.onEvent({ type: 'protocol_warning', message: '临时 MCP 配置未能清理。' }); }
+          catch { /* A display failure must not interrupt child cleanup. */ }
+        }
+      }
+    }
+    try { fs.rmdirSync(dir); } catch { /* Never remove an unexpected file. */ }
+    dir = undefined;
+  };
+  try {
+    const mcpConfigs = client.disableMcp ? [] : client.mcpConfigs.map((entry, index) => {
+      if (typeof entry !== 'string' || !entry.trimStart().startsWith('{')) return entry;
+      dir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'cfb-claude-mcp-'));
+      const file = path.join(dir, index + '.json');
+      const fd = fs.openSync(file, 'wx', 0o600);
+      created.push(file);
+      try { fs.writeFileSync(fd, entry, 'utf8'); } finally { fs.closeSync(fd); }
+      return file;
+    });
+    const args = claudeArguments({ ...client, mcpConfigs });
+    const child = client.spawnProcess(client.command, args, { cwd: client.cwd, env,
+      ...(process.platform !== 'win32' ? { detached: true } : {}),
+      windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    if (dir) {
+      child.once('close', release);
+      child.once('error', () => { if (!child.pid) release(); });
+    }
+    return child;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 export class ClaudeCliClient {
   constructor({ command, cwd, home, toolHome = home, provider, sessionId = crypto.randomUUID(), resume = false, forkFrom = '',
-    model = provider?.model, effort = 'high', permissionMode = 'manual', mcpConfigs = [],
+    model = provider?.model, effort = '', permissionMode = '', mcpConfigs = [],
     disableMcp = false, allowedTools = [], tools, additionalDirectories = [], environment = process.env, spawnProcess = spawn,
     persistSession = true, dispatchCommand = false, keepAlive = false, maxLineBytes = undefined,
     onEvent = () => {}, onPermission = async () => false, onSession = () => {},
-    onStarted = () => {}, onClosed = () => {}, totalTimeoutMs = 0, idleTimeoutMs = 60 * 60_000,
+    onStarted = () => {}, onClosed = () => {}, totalTimeoutMs = 0, idleTimeoutMs = 0,
     upstreamTimeoutMs = 0, upstreamNoticeMs = DEFAULT_CLAUDE_UPSTREAM_NOTICE_MS,
-    compactionTimeoutMs = 10 * 60_000, apiTimeoutMs = DEFAULT_CLAUDE_API_TIMEOUT_MS }) {
+    compactionTimeoutMs = 0, apiTimeoutMs = DEFAULT_CLAUDE_API_TIMEOUT_MS }) {
     Object.assign(this, { command, cwd, home, toolHome, provider, sessionId, resume, forkFrom, model, effort, permissionMode,
       mcpConfigs, disableMcp, allowedTools, tools, additionalDirectories, environment, spawnProcess, persistSession, dispatchCommand, keepAlive, onEvent, onPermission,
       onSession, onStarted, onClosed, totalTimeoutMs, idleTimeoutMs, upstreamTimeoutMs, upstreamNoticeMs, compactionTimeoutMs, apiTimeoutMs });
-    this.maxLineBytes = resolveMaxLineBytes(maxLineBytes);
-    this.pendingControls = new Set();
+    this.maxLineBytes = lineLimit(maxLineBytes ?? process.env.CODEX_FEISHU_CLAUDE_MAX_LINE_BYTES);
+    this.pendingControls = new Map();
     this.seenTools = new Map();
     this.pendingTools = new Set();
     this.streamedMessages = new Set();
@@ -332,7 +374,7 @@ export class ClaudeCliClient {
 
   redact(text) {
     const secrets = [this.provider?.apiKey, this.provider?.oauthToken].filter(Boolean);
-    return secrets.reduce((value, secret) => value.replaceAll(secret, '[redacted]'), String(text || ''));
+    return secrets.reduce((value, secret) => value.replaceAll(secret, '[redacted]'), redactDiagnostics(text));
   }
 
   killChildTree(force = true) {
@@ -342,8 +384,8 @@ export class ClaudeCliClient {
   }
 
   abortTurnWithTimeout() {
-    clearTimeout(this.idleTimer);
-    clearTimeout(this.totalTimer);
+    cancelTimeout(this.idleTimer);
+    cancelTimeout(this.totalTimer);
     this.pauseUpstreamWait();
     try { this.write({ type: 'control_request', request_id: crypto.randomUUID(), request: { subtype: 'interrupt' } }); }
     catch {}
@@ -358,8 +400,8 @@ export class ClaudeCliClient {
   }
 
   waitForUpstream() {
-    clearTimeout(this.upstreamTimer);
-    clearTimeout(this.upstreamNoticeTimer);
+    cancelTimeout(this.upstreamTimer);
+    cancelTimeout(this.upstreamNoticeTimer);
     this.upstreamTimer = null;
     this.upstreamNoticeTimer = null;
     if (this.pendingTools.size || !this.turnActive) return;
@@ -367,7 +409,7 @@ export class ClaudeCliClient {
     if (this.upstreamNoticeMs > 0 && !this.compacting) {
       const noticeMs = this.upstreamNoticeMs;
       const startedAt = this.upstreamWaitStartedAt;
-      this.upstreamNoticeTimer = setTimeout(() => {
+      this.upstreamNoticeTimer = scheduleTimeout(() => {
         if (!this.turnActive || this.pendingTools.size || this.compacting || this.closed || this.stopped) return;
         this.onEvent({ type: 'upstream_silent', silentMs: Math.max(noticeMs, Date.now() - startedAt), waitingSince: startedAt });
       }, noticeMs);
@@ -375,7 +417,7 @@ export class ClaudeCliClient {
     }
     if (!(this.upstreamTimeoutMs > 0)) return;
     const waitMs = this.compacting ? Math.max(this.compactionTimeoutMs, this.upstreamTimeoutMs) : this.upstreamTimeoutMs;
-    this.upstreamTimer = setTimeout(() => {
+    this.upstreamTimer = scheduleTimeout(() => {
       this.upstreamTimedOut = true;
       this.upstreamTimedOutMs = waitMs;
       this.abortTurnWithTimeout();
@@ -384,16 +426,16 @@ export class ClaudeCliClient {
   }
 
   pauseUpstreamWait() {
-    clearTimeout(this.upstreamTimer);
-    clearTimeout(this.upstreamNoticeTimer);
+    cancelTimeout(this.upstreamTimer);
+    cancelTimeout(this.upstreamNoticeTimer);
     this.upstreamTimer = null;
     this.upstreamNoticeTimer = null;
   }
 
   touchTurnIdle() {
-    clearTimeout(this.idleTimer);
-    if (this.idleTimeoutMs > 0 && this.turnActive) {
-      this.idleTimer = setTimeout(() => {
+    cancelTimeout(this.idleTimer);
+    if (this.idleTimeoutMs > 0 && this.turnActive && !this.pendingControls.size) {
+      this.idleTimer = scheduleTimeout(() => {
         this.timedOut = `Claude Code 空闲连续 ${Math.round(this.idleTimeoutMs / 1000)} 秒未收到新进展，本轮已自动中止。`;
         this.timedOutCode = 'CLAUDE_IDLE_TIMEOUT';
         this.timedOutMs = this.idleTimeoutMs;
@@ -434,13 +476,48 @@ export class ClaudeCliClient {
     if (this.stopped) return Object.assign(new Error('Claude Code 已停止'), { code: 'USER_STOP' });
     const error = new Error(this.redact(this.result?.errors?.join('; ') || this.result?.result
       || this.stderr || `Claude Code 未正常完成（${status?.code ?? status?.signal ?? 'closed'}）`));
+    const limit = claudeLimitCode(this.result);
+    if (limit) return Object.assign(error, { code: limit, engine: 'claude' });
     if (this.result?.stop_reason === 'refusal') error.code = 'MODEL_REFUSAL';
     else if (this.result?.is_error) error.code = 'CLAUDE_INPUT_REJECTED';
-    if (this.lastUpstreamError?.statusCode) error.statusCode = this.lastUpstreamError.statusCode;
+    const statusCode = apiRetryEvent({ api_error_status: this.result?.api_error_status,
+      error: { message: error.message } }).statusCode || this.lastUpstreamError?.statusCode;
+    if (statusCode) error.statusCode = statusCode;
     return error;
   }
 
+  // Read only the native mode from initialize. Never capture the account,
+  // model list or other fields of the control response in the plan ticket.
+  async enterPlanMode(signal) {
+    if (this.child || this.stopped || this.closed) throw new Error('Claude 规划需要尚未启动的控制通道');
+    signal.throwIfAborted();
+    this.ensureStarted();
+    const control = async request => {
+      signal.throwIfAborted();
+      const id = crypto.randomUUID();
+      const { promise, resolve, reject } = Promise.withResolvers();
+      const fail = () => reject(Object.assign(new Error('Claude 没有确认规划权限。'), { code: 'PLAN_MODE' }));
+      const timeout = setTimeout(fail, 15000);
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      this.modeRequest = { id, resolve, fail };
+      try {
+        this.write({ type: 'control_request', request_id: id, request });
+        return await promise;
+      } finally {
+        this.modeRequest = null;
+        signal.removeEventListener('abort', abort);
+        clearTimeout(timeout);
+      }
+    };
+    const previous = await control({ subtype: 'initialize' });
+    if (!previous) throw Object.assign(new Error('Claude 没有返回当前权限模式。'), { code: 'PLAN_MODE' });
+    if (previous !== 'plan') await control({ subtype: 'set_permission_mode', mode: 'plan' });
+    return previous;
+  }
+
   interrupt() {
+    this.modeRequest?.fail();
     this.stopped = true;
     try { this.write({ type: 'control_request', request_id: crypto.randomUUID(), request: { subtype: 'interrupt' } }); }
     catch {}
@@ -453,6 +530,11 @@ export class ClaudeCliClient {
     }
   }
 
+  cancelControls() {
+    for (const control of this.pendingControls.values()) control.abort();
+    this.pendingControls.clear();
+  }
+
   async handleControl(message) {
     const request = message.request || {};
     const requestId = message.request_id;
@@ -461,31 +543,49 @@ export class ClaudeCliClient {
         error: `Unsupported host request: ${request.subtype}` } });
       return;
     }
-    if (this.permissionMode === 'bypassPermissions') {
-      this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
-        response: { behavior: 'allow', updatedInput: request.input || {} } } });
-      return;
-    }
+    // An explicit can_use_tool is a pending native decision in any mode.
+    // Rules already approved by Claude do not send this callback.
+    if (this.pendingControls.has(requestId)) return;
     this.pauseUpstreamWait();
     if (request.tool_use_id) this.pendingTools.add(request.tool_use_id);
-    this.pendingControls.add(requestId);
+    const control = new AbortController();
+    this.pendingControls.set(requestId, control);
+    cancelTimeout(this.idleTimer);
     try {
       let allowed = false;
       try {
-        allowed = await this.onPermission({ id: requestId, toolName: request.tool_name,
+        allowed = await this.onPermission({ id: requestId, signal: control.signal, toolName: request.tool_name,
           input: request.input || {}, toolUseId: request.tool_use_id, sessionId: this.sessionId });
       } catch {
         this.onEvent({ type: 'host_error', message: '工具许可未能送达，已拒绝本次调用。' });
       }
-      if (this.closed || !this.pendingControls.has(requestId)) return;
+      if (this.closed || this.stopped || this.pendingControls.get(requestId) !== control) return;
+      const question = request.tool_name === 'AskUserQuestion';
+      const list = request.input?.questions;
+      const answered = question && Array.isArray(list) && list.length > 0 &&
+        list.every(q => typeof q?.question === 'string' && Object.hasOwn(allowed?.answers || {}, q.question) &&
+          typeof allowed.answers[q.question] === 'string' && allowed.answers[q.question].trim());
+      const updatedInput = answered ? { ...request.input,
+        answers: Object.fromEntries(list.map(q => [q.question, allowed.answers[q.question]])) } : request.input || {};
       this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
-        response: allowed === true
-          ? { behavior: 'allow', updatedInput: request.input || {} }
+        response: answered || (!question && allowed === true)
+          ? { behavior: 'allow', updatedInput }
           : { behavior: 'deny', message: 'The user did not approve this tool call.' } } });
-    } finally { this.pendingControls.delete(requestId); }
+    } finally { if (this.pendingControls.get(requestId) === control && this.pendingControls.delete(requestId)) this.touchTurnIdle(); }
   }
 
   async handleEvent(message) {
+    if (this.modeRequest && message.type === 'control_response' && message.response?.request_id === this.modeRequest.id) {
+      const response = message.response;
+      if (response.subtype === 'success') this.modeRequest.resolve(response.response?.current_permission_mode);
+      else this.modeRequest.fail();
+      return;
+    }
+    const binding = message.type === 'system' && message.subtype === 'init';
+    if (message.session_id && !message.parent_tool_use_id &&
+        (binding || message.type === 'control_request' || message.type === 'result') && message.session_id !== this.sessionId) {
+      throw Object.assign(new Error('Claude 返回的会话与本次启动目标不一致，已停止接收。'), { code: 'CLAUDE_SESSION_MISMATCH' });
+    }
     this.onEvent({ type: 'activity', rawType: message.type });
     if (message.type === 'control_request') {
       // Do not block stdout while waiting for the user to answer in Feishu.
@@ -493,8 +593,16 @@ export class ClaudeCliClient {
       return;
     }
     if (message.type === 'control_cancel_request') {
-      this.pendingControls.delete(message.request_id);
+      this.pendingControls.get(message.request_id)?.abort();
+      if (this.pendingControls.delete(message.request_id)) this.touchTurnIdle();
       this.onEvent({ type: 'permission_cancelled', id: message.request_id });
+      return;
+    }
+    if (message.type === 'system' && !message.parent_tool_use_id &&
+        ['model_refusal_fallback', 'model_refusal_no_fallback'].includes(message.subtype)) {
+      const fallback = message.subtype === 'model_refusal_fallback';
+      this.lastStopReason = fallback ? null : 'refusal';
+      this.onEvent({ type: 'model_refusal', original: message.original_model, fallback: fallback ? message.fallback_model || '?' : '' });
       return;
     }
     if (message.type === 'system' && ['api_retry', 'api_error'].includes(message.subtype)) {
@@ -569,6 +677,9 @@ export class ClaudeCliClient {
       if (this.turnActive && !message.parent_tool_use_id && event.type === 'message_delta' && event.delta?.stop_reason) {
         this.lastStopReason = event.delta.stop_reason;
       }
+      // A nested agent's answer is for its caller. Keep its tool lifecycle
+      // visible without overwriting the foreground stream's message id.
+      if (message.parent_tool_use_id && event.type !== 'content_block_start') return;
       if (event.type === 'message_start') {
         this.waitForUpstream();
         this.onEvent({ type: 'model_progress' });
@@ -593,7 +704,7 @@ export class ClaudeCliClient {
         }
       }
     } else if (message.type === 'assistant') {
-      if (message.isApiErrorMessage || (message.error && message.message?.model === '<synthetic>')) {
+      if (!message.parent_tool_use_id && (message.isApiErrorMessage || (message.error && message.message?.model === '<synthetic>'))) {
         this.lastUpstreamError = apiRetryEvent({ error: { message: toolResultText(message.message?.content) } });
         this.onEvent(this.lastUpstreamError);
         return;
@@ -603,9 +714,9 @@ export class ClaudeCliClient {
       if (this.turnActive && !message.parent_tool_use_id && message.message?.stop_reason) {
         this.lastStopReason = message.message.stop_reason;
       }
-      if (assistantUsedTokens !== null) this.onEvent({ type: 'context', usedTokens: assistantUsedTokens });
+      if (!message.parent_tool_use_id && assistantUsedTokens !== null) this.onEvent({ type: 'context', usedTokens: assistantUsedTokens });
       for (const block of message.message?.content || []) {
-        if (block.type === 'text' && !this.streamedMessages.has(message.message?.id)) {
+        if (block.type === 'text' && !message.parent_tool_use_id && !this.streamedMessages.has(message.message?.id)) {
           if (this.turnActive && block.text) this.turnHasModelOutput = true;
           this.onEvent({ type: 'text_delta', text: block.text || '' });
         } else if (block.type === 'tool_use') {
@@ -629,6 +740,11 @@ export class ClaudeCliClient {
         }
       }
     } else if (message.type === 'result') {
+      if (message.parent_tool_use_id) return;
+      if (/^error(?:_|$)/.test(message.subtype || '') || claudeLimitCode(message)
+          || message.terminal_reason === 'api_error' || (message.api_error_status >= 400 && message.api_error_status < 600)) {
+        message = { ...message, is_error: true };
+      }
       if (!this.turnActive) {
         this.streamedMessages.clear();
         this.seenTools.clear();
@@ -661,7 +777,7 @@ export class ClaudeCliClient {
         return;
       }
       this.pauseUpstreamWait();
-      if (!message.stop_reason && this.lastStopReason === 'refusal') message = { ...message, stop_reason: 'refusal' };
+      if (!message.stop_reason && this.lastStopReason) message = { ...message, stop_reason: this.lastStopReason };
       this.result = message;
       this.onEvent({ type: 'result', result: message });
       if (this.keepAlive) {
@@ -679,28 +795,28 @@ export class ClaudeCliClient {
 
   ensureStarted() {
     if (this.child) return;
-    const args = claudeArguments(this);
-    const env = claudeEnvironment(this.environment, this);
-    this.child = this.spawnProcess(this.command, args, { cwd: this.cwd, env,
-      ...(process.platform !== 'win32' ? { detached: true } : {}),
-      windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    // Claude decides precedence between the explicit argument and its environment.
+    this.child = launchWithMcpFiles(this, claudeEnvironment(this.environment, this));
     this.onStarted(this.child);
     this.child.stderr.on('data', (chunk) => {
       if (this.turnActive) this.touchTurnIdle();
       this.stderr = (this.stderr + chunk).slice(-1_048_576);
     });
-    this.child.stdin.on('error', () => {});
-    this.lines = readline.createInterface({ input: this.child.stdout, crlfDelay: Infinity });
-    this.streamPromise = (async () => {
-      for await (const line of this.lines) {
-        if (this.turnActive) this.touchTurnIdle();
-        if (Buffer.byteLength(line, 'utf8') > this.maxLineBytes) {
-          throw new Error(`Claude Code 返回的单条事件超过上限 (${this.maxLineBytes} bytes)`);
-        }
-        let message;
-        try { message = JSON.parse(line); } catch { continue; }
-        await this.handleEvent(message);
+    const frames = createNativeJsonl('claude', this.maxLineBytes, bytes => this.onEvent({ type: 'protocol_warning', bytes }));
+    this.child.stdin.on('error', error => {
+      if (!this.stopped && this.turnActive && !this.result) {
+        this.streamError ||= error;
+        this.killChildTree(true);
       }
+    });
+    this.streamPromise = (async () => {
+      for await (const chunk of this.child.stdout) {
+        for (const message of frames.read(chunk)) {
+          if (this.turnActive) this.touchTurnIdle();
+          await this.handleEvent(message);
+        }
+      }
+      for (const message of frames.read(null)) await this.handleEvent(message);
     })().catch((error) => {
       this.streamError = error;
       if (this.turnReject) {
@@ -712,23 +828,26 @@ export class ClaudeCliClient {
       this.killChildTree(true);
     });
 
-    const onProcessSettled = (status) => {
-      if (this.closed && this.closeStatus) return;
+    const onProcessSettled = async (status) => {
+      if (this.closeStatus) return;
       this.closeStatus = status;
+      // Drain pending events before deciding a result is missing.
+      if (!this.child.stdout.readableEnded && !this.child.stdout.destroyed) this.child.stdout.push(null);
+      await this.streamPromise;
       this.closed = true;
-      clearTimeout(this.idleTimer);
-      clearTimeout(this.totalTimer);
+      this.modeRequest?.fail();
+      cancelTimeout(this.idleTimer);
+      cancelTimeout(this.totalTimer);
       clearTimeout(this.closeTimer);
       this.pauseUpstreamWait();
-      try { this.lines?.close(); } catch {}
-      this.pendingControls.clear();
+      this.cancelControls();
       this.pendingTools.clear();
       this.backgroundTasks.clear();
       if (this.turnReject) {
         const reject = this.turnReject;
         this.turnResolve = null;
         this.turnReject = null;
-        reject(this.buildTurnFailure(status));
+        reject(this.streamError || this.buildTurnFailure(status));
       }
       this.onClosed(this.child);
       this.resolveClosed(status);
@@ -764,7 +883,7 @@ export class ClaudeCliClient {
     this.turnActive = true;
     this.touchTurnIdle();
     if (this.totalTimeoutMs > 0) {
-      this.totalTimer = setTimeout(() => {
+      this.totalTimer = scheduleTimeout(() => {
         this.timedOut = `Claude Code 总运行时长超过 ${Math.round(this.totalTimeoutMs / 1000)} 秒，本轮已自动中止。`;
         this.timedOutCode = 'CLAUDE_TOTAL_TIMEOUT';
         this.timedOutMs = this.totalTimeoutMs;
@@ -796,19 +915,19 @@ export class ClaudeCliClient {
       this.turnActive = false;
       this.turnResolve = null;
       this.turnReject = null;
-      clearTimeout(this.idleTimer);
-      clearTimeout(this.totalTimer);
+      cancelTimeout(this.idleTimer);
+      cancelTimeout(this.totalTimer);
       this.pauseUpstreamWait();
-      this.pendingControls.clear();
+      this.cancelControls();
       this.pendingTools.clear();
     }
   }
 
   close() {
-    clearTimeout(this.idleTimer);
-    clearTimeout(this.totalTimer);
+    cancelTimeout(this.idleTimer);
+    cancelTimeout(this.totalTimer);
     this.pauseUpstreamWait();
-    this.pendingControls.clear();
+    this.cancelControls();
     this.pendingTools.clear();
     this.backgroundTasks.clear();
     if (!this.child) {
@@ -834,7 +953,7 @@ export class ClaudeCliClient {
     this.turnActive = true;
     this.touchTurnIdle();
     if (this.totalTimeoutMs > 0) {
-      this.totalTimer = setTimeout(() => {
+      this.totalTimer = scheduleTimeout(() => {
         this.timedOut = `Claude Code 总运行时长超过 ${Math.round(this.totalTimeoutMs / 1000)} 秒，本轮已自动中止。`;
         this.timedOutCode = 'CLAUDE_TOTAL_TIMEOUT';
         this.timedOutMs = this.totalTimeoutMs;
@@ -865,10 +984,9 @@ export class ClaudeCliClient {
       this.turnActive = false;
       this.closed = true;
       if (!this.child.killed && this.child.exitCode === null) this.killChildTree(true);
-      clearTimeout(this.idleTimer); clearTimeout(this.totalTimer); clearTimeout(this.closeTimer);
+      cancelTimeout(this.idleTimer); cancelTimeout(this.totalTimer); clearTimeout(this.closeTimer);
       this.pauseUpstreamWait();
-      this.lines?.close();
-      this.pendingControls.clear();
+      this.cancelControls();
       this.pendingTools.clear();
       this.backgroundTasks.clear();
     }

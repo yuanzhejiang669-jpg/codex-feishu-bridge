@@ -33,6 +33,9 @@ test("Linux revision tags publish only an isolated Ubuntu prerelease", () => {
 
 test("release verification protects the packaged Codex runtime detector", () => {
   const verifier = fs.readFileSync(path.join(__dirname, "..", "scripts", "verify-release.cjs"), "utf8");
+  assert.match(verifier, /"tools", "lark-cli\.exe"/);
+  assert.match(verifier, /packagedLark,\s*packagedNode,\s*path\.join\(packagedEngine, "codex-feishu-bridge\.mjs"\)/);
+  assert.match(verifier, /!info\?\.isFile\(\) \|\| !info\.size/);
   assert.match(verifier, /detect-codex\.ps1/);
   assert.match(verifier, /resolve-codex-runtime\.ps1/);
   assert.match(verifier, /Packaged runtime detector differs from source/);

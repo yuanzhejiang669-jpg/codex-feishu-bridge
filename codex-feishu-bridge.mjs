@@ -8,7 +8,7 @@ import { createAntigravityBridge } from "./src/antigravity/bridge-runner.mjs";
 import { fileURLToPath } from "node:url";
 import {
   applyDefaultLarkCliRuntimeEnv,
-  normalizeRunMode,
+  nativeRunOptions,
   parseDurationMs,
   parseEventKeys,
   parseToolEnv,
@@ -21,6 +21,7 @@ import {
 import { sameResolvedPath } from "./src/config/paths.mjs";
 import {
   chatIdOf,
+  deliveryKey,
   eventIdOf,
   isRecallEvent,
   messageIdOf,
@@ -40,6 +41,7 @@ import {
   truncateCardText,
   wrapCodeBlock,
 } from "./src/feishu/cards/primitives.mjs";
+import { discardDownloads } from "./src/attachments/download-path.mjs";
 import { createPendingAttachmentStore } from "./src/attachments/pending.mjs";
 import { createAttachmentIntake } from "./src/attachments/intake.mjs";
 import { createLogger } from "./src/logging/logger.mjs";
@@ -52,6 +54,7 @@ import { createVerifiedModelStore } from "./src/providers/verified-models.mjs";
 import { createProviderSwitchController } from "./src/providers/session-switch.mjs";
 import { createCodexProviderConfig } from "./src/providers/codex-config.mjs";
 import { createActiveRunStore } from "./src/runtime/active-runs.mjs";
+import { isPlanExecution } from "./src/runtime/native-plan.mjs";
 import { createEventDispatcher } from "./src/runtime/event-dispatcher.mjs";
 import { createEventReplayGuard } from "./src/runtime/event-replay-guard.mjs";
 import { createProcessRunner } from "./src/runtime/process-runner.mjs";
@@ -146,7 +149,7 @@ const CONFIG = {
     || (process.env.CLAUDE_FEISHU_PROVIDER_CATALOG ? path.join(path.dirname(process.env.CLAUDE_FEISHU_PROVIDER_CATALOG), 'claude-accounts') : ''),
   claudeProviderId: process.env.CLAUDE_FEISHU_PROVIDER_ID || '',
   claudeBotConfig: process.env.CLAUDE_FEISHU_BOT_CONFIG || '',
-  claudePermissionMode: process.env.CLAUDE_FEISHU_PERMISSION_MODE || 'bypassPermissions',
+  claudePermissionMode: process.env.CLAUDE_FEISHU_PERMISSION_MODE || '',
   claudeToolsRoot: process.env.CLAUDE_FEISHU_TOOLS_ROOT || '',
   claudeSharedSessionsRoot: process.env.CLAUDE_FEISHU_SHARED_SESSIONS_ROOT
     || (process.env.CODEX_FEISHU_ENGINE === 'claude' && process.env.CLAUDE_FEISHU_TOOLS_ROOT
@@ -161,22 +164,11 @@ const CONFIG = {
   ownerFile: String(process.env.CODEX_FEISHU_OWNER_FILE || "").trim(),
   larkCli: withLarkProfile(parseToolEnv("LARK_CLI_BIN", DEFAULT_TOOLS.larkCli), LARK_PROFILE),
   codexCli: parseToolEnv("CODEX_CLI_BIN", DEFAULT_TOOLS.codexCli),
-  runMode: normalizeRunMode(process.env.CODEX_FEISHU_RUN_MODE || "app-server"),
-  codexSandbox: process.env.CODEX_FEISHU_SANDBOX || "danger-full-access",
-  codexModel: process.env.CODEX_FEISHU_MODEL || "",
-  codexReasoning: process.env.CODEX_FEISHU_REASONING || "",
-  codexTimeoutMs: parseDurationMs(process.env.CODEX_FEISHU_CODEX_TIMEOUT_MS, 0),
-  codexIdleTimeoutMs: parseDurationMs(process.env.CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS, 60 * 60_000),
+  ...nativeRunOptions(),
   appServerIdleTtlMs: parseDurationMs(process.env.CODEX_FEISHU_APP_SERVER_IDLE_TTL_MS, 30 * 60_000),
   antigravityIdleTtlMs: parseDurationMs(process.env.ANTIGRAVITY_IDLE_TTL_MS, 30 * 60_000),
-  antigravityErrorStallMs: parseDurationMs(process.env.CODEX_FEISHU_ANTIGRAVITY_ERROR_STALL_MS, 15_000),
+  antigravityErrorStallMs: parseDurationMs(process.env.CODEX_FEISHU_ANTIGRAVITY_ERROR_STALL_MS, 0),
   claudeIdleTtlMs: parseDurationMs(process.env.CLAUDE_IDLE_TTL_MS, 30 * 60_000),
-  claudeUpstreamTimeoutMs: parseDurationMs(process.env.CODEX_FEISHU_CLAUDE_UPSTREAM_TIMEOUT_MS, 0),
-  claudeUpstreamNoticeMs: parseDurationMs(process.env.CODEX_FEISHU_CLAUDE_UPSTREAM_NOTICE_MS, 3 * 60_000),
-  claudeApiTimeoutMs: parseDurationMs(process.env.CODEX_FEISHU_CLAUDE_API_TIMEOUT_MS, 20 * 60_000),
-  appServerPoolSize: Number(process.env.CODEX_FEISHU_APP_SERVER_POOL_SIZE || process.env.CODEX_FEISHU_MAX_CONCURRENT || "1"),
-  disableMcp: (process.env.CODEX_FEISHU_DISABLE_MCP || "0") !== "0",
-  maxConcurrent: Number(process.env.CODEX_FEISHU_MAX_CONCURRENT || "1"),
   maxReplyChars: Number(process.env.CODEX_FEISHU_MAX_REPLY_CHARS || "6000"),
   listLimit: Number(process.env.CODEX_FEISHU_LIST_LIMIT || "100"),
   useCards: (process.env.CODEX_FEISHU_CARD_MODE || "1") !== "0",
@@ -202,18 +194,13 @@ const CONFIG = {
     ".codex-feishu-attachments",
   ),
   attachmentPendingTtlMs: Number(process.env.CODEX_FEISHU_ATTACHMENT_PENDING_TTL_MS || `${30 * 60_000}`),
-  // Distinguish explicit operator limits from defaults for unverified input.
-  maxPendingAttachments: Number(process.env.CODEX_FEISHU_MAX_PENDING_ATTACHMENTS) || undefined,
-  maxFileAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_FILE_ATTACHMENT_BYTES) || undefined,
-  maxMediaAttachmentBytes: Number(process.env.CODEX_FEISHU_MAX_MEDIA_ATTACHMENT_BYTES) || undefined,
   attachmentAckDebounceMs: Number(process.env.CODEX_FEISHU_ATTACHMENT_ACK_DEBOUNCE_MS || "1500"),
   attachmentAckConfigured: Boolean(process.env.CODEX_FEISHU_ATTACHMENT_ACK_DEBOUNCE_MS),
   attachmentDownloadConcurrency: Number(process.env.CODEX_FEISHU_ATTACHMENT_DOWNLOAD_CONCURRENCY || "6"),
+  perChatDownloadConcurrency: Number(process.env.CODEX_FEISHU_PER_CHAT_DOWNLOAD_CONCURRENCY || "4"),
   recalledMessageTtlMs: parseDurationMs(process.env.CODEX_FEISHU_RECALLED_MESSAGE_TTL_MS, 24 * 60 * 60_000),
   eventReplayGraceMs: parseDurationMs(process.env.CODEX_FEISHU_EVENT_REPLAY_GRACE_MS, 2 * 60_000),
   deleteConfirmTtlMs: Number(process.env.CODEX_FEISHU_DELETE_CONFIRM_TTL_MS || `${5 * 60_000}`),
-  streamRecoveryEnabled: (process.env.CODEX_FEISHU_STREAM_RECOVERY || "1") !== "0",
-  streamRecoveryMaxAttempts: Number(process.env.CODEX_FEISHU_STREAM_RECOVERY_MAX_ATTEMPTS || "1"),
   syncSidebar: !['claude', 'antigravity'].includes(process.env.CODEX_FEISHU_ENGINE) && (process.env.CODEX_FEISHU_SYNC_SIDEBAR || "0") !== "0",
   autoArchiveHandoff: !['claude', 'antigravity'].includes(process.env.CODEX_FEISHU_ENGINE) && process.env.CODEX_FEISHU_AUTO_ARCHIVE_HANDOFF !== "0",
   sidebarReconcileIntervalMs: parseDurationMs(process.env.CODEX_FEISHU_SIDEBAR_RECONCILE_INTERVAL_MS, 60_000),
@@ -699,9 +686,10 @@ const eventDispatcher = createEventDispatcher({
   }),
   handleRecallEvent,
   handleOutOfBandCommand,
-  handleAttachmentOnlyEvent: (event) => {
+  needsAttachmentLookup: event => !canSkipMessageEnrich(event, { wasQueued: false }),
+  handleAttachmentOnlyEvent: (event, forwardText) => {
     bridgeRuntime.interactionFeatures?.tasks?.queue?.invalidate(chatIdOf(event));
-    return bridgeRuntime.attachmentIntake?.ingestAttachmentEvent(event);
+    return bridgeRuntime.attachmentIntake?.ingestAttachmentEvent(event, forwardText);
   },
   handleEvent,
   acknowledgeQueued: (event, _ahead, position) => sendText(
@@ -762,7 +750,6 @@ const attachmentIntake = createAttachmentIntake({
   imageKeysFromContent: attachments.imageKeysFromContent, fileEntriesFromContent: attachments.fileEntriesFromContent,
   formatAttachmentCounts, formatAttachmentFailureNotice, formatBytes, sendText,
   rememberEvent, isMessageRecalled, rememberRecalledMessage, cleanupClearedDownloads, stats,
-  onTextFallback: (event) => handleEvent(event, { wasQueued: false, enriched: true }),
   onPendingReceipt: event => bridgeRuntime.interactionFeatures?.tasks?.pendingFiles?.present(event),
   watchUploads: event => bridgeRuntime.interactionFeatures?.tasks?.watchCommand(event, "receiving"),
 });
@@ -887,7 +874,7 @@ function handleRecallEvent(rawEvent) {
   const chatId = chatIdOf(rawEvent);
   const eventId = eventIdOf(rawEvent);
   if (!messageId) {
-    log("WARN", "recall event missing message_id", rawEvent);
+    log("WARN", "recall event missing message_id", { eventId: eventIdOf(rawEvent) });
     return;
   }
   if (eventId && rememberEvent(eventId, messageId)) {
@@ -935,9 +922,9 @@ function isOutOfBandCommand(command, event = null) {
 
 async function handleOutOfBandCommand(rawEvent, command) {
   const messageId = messageIdOf(rawEvent);
-  const dedupeId = eventIdOf(rawEvent) || messageId;
+  const dedupeId = deliveryKey(rawEvent, "", messageId);
   if (!messageId) {
-    log("WARN", "out-of-band command missing message_id", rawEvent);
+    log("WARN", "out-of-band command missing message_id", { eventId: eventIdOf(rawEvent) });
     return;
   }
   if (!rawEvent._alreadyRemembered && rememberEvent(dedupeId, messageId)) {
@@ -992,9 +979,9 @@ async function handleOutOfBandCommand(rawEvent, command) {
 
 async function handleEvent(rawEvent, dispatchControl = {}) {
   const messageId = messageIdOf(rawEvent);
-  const dedupeId = eventIdOf(rawEvent) || messageId;
+  const dedupeId = deliveryKey(rawEvent, "", messageId);
   if (!messageId) {
-    log("WARN", "event missing message_id", rawEvent);
+    log("WARN", "event missing message_id", { eventId: eventIdOf(rawEvent) });
     return;
   }
   if (isMessageRecalled(messageId)) {
@@ -1161,12 +1148,15 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     await sendText(chatId, "会话、渠道或任务进度已变化，已取消旧卡片的操作。", "stale-action", messageId);
     return;
   }
-  if (await maybeRouteMessageToGoal(chatId, event, session, userContent, messageId)) {
+  const executingPlan = isPlanExecution(event);
+  if (!executingPlan && await maybeRouteMessageToGoal(chatId, event, session, userContent, messageId)) {
     return;
   }
   const cardState = createRunState(session, event, userContent);
   tasks?.prepareRun(cardState);
-  bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, userContent, event.attachments, attachmentFailures.length > 0, event.retryOriginalMessageId || messageId);
+  if (executingPlan) cardState.retryable = false;
+  bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, executingPlan ? "" : userContent,
+    event.attachments, attachmentFailures.length > 0, event.retryOriginalMessageId || messageId);
   let card = null;
   let activeRunRecorded = recordActiveRunSafely({
     chatId,
@@ -1360,21 +1350,28 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     if (card && !card.closed && latestCardState.terminal === "running") card.update(renderRunCard(latestCardState));
   });
   let deliveringReply = false;
+  let completedText;
+  let acceptHistory;
   try {
     const sessionUpdatedAtBeforeTurn = session.updatedAt ?? null;
     if (event.chat_type === "p2p" && isOwnerDm(chatId, event)) {
       const subject = event.synthetic ? event.titleHint : userContent;
       if (subject) suggestLocalTitle(session, subject);
     }
-    appendHistory(session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`);
+    acceptHistory = appendHistory(session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`, { awaitAcceptance: true });
     const result = await runCodex(event, session, cardState, updateCard, { sessionUpdatedAtBeforeTurn });
-    if (cardState.inputStage !== "refused") cardState.inputStage = "accepted";
+    completedText = result.text;
+    if (cardState.inputStage !== "refused") {
+      cardState.inputStage = "accepted";
+      acceptHistory?.();
+    }
+    acceptHistory = null;
     tasks?.finishRun(cardState);
     await awaitCardOpenBounded();
     appendHistory(session, "assistant", result.text);
     codexRunner.syncWarmSessionStamp?.(chatId, session);
     if (!card || !finalCardFlushOk) {
-      const formatted = formatAnswer(result, session);
+      const formatted = formatAnswer(result, session, cardState);
       deliveringReply = true;
       await sendMarkdown(
         chatId,
@@ -1401,6 +1398,10 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     });
     log("INFO", "message answered", { messageId, sessionId: session.id, durationMs: result.durationMs });
   } catch (error) {
+    if (acceptHistory && cardState.inputStage === "accepted") {
+      acceptHistory();
+      try { saveSessions(); } catch { /* Preserve the original error. */ }
+    }
     if (stoppedJobs.has(messageId)) {
       stoppedJobs.delete(messageId);
       markRunInterrupted(cardState);
@@ -1415,7 +1416,9 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
       // A failed Feishu send is not a reason to re-run completed tools.
       const receipt = inputReceipt("delivery", error);
       log("ERROR", "Feishu answer delivery failed", { messageId, receipt, error: errorText(error).slice(0, 1000) });
-      await sendText(chatId, receipt + " 请先核对原会话，避免重复执行。", "delivery-error", messageId).catch(() => {});
+      const key = tasks?.keepResult?.(event, session, completedText);
+      const recovery = key ? " 若未收到，可在 30 分钟内发送 /status result " + key + " 取回已有回复，不会重新执行。" : "";
+      await sendText(chatId, receipt + " 请先核对原会话，避免重复执行。" + recovery, "delivery-error", messageId).catch(() => {});
       return;
     }
     if (error && typeof error === "object" && !error.engine && CONFIG.engine) {
@@ -1438,6 +1441,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     }
     throw error;
   } finally {
+    tasks?.bindRunResult?.(cardState);
     tasks?.endSteerInput?.(chatId, messageId);
     queueViews.delete(chatId);
     if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -1447,22 +1451,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
 }
 
 function cleanupClearedDownloads(attachments) {
-  const root = path.resolve(attachmentDir);
-  for (const attachment of attachments || []) {
-    if (!attachment?.path) continue;
-    const resolved = path.resolve(attachment.path);
-    const relative = path.relative(root, resolved);
-    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
-    try {
-      fs.rmSync(resolved, { force: true });
-    } catch (error) {
-      log("WARN", "cleared message attachment cleanup failed", {
-        messageId: attachment.messageId,
-        path: resolved,
-        error: String(error?.message || error).slice(0, 1000),
-      });
-    }
-  }
+  discardDownloads(attachmentDir, attachments, log);
 }
 
 process.on("SIGINT", () => shutdown(0));

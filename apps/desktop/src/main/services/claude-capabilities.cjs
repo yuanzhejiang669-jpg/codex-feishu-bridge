@@ -1,4 +1,4 @@
-const crypto = require('node:crypto');
+const { writeAtomicFile } = require('./atomic-file.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const TOML = require('smol-toml');
@@ -51,10 +51,7 @@ function saveClaudeMcp(raw, options) {
     }
   }
   const target = mcpPath(options.dataRoot, options.toolEngine);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const temporary = `${target}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(temporary, target);
+  writeAtomicFile(target, JSON.stringify(value, null, 2) + '\n');
   return { configPath: target, servers: Object.keys(value.mcpServers), applies: 'next-turn' };
 }
 
@@ -67,7 +64,8 @@ function inspectClaudeCapabilities(options) {
     .map((item) => { let content = ''; try { content = fs.readFileSync(item.skillFile, 'utf8'); } catch {}
       return { ...item, needsReview: /functions\.(exec|wait)|mcp__cua_repl|CODEX_HOME|codex app-server/.test(content) }; });
   const mcpServers = Object.entries(config.mcpServers).map(([name, raw]) => ({ name, type: raw.type || 'stdio',
-    command: raw.command || '', url: raw.url || '', disabled: raw.disabled === true, configured: raw.disabled !== true,
+    command: raw.command || '', url: raw.url ? new URL(raw.url).origin : '',
+    disabled: raw.disabled === true || raw.enabled === false, configured: raw.disabled !== true && raw.enabled !== false,
     commandAvailable: raw.command ? Boolean(resolveCommandPath(raw.command)) : null }));
   return { engine: options.toolEngine || 'claude', root: toolRoot(options.dataRoot, options.toolEngine), configPath: mcpPath(options.dataRoot, options.toolEngine),
     skillsRoot: skillsRoot(options.dataRoot, options.toolEngine), skills: listSkills(skillsRoot(options.dataRoot, options.toolEngine)),
@@ -102,6 +100,20 @@ function migrateClaudeCapabilities(selection, options) {
     const raw = sourceConfig.mcp_servers?.[name];
     if (!raw) throw new Error(`源 MCP 不存在：${name}`);
     if (config.mcpServers[name]) { skipped.push({ name, reason: '目标 MCP 已存在，保留现有配置' }); continue; }
+    // A Codex policy may have no matching field in the receiving CLI.
+    // Omitting it would turn a disabled or restricted server into a full grant.
+    if (raw.enabled === false || raw.disabled === true) {
+      skipped.push({ name, reason: '源 MCP 已禁用，未在目标引擎启用。' });
+      continue;
+    }
+    const transferable = new Set(['enabled', 'disabled', 'command', 'args', 'env', 'env_vars',
+      'url', 'http_headers', 'env_http_headers', 'bearer_token_env_var']);
+    if (Object.keys(raw).some(key => !transferable.has(key)) ||
+        (raw.command && raw.url) || (raw.url && (raw.env || raw.args || raw.env_vars)) ||
+        (!raw.url && (raw.http_headers || raw.env_http_headers || raw.bearer_token_env_var))) {
+      skipped.push({ name, reason: '源 MCP 含目标接口无法等价迁移的设置。请在目标引擎核对目录、工具范围和审批策略后单独配置。' });
+      continue;
+    }
     const value = raw.url ? { type: 'http', url: raw.url, headers: { ...(raw.http_headers || {}) } }
       : { command: raw.command, args: raw.args || [], env: { ...(raw.env || {}) } };
     for (const key of raw.env_vars || []) value.env = { ...value.env,

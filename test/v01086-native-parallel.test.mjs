@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as tick } from "node:timers/promises";
+import { mockPlanRunner } from "./fixtures/plan-runner.mjs";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { parseCommand } from "../src/commands/parser.mjs";
 import { attachmentCard, confirmGoalCard, planCard, taskArg } from "../src/feishu/cards/task-controls.mjs";
@@ -41,6 +42,7 @@ function fixture(t, engine, idle) {
       return { code: 0, data: { message_id } };
     },
   };
+  mockPlanRunner(runtime);
   const tasks = createTaskInteractions(runtime);
   t.after(() => tasks.dispose());
   function sendMessage(text, extra = {}) {

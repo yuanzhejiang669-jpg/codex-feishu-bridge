@@ -144,11 +144,11 @@ test('Antigravity and Claude multiple permission prompts in one turn use distinc
     fs.writeFileSync(botConfig, JSON.stringify({ antigravity: { permissionMode: 'default' } }));
     const session = { id: 'agy-perm', engine: 'antigravity', title: 'perm', messages: [], antigravitySessionId: '' };
     const chat = { currentSessionId: session.id, sessions: [session] };
-    const event = { chat_id: 'oc_agy_perm', sender_id: 'ou_owner', message_id: 'om_agy_perm_turn', content: 'run two tools' };
+    const event = { chat_id: 'oc_agy_perm', sender_id: 'ou_owner', chat_type: 'p2p', message_id: 'om_agy_perm_turn', content: 'run two tools' };
     let bridge;
     bridge = createAntigravityBridge({
       config: {
-        engine: 'antigravity',
+        engine: 'antigravity', ownerOpenId: 'ou_owner',
         larkProfile: 'antigravity-1',
         antigravityDataRoot: root,
         antigravityHome: path.join(root, 'agy-home'),
@@ -207,11 +207,11 @@ test('Antigravity and Claude multiple permission prompts in one turn use distinc
     fs.writeFileSync(botConfig, JSON.stringify({ claude: { permissionMode: 'manual' } }));
     const session = { id: 'claude-perm', engine: 'claude', title: 'perm' };
     const chat = { currentSessionId: session.id, sessions: [session] };
-    const event = { chat_id: 'oc_claude_perm', sender_id: 'ou_owner', message_id: 'om_claude_perm_turn', content: 'run two tools' };
+    const event = { chat_id: 'oc_claude_perm', sender_id: 'ou_owner', chat_type: 'p2p', message_id: 'om_claude_perm_turn', content: 'run two tools' };
     let bridge;
     bridge = createClaudeBridge({
       config: {
-        claudeProviderCatalog: catalog,
+        ownerOpenId: 'ou_owner', claudeProviderCatalog: catalog,
         claudeProviderId: 'p1',
         claudeBotConfig: botConfig,
         claudeCli: { command: 'claude' },

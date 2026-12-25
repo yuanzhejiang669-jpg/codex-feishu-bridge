@@ -5,12 +5,11 @@ export async function probeAppServerModel(client, { provider, model, cwd, timeou
     modelProvider: provider, model, allowProviderModelFallback: false, ephemeral: true, cwd,
     approvalPolicy: 'never', sandbox: 'read-only', dynamicTools: [],
     config: { mcp_servers: {}, features: { shell_tool: false }, web_search: 'disabled' },
-    developerInstructions: 'This is a model availability check. Do not use tools, skills, files, network or delegation. Reply only OK.',
   }, timeoutMs);
   if (started.model !== model || started.modelProvider !== provider) throw new Error('模型验证发生了模型或 Provider 回退，未接受此结果');
   const turn = await client.request('turn/start', {
-    threadId: started.thread.id, model, effort: 'low',
-    input: [{ type: 'text', text: 'Reply only OK.', text_elements: [] }],
+    threadId: started.thread.id, model,
+    input: [{ type: 'text', text: 'ping', text_elements: [] }],
   }, timeoutMs);
   const deadline = Date.now() + timeoutMs;
   let text = '';

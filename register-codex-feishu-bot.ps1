@@ -23,7 +23,7 @@ param(
   [string]$Reasoning = "",
   [string]$EventKeys = "",
   [int]$CodexTimeoutSeconds = 0,
-  [int]$CodexIdleTimeoutSeconds = 3600,
+  [int]$CodexIdleTimeoutSeconds = 0,
   [int]$MaxConcurrent = 0,
   [switch]$DisableMcp,
   [switch]$EnableMcp

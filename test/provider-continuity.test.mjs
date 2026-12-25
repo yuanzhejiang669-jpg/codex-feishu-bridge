@@ -192,7 +192,12 @@ test('configuration errors are distinct from real cloud timeout and do not retry
     ['timed out waiting for cloud config bundle', 'cloud_config'],
     ['HTTP 401 Unauthorized', 'auth'], ['usage limit exceeded', 'quota'],
   ]) { const f = classifyCodexFailure(new Error(message)); assert.equal(f.kind, expected); assert.equal(policy.shouldRetryWithoutServiceTier(f, plan), false); }
-  assert.equal(policy.shouldRetryWithoutServiceTier('unsupported parameter service_tier', plan), true);
+  assert.equal(policy.shouldRetryWithoutServiceTier('unsupported parameter service_tier', plan), false);
+  const explicit = { ...plan, autoFallback: true };
+  assert.equal(policy.shouldRetryWithoutServiceTier('unsupported parameter service_tier', explicit, { inputStage: 'local' }), true);
+  for (const inputStage of ['sending', 'accepted', 'refused']) {
+    assert.equal(policy.shouldRetryWithoutServiceTier('unsupported parameter service_tier', explicit, { inputStage }), false);
+  }
   assert.equal(policy.shouldRetryWithoutServiceTier('unsupported parameter service_tier', plan, { hasExecutedTools: true }), false);
   assert.equal(classifyCodexFailure({ message: 'configuration unavailable', data: { codexErrorInfo: 'cloudConfigTimeout' } }).kind, 'cloud_config');
   assert.equal(classifyCodexFailure(Object.assign(new Error('configuration unavailable'), { data: { codexErrorInfo: 'modelProviderNotConfigured' } })).kind, 'provider_not_configured');

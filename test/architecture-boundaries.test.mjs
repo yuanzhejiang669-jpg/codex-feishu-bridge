@@ -24,18 +24,15 @@ import {
 import { createRunWatchdog } from "../src/runtime/run-watchdog.mjs";
 import { createSingleInstanceLock } from "../src/runtime/single-instance-lock.mjs";
 
-test("app-server permission responses preserve the Bridge policy", () => {
+test("app-server cannot grant privileges without an active, authenticated responder", () => {
   assert.deepEqual(
     appServerRequestResult("item/commandExecution/requestApproval", "C:\\work"),
-    { decision: "accept" },
+    { decision: "decline" },
   );
   assert.deepEqual(
     appServerRequestResult("item/permissions/requestApproval", "C:\\work"),
     {
-      permissions: {
-        network: { enabled: true },
-        fileSystem: { read: null, write: ["C:\\work"] },
-      },
+      permissions: {},
       scope: "turn",
     },
   );
@@ -257,8 +254,8 @@ test("app-server protocol preserves thread and turn request contracts", () => {
 
   assert.deepEqual(protocol.startParams(session), {
     cwd: "C:\\work",
-    approvalPolicy: "never",
     sandbox: "danger-full-access",
+    allowProviderModelFallback: false,
     threadSource: "user",
     config: { mcp_servers: {} },
     serviceName: "codex-feishu-bridge",
@@ -267,7 +264,6 @@ test("app-server protocol preserves thread and turn request contracts", () => {
   assert.deepEqual(protocol.resumeParams(session), {
     threadId: "thread-1",
     cwd: "C:\\work",
-    approvalPolicy: "never",
     sandbox: "danger-full-access",
     config: { mcp_servers: {} },
     threadOverrideApplied: true,
@@ -277,7 +273,6 @@ test("app-server protocol preserves thread and turn request contracts", () => {
     input: [{ type: "text", text: "hello", text_elements: [] }],
     clientUserMessageId: "message-1",
     cwd: "C:\\work",
-    approvalPolicy: "never",
     turnOverrideApplied: true,
   });
 });

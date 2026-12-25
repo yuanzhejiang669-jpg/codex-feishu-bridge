@@ -23,7 +23,7 @@ test("uses safe desktop settings defaults", () => {
       closeToTray: true,
       releaseWindowInTray: false,
       ownerOpenId: "",
-      idleTimeoutMinutes: 60,
+      idleTimeoutMinutes: 0,
       error: "",
     });
   } finally {
@@ -41,7 +41,7 @@ test("writes desktop settings atomically and preserves unspecified values", () =
       closeToTray: false,
       releaseWindowInTray: true,
       ownerOpenId: "",
-      idleTimeoutMinutes: 60,
+      idleTimeoutMinutes: 0,
       error: "",
     });
     assert.equal(JSON.parse(fs.readFileSync(settingsPath(root), "utf8")).launchAtLogin, true);
@@ -75,7 +75,9 @@ test("supports configuring and disabling idleTimeoutMinutes and injects it into 
 
     assert.throws(() => writeDesktopSettings(root, { idleTimeoutMinutes: -5 }), /无效/);
     assert.throws(() => writeDesktopSettings(root, { idleTimeoutMinutes: 1.5 }), /无效/);
-    assert.throws(() => writeDesktopSettings(root, { idleTimeoutMinutes: 9999 }), /无效/);
+    assert.equal(writeDesktopSettings(root, { idleTimeoutMinutes: 9999 }).idleTimeoutMinutes, 9999);
+    assert.equal(writeDesktopSettings(root, { idleTimeoutMinutes: 36000 }).idleTimeoutMinutes, 36000);
+    assert.throws(() => writeDesktopSettings(root, { idleTimeoutMinutes: Number.MAX_SAFE_INTEGER }), /无效/);
     assert.throws(() => writeDesktopSettings(root, { idleTimeoutMinutes: true }), /无效/);
 
     const queued = [];

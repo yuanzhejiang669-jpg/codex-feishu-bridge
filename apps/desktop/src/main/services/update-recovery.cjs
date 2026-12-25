@@ -7,7 +7,7 @@ function markerPath(dataRoot) {
   return path.join(dataRoot, "pending-update-recovery.json");
 }
 
-function writeRecoveryMarker(dataRoot, names, targetVersion, { exclusive = false, recoveryId = "" } = {}) {
+function writeRecoveryMarker(dataRoot, names, targetVersion, { exclusive = false, recoveryId = "", beforeReplace } = {}) {
   fs.mkdirSync(dataRoot, { recursive: true });
   const destination = markerPath(dataRoot);
   const value = {
@@ -19,8 +19,8 @@ function writeRecoveryMarker(dataRoot, names, targetVersion, { exclusive = false
   };
   const content = JSON.stringify(value, null, 2) + "\n";
   if (!exclusive) {
-    // Retry only the marker replacement. Never repeat the start operations.
-    writeAtomicFile(destination, content);
+    // A guarded checkpoint owns its retries so it can yield between attempts.
+    writeAtomicFile(destination, content, { beforeReplace, retrySync: !beforeReplace });
     return value;
   }
   const temporary = `${destination}.${process.pid}.${require("node:crypto").randomUUID()}.tmp`;
@@ -43,6 +43,18 @@ function readRecoveryMarker(dataRoot, strict = false) {
   } catch (error) {
     if (strict && error.code !== "ENOENT") throw error;
     return null;
+  }
+}
+
+// A recovery marker also covers manually started Bots. Expose only names
+// and status, never recovery identifiers, exception details or disk paths.
+// Reading this projection must not acknowledge or restart anything.
+function inspectUpdateRecovery(dataRoot) {
+  try {
+    const marker = readRecoveryMarker(dataRoot, true);
+    return marker?.botNames.length ? { status: "pending", names: [...new Set(marker.botNames)] } : null;
+  } catch {
+    return { status: "unreadable" };
   }
 }
 
@@ -76,27 +88,41 @@ async function restoreUpdateBots(dataRoot, startBot, { concurrency = 6 } = {}) {
     if (item.ok) restored.push(item.name);
     else failed.push({ name: item.name, error: item.error });
   }
-  // A Windows file lock can outlast the short synchronous rename retries.
-  // Only retry the checkpoint, never the starts. Re-check the marker after
-  // each wait so that an older batch cannot clear a newer installation.
-  const waits = [100, 250, 500];
+  const expected = JSON.stringify(marker);
+  const pending = failed.map(item => item.name);
+  function checkBatch() {
+    if (JSON.stringify(readRecoveryMarker(dataRoot, true)) !== expected) {
+      throw new Error("升级恢复记录已变化，已保留当前记录。");
+    }
+  }
+  // Keep at most twelve writes. Windows sharing violations have lasted over
+  // four seconds. Yield between attempts, and never run the starts again.
+  const maxAttempts = 12;
   for (let attempt = 0; ; attempt++) {
     try {
-      if (JSON.stringify(readRecoveryMarker(dataRoot, true)) !== JSON.stringify(marker)) {
-        throw new Error("升级恢复记录已变化，已保留当前记录。");
-      }
-      if (!failed.length) clearRecoveryMarker(dataRoot);
-      else writeRecoveryMarker(dataRoot, failed.map(item => item.name), marker.targetVersion, { recoveryId: marker.recoveryId });
+      checkBatch();
+      if (!pending.length) clearRecoveryMarker(dataRoot);
+      else writeRecoveryMarker(dataRoot, pending, marker.targetVersion, {
+        recoveryId: marker.recoveryId,
+        beforeReplace: checkBatch,
+      });
       break;
     } catch (error) {
-      if (attempt >= waits.length || !["EACCES", "EBUSY", "EPERM"].includes(error.code)) throw error;
-      await delay(waits[attempt]);
+      if (!["EACCES", "EBUSY", "EPERM"].includes(error.code)) throw error;
+      if (attempt + 1 === maxAttempts) {
+        const status = pending.length ? "本轮未恢复 " + pending.join("、") : "本轮启动均已返回成功";
+        throw Object.assign(new Error(status + "。恢复名单更新失败（" + error.code + "），请核对在线状态和原名单。"), {
+          code: error.code, failedBotNames: pending,
+        });
+      }
+      await delay(Math.min(20 * 2 ** attempt, 750));
     }
   }
   return { restored, failed };
 }
 
 module.exports = {
+  inspectUpdateRecovery,
   clearRecoveryMarker,
   markerPath,
   readRecoveryMarker,

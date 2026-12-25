@@ -184,6 +184,7 @@ async function probeMcpHealth(options = {}) {
     { engine: "antigravity", map: readJsonSafe(path.join(dataRoot, "antigravity-tools", ".mcp.json"))?.mcpServers || {} },
   ];
 
+  let browserProbe;
   const byName = new Map();
   for (const { engine, map } of sources) {
     if (!map || typeof map !== "object") continue;
@@ -192,28 +193,40 @@ async function probeMcpHealth(options = {}) {
       if (!byName.has(name)) {
         byName.set(name, { name, entries: [] });
       }
-      byName.get(name).entries.push({ engine, config, disabled: config.disabled === true });
+      byName.get(name).entries.push({ engine, config, disabled: config.disabled === true || config.enabled === false });
     }
   }
 
   const servers = await Promise.all([...byName.values()].map(async ({ name, entries }) => {
-    const engines = entries.map((item) => item.engine);
-    const activeEntries = entries.filter((item) => !item.disabled);
-    const allDisabled = activeEntries.length === 0;
+    const perEngine = await Promise.all(entries.map(entry => inspectEntry(name, entry)));
+    if (perEngine.length === 1) return perEngine[0];
+    const active = perEngine.filter(s => !s.disabled);
+    const status = !active.length ? "disabled" : active.some(s => s.status === "error") ? "error"
+      : active.some(s => s.status === "warn") ? "warn" : "ok";
+    return {
+      name, engines: entries.map(x => x.engine), active: !!active.length, disabled: !active.length, status,
+      commandAvailable: active.some(s => s.commandAvailable === false) ? false
+        : active.some(s => s.commandAvailable === true) ? true : null,
+      detail: perEngine.map(row => row.engines[0] + " " + row.detail).join(" · "),
+      perEngine: perEngine.map(({ engines, status, detail }) => ({ engine: engines[0], status, detail })),
+    };
+  }));
 
-    if (allDisabled) {
+  async function inspectEntry(name, entry) {
+    const engines = [entry.engine];
+    if (entry.disabled) {
       return {
         name,
         engines,
         active: false,
         disabled: true,
         status: "disabled",
-        detail: "已禁用（disabled: true，不计入活跃 MCP）",
+        detail: "已禁用，不计入启用的 MCP",
         commandAvailable: null,
       };
     }
 
-    const primary = activeEntries[0].config;
+    const primary = entry.config;
     const command = String(primary.command || "").trim();
     const url = String(primary.url || primary.serverUrl || "").trim();
     const commandAvailable = command ? resolveExecutableExists(command, env, platform) : null;
@@ -224,7 +237,7 @@ async function probeMcpHealth(options = {}) {
         .map((arg) => String(arg || "").trim())
         .find((arg) => /\.(?:m?js|cjs)$/i.test(arg)) || "";
       const scriptMissing = Boolean(scriptArg && !fs.existsSync(scriptArg));
-      const bridgeProbe = await probeLocalLoopbackBridge(fetchImpl);
+      const bridgeProbe = await (browserProbe ??= probeLocalLoopbackBridge(fetchImpl));
       const isOnline = bridgeProbe.status === "ok";
       return {
         name,
@@ -238,7 +251,7 @@ async function probeMcpHealth(options = {}) {
             ? `脚本不存在：${scriptArg}`
             : isOnline
               ? bridgeProbe.detail
-              : "命令与脚本就绪（Edge 扩展桥 127.0.0.1:18795 按需启动，当前空闲）",
+              : "命令与脚本就绪，尚未确认 Edge 扩展桥连接（127.0.0.1:18795）",
         commandAvailable,
       };
     }
@@ -300,10 +313,8 @@ async function probeMcpHealth(options = {}) {
     }
 
     if (lowerName === "cloakbrowser") {
-      const customConflict = activeEntries.some((item) => {
-        const dir = item.config?.env?.PLAYWRIGHT_MCP_USER_DATA_DIR;
-        return Boolean(dir) && !isCloakBrowserDefaultOrTemplate(dir);
-      });
+      const dir = primary.env?.PLAYWRIGHT_MCP_USER_DATA_DIR;
+      const customConflict = Boolean(dir) && !isCloakBrowserDefaultOrTemplate(dir);
       return {
         name,
         engines,
@@ -335,9 +346,11 @@ async function probeMcpHealth(options = {}) {
     }
     if (url) {
       let validUrl = false;
+      let origin = "";
       try {
         const parsed = new URL(url);
-        validUrl = ["http:", "https:"].includes(parsed.protocol);
+        validUrl = ["http:", "https:", "wss:", "ws:"].includes(parsed.protocol) && !parsed.username && !parsed.password;
+        origin = parsed.origin;
       } catch {}
       return {
         name,
@@ -345,7 +358,7 @@ async function probeMcpHealth(options = {}) {
         active: true,
         disabled: false,
         status: validUrl ? "ok" : "error",
-        detail: validUrl ? `远端 MCP 端点已配置（${url}；只读检查不发外部请求）` : `无效 URL：${url}`,
+        detail: validUrl ? `远端 MCP 已配置（${origin}），未连接验证` : "MCP 端点格式无效，未连接验证",
         commandAvailable: null,
       };
     }
@@ -358,7 +371,7 @@ async function probeMcpHealth(options = {}) {
       detail: "缺少 command 或 url 配置",
       commandAvailable: null,
     };
-  }));
+  }
 
   // Sort active servers first, disabled servers at the bottom
   servers.sort((a, b) => {

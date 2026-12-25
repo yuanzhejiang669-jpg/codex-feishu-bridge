@@ -5,7 +5,6 @@ export function createSessionStore({
   createSessionData,
   normalizeSessionData,
   dedupeSessions,
-  sessionListLimit,
   preserveSessionIdentity = false,
   log = () => {},
 } = {}) {
@@ -32,7 +31,7 @@ export function createSessionStore({
     const chatState = getChatState(chatId);
     chatState.currentSessionId = session.id;
     chatState.sessions.unshift(session);
-    chatState.sessions = dedupeSessions(chatState.sessions).slice(0, sessionListLimit());
+    chatState.sessions = dedupeSessions(chatState.sessions);
     saveSessions();
     return session;
   }
@@ -56,7 +55,7 @@ export function createSessionStore({
         // Permission/status messages may arrive while a native Claude turn holds this object.
         for (const key of Object.keys(item)) if (!(key in normalized)) delete item[key];
         return Object.assign(item, normalized);
-      })).slice(0, sessionListLimit());
+      }));
       return current;
     }
 

@@ -6,6 +6,31 @@ const path = require("node:path");
 const { inspectCapabilityHomes, listSkills, parseMcpServerIds, parseMcpServers } = require("../src/main/services/capabilities.cjs");
 const { inspectClaudeCapabilities } = require("../src/main/services/claude-capabilities.cjs");
 
+test("same MCP name retains each engine's own disabled state, status and private endpoint", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-engine-probe-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "config.toml"), '[mcp_servers.local]\ncommand="binary"\nenabled=false');
+  assert.equal(parseMcpServers(fs.readFileSync(path.join(root, "config.toml"), "utf8"))[0].disabled, true);
+  for (const [dir, local] of [
+    ["claude-tools", { command: process.execPath }],
+    ["antigravity-tools", { command: path.join(root, "does-not-exist") }],
+  ]) {
+    fs.mkdirSync(path.join(root, dir));
+    fs.writeFileSync(path.join(root, dir, ".mcp.json"), JSON.stringify({ mcpServers: {
+      local, urlTool: { type: "http", url: "https://example.invalid/PRIVATE_FIXTURE/?key=OMIT_TEST" }
+    } }));
+  }
+  const { probeMcpHealth } = require("../src/main/services/mcp-health.cjs");
+  const report = await probeMcpHealth({ userHome: root, codexHome: root, dataRoot: root,
+    fetchImpl: () => assert.fail("must stay offline") });
+  const local = report.servers.find(x => x.name === "local");
+  assert.equal(local.status, "error");
+  assert.deepEqual(local.perEngine.map(x => [x.engine, x.status]),
+    [["codex","disabled"],["claude","ok"],["antigravity","error"]]);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_FIXTURE|OMIT_TEST/);
+  assert.match(report.servers.find(s => s.name === "urlTool").detail, /未连接验证/);
+});
+
 test("parseMcpServerIds lists server headers without reading secret values", () => {
   const text = `
 [model]

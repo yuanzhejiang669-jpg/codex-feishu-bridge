@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { setImmediate as tick } from "node:timers/promises";
+import { mockPlanRunner } from "./fixtures/plan-runner.mjs";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
 import { createSideMaterials } from "../src/commands/side-materials.mjs";
@@ -54,6 +55,7 @@ function fixture(t, engine = "codex") {
       return { code: 0, data: { message_id: "om_result_" + ++n } };
     },
   };
+  mockPlanRunner(rt);
   const tasks = f.tasks = createTaskInteractions(rt, {
     now: () => now, sendAnchor: async () => ({ messageId: "om_anchor_" + ++n, chatId: owner.chat_id }),
     enqueueSynthetic: opts => f.enqueued.push(opts),
@@ -105,7 +107,8 @@ for (const engine of engines) {
     }
     assert.doesNotMatch(f.requests[0].inheritedPrompt, /原会话/);
     assert.equal(f.requests[0].ownerEvent.sender_id, owner.sender_id);
-    assert.equal(f.requests[0].prompt.includes("可用的联网搜索"), engine !== "claude");
+    assert.equal(f.requests[0].inheritedPrompt, "解释一下");
+    assert.doesNotMatch(f.requests[0].prompt, /可用的联网搜索|默认只读|委派|不要调用工具|禁止写文件/);
     const follow = getButton(f.latest(), "继续插问");
     assert.ok(follow);
     if (follow) {
@@ -137,7 +140,9 @@ for (const engine of engines) {
     await f.click(getButton(f.latest(), "调整方案"));
     await f.receive(f.upload("image"));
     await f.text("改成三页");
-    assert.equal(f.requests.at(-1).attachments.length, 2);
+    assert.deepEqual(f.requests.map(r => r.attachments.map(a => a.type)), [["file"], ["image"]]);
+    assert.deepEqual(f.requests.at(-1).selectedFiles.map(a => a.type), ["file", "image"]);
+    assert.equal(f.requests.at(-1).prompt, "改成三页");
     assert.match(JSON.stringify(f.latest()), /2 份附件/);
     const ok = getButton(f.latest(), "确认执行");
     assert.ok(ok);
@@ -147,11 +152,11 @@ for (const engine of engines) {
     assert.equal(f.enqueued.length, 1);
     const task = buildSyntheticEvent(f.enqueued[0]);
     assert.doesNotMatch(JSON.stringify(task), /资料.txt|not_a_callback/);
-    assert.match(task.content, /改成三页/);
+    assert.equal(JSON.parse(task.content).text, "确认执行");
     assert.equal(await f.tasks.takePlanFiles({ ...task, chat_id: "oc_other" }), null);
     assert.equal(await f.tasks.takePlanFiles({ ...task, sender_id: "ou_other" }), null);
     assert.equal(await f.tasks.takePlanFiles({ ...task, sessionGuard: "other" }), null);
-    assert.deepEqual((await f.tasks.takePlanFiles(task)).map(item => item.type), ["file", "image"]);
+    assert.deepEqual(await f.tasks.takePlanFiles(task), []);
     assert.equal(await f.tasks.takePlanFiles(task), null);
   });
 
@@ -325,15 +330,14 @@ for (const engine of engines) {
     assert.equal(f.runtime.pendingAttachmentStore.cleanup(owner.chat_id).length, 0);
   });
 
-  for (const native of [true, false]) {
-    test(engine + " H84-14 plan answers carry the selected files into the revised draft and execution, native=" + native, async t => {
+  for (const chatAnswer of [true, false]) {
+    test(engine + " H84-14 native plan answers carry selected files into revision and execution, chat=" + chatAnswer, async t => {
       const f = attachmentHarness(t, engine);
       const service = engine === "codex" ? f.runtime : f.runtime[engine + "Bridge"];
       const answer = "  six pages\r\n    token: example\n   ";
       service.askSide = async (_, options) => {
         f.requests.push(options);
         if (f.requests.length > 1) return "revised with attachment";
-        if (!native) return JSON.stringify({ question: "pages?", choices: ["4", "6"] });
         const response = await options.onQuestion([{ id: "pages", question: "how many?" }]);
         assert.deepEqual(response.pages.answers, [answer]);
         return "prior draft";
@@ -346,19 +350,20 @@ for (const engine of engines) {
       await f.receive(f.upload("image"));
       await tick();
       await f.receipt().drop(0);
-      if (native) await f.text(answer);
+      if (chatAnswer) await f.text(answer);
       else await f.command("/plan answer " + key + " " + answer);
       await draft;
       assert.equal(f.requests.length, 2);
-      assert.ok(f.requests[1].prompt.includes(answer));
+      assert.equal(f.requests[1].prompt, "");
+      assert.equal(f.requests[1].cursor.revision, 1);
       assert.deepEqual(f.requests[1].attachments.map(a => a.path), [local]);
       assert.equal(f.enqueued.length, 0);
       const last = f.cards.findLast(v => getButton(v, "确认执行"));
       await f.click(getButton(last, "确认执行"));
       assert.equal(f.enqueued.length, 1);
-      assert.ok(f.enqueued[0].text.includes(answer));
+      assert.equal(f.enqueued[0].text, "确认执行");
       const approved = await f.tasks.takePlanFiles(buildSyntheticEvent(f.enqueued[0]));
-      assert.deepEqual(approved.map(a => a.path), [local]);
+      assert.deepEqual(approved, []);
       assert.equal(f.runtime.pendingAttachmentStore.cleanup(owner.chat_id).length, 0);
     });
   }
@@ -393,7 +398,8 @@ for (const engine of engines) {
     await list.drop(1);
     await f.click(getButton(plan, "确认执行"));
     assert.equal(f.enqueued.length, 1);
-    assert.deepEqual((await f.tasks.takePlanFiles(buildSyntheticEvent(f.enqueued[0]))).map(x => x.messageId), [b.message_id]);
+    assert.deepEqual(await f.tasks.takePlanFiles(buildSyntheticEvent(f.enqueued[0])), []);
+    assert.deepEqual(f.requests.flatMap(r => r.attachments.map(a => a.messageId)), [b.message_id]);
   });
 
   test(engine + " H77-01 pre-upload, adjust and remove inherited files without modifying the original", async t => {
@@ -406,7 +412,7 @@ for (const engine of engines) {
     assert.equal(f.receipt().drops.length, 1);
     await f.text("按附件制定计划");
     await f.click(getButton(f.latest(), "调整方案"));
-    await f.waitForCard(v => JSON.stringify(v).includes("沿用"));
+    await f.waitForCard(v => JSON.stringify(v).includes("沿用") && JSON.stringify(v).includes('"file_drop"'));
     assert.match(JSON.stringify(f.receipt().view), /沿用/);
     await f.receipt().drop(0);
     await f.receive(f.upload("image"));
@@ -460,7 +466,11 @@ test("H77-02 paging and removal use opaque, stable ids, with no resource key or 
   const first = f.receipt();
   const body = JSON.stringify(first.view);
   assert.match(body, /password=privatesecret/);
-  assert.doesNotMatch(body, /private[\\/]|not_a_callback|202e|\u202e/);
+  // A random callback id can legitimately contain the four hex digits
+  // 202e. Reject the control character (raw or escaped) in every field,
+  // and check its plain digits in the rendered data independently of ids.
+  assert.doesNotMatch(body, /private[\\/]|not_a_callback|\\u202e|\u202e/i);
+  assert.doesNotMatch(body.replace(/"arg":"[a-f0-9]{16}(?:\.(?:[a-f0-9]{16}|\d+))?"/g, ""), /202e/i);
   assert.equal(first.drops.length, 4);
   assert.match(body, /第 1 \/ 3 页/);
   await f.click(getButton(first.view, "下一页"), { message_id: first.message });
@@ -590,7 +600,8 @@ test("H84-12 slash subcommand lookalikes, draft queries and rich form openers ke
   await f.command("/plan");
   await f.command("/plan adjust", { message_type: "post", content: JSON.stringify({ text: "/plan adjust", image_key: "extra" }) });
   await f.text("修订");
-  assert.equal(f.requests.at(-1).attachments.length, 3);
+  assert.equal(f.requests.at(-1).selectedFiles.length, 3);
+  assert.equal(f.requests.at(-1).attachments.length, 2);
   assert.equal(f.runtime.pendingAttachmentStore.cleanup(owner.chat_id).length, 0);
 });
 
@@ -692,7 +703,9 @@ test("H76-04 engine-specific guidance distinguishes a question from steering and
     assert.equal(help.includes("不联网"), engine === "claude");
     assert.ok(help.includes("/btw clear"));
     for (const kind of ["review", "explain", "recap"]) {
-      assert.match(sidePrompt(kind, "input", { engine }), /不要调用工具/);
+      assert.equal(sidePrompt(kind, "input", { engine }), {
+        review: "代码审查\ninput", explain: "通俗解释\ninput", recap: "回顾进度",
+      }[kind]);
     }
   }
 });
@@ -799,10 +812,10 @@ const codexRequest = {
 };
 
 test("H76-05 Codex inherits the selected channel and tools only for the authorized side request", async () => {
-  for (const kind of ["btw", "plan"]) {
+  for (const inheritTools of [true, false]) {
     const client = mockCodex();
     let searches = 0;
-    const answer = await askCodexSide(client, { ...codexRequest, kind, attachments: [{ path: local }], onSearch: () => searches++,
+    const answer = await askCodexSide(client, { ...codexRequest, inheritTools, attachments: [{ path: local }], onSearch: () => searches++,
       protocol: { inputItems: ({ attachments }, text) => [{ text }, { type: "localImage", path: attachments[0].path }] },
       turnTier: "priority", threadTier: "priority" });
     assert.equal(answer, "answer");
@@ -812,13 +825,17 @@ test("H76-05 Codex inherits the selected channel and tools only for the authoriz
     assert.ok(fork.ephemeral && fork.excludeTurns);
     assert.equal(fork.modelProvider, "provider");
     assert.equal(fork.model, "picked");
-    assert.equal(fork.approvalPolicy, "never");
-    assert.equal(fork.config.web_search, "live");
-    assert.equal(Object.hasOwn(fork.config.features, "multi_agent"), kind === "plan");
-    if (kind === "plan") assert.equal(fork.config.features.multi_agent, false);
-    else assert.match(fork.developerInstructions, /Only delegate if explicitly requested/);
-    assert.equal(fork.sandbox, kind === "plan" ? "read-only" : "danger-full-access");
-    assert.equal(turn.collaborationMode?.mode, kind === "plan" ? "plan" : undefined);
+    assert.equal(fork.approvalPolicy, inheritTools ? undefined : "never");
+    assert.equal(fork.config.web_search, undefined, "do not force live network search");
+    assert.equal(Object.hasOwn(fork.config.features || {}, "multi_agent"), !inheritTools);
+    if (!inheritTools) assert.equal(fork.config.features.multi_agent, false);
+    else {
+      assert.equal(fork.developerInstructions, undefined);
+      assert.equal(fork.baseInstructions, undefined);
+      assert.equal(fork.config.features, undefined);
+    }
+    assert.equal(fork.sandbox, inheritTools ? undefined : "read-only");
+    assert.equal(turn.collaborationMode, undefined);
     assert.equal(turn.threadId, "temporary");
     assert.equal(turn.effort, "high");
     assert.equal(turn.serviceTier, "priority");

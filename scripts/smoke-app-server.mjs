@@ -3,12 +3,12 @@ import os from "node:os";
 import path from "node:path";
 
 import { AppServerClient } from "../src/codex/app-server-client.mjs";
-import { resolveDefaultTools } from "../src/config/env.mjs";
+import { parseToolEnv, resolveDefaultTools } from "../src/config/env.mjs";
 import { terminateProcessTree } from "../src/runtime/process-runner.mjs";
 
 const workspace = process.cwd();
 const client = new AppServerClient({
-  tool: resolveDefaultTools().codexCli,
+  tool: parseToolEnv("CODEX_CLI_BIN", resolveDefaultTools().codexCli),
   codexHome: path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), ".codex")),
   workspace,
   activeChildren: new Map(),

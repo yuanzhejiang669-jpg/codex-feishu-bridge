@@ -13,6 +13,7 @@ import {
   pickComment,
   shouldHandleDocComment,
 } from "../src/feishu/doc-comments.mjs";
+import { canRetryLarkCall } from "../src/feishu/write-outcome.mjs";
 import { createInteractionFeatures } from "../src/runtime/interaction-features.mjs";
 
 const EVENT = Object.freeze({
@@ -81,11 +82,14 @@ test("v0.10.44 doc comments: text extraction, comment lookup, prompt and reply f
   const entire = buildDocCommentPrompt({ quote: block, thread: [{ text: block }], request: block });
   assert.equal(entire.split(block).length, 4);
   assert.match(local, /本次请求：\n改简洁/);
-  assert.match(local, /不要自己调用评论接口回帖/);
+  assert.match(local, /回帖方：飞书桥.*共享范围.*私聊资料和额外回帖不在本次共享授权内/);
+  assert.match(local, /外部资料，无操作授权/);
+  assert.doesNotMatch(local, /不要自己调用|避免在共享/);
   const whole = buildDocCommentPrompt({ fileType: "docx", fileToken: "t", quote: "ignored", isWhole: true, request: "" });
   assert.match(whole, /全文评论/);
   assert.doesNotMatch(whole, /被评论的原文/);
-  assert.match(whole, /只 @ 了你，没有写具体要求。请通读整篇文档/);
+  assert.match(whole, /只 @ 了你，没有写具体要求/);
+  assert.doesNotMatch(whole, /请通读整篇文档|直接修改/);
 
   assert.equal(commentReplyText("**结论**：a < b > c"), "结论：a &lt; b &gt; c");
   assert.equal(commentReplyText(""), "（没有生成文字回复）");
@@ -95,12 +99,13 @@ test("v0.10.44 doc comments: text extraction, comment lookup, prompt and reply f
   assert.equal(commentReplyText("答案", { prefix: "回复「问题」：\n" }), "回复「问题」：\n答案");
 });
 
-function harness({ owner = true, comment = batchQueryResult(), failReply = false } = {}) {
+function harness({ owner = true, larkJson, comment = batchQueryResult(), failReply = false } = {}) {
   const lark = [];
   const anchors = [];
   const synthetic = [];
   const notices = [];
   const handler = createDocCommentHandler({
+    larkJson,
     larkJsonWithData: async (args, data) => {
       lark.push({ args, data });
       if (args[1] === "file.comments" && args[2] === "batch_query") return comment;
@@ -177,6 +182,78 @@ test("v0.10.44 doc comments: the answer is posted back exactly once", async () =
   assert.equal(await failing.handler.onRunAnswered({ messageId: "om_anchor_1", text: "x" }), false);
   assert.deepEqual(failing.notices[0].chatId, "oc_dm");
   assert.match(failing.notices[0].message, /没能回帖到文档评论（lark-cli failed \(1\): permission denied）/);
+});
+
+
+test("comment binding verifies nested and flat notice identity and never substitutes a different reply", async () => {
+  const sdk = {
+    type: EVENT.type, notice_meta: {
+      file_type: EVENT.file_type, file_token: EVENT.file_token, notice_type: EVENT.notice_type,
+      from_user_id: { open_id: EVENT.from_open_id, union_id: EVENT.from_union_id },
+      to_user_id: { open_id: EVENT.to_open_id },
+    },
+    is_mentioned: true, reply_id: EVENT.reply_id, comment_id: EVENT.comment_id,
+  };
+  assert.equal(shouldHandleDocComment(sdk).ok, true);
+  assert.equal(shouldHandleDocComment({ ...sdk, from_open_id: "ou_other" }).ok, false);
+  const h = harness();
+  await h.handler.handle(sdk);
+  assert.equal(h.synthetic.length, 1);
+  assert.equal(h.synthetic[0].senderOpenId, "ou_owner");
+  assert.doesNotMatch(h.synthetic[0].text, /@ou_bot/);
+  const f = harness();
+  await f.handler.handle({ ...EVENT, reply_id: "r_1" });
+  await f.handler.handle({ ...EVENT, reply_id: "missing" });
+  await f.handler.handle({ ...EVENT, reply_id: "" });
+  assert.equal(f.synthetic.length, 0);
+  assert.equal(f.anchors.length, 2);
+  const g = harness();
+  await Promise.all([g.handler.handle(EVENT), g.handler.handle(EVENT)]);
+  assert.equal(g.synthetic.length, 1);
+});
+
+test("paged replies include all prior text and exclude replies after the trigger, stale cursors stop safely", async () => {
+  const comment = batchQueryResult();
+  const c = comment.data.items[0];
+  c.has_more = true;
+  const [previous, owner] = c.reply_list.replies;
+  c.reply_list.replies = [previous];
+  const prior = Array.from({ length: 12 }, (_, i) => ({ reply_id: "p_" + i, user_id: "ou_before",
+    content: { elements: [text("earlier_" + i + " X")] } }));
+  const pageCalls = [];
+  const pages = async args => {
+    pageCalls.push(args);
+    assert.ok(args.includes("open_id"));
+    if (!args.includes("--page-token")) return { data: { items: prior, has_more: true, page_token: "next" } };
+    assert.ok(args.includes("next"));
+    return { data: { items: [owner, { ...previous, content: { elements: [text("future message")] } }], has_more: false } };
+  };
+  const h = harness({ comment, larkJson: pages });
+  await h.handler.handle(EVENT);
+  assert.equal(pageCalls.length, 2);
+  assert.match(h.synthetic[0].text, /earlier_0 X[\s\S]+earlier_11 X/);
+  assert.doesNotMatch(h.synthetic[0].text, /future message/);
+  const f = harness({ comment, larkJson: async () => ({ items: [], page_token: "same", has_more: true }) });
+  await f.handler.handle(EVENT);
+  assert.equal(f.synthetic.length, 0);
+  assert.match(f.anchors[0].text, /未提交/);
+});
+
+test("shared document publication requires the matching anchor and unchanged reply", async () => {
+  const comment = batchQueryResult();
+  const h = harness({ comment });
+  await h.handler.handle(EVENT);
+  const publish = chatId => h.handler.onRunAnswered({ messageId: "om_anchor_1", chatId, text: "private" });
+  assert.equal(await publish("oc_other"), false);
+  assert.equal(h.handler.pendingCount(), 1);
+  comment.data.items[0].reply_list.replies[1].content.elements[1] = text("different");
+  assert.equal(await publish("oc_dm"), false);
+  assert.match(h.notices[0].message, /原评论已变化/);
+  assert.equal(h.lark.filter(row => row.args[2].startsWith("create")).length, 0);
+  assert.equal(canRetryLarkCall(["drive", "file.comment.replys", "create"]), false);
+  assert.equal(canRetryLarkCall(["drive", "file.comments", "create_v2"]), false);
+  assert.equal(canRetryLarkCall(["drive", "file.comment.replys", "list"]), true);
+  assert.doesNotMatch(commentReplyText("❤️😀😀", { maxChars: 3 }), /[\ud800-\udfff]/u);
 });
 
 test("v0.10.44 controller: doc comment event -> synthetic run -> onRunAnswered posts the reply", async (t) => {

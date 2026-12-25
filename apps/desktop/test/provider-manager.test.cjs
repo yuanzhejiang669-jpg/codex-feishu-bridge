@@ -386,3 +386,49 @@ test("skips nested inline Provider secrets and shared Codex Homes", () => {
     assert.equal(fs.readFileSync(path.join(value.root, "shared", "config.toml"), "utf8"), "");
   } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
+
+test("channel removal keeps unrelated arrays of tables and the previous line endings", () => {
+  const input = ['model_provider = "p"', '[model_providers.p]', 'name = "P"', '[[skills.config]]', 'path = "unchanged"', 'enabled = false', ''].join("\r\n");
+  const next = removeProviderDefinition(input, "p", true);
+  assert.deepEqual(TOML.parse(next), TOML.parse('[[skills.config]]\npath = "unchanged"\nenabled = false\n'));
+  assert.match(next, /\]\]\r\npath/);
+  const misleading = 'text = """\n[model_providers.p]\n"""\n[model_providers.p]\nname="P"\n';
+  assert.throws(() => removeProviderDefinition(misleading, "p"), /安全|范围|配置/);
+});
+
+test("channel removal rechecks revision before touching a newly affected space, proxy or selected model", async () => {
+  const value = fixture();
+  const targetHome = path.join(value.root, "target");
+  const botRoot = path.join(value.dataRoot, "managed-bots", "assistant-1");
+  const writes = [];
+  const opts = { ...value, writeTextAtomic: destination => writes.push(destination) };
+  try {
+    const start = previewGlobalProviderRemoval("existing", opts);
+    const guarded = { id: "existing", expectedRevision: start.revision };
+    fs.mkdirSync(targetHome, { recursive: true });
+    fs.mkdirSync(botRoot, { recursive: true });
+    fs.writeFileSync(path.join(targetHome, "config.toml"), '[model_providers.existing]\nname = "Existing"\n');
+    fs.writeFileSync(path.join(botRoot, "bot.json"), JSON.stringify({
+      name: "assistant-1", codexHomeMode: "isolated", codexHome: targetHome,
+      provider: { mode: "global", id: "other" },
+    }));
+    await assert.rejects(() => applyGlobalProviderRemoval(guarded, opts), /重新预览/);
+    const current = previewGlobalProviderRemoval("existing", opts);
+    guarded.expectedRevision = current.revision;
+    await assert.rejects(() => applyGlobalProviderRemoval(guarded, {
+      ...opts, decorateProviderCatalog: catalog => {
+        catalog.providers[0].managedProxy = true;
+        return catalog;
+      },
+    }), /重新预览/);
+    const globalPath = path.join(value.codexHome, "config.toml");
+    fs.writeFileSync(globalPath, fs.readFileSync(globalPath, "utf8").replace('gpt-test', 'updated'));
+    await assert.rejects(() => applyGlobalProviderRemoval(guarded, opts), /重新预览/);
+    assert.deepEqual(writes, []);
+    guarded.expectedRevision = previewGlobalProviderRemoval("existing", opts).revision;
+    const result = await applyGlobalProviderRemoval(guarded, opts);
+    assert.equal(result.removedFromManagedSpaces, 1);
+    assert.equal(result.apiKeyDeleted, false);
+    assert.deepEqual(writes, [globalPath, path.join(targetHome, "config.toml")]);
+  } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
+});

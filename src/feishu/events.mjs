@@ -26,6 +26,7 @@ export function messageIdOf(event) {
     event?.message_id
       || event?.event?.message_id
       || event?.message?.message_id
+      || event?.event?.message?.message_id
       || findDeepKey(event, "message_id")
       || findDeepKey(event, "messageId")
       || event?.id
@@ -38,10 +39,19 @@ export function chatIdOf(event) {
     event?.chat_id
       || event?.event?.chat_id
       || event?.message?.chat_id
+      || event?.event?.message?.chat_id
       || findDeepKey(event, "chat_id")
       || findDeepKey(event, "chatId")
       || "",
   ).trim();
+}
+
+// im.message.receive_v1 can be redelivered with a different event_id.
+// Card clicks, recalls, menus and synthetic inputs are independent events
+// even when they all refer to the same Feishu message.
+export function deliveryKey(event, eventKey = "", messageId = messageIdOf(event)) {
+  const received = eventKey ? eventKey === "im.message.receive_v1" : !event?.synthetic && !isRecallEvent(event);
+  return received && messageId ? "im:" + messageId : eventIdOf(event) || messageId;
 }
 
 export function messageTypeOf(event) {

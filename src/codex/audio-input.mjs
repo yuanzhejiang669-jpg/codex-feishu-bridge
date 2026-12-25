@@ -11,10 +11,13 @@ function candidate(file) {
 // A catalog is specific to this client, account and model. Resolve only on
 // turns containing eligible audio. Never rely on a previous channel's model.
 export async function codexAudioOptions(client, model, files, threadId = "") {
-  if (!files?.some(candidate)) return {};
+  // Also pass the negotiated CLI version on image-only turns. Some CLI
+  // versions emit the localImage path themselves, without a model lookup.
+  const version = client?.nativeCliVersion ? { version: client.nativeCliVersion } : {};
+  if (!files?.some(candidate)) return version;
   const id = String(model || (threadId && client?.lastThreadModel?.id === threadId
     ? client.lastThreadModel.model : "") || "").trim();
-  if (!id || !client?.request) return { audio: false };
+  if (!id || !client?.request) return { ...version, audio: false };
   const cursors = new Set();
   let cursor = "";
   try {
@@ -24,7 +27,7 @@ export async function codexAudioOptions(client, model, files, threadId = "") {
       const item = page?.data?.find(m => m.id === id || m.model === id);
       if (item) {
         const inputs = item.inputModalities ?? item.input_modalities;
-        return { audio: Array.isArray(inputs) && inputs.includes("audio"), version: client.nativeCliVersion };
+        return { audio: Array.isArray(inputs) && inputs.includes("audio"), ...version };
       }
       cursor = page?.nextCursor;
     } while (cursor && !cursors.has(cursor));
@@ -32,7 +35,7 @@ export async function codexAudioOptions(client, model, files, threadId = "") {
     // The local catalog may be unavailable on older CLIs. Keep the full file
     // reference. No model request has been made and nothing is replayed.
   }
-  return { audio: false };
+  return { ...version, audio: false };
 }
 
 export function codexAudioEncoder(options) {

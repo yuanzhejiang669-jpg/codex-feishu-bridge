@@ -1,6 +1,12 @@
 # Antigravity implementation and validation
 
-## Plan
+## Current protocol verification (2026-12-24)
+
+The working tree targets ACP v1 as observed in agy 1.6.3. Recheck the [current matrix](native-capability-matrix.md) after a CLI upgrade. Body and session evidence come from separate experiments. The 1.5.14 notes below describe an earlier deployment and cannot verify the current installed account, quota, command set or tools.
+
+The 1.6.3 ACP main request retained 41 linked paths out of 81 selected uploads. A separate `attachmentPaths` block for the 40 verified inline originals preserved all 81 locations in the main request. No second blob is sent. Recheck with the same files after a CLI upgrade. Auxiliary requests may be incomplete.
+
+## Historical plan
 
 1. Verify installed native CLI capabilities, account-storage scope and supported third-party protocol.
 2. Implement ACP transport, native sessions, tool permissions, cancellation and context reporting.
@@ -9,7 +15,7 @@
 5. Run regression, native integration, desktop rendering and release-package verification.
 6. Register the five Feishu applications with the intended owner, verify real message events, and upgrade only idle affected runtimes.
 
-## Executed
+## Prior execution
 
 - Native CLI 1.5.14 advertised protocol version 1, session load/list support, permission requests and a 1,048,576-token context window.
 - A real official session invoked the Feishu conversation MCP, was closed and resumed by a new native process, recalled the original tool result, and accepted cancellation.

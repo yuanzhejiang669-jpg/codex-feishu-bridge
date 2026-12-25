@@ -12,7 +12,7 @@ import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
 import { createAppServerProtocol } from "../src/codex/app-server-protocol.mjs";
 import { setGoalWithFiles } from "../src/codex/goal-input.mjs";
 import { createCodexRunner } from "../src/codex/runner.mjs";
-import { askCodexSide } from "../src/codex/side-turn.mjs";
+import { codexPrimary } from "./fixtures/plan-runner.mjs";
 import { createInteractionFeatures } from "../src/runtime/interaction-features.mjs";
 import { claudeContent } from "../src/claude/bridge-runner.mjs";
 import { antigravityContent } from "../src/antigravity/acp-client.mjs";
@@ -89,7 +89,7 @@ for (const engine of ["codex", "claude", "antigravity"]) {
     for (const marker of ["DOCX_中文", "XLSX_MARKER", "B1 =3+4 7", "PPTX_MARKER", "PDF_MARKER", raw, "print('example')"]) {
       assert.equal(text.includes(marker), false, marker);
     }
-    assert.match(receipt, /仅路径/);
+    assert.match(receipt, engine === "antigravity" ? /原生引用，ACP 传路径/ : /仅路径/);
     assert.doesNotMatch(receipt, /已提取|文字和路径|已读取/);
     if (engine === "claude") assert.match(receipt, /Claude 插问没有文件读取工具/);
     const sentPdf = blocks.find(b => b.source?.media_type === "application/pdf" || b.resource?.mimeType === "application/pdf");
@@ -312,18 +312,21 @@ test("H84-16 a read-only parser command during Codex planning is not mistaken fo
   const client = { nextNotification: async () => messages.shift(), request: async (method, params) => {
     if (method === "thread/start") {
       assert.equal(params.sandbox, "read-only");
-      assert.notEqual(params.config.features.shell_tool, false);
+      assert.notEqual(params.config.features?.shell_tool, false);
       assert.deepEqual(params.config.mcp_servers, {});
-      return { thread: { id: "s", ephemeral: true }, modelProvider: "test", model: "m", approvalPolicy: "never", sandbox: { type: "readOnly" } };
+      assert.notEqual(params.ephemeral, true);
+      return { thread: { id: "s" }, modelProvider: "fixture", model: "m", approvalPolicy: "on-request", sandbox: { type: "readOnly" } };
     }
-    assert.deepEqual(params.sandboxPolicy, { type: "readOnly", networkAccess: false });
+    assert.equal(params.sandboxPolicy, undefined, "inherit the native thread sandbox");
     assert.ok(params.input[0].text.includes("paper.pdf"));
     return { turn: { id: "t" } };
   } };
-  const result = await askCodexSide(client, { native: true, kind: "plan", model: "m", provider: "test", protocol: f.protocol,
-    prompt: raw, attachments: [{ type: "file", path: path.join(f.dir, "paper.pdf") }] });
+  const paper = path.join(f.dir, "paper.pdf");
+  fs.writeFileSync(paper, "%PDF-1.7\nfixture");
+  const result = await codexPrimary(t, client, { model: "m", prompt: raw, overrides: { disableMcp: true },
+    attachments: [{ type: "file", path: paper }] });
   assert.equal(result, "read result");
-  assert.equal(client.denyServerRequests, true);
+  assert.equal(client.denyServerRequests, undefined, "no extra Bridge approval block");
 });
 
 test("H84-14 retry rejects a replacement even when its length matches", async t => {

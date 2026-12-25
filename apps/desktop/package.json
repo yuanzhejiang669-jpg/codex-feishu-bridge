@@ -1,6 +1,6 @@
 {
   "name": "codex-feishu-bridge-desktop",
-  "version": "0.10.90",
+  "version": "0.10.94",
   "private": true,
   "description": "FeiBridge desktop console for local Codex, Claude and Antigravity assistants in Feishu",
   "desktopName": "codex-feishu-bridge.desktop",
@@ -50,7 +50,7 @@
     "smol-toml": "1.9.1"
   },
   "overrides": {
-    "axios": "1.21.1",
+    "axios": "1.23.0",
     "electron-updater": {
       "semver": "7.8.6"
     },

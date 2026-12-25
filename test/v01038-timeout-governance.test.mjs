@@ -67,10 +67,11 @@ function makeClient(handle, overrides = {}) {
   });
 }
 
-test('v0.10.38: claudeEnvironment sets 20m default API_TIMEOUT_MS and respects explicit overrides', () => {
+test('v0.10.38: claudeEnvironment defers to native timeout and respects explicit overrides', () => {
   const envDefault = claudeEnvironment({ PATH: 'p' }, { home: 'h', provider });
-  assert.equal(envDefault.API_TIMEOUT_MS, String(DEFAULT_CLAUDE_API_TIMEOUT_MS));
-  assert.equal(DEFAULT_CLAUDE_API_TIMEOUT_MS, 20 * 60_000);
+  assert.equal(envDefault.API_TIMEOUT_MS, undefined);
+  assert.equal(DEFAULT_CLAUDE_API_TIMEOUT_MS, 0);
+  assert.equal(claudeEnvironment({}, { home: 'h', provider, apiTimeoutMs: 1200000 }).API_TIMEOUT_MS, '1200000');
 
   const envExplicit = claudeEnvironment({ PATH: 'p', API_TIMEOUT_MS: '999000' }, { home: 'h', provider });
   assert.equal(envExplicit.API_TIMEOUT_MS, '999000');
@@ -79,7 +80,7 @@ test('v0.10.38: claudeEnvironment sets 20m default API_TIMEOUT_MS and respects e
     home: 'h',
     provider: { authMode: 'official', oauthToken: 'tok-123' },
   });
-  assert.equal(envOfficial.API_TIMEOUT_MS, String(DEFAULT_CLAUDE_API_TIMEOUT_MS));
+  assert.equal(envOfficial.API_TIMEOUT_MS, undefined);
 });
 
 test('v0.10.38: ClaudeCliClient defaults upstreamTimeoutMs to 0 and emits non-killing upstream_silent notice', async () => {

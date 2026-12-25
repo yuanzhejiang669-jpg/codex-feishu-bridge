@@ -1,3 +1,4 @@
+import { ambiguousWrite, canRetryLarkCall, cliRetryFloor, rateLimited } from "./write-outcome.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -91,7 +92,11 @@ export function createLarkClient({
   }
 
   async function runCli(args, options) {
-    const attempts = options.attempts ?? 3;
+    // A multipart upload or CardKit create has no message UUID. A lost
+    // acknowledgement is not evidence of rejection. GETs and tokenized IM
+    // sends retain their retries, using the original message UUID throughout.
+    const attempts = canRetryLarkCall(args, options) ? options.attempts ?? 3 : 1;
+    const deadline = Date.now() + (options.timeoutMs || 60_000);
     let last;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       const env = larkProfileHome
@@ -104,7 +109,9 @@ export function createLarkClient({
       });
       if (last.code === 0) return last;
       if (attempt < attempts && isTransientLarkError(last)) {
-        await delay(attempt === 1 ? 400 : 1000);
+        const wait = Math.max(cliRetryFloor(last) ?? 0, attempt === 1 ? 400 : 1000);
+        if (wait > 0x7fffffff || Date.now() + wait >= deadline) return last;
+        await delay(wait);
         continue;
       }
       return last;
@@ -168,6 +175,12 @@ export function createLarkClient({
             "-",
           ], { stdin: JSON.stringify(cardBody) });
           if (cardResult.code === 0) continue;
+          if (rateLimited(cardResult)) {
+            throw Object.assign(new Error("飞书限流，未改用其他格式重复发送。"), { code: "FEISHU_RATE_LIMITED" });
+          }
+          if (ambiguousWrite(cardResult.stderr || cardResult.stdout)) {
+            throw Object.assign(new Error("Feishu write outcome unknown"), { code: "FEISHU_DELIVERY_UNKNOWN" });
+          }
           log("WARN", "static Card 2.0 markdown send failed; falling back to post markdown", {
             chatId,
             chunk: i,
@@ -301,7 +314,10 @@ export function createLarkClient({
 
   function parseResult(result) {
     if (result.code !== 0) {
-      throw new Error(`lark-cli failed (${result.code}): ${result.stderr || result.stdout}`);
+      const error = new Error(`lark-cli failed (${result.code}): ${result.stderr || result.stdout}`);
+      const wait = result.retryAfterMs ?? cliRetryFloor(result);
+      if (wait != null) error.retryAfterMs = wait;
+      throw error;
     }
     return parseJsonLoose(result.stdout) || {};
   }
@@ -312,6 +328,7 @@ export function createLarkClient({
       if (result) return parseResult(result);
     }
     const payload = JSON.stringify(data);
+    if (data?.uuid) options = { ...options, messageUuid: data.uuid };
     if (!shouldUseLarkDataFile(payload)) {
       return larkJson([...args, "--data", payload], options);
     }
@@ -424,6 +441,7 @@ export function createLarkClient({
 }
 
 export function isTransientLarkError(result) {
+  if (rateLimited(result)) return true;
   const text = `${result?.stderr || ""}\n${result?.stdout || ""}`;
   if (/\bHTTP\s*4(?:00|01|03|04|09|22)\b/i.test(text)) return false;
   return /connectex|ECONN(?:RESET|REFUSED|ABORTED)|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|TLS|\b(?:unexpected\s+)?EOF\b|i\/o timeout|connection reset|broken pipe|HTTP\s*(?:429|50[234])|tenant_access_token|cardid is invalid|ErrCode:\s*11310|"subtype"\s*:\s*"(?:server_error|timeout)"|"retryable"\s*:\s*true|"code"\s*:\s*2200\b|server time ?out error|context deadline exceeded/i.test(text);

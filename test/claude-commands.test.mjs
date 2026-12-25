@@ -61,7 +61,10 @@ test('model and effort operations persist across reads, support clear/save, and 
   await f.send('/model', 'save effort medium');
   assert.equal(JSON.parse(fs.readFileSync(f.config.claudeBotConfig)).provider.model, 'claude-opus-5-5');
   assert.equal(f.bridge.settings(f.sessions[0]).model, 'claude-other');
-  await assert.rejects(f.send('/model', 'missing-model'), /模型不在/);
+  await assert.rejects(f.send('/model', '--bad-option'), /模型无效/);
+  await f.send('/model', 'missing-model');
+  assert.equal(f.bridge.settings(f.sessions[0]).model, 'missing-model');
+  assert.match(f.replies.at(-1), /未见于当前目录.*待 CLI 确认/);
 });
 
 test('provider save and clear retain catalog credentials and do not switch other sessions', async (t) => {
@@ -80,6 +83,38 @@ test('provider save and clear retain catalog credentials and do not switch other
   assert.equal(fs.readFileSync(f.config.claudeProviderCatalog, 'utf8'), catalog);
   f.activeJobs.set('chat', {});
   await assert.rejects(f.send('/provider', 'one'), /任务结束/);
+});
+
+test("model save under a temporary channel does not change the Bot, its native home or sibling channel", async t => {
+  const f = fixture(t);
+  const original = fs.readFileSync(f.config.claudeBotConfig, "utf8");
+  const native = path.join(f.root, "settings.json");
+  const settings = fs.readFileSync(native, "utf8");
+  await f.send("/provider","two");
+  await f.send("/model","save claude-other medium");
+  assert.equal(f.bridge.settings(f.sessions[0]).model,"claude-other");
+  assert.equal(f.bridge.settings(f.sessions[0]).reasoning,"medium");
+  await f.send("/model","save effort low");
+  assert.equal(f.bridge.settings(f.sessions[0]).reasoning,"low");
+  assert.equal(f.bridge.settings(f.sessions[1]).provider,"one");
+  assert.equal(f.bridge.settings(f.sessions[1]).reasoning,"high");
+  assert.equal(fs.readFileSync(f.config.claudeBotConfig,"utf8"),original);
+  assert.equal(fs.readFileSync(native,"utf8"),settings);
+  await f.send("/provider","clear");
+  assert.equal(f.bridge.settings(f.sessions[0]).model,"claude-opus-5-5");
+});
+
+test("a malformed CLI settings file is never replaced on /model save or disclosed in the error", async t => {
+  const f=fixture(t);
+  const file=path.join(f.root, "settings.json");
+  const old=fs.readFileSync(f.config.claudeBotConfig,"utf8");
+  for(const bad of ['{"broken":"PRIVATE_MARKER"', '[]', 'null', '{"modelSettings": []}']) {
+    fs.writeFileSync(file,bad);
+    await assert.rejects(f.send("/model","save effort high"), error =>
+      error.code === "NATIVE_CONFIG_INVALID" && !error.message.includes("PRIVATE_MARKER"));
+    assert.equal(fs.readFileSync(file,"utf8"),bad);
+    assert.equal(fs.readFileSync(f.config.claudeBotConfig,"utf8"),old);
+  }
 });
 
 test('rename accepts a list index and context reports the configured window without inventing model capacity', async (t) => {
@@ -194,4 +229,56 @@ test('ENG-CLD-002: another busy chat does not block /model test or /compact in a
   assert.match(f.replies.at(-1), /测试成功/);
   await f.send('/compact');
   assert.match(f.replies.at(-1), /上下文已压缩/);
+});
+
+test('H66-09 / S20 a late Claude response cannot replace a rebound channel or delay the new account', async t => {
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+  const probes = [];
+  const f = fixture(t, {
+    refreshModels: async p => {
+      if (p.baseUrl.includes('new-source')) return ['current-catalog'];
+      entered.resolve();
+      await gate.promise;
+      return ['stale-catalog'];
+    },
+    probeCapabilitiesImpl: async ({ provider }) => {
+      probes.push(provider.baseUrl);
+      return { models: [], modelCapabilities: {} };
+    },
+  });
+  const catalog = f.config.claudeProviderCatalog;
+  const pending = f.send('/model', 'list');
+  await entered.promise;
+  const snapshot = JSON.parse(fs.readFileSync(catalog));
+  snapshot.providers[0].baseUrl = 'https://new-source.invalid';
+  snapshot.providers[0].models = ['new-local'];
+  fs.writeFileSync(catalog, JSON.stringify(snapshot));
+  try {
+    await f.send('/model', 'list');
+    assert.match(f.replies.at(-1), /current-catalog/);
+  } finally { gate.resolve(); }
+  await pending;
+  const after = JSON.parse(fs.readFileSync(catalog));
+  assert.deepEqual(after.providers[0].models, ['current-catalog']);
+  assert.doesNotMatch(f.replies.at(-1), /stale-catalog/);
+  assert.match(f.replies.at(-1), /变化|过期/);
+  await f.send('/model', 'list');
+  assert.match(f.replies.at(-1), /current-catalog/);
+  assert.deepEqual(probes, ['https://example.invalid', 'https://new-source.invalid']);
+});
+
+test('S20 Claude checks the target again after native discovery and before saving a channel change', async t => {
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+  const f = fixture(t, {
+    refreshModels: async p => { entered.resolve(); await gate.promise; return [p.model]; },
+  });
+  const active = f.send('/provider', 'two');
+  await entered.promise;
+  const file = f.config.claudeProviderCatalog;
+  const snapshot = JSON.parse(fs.readFileSync(file));
+  snapshot.providers[1].baseUrl = 'https://replacement.invalid';
+  fs.writeFileSync(file, JSON.stringify(snapshot));
+  gate.resolve();
+  await assert.rejects(active, /变化|过期/);
+  assert.equal(f.bridge.settings(f.sessions[0]).provider, 'one');
 });

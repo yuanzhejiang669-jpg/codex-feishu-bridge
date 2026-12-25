@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { setImmediate as tick } from "node:timers/promises";
+import { mockPlanRunner } from "./fixtures/plan-runner.mjs";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { createAttachmentManager } from "../src/feishu/attachments.mjs";
 import { createPendingAttachmentStore } from "../src/attachments/pending.mjs";
@@ -91,6 +92,7 @@ function fixture(t, engine = "codex", ttl = 1800000, ackDebounceMs = 0) {
     formatAttachmentFailureNotice: failures => failures.length ? "有下载失败" : "",
     onPendingReceipt: e => f.tasks.pendingFiles.present(e),
   });
+  mockPlanRunner(runtime);
   const tasks = f.tasks = createTaskInteractions(runtime, {
     sendAnchor: async () => ({ messageId: "om_anchor_" + ++seq, chatId: owner.chat_id }),
     enqueueSynthetic: item => f.synthetic.push(item),
@@ -777,7 +779,7 @@ test("H79-03 a matching command cannot resurrect a removal from a plan revision"
   const plan = f.cards.findLast(c => controls(c, "plan_edit").length);
   const previous = f.list();
   const ready = pause();
-  f.onCard = view => { if (view.title === "调整方案 · 已接收 4 份附件") ready.done(view); };
+  f.onCard = view => { if (view.title === "调整方案 · 上次 4 份 · 新增 0 份") ready.done(view); };
   await f.press(plan, "plan_edit");
   // Inherited files are stat'ed asynchronously. Select the new receipt
   // only after it actually rendered, never the one above the plan.
@@ -786,7 +788,9 @@ test("H79-03 a matching command cannot resurrect a removal from a plan revision"
   await f.press(revision, "file_drop", 1);
   assert.equal(controls(f.list(), "file_drop").length, 3);
   await f.text("/plan adjust 只看三份");
-  assert.deepEqual(f.calls[1].attachments.map(x => x.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+  assert.deepEqual(f.calls[1].selectedFiles.map(x => x.fileName), ["2018年.pdf", "2020年.pdf", "2021年.pdf"]);
+  assert.deepEqual(f.calls[1].attachments, []);
+  assert.match(JSON.stringify(f.cards.at(-1)), /原会话仍保留历史/);
   assert.equal(f.synthetic.length, 0);
 });
 
@@ -901,7 +905,11 @@ function steerHarness(t, engine) {
   };
   activeJobs.set(owner.chat_id, { mode: engine === "codex" ? "app-server" : engine, sessionId: f.session.id,
     messageId: "om_active", threadId: "t", turnId: "n", client: {
-      steer: transmit, request: async (_, payload) => { transmit(payload); return {}; },
+      steer: transmit, request: async (_, payload) => {
+        transmit(payload);
+        if (f.lost) throw new Error("timeout after write");
+        return f.wrongTurn ? { turnId: "other" } : { turnId: "n" };
+      },
     } });
   const bridge = engine === "codex" ? createCommandRouter({ ...f.runtime, ...options,
     ENGINE_LABEL: "Codex", sessions: { chats: { [owner.chat_id]: chat } }, activeGoalRuns: new Map(),
@@ -983,6 +991,17 @@ for (const engine of ["codex", "claude", "antigravity"]) {
     assert.deepEqual(f.items(), []);
     assert.equal(f.delivered.length, 1);
     assert.match(f.sent.at(-1), /请勿重复/);
+  });
+  if (engine === "codex") test("Codex lost/mismatched steer receipts cannot re-queue attachments or redirect the job", async t => {
+    for (const issue of ["lost", "wrongTurn"]) {
+      const f = steerHarness(t, engine);
+      f[issue] = true;
+      await f.submit(false, []);
+      assert.equal(f.delivered.length, 1);
+      assert.deepEqual(f.items(), []);
+      assert.equal(f.runtime.activeCodexJobs.get(owner.chat_id).turnId, "n");
+      assert.match(f.sent.at(-1), /未自动重发或转存/);
+    }
   });
   test(engine + " H79-03 changing jobs while a slash command waits does not steer either job", async t => {
     const f = steerHarness(t, engine);

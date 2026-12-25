@@ -25,10 +25,11 @@ test("normalizes a third-party Responses provider", () => {
   assert.equal(provider.baseUrl, "https://example.test/v1");
   assert.equal(provider.envKey, "CODEX_FEISHU_ASSISTANT_1_API_KEY");
   assert.equal(provider.wireApi, "responses");
-  assert.equal(provider.reasoning, "medium");
+  assert.equal(provider.reasoning, "");
+  assert.equal(provider.reasoningPlan.effectiveEffort, "");
 });
 
-test("accepts every supported reasoning effort and rejects unknown values", () => {
+test("preserves new native effort tokens and rejects malformed values", () => {
   const base = {
     mode: "global",
     id: "example",
@@ -37,7 +38,8 @@ test("accepts every supported reasoning effort and rejects unknown values", () =
   for (const reasoning of ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
     assert.equal(normalizeProviderInput({ ...base, reasoning }).reasoning, reasoning);
   }
-  assert.throws(() => normalizeProviderInput({ ...base, reasoning: "super" }), /推理强度/);
+  assert.equal(normalizeProviderInput({ ...base, reasoning: "super" }).reasoning, "super");
+  assert.throws(() => normalizeProviderInput({ ...base, reasoning: "high --another-option" }), /推理强度/);
 });
 
 test("writes the effective model effort while retaining the requested effort", () => {
@@ -62,9 +64,9 @@ test("writes the effective model effort while retaining the requested effort", (
     });
     plan.commit();
     const config = TOML.parse(fs.readFileSync(path.join(codexHome, "config.toml"), "utf8"));
-    assert.equal(config.model_reasoning_effort, "high");
+    assert.equal(config.model_reasoning_effort, "medium");
     assert.equal(plan.publicConfig.reasoning, "medium");
-    assert.equal(plan.publicConfig.effectiveReasoning, "high");
+    assert.equal(plan.publicConfig.effectiveReasoning, "medium");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -25,8 +25,8 @@ The native CLI receives `CFB_CLAUDE_BOT_HOME` separately from
 `CLAUDE_CONFIG_DIR`. The shared MCP configuration is passed inline, with
 CloakBrowser profile/output paths bound to the receiving Bot's own Home, so two
 Bots resuming records in the same original Home keep independent profiles.
-The persistent MCP config is preserved. Settings remain per Bot; the current
-deployment retains Opus 5.5 High and the 400000 compaction window.
+The persistent MCP configuration is preserved. Actual model and compaction preferences depend on the selected Bot,
+provider, user and CLI. A warm client may be reused only when identity, session, workspace and tool configuration still match.
 
 Catalog writes use an interprocess lock and field-level merges, preserving
 concurrent edits made by other Bots and the identity of a running session's
@@ -42,7 +42,7 @@ tasks, removes only exact UUID artifacts in the original registered Home, and
 records catalog tombstones. Stale Bot caches cannot recreate deleted records.
 Workspace files remain in place. Deletion failures remain visible for retry.
 
-Current selections and Bot defaults are separate from the shared conversation:
-`/model save` and `/provider save` still save that Bot's defaults. Explicit
+Current selections and defaults have different scopes.
+`/model save` applies to the selected provider. `/provider save` changes the shared default provider. Explicit
 session overrides follow the shared session. Skills/MCP program files may be
 shared independently of conversation data.

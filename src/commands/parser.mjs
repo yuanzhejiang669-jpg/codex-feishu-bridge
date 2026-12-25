@@ -4,7 +4,7 @@ export function normalizeUserContent(content) {
 }
 
 const CODEX_BRIDGE_COMMANDS = new Set([
-  '/help', '/status', '/new', '/how', '/now', '/context', '/goal', '/provider',
+  '/approve', '/deny', '/help', '/status', '/new', '/how', '/now', '/context', '/goal', '/provider',
   '/model', '/effort', '/fast', '/compact', '/steer', '/stop', '/stopall',
   '/queue', '/clearqueue', '/clearqueueall', '/sessions', '/list',
   '/delete', '/del', '/rm', '/confirm', '/switch', '/rename', '/reset', '/cron',
@@ -38,7 +38,7 @@ export function needsEngineQueue(engine, command) {
   return command.name === "/model" && (subcommand === "test" || (engine === "codex" && subcommand === "check"));
 }
 
-const promptCommands = new Set(["/goal", "/steer", "/plan", "/btw", "/side", "/cron", "/compact", "/review"]);
+const promptCommands = new Set(["/approve", "/goal", "/steer", "/plan", "/btw", "/side", "/cron", "/compact", "/review"]);
 
 export function parseCommand(content, { extractText = null, engine = 'codex', group = false } = {}) {
   const raw = typeof extractText === "function" ? extractText(content) : normalizeUserContent(content);
@@ -51,6 +51,9 @@ export function parseCommand(content, { extractText = null, engine = 'codex', gr
   // Claude owns its own /fast command. Leave the exact message on the
   // native input path. Group routing still handles the reserved name locally.
   if (engine === "claude" && name === "/fast" && !group) return null;
+  // Preserve native /approve and /deny unless this is a Bridge ticket.
+  if (!group && ["/approve", "/deny"].includes(name) &&
+      !/^\s+[a-f0-9]{16}(?:\s|$)/u.test(text.slice(nameRaw.length))) return null;
   if (!INTERACTIVE_COMMANDS.has(name)) {
     // Anything outside the Bridge grammar stays on the native skill path.
     if (engine === 'claude' && !CLAUDE_BRIDGE_COMMANDS.has(name)) return null;

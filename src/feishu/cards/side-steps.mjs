@@ -3,7 +3,7 @@ import { appServerToolStatus } from "../../runtime/run-activity.mjs";
 import { redactSecrets } from "../../logging/secret-values.mjs";
 
 const types = new Set(["commandExecution", "fileChange", "webSearch", "imageView",
-  "imageGeneration", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall"]);
+  "imageGeneration", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "subAgentActivity"]);
 
 // Titles, paths, raw inputs and outputs are not tool identifiers. Keep this
 // projection separate even with debug cards enabled. Never mutate the main run.
@@ -19,10 +19,9 @@ export function createSideSteps(config) {
   function record(item, completed) {
     if (!item?.id || !types.has(item.type)) return false;
     const prior = tools.get(item.id);
-    if (prior && prior.status !== "running") return false;
-    const status = completed && (item.error || item.result?.isError === true)
-      ? "error" : appServerToolStatus(item, { completed });
-    const tool = { statusOnly: true, status, source: renderer.toolSourceFromAppServerItem(item),
+    const status = appServerToolStatus(item, { completed });
+    if (prior && prior.status !== "running" && (!completed || prior.status !== "unconfirmed")) return false;
+    const tool = { statusOnly: true, status, source: prior?.source || renderer.toolSourceFromAppServerItem(item),
       name: prior?.name || renderer.toolNameFromAppServerItem({ type: item.type,
         tool: identifier(item.tool), namespace: identifier(item.namespace), server: identifier(item.server) }) };
     if (item.type === "commandExecution") {
@@ -46,11 +45,12 @@ export function createSideSteps(config) {
       const counts = renderer.toolStatusCounts(steps);
       const summary = { tag: "div", text: { tag: "plain_text",
         content: "工具步骤 · 完成 " + counts.done + " · 失败 " + counts.error +
-          (finalized ? " · 未确认 " : " · 运行中 ") + counts.running } };
+          " · 取消 " + counts.cancelled + " · 未确认 " + (counts.unknown + (finalized ? counts.running : 0)) +
+          (finalized ? "" : " · 运行中 " + counts.running) } };
       rows.splice(position, panels.length, summary);
       if (Buffer.byteLength(JSON.stringify(view)) > 28000) rows.splice(position, 1);
     }
     return view;
   }
-  return { record, decorate };
+  return { record, decorate, hasRunning: () => [...tools.values()].some(tool => tool.status === "running") };
 }

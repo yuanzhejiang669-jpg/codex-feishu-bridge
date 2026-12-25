@@ -8,6 +8,7 @@ import {
 import openaiAccounts from "../codex/openai-accounts.cjs";
 import { collapseContinuationEntries, normalizeThreadContinuity } from "../codex/thread-continuity.mjs";
 import { normalizeNativeLineage, normalizePendingProviderHandoff } from "../providers/context-handoff.mjs";
+import nativeOptions from "../config/native-options.cjs";
 import { normalizeProviderSwitch } from "../providers/session-switch.mjs";
 import { normalizeNativeInputs } from "./native-inputs.mjs";
 import { codexRolloutId } from "./delete-plan.mjs";
@@ -30,7 +31,6 @@ import {
 
 export function createSessionInventory(deps = {}) {
   const {
-    acceptedEfforts,
     mapReasoningEffort,
     CONFIG,
     log,
@@ -89,28 +89,25 @@ export function createSessionInventory(deps = {}) {
     if (CONFIG.engine === 'claude') return claudeBridge.settings(session);
     const model = cleanOverride(session?.modelOverride) || CONFIG.codexModel || resolveCodexConfigValue("model") || "";
     const provider = cleanOverride(session?.providerOverride) || (process.env.CODEX_FEISHU_OPENAI_DEFAULT_ACCOUNT ? "openai" : resolveCodexConfigValue("model_provider")) || "openai";
-    const requestedReasoning = cleanOverride(session?.reasoningOverride) || CONFIG.codexReasoning || resolveCodexConfigValue("model_reasoning_effort") || MODEL_REASONING_REGISTRY.defaultRequestedEffort;
+    const requestedReasoning = cleanOverride(session?.reasoningOverride) || CONFIG.codexReasoning || resolveCodexConfigValue("model_reasoning_effort") || "";
     const baseMapping = mapReasoningEffort({ provider, model, effort: requestedReasoning }, MODEL_REASONING_REGISTRY);
     const accountAlias = provider === "openai"
       ? cleanOverride(session?.openaiAccountOverride) || (!session?.providerOverride ? process.env.CODEX_FEISHU_OPENAI_DEFAULT_ACCOUNT || openaiAccounts.defaultAccount(CONFIG.codexHome) : "") : "";
-    const liveKey = `${accountAlias || provider}\0${model}`;
+    const liveKey = `${accountAlias ? "account:" + accountAlias : provider}\0${model}`;
     const liveEntry = session?.liveReasoningCapabilities?.[liveKey];
-    const liveEfforts = Array.isArray(liveEntry?.efforts) && liveEntry.efforts.length ? liveEntry.efforts : null;
-    const normalizedReq = String(requestedReasoning || "").trim().toLowerCase();
-    const reasoningMapping = liveEfforts
-      ? {
-          supported: liveEfforts.includes(normalizedReq),
-          requestedEffort: normalizedReq,
-          effectiveEffort: liveEfforts.includes(normalizedReq) ? normalizedReq : "",
-          upstreamValue: liveEfforts.includes(normalizedReq) ? normalizedReq : "",
-          mapped: false,
-          liveVerified: true,
-          liveEfforts,
-          liveSource: liveEntry.source || "live",
-          capability: baseMapping.capability,
-          reason: liveEfforts.includes(normalizedReq) ? "live_upstream" : "unsupported_by_live_upstream",
-        }
-      : baseMapping;
+    const liveEfforts = nativeOptions.currentLevels(liveEntry);
+    // The static provider table documents historical semantic mappings only.
+    // It must neither turn max into high nor manufacture an effort override.
+    const normalizedReq = String(requestedReasoning || "").trim();
+    const supported = !normalizedReq || (nativeOptions.effortToken(normalizedReq) &&
+      (!liveEfforts.length || liveEfforts.includes(normalizedReq)));
+    const reasoningMapping = {
+      supported, requestedEffort: normalizedReq, effectiveEffort: supported ? normalizedReq : "",
+      upstreamValue: "", mapped: false, liveVerified: liveEfforts.length > 0, liveEfforts,
+      liveSource: liveEntry?.source || "", capability: baseMapping.capability,
+      reason: !normalizedReq ? "native_default" : !supported ? "selection_conflict" :
+        liveEfforts.length ? "listed" : "native_unverified",
+    };
     const reasoning = reasoningMapping.supported ? reasoningMapping.effectiveEffort : "";
     const serviceTier = cleanOverride(session?.serviceTierOverride) || resolveCodexConfigValue("service_tier") || "";
     return { model, provider, accountAlias, requestedReasoning, reasoning, reasoningMapping, serviceTier };
@@ -119,10 +116,9 @@ export function createSessionInventory(deps = {}) {
   function assertReasoningSupported(settings) {
     if (settings.reasoningMapping.supported) return settings;
     if (settings.reasoningMapping.liveVerified && Array.isArray(settings.reasoningMapping.liveEfforts)) {
-      throw new Error(`模型 ${settings.model || "当前模型"} 实时上游不支持推理强度 ${settings.requestedReasoning}；实时支持档位：${settings.reasoningMapping.liveEfforts.join("、")}`);
+      throw new Error(`模型 ${settings.model || "当前模型"} CLI 目录不含推理强度 ${settings.requestedReasoning}。当前目录列出 ${settings.reasoningMapping.liveEfforts.join("、")}`);
     }
-    const capability = settings.reasoningMapping.capability;
-    throw new Error(`${capability.name} 不支持推理强度 ${settings.requestedReasoning}；可接受请求值：${acceptedEfforts(capability, MODEL_REASONING_REGISTRY).join("、") || "无"}`);
+    throw new Error("推理强度参数不是有效的原生选项，请核对 /model capability。");
   }
 
   function settingsSummary(session) {
@@ -340,7 +336,7 @@ export function createSessionInventory(deps = {}) {
 
   function listChatSessions(chatId) {
     const chatState = getChatState(chatId);
-    chatState.sessions = dedupeSessions(chatState.sessions).slice(0, sessionListLimit());
+    chatState.sessions = dedupeSessions(chatState.sessions);
     saveSessions();
     return chatState.sessions;
   }
@@ -348,7 +344,7 @@ export function createSessionInventory(deps = {}) {
   function boundedListLimit(value = CONFIG.listLimit) {
     const number = Number(value);
     if (!Number.isFinite(number) || number <= 0) return 100;
-    return Math.max(1, Math.min(200, Math.floor(number)));
+    return Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(number)));
   }
 
   function sessionListLimit() {
@@ -379,7 +375,7 @@ export function createSessionInventory(deps = {}) {
 
   async function loadVisibleCodexThreads(limit = CONFIG.listLimit) {
     if (!CONFIG.syncSessionsFromCodex || !fs.existsSync(codexStateDbPath)) return null;
-    const safeLimit = boundedListLimit(limit);
+    const safeLimit = limit === Infinity ? -1 : boundedListLimit(limit);
     return await sqliteJson(
       codexStateDbPath,
       [
@@ -398,7 +394,7 @@ export function createSessionInventory(deps = {}) {
   }
 
   async function loadVisibleCodexThreadIds() {
-    const rows = await loadVisibleCodexThreads(200);
+    const rows = await loadVisibleCodexThreads(Infinity);
     if (!rows) return null;
     return new Set(rows.map((row) => String(row.id || "").trim()).filter(Boolean));
   }
@@ -532,7 +528,7 @@ export function createSessionInventory(deps = {}) {
     const previousSessionId = chatState.currentSessionId || "";
     const previousThreadId = String(current?.codexThreadId || "").trim();
     chatState.currentSessionId = fallback.id;
-    chatState.sessions = dedupeSessions(chatState.sessions).slice(0, sessionListLimit());
+    chatState.sessions = dedupeSessions(chatState.sessions);
     log("WARN", "current session is not resumable; switched current session", {
       chatId,
       reason,
@@ -547,17 +543,21 @@ export function createSessionInventory(deps = {}) {
 
   async function syncChatSessionsWithCodex(chatId, options = {}) {
     const keepEmptyCurrent = options.keepEmptyCurrent !== false;
-    const ensureRunnableCurrent = options.ensureRunnableCurrent !== false;
+    // User commands (including /model and /provider) must never replace a
+    // binding merely because a native index is missing or still warming.
+    const ensureRunnableCurrent = options.ensureRunnableCurrent === true;
     if (!CONFIG.syncSessionsFromCodex) return sessions.chats[chatId]?.sessions || [];
     const chatState = sessions.chats[chatId];
     if (!chatState || !Array.isArray(chatState.sessions)) return [];
 
     const before = chatState.sessions.length;
     const beforeCurrent = chatState.currentSessionId || "";
-    const normalized = dedupeSessions(chatState.sessions.map(normalizeSessionIdentity)).slice(0, sessionListLimit());
-    const resumeInfoByThread = await loadCodexThreadResumeInfoMap(
-      normalized.map((session) => session.codexThreadId),
-    );
+    const normalized = dedupeSessions(chatState.sessions.map(normalizeSessionIdentity));
+    // Only the active binding needs a liveness check. Inventory size is
+    // independent of the display page and never controls retention.
+    const currentThread = normalized.find(s => s.id === chatState.currentSessionId)?.codexThreadId;
+    const resumeInfoByThread = ensureRunnableCurrent && currentThread
+      ? await loadCodexThreadResumeInfoMap([currentThread]) : new Map();
     chatState.sessions = normalized.filter((session) => {
       const threadId = String(session.codexThreadId || "").trim();
       if (threadId) return !isCodexThreadDeletedForBridge(threadId);
@@ -607,13 +607,19 @@ export function createSessionInventory(deps = {}) {
     return id;
   }
 
+  function threadDisplayIds(rows) {
+    // The longest shared prefix must be with one of the two sorted neighbors.
+    const ids = [...new Set(rows.map(row => String(row?.id || "").trim()).filter(Boolean))].sort();
+    return new Map(ids.map((id, i) => [id, uniqueThreadDisplayId(id, [ids[i - 1], ids[i + 1]])]));
+  }
+
   function sessionEntryFromCodexThread(row, allThreadIds = []) {
     const threadId = String(row?.id || "").trim();
     const createdAt = codexThreadTime(row, "created") || Date.now();
     const updatedAt = codexThreadTime(row, "updated") || createdAt;
     return {
       ...normalizeSessionData({
-        id: uniqueThreadDisplayId(threadId, allThreadIds),
+        id: allThreadIds instanceof Map ? allThreadIds.get(threadId) : uniqueThreadDisplayId(threadId, allThreadIds),
         title: titleFromCodexThread(row),
         createdAt,
         updatedAt,
@@ -750,7 +756,7 @@ export function createSessionInventory(deps = {}) {
     const threadId = String(entry?.codexThreadId || "").trim();
     if (!threadId) return true;
     const flags = threadSourceFlags(entry);
-    return Boolean(flags.hasPrimaryDb && flags.hasPrimaryRollout);
+    return Boolean(flags.hasPrimaryRollout && (flags.hasPrimaryDb || flags.hasBridge));
   }
 
   function threadListStatusText(entry) {
@@ -763,7 +769,8 @@ export function createSessionInventory(deps = {}) {
 
     if (group === "current") {
       if (!threadId) return "当前：尚未创建 Codex thread，下一条普通消息会创建";
-      if (flags.hasBridge && (!flags.hasPrimaryDb || !flags.hasPrimaryRollout)) return "当前异常：Codex 原生记录或 rollout 缺失";
+      if (flags.hasBridge && flags.hasPrimaryRollout && !flags.hasPrimaryDb) return "当前：有会话记录，续接由原生确认";
+      if (flags.hasBridge && !flags.hasPrimaryRollout) return "当前异常：Codex 原生记录或 rollout 缺失";
       if (shouldMirrorDesktopCodexHome && flags.hasPrimaryDb && flags.hasPrimaryRollout && !(flags.hasDesktopDb && flags.hasDesktopRollout)) return "当前：桌面镜像告警";
       return "当前";
     }
@@ -775,7 +782,7 @@ export function createSessionInventory(deps = {}) {
     if (group === "broken") {
       if (flags.hasBridge && !flags.hasPrimaryDb && !flags.hasPrimaryRollout) return "异常：Bridge 悬空绑定";
       if (!flags.hasPrimaryRollout) return "异常：缺 rollout，不能续接";
-      if (!flags.hasPrimaryDb) return "异常：缺 Codex DB 记录";
+      if (!flags.hasPrimaryDb) return "索引缺失：续接由原生确认";
       return "异常";
     }
     if (flags.hasPrimaryRollout && !flags.hasPrimaryDb) return "残留：rollout 文件";
@@ -1046,7 +1053,7 @@ export function createSessionInventory(deps = {}) {
       const chatState = sourceChatId === chatId ? getChatState(chatId, chatEventContexts.get(chatId)) : sessions.chats[sourceChatId];
       if (!chatState || !Array.isArray(chatState.sessions)) continue;
 
-      const normalized = dedupeSessions(chatState.sessions.map(normalizeSessionIdentity)).slice(0, sessionListLimit());
+      const normalized = dedupeSessions(chatState.sessions.map(normalizeSessionIdentity));
       if (sourceChatId === chatId) chatState.sessions = normalized;
 
       for (const session of normalized) {
@@ -1087,11 +1094,10 @@ export function createSessionInventory(deps = {}) {
       }
       const localSessions = sessions.chats[chatId]?.sessions || [];
       return sortThreadListEntries(collapseContinuationEntries([...entryMap.values()], localSessions))
-        .filter((entry) => !deletedThreadIds.has(String(entry.codexThreadId || "").trim()))
-        .slice(0, boundedListLimit());
+        .filter((entry) => !deletedThreadIds.has(String(entry.codexThreadId || "").trim()));
     }
 
-    const codexThreads = await loadVisibleCodexThreads();
+    const codexThreads = await loadVisibleCodexThreads(Infinity);
 
     const registry = registeredCodexHomeRegistry();
     const sameHomeStateDirs = stateDirsForCodexHome(registry, CONFIG.codexHome);
@@ -1112,7 +1118,7 @@ export function createSessionInventory(deps = {}) {
     }
 
     if (Array.isArray(codexThreads)) {
-      const allThreadIds = codexThreads.map((row) => String(row?.id || "").trim()).filter(Boolean);
+      const allThreadIds = threadDisplayIds(codexThreads);
       for (const row of codexThreads) {
         const threadId = String(row?.id || "").trim();
         if (!threadId) continue;
@@ -1195,12 +1201,12 @@ export function createSessionInventory(deps = {}) {
               "order by coalesce(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000, 0) desc",
               "limit ?;",
             ].join(" "),
-            [boundedListLimit()],
+            [-1],
           )
         : [];
       const workspace = path.resolve(stripWindowsLongPathPrefix(CONFIG.workspace || "")).toLowerCase();
       const includeAllWorkspaces = options.includeAllWorkspaces === true;
-      const allThreadIds = desktopThreads.map((row) => String(row?.id || "").trim()).filter(Boolean);
+      const allThreadIds = threadDisplayIds(desktopThreads);
       for (const row of desktopThreads) {
         const threadId = String(row?.id || "").trim();
         if (!threadId) continue;
@@ -1279,22 +1285,25 @@ export function createSessionInventory(deps = {}) {
     }
     const logicalBindings = [...Object.values(sessions.chats).flatMap(chat => chat.sessions || []), ...registeredBindings.map(binding => binding.session)];
     return sortThreadListEntries(collapseContinuationEntries([...entryMap.values()], logicalBindings))
-      .filter((entry) => !deletedThreadIds.has(String(entry.codexThreadId || "").trim()))
-      .slice(0, boundedListLimit());
+      .filter((entry) => !deletedThreadIds.has(String(entry.codexThreadId || "").trim()));
   }
 
   const lastListOptionsByChat = new Map();
+  const lastListIdsByChat = new Map();
+  const bindingKey = row => row.codexThreadId ? "thread:" + row.codexThreadId : "session:" + row.id;
 
   async function listChatSessionsSynced(chatId, options = lastListOptionsByChat.get(chatId) || {}) {
-    await syncChatSessionsWithCodex(chatId);
+    await syncChatSessionsWithCodex(chatId, { ensureRunnableCurrent: false });
     const chatState = getChatState(chatId);
-    chatState.sessions = dedupeSessions(chatState.sessions.map(normalizeSessionIdentity)).slice(0, sessionListLimit());
+    chatState.sessions = dedupeSessions(chatState.sessions.map(normalizeSessionIdentity));
     saveSessions();
     const resolvedOptions = {
       includeAllWorkspaces: Boolean(options?.includeAllWorkspaces),
     };
     lastListOptionsByChat.set(chatId, resolvedOptions);
-    return await mergedSessionEntries(chatId, resolvedOptions);
+    const rows = await mergedSessionEntries(chatId, resolvedOptions);
+    if (options.rememberView) lastListIdsByChat.set(chatId, rows.map(bindingKey));
+    return rows;
   }
 
   async function findSessionEntry(chatId, target, { forDeletion = false } = {}) {
@@ -1302,15 +1311,21 @@ export function createSessionInventory(deps = {}) {
     const sessionsList = await listChatSessionsSynced(chatId, lastOptions);
     const raw = String(target || "").trim();
     if (!raw) return null;
-    const index = /^[1-9]\d{0,4}$/.test(raw) ? Number(raw) : 0;
-    let matchIndex = index > 0 && index <= sessionsList.length ? index - 1 : -1;
+    const index = /^[1-9]\d*$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : 0;
+    const view = lastListIdsByChat.get(chatId);
+    let matchIndex = -1;
+    if (index > 0 && view && index <= view.length) {
+      const key = view[index - 1];
+      matchIndex = sessionsList.findIndex(row => bindingKey(row) === key);
+      if (matchIndex < 0 || (forDeletion && matchIndex !== index - 1)) return null;
+    } else if (index > 0 && !view && index <= sessionsList.length) matchIndex = index - 1;
     if (matchIndex < 0) {
       let matches = sessionsList.filter((item) => item.id === raw || item.codexThreadId === raw
         || (item.codexThreadId && codexThreadLink(item.codexThreadId) === raw));
       if (!matches.length && (!forDeletion || raw.length >= 6)) {
         matches = sessionsList.filter((item) => item.id?.startsWith(raw) || item.codexThreadId?.startsWith(raw));
       }
-      if (forDeletion && matches.length !== 1) return null;
+      if (matches.length !== 1) return null;
       matchIndex = sessionsList.indexOf(matches[0]);
     }
     if (matchIndex < 0) return null;
@@ -1362,7 +1377,7 @@ export function createSessionInventory(deps = {}) {
 
     chatState.currentSessionId = match.id;
     match.updatedAt = Date.now();
-    chatState.sessions = dedupeSessions(chatState.sessions).slice(0, sessionListLimit());
+    chatState.sessions = dedupeSessions(chatState.sessions);
     saveSessions();
     return match;
   }
@@ -1492,19 +1507,21 @@ export function createSessionInventory(deps = {}) {
     };
   }
 
-  function appendHistory(session, role, content) {
+  function appendHistory(session, role, content, { awaitAcceptance = false } = {}) {
     const text = role === "user" ? String(content ?? "") : String(content || "").slice(0, 4000);
-    if (role === "user" && !session.initialGoal && text.trim()) {
-      session.initialGoal = text.trim().slice(0, 1000);
-    }
-    session.messages.push({
-      role,
-      content: text,
-      at: Date.now(),
-    });
+    const entry = { role, content: text, at: Date.now(), ...(awaitAcceptance && { awaitingAcceptance: true }) };
+    const accept = () => {
+      delete entry.awaitingAcceptance;
+      if (role === "user" && !session.initialGoal && text.trim()) session.initialGoal = text.trim().slice(0, 1000);
+    };
+    if (!awaitAcceptance) accept();
+    session.messages.push(entry);
     session.messages = session.messages.slice(-40);
     session.updatedAt = Date.now();
     saveSessions();
+    // Keep the current input out of any handoff constructed during startup,
+    // even across a crash. Identical prior messages remain legitimate history.
+    if (awaitAcceptance) return accept;
   }
 
   return {

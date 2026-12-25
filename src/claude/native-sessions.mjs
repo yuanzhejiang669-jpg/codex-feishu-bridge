@@ -91,7 +91,7 @@ export function countClaudeNativeSessions({ claudeHome, excludeIds = null, limit
   } catch {
     return 0;
   }
-  const maxCount = Math.max(1, Math.min(300, Number(limit) || 100));
+  const maxCount = Math.max(1, Number(limit) || 100);
   let count = 0;
   for (const project of projectEntries) {
     if (!project.isDirectory() || project.isSymbolicLink()) continue;
@@ -146,7 +146,7 @@ export function listClaudeNativeSessions({ claudeHome, limit = 100 } = {}) {
     }
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const capped = candidates.slice(0, Math.max(1, Math.min(300, Number(limit) || 100)));
+  const capped = candidates.slice(0, Math.max(1, Number(limit) || 100));
   return capped.map((item) => {
     const cached = transcriptSummaryCache.get(item.fullPath);
     let summary;

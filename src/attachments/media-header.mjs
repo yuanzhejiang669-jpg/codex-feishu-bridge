@@ -70,6 +70,13 @@ function tiff(b) {
 export function extraMediaHeader(b) {
   if (b.length < 4) return null;
   const head = b.toString("latin1", 0, 4);
+  if (b.length >= 22 && b.readUInt32LE(0) === 0x00010000 && b.readUInt16LE(4) > 0 &&
+      b.readUInt32LE(14) > 0 && b.readUInt32LE(18) >= 6 + 16 * b.readUInt16LE(4)) {
+    return picture(".ico", "image/x-icon");
+  }
+  if (/^P[36]\s+\d+\s+\d+\s+\d+\s/.test(b.toString("latin1", 0, 64))) {
+    return picture(".ppm", "image/x-portable-pixmap");
+  }
   if (b.length >= 12 && b.toString("latin1", 4, 8) === "ftyp") {
     const brand = b.toString("latin1", 8, 12);
     if (brand === "avif" || brand === "avis") return picture(".avif", "image/avif");

@@ -1,3 +1,6 @@
+import { scheduleTimeout, cancelTimeout } from "../../runtime/duration-timer.mjs";
+import { ambiguousWrite, rateLimited } from "../write-outcome.mjs";
+
 // A progress/heartbeat update may precede the first visible answer. Measure
 // the bridge wait and the Feishu API acknowledgement separately from model time.
 export function observeRunText(state, card) {
@@ -28,7 +31,7 @@ export function createManagedCardClass({
 
   function isTransientCardError(error) {
     const text = String(error?.message || error || "");
-    return /\b300308\b|Server Internal Error|\b429\b|\b50[0234]\b|Feishu write outcome unknown|ETIMEDOUT|ECONNRESET|timed? out/i.test(text);
+    return /\b300308\b|Server Internal Error|\b(?:429|99991400)\b|\b50[0234]\b|Feishu write outcome unknown|ETIMEDOUT|ECONNRESET|timed? out/i.test(text);
   }
 
   return class ManagedCard {
@@ -88,8 +91,8 @@ export function createManagedCardClass({
           sent = await larkJson(args, { timeoutMs: 12_000, attempts: 1 });
         } catch (error) {
           const errMsg = String(error?.message || error);
-          const ambiguousOutcome = /timeout|timed out|ETIMEDOUT|ECONNRESET|socket hang up|deadline exceeded|Feishu write outcome unknown|aborted/i.test(errMsg);
-          if (ambiguousOutcome) {
+          const ambiguousOutcome = ambiguousWrite(errMsg);
+          if (ambiguousOutcome || rateLimited({ stderr: errMsg })) {
             // Do not fall back to +messages-send with a different idempotency key when the reply outcome is unknown,
             // as Feishu may already have delivered the replied card.
             throw error;
@@ -136,7 +139,7 @@ export function createManagedCardClass({
       const throttleWait = this.lastFlushAt ? Math.max(0, cardThrottleMs - (nowMs - this.lastFlushAt)) : 0;
       const wait = Math.max(throttleWait, backoffWait);
       if (wait === 0) return void this.flush();
-      this.pendingTimer = setTimeout(() => {
+      this.pendingTimer = scheduleTimeout(() => {
         this.pendingTimer = null;
         void this.flush();
       }, wait);
@@ -150,7 +153,7 @@ export function createManagedCardClass({
 
     async flushPending({ allowClosed = false } = {}) {
       if (this.pendingTimer) {
-        clearTimeout(this.pendingTimer);
+        cancelTimeout(this.pendingTimer);
         this.pendingTimer = null;
       }
       while (this.inFlight) {
@@ -207,7 +210,8 @@ export function createManagedCardClass({
           this.consecutiveFailures += 1;
           const transient = isTransientCardError(finalError);
           const backoffMs = transient
-            ? Math.min(30_000, Math.max(cardThrottleMs, 1000) * (2 ** Math.min(this.consecutiveFailures - 1, 5)))
+            ? Math.max(finalError?.retryAfterMs || 0,
+              Math.min(30_000, Math.max(cardThrottleMs, 1000) * (2 ** Math.min(this.consecutiveFailures - 1, 5))))
             : 0;
           if (backoffMs > 0) this.backoffUntil = Date.now() + backoffMs;
           log("WARN", "card update failed", {

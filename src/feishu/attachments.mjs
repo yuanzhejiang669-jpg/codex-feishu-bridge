@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createDownloadLimiter } from "../attachments/download-limiter.mjs";
 import path from "node:path";
 import { parseCommand as parseCommandInput } from "../commands/parser.mjs";
 import { decodeXmlAttribute, isStructuredPost, messageParts, parseMessageContentJson, xmlAttribute } from "./message-content.mjs";
@@ -6,6 +7,7 @@ import { messageIdOf, messageTypeOf } from "./events.mjs";
 import { extractCardContent } from "./card-content.mjs";
 import { formatRecentHistory } from "../codex/prompt.mjs";
 import { parseJsonLoose } from "../utils/json.mjs";
+import { attachmentName, reserveDownloadPath, checkedDownload, addDetectedSuffix, recordDownload } from "../attachments/download-path.mjs";
 import { bindOwnerUpload } from "../attachments/native-upload.mjs";
 import {
   detectAttachmentFormatFromFile,
@@ -22,29 +24,6 @@ import {
 const DEFAULT_ATTACHMENT_DOWNLOAD_CONCURRENCY = 6;
 const DEFAULT_ATTACHMENT_DOWNLOAD_ATTEMPTS = 3;
 const DEFAULT_MAX_MEDIA_ATTACHMENT_BYTES = 100 * 1024 * 1024;
-
-function createConcurrencyLimiter(limit) {
-  const max = Math.max(1, Math.min(16, Number(limit) || DEFAULT_ATTACHMENT_DOWNLOAD_CONCURRENCY));
-  let active = 0;
-  const queue = [];
-  const next = () => {
-    while (active < max && queue.length) {
-      const task = queue.shift();
-      active += 1;
-      Promise.resolve()
-        .then(task.fn)
-        .then(task.resolve, task.reject)
-        .finally(() => {
-          active -= 1;
-          next();
-        });
-    }
-  };
-  return (fn) => new Promise((resolve, reject) => {
-    queue.push({ fn, resolve, reject });
-    next();
-  });
-}
 
 async function mapWithLimiter(items, limiter, worker, onFailure) {
   const results = await Promise.allSettled(items.map((item, index) => limiter(() => worker(item, index))));
@@ -69,8 +48,12 @@ export function createAttachmentManager(deps = {}) {
   }
 
   function downloaded(file, owner) {
-    if (!owner) return file;
-    return bindOwnerUpload(file, path.resolve(CONFIG.workspace, CONFIG.attachmentRelDir));
+    if (!owner) return recordDownload(file);
+    const bound = bindOwnerUpload(file, path.resolve(CONFIG.workspace, CONFIG.attachmentRelDir));
+    if (file.sizeBytes > 0 && file.sizeBytes !== bound.sizeBytes) {
+      throw Object.assign(new Error("飞书下载回执与本地原件大小不一致"), { code: "SIDE_INPUT" });
+    }
+    return recordDownload(bound);
   }
 
   function larkTextIndicatesRecalled(text) {
@@ -242,26 +225,26 @@ export function createAttachmentManager(deps = {}) {
 
   function relAttachmentPath(messageId, fileKey, index, fileName = "") {
     const date = new Date().toISOString().slice(0, 10);
-    const namePart = safeFilePart(fileName || fileKey) || safeFilePart(fileKey);
+    const namePart = attachmentName(fileName) || attachmentName(safeFilePart(fileKey)) || "file";
+    const message = safeFilePart(messageId);
+    if (!message || message === "." || message === ".." || /[\\/]/.test(message)) throw new Error("无效的附件消息标识");
     return path.posix.join(
       CONFIG.attachmentRelDir.replace(/\\/g, "/"),
       date,
-      safeFilePart(messageId),
+      message,
       `${String(index + 1).padStart(2, "0")}-${namePart}`,
     );
   }
 
   function downloadedAttachmentPath(payload, relOutput) {
-    const reported = String(payload?.data?.saved_path || "").trim();
-    if (!reported) return path.join(CONFIG.workspace, relOutput);
-    return path.isAbsolute(reported) ? reported : path.join(CONFIG.workspace, reported);
+    return checkedDownload(CONFIG.workspace, relOutput, payload?.data);
   }
 
   const eventLimiters = new WeakMap();
 
-  function downloadConcurrency() {
+  function createEventLimiter() {
     const raw = Number(CONFIG?.attachmentDownloadConcurrency ?? process.env.CODEX_FEISHU_ATTACHMENT_DOWNLOAD_CONCURRENCY ?? DEFAULT_ATTACHMENT_DOWNLOAD_CONCURRENCY);
-    return Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.min(16, Math.floor(raw))) : DEFAULT_ATTACHMENT_DOWNLOAD_CONCURRENCY;
+    return createDownloadLimiter(raw, DEFAULT_ATTACHMENT_DOWNLOAD_CONCURRENCY);
   }
 
   function limiterForEvent(event) {
@@ -269,7 +252,7 @@ export function createAttachmentManager(deps = {}) {
       const existing = eventLimiters.get(event);
       if (existing) return existing;
     }
-    return createConcurrencyLimiter(downloadConcurrency());
+    return createEventLimiter();
   }
 
   function recordAttachmentFailure(event, failure) {
@@ -287,13 +270,7 @@ export function createAttachmentManager(deps = {}) {
     if (!detected?.ext) {
       return { path: filePath, mimeType: "" };
     }
-    const targetPath = `${filePath}${detected.ext}`;
-    try {
-      fs.renameSync(filePath, targetPath);
-      return { path: targetPath, mimeType: detected.mimeType };
-    } catch {
-      return { path: filePath, mimeType: detected.mimeType };
-    }
+    return { path: addDetectedSuffix(filePath, detected.ext), mimeType: detected.mimeType };
   }
 
   function ensureExtensionlessAttachmentExtension(filePath, expectedMediaKind = "") {
@@ -304,13 +281,7 @@ export function createAttachmentManager(deps = {}) {
     if (!detected?.ext) {
       return { path: filePath, mimeType: "", kind: "" };
     }
-    const targetPath = `${filePath}${detected.ext}`;
-    try {
-      fs.renameSync(filePath, targetPath);
-      return { path: targetPath, mimeType: detected.mimeType, kind: detected.kind };
-    } catch {
-      return { path: filePath, mimeType: detected.mimeType, kind: detected.kind };
-    }
+    return { path: addDetectedSuffix(filePath, detected.ext), mimeType: detected.mimeType, kind: detected.kind };
   }
 
   async function downloadImageAttachments(event, options = {}) {
@@ -328,7 +299,7 @@ export function createAttachmentManager(deps = {}) {
 
     const limiter = limiterForEvent(event);
     const settled = await mapWithLimiter(keys, limiter, async (fileKey, index) => {
-      const relOutput = relAttachmentPath(messageId, fileKey, index);
+      const relOutput = reserveDownloadPath(CONFIG.workspace, relAttachmentPath(messageId, fileKey, index));
       let result;
       try {
         result = await runLark([
@@ -440,8 +411,9 @@ export function createAttachmentManager(deps = {}) {
     const owner = ownerUpload(event);
 
     const limiter = limiterForEvent(event);
+    const offset = msgType === "post" ? imageKeysFromContent(event.content, msgType).length : 0;
     const settled = await mapWithLimiter(entries, limiter, async (entry, index) => {
-      const relOutput = relAttachmentPath(messageId, entry.fileKey, index, entry.fileName);
+      const relOutput = reserveDownloadPath(CONFIG.workspace, relAttachmentPath(messageId, entry.fileKey, offset + index, entry.fileName));
       const isMediaEntry = Boolean(entry.mediaKind || mediaKindFromFile(entry.fileName));
       const failureKind = entry.mediaKind || mediaKindFromFile(entry.fileName) || "file";
       let result;
@@ -618,8 +590,27 @@ export function createAttachmentManager(deps = {}) {
     return items.sort((a, b) => position(a) - position(b));
   }
 
-  async function downloadAllAttachments(event) {
-    if (!event || typeof event !== "object") return [];
+  // One event may reach both the input receipt and the actual dispatch.
+  // Reuse its download only for this exact in-memory event, never by digest
+  // across users or messages. The native boundary rechecks file identity.
+  const downloadByEvent = new WeakMap();
+  function downloadAllAttachments(event) {
+    if (!event || typeof event !== "object") return Promise.resolve([]);
+    const scope = [event.message_id, event.id, event.chat_id, event.sender_id, ownerUpload(event), event.content];
+    const cached = downloadByEvent.get(event);
+    if (cached) {
+      if (cached.scope.every((value, index) => value === scope[index])) return cached.work;
+      return Promise.reject(Object.assign(new Error("附件消息归属或内容已改变"), { code: "SIDE_INPUT" }));
+    }
+    const work = downloadEvent(event);
+    downloadByEvent.set(event, { scope, work });
+    // A partial receipt still owns the successfully downloaded files.
+    // Preserve it for this event, including its failure details.
+    work.catch(() => downloadByEvent.delete(event));
+    return work;
+  }
+
+  async function downloadEvent(event) {
     event.attachmentFailures = [];
     // A retry's synthetic card anchor owns no Feishu resources. The dispatcher
     // revalidates and supplies the original local files immediately before use.
@@ -628,7 +619,7 @@ export function createAttachmentManager(deps = {}) {
       const keys = event.cardImageKeys || extractCardContent(event.content, ownerUpload(event) ? { maxImages: Infinity } : undefined).imageKeys || [];
       return downloadImageAttachments(event, { keys });
     }
-    const sharedLimiter = createConcurrencyLimiter(downloadConcurrency());
+    const sharedLimiter = createEventLimiter();
     eventLimiters.set(event, sharedLimiter);
     try {
       const [imageRes, fileRes] = await Promise.allSettled([
@@ -780,56 +771,35 @@ export function createAttachmentManager(deps = {}) {
     engine: CONFIG.engine, group: event?.chat_type === "group",
   });
 
-  function attachmentPromptBlock(attachments, modes) {
-    const items = Array.isArray(attachments) ? attachments : [];
+  function attachmentPromptBlock(attachments, modes, nativePaths) {
+    const all = Array.isArray(attachments) ? attachments : [];
+    const position = new Map(all.map((item, i) => [item, i + 1]));
+    const items = nativePaths?.size ? all.filter(item => !nativePaths.has(item)) : all;
     const imageLines = items
       .filter((item) => item?.type === "image" && item.path)
-      .map((item, index) => `${index + 1}. ${item.path}`);
+      .map(item => `${position.get(item)}. ${item.path}`);
     const mediaLines = items
       .filter(item => ["video", "audio", "media"].includes(item?.type) && item.path)
-      .map((item, index) => {
-        const label = item.fileName || path.basename(item.path);
+      .map(item => {
+        const label = attachmentName(item.fileName) || path.basename(item.path);
         const size = formatBytes(item.sizeBytes);
         const meta = [item.type, item.duration || "", size || "", modes?.get(item) === "原生音频" ? "audio input attached" : ""].filter(Boolean).join(", ");
-        return `${index + 1}. ${label}: ${item.path}${meta ? ` (${meta})` : ""}`;
+        return `${position.get(item)}. ${label}: ${item.path}${meta ? ` (${meta})` : ""}`;
       });
     const fileLines = items
       .filter(item => item?.path && !["image", "video", "audio", "media"].includes(item.type))
-      .map((item, index) => {
-        const label = item.fileName || path.basename(item.path);
+      .map(item => {
+        const label = attachmentName(item.fileName) || path.basename(item.path);
         const size = formatBytes(item.sizeBytes);
-        return `${index + 1}. ${label}: ${item.path}${size ? ` (${size})` : ""}`;
+        return `${position.get(item)}. ${label}: ${item.path}${size ? ` (${size})` : ""}`;
       });
 
-    const blocks = [
-      imageLines.length
-        ? [
-            "Local image attachments:",
-            ...imageLines,
-            "",
-            "Use the attached images directly. The image files above were already downloaded locally.",
-          ].join("\n")
-        : "Local image attachments: none",
-    ];
-    if (mediaLines.length) {
-      blocks.push([
-        "Local media (video/audio) attachments:",
-        ...mediaLines,
-        "",
-        ...(items.some(x => modes?.get(x) === "原生音频") ? ["Use attached audio directly when available."] : []),
-        "The video/audio files above were already downloaded locally. Read them directly with multimodal file-reading tools (e.g. read_file on supported engines) or inspect them with local CLI tools (e.g. ffmpeg/ffprobe) when needed.",
-      ].join("\n"));
-    }
-    blocks.push(
-      fileLines.length
-        ? [
-            "Local file attachments:",
-            ...fileLines,
-            "",
-            "The files above were already downloaded locally. Read these local paths with filesystem tools when needed.",
-          ].join("\n")
-        : "Local file attachments: none",
-    );
+    // Paths locate the original bytes for later tool use. Do not prescribe
+    // a reader, shell command or content interpretation to the Agent.
+    const blocks = [];
+    if (imageLines.length) blocks.push(["Local image attachments:", ...imageLines].join("\n"));
+    if (mediaLines.length) blocks.push(["Local media (video/audio) attachments:", ...mediaLines].join("\n"));
+    if (fileLines.length) blocks.push(["Local file attachments:", ...fileLines].join("\n"));
     return blocks.join("\n\n");
   }
 

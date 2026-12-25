@@ -15,12 +15,15 @@ const PHASES = Object.freeze({
   approval: "等待你批准或拒绝本次工具调用",
   approved: "已允许本次工具调用，等待返回",
   toolDone: "工具已返回，等待模型继续",
+  toolCancelled: "工具已取消，等待模型继续",
+  parallel: "等待其余工具结果",
   toolFailed: "工具未完成，等待模型继续",
   generating: "正在生成回复",
   compacting: "正在压缩上下文",
   choice: "等你在问题卡片上作答",
   continuing: "已收到选择，正在继续规划",
   retry: "正在等待引擎重试",
+  upstream_error: "原生引擎收到上游错误，等待后续状态",
   silent: "尚未收到模型的新输出",
 });
 

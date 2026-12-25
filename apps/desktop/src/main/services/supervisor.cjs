@@ -10,7 +10,7 @@ const { activeRunCount, isProcessAlive, readJson } = require("./bridge-discovery
 const { readManagedBots } = require("./bot-setup.cjs");
 const { resolveBotFeatures } = require("./bot-features.cjs");
 const { inspectProviderCatalog } = require("./provider-manager.cjs");
-const { readDesktopSettings } = require("./desktop-settings.cjs");
+const { readDesktopSettings, settingsPath } = require("./desktop-settings.cjs");
 const { withNodeEnvProxy } = require("./proxy-fetch.cjs");
 const { hasLarkSecret, readLarkSecret } = require("./lark-secret-store.cjs");
 
@@ -293,11 +293,19 @@ function processEnvironment(options, bot = null) {
   ])];
   const desktopSettings = options.dataRoot ? readDesktopSettings(options.dataRoot) : null;
   const configuredOwnerId = String(options.ownerOpenId || desktopSettings?.ownerOpenId || "").trim();
-  const configuredIdleTimeoutMs = desktopSettings
+  const configuredIdleTimeoutMs = desktopSettings && fs.existsSync(settingsPath(options.dataRoot))
     ? (desktopSettings.idleTimeoutMinutes > 0 ? String(desktopSettings.idleTimeoutMinutes * 60_000) : "0")
     : "";
+  // A desktop opened from a CLI tool inherits the *calling Bot's* runtime
+  // context. A genuinely standalone launch can still use operator env.
+  const inherited = { ...process.env };
+  if (inherited.CODEX_FEISHU_BRIDGE === "1" || inherited.CODEX_FEISHU_INSTANCE_NAME) {
+    for (const key of Object.keys(inherited)) {
+      if (/^(?:CODEX_FEISHU_(?!PROXY$)|CLAUDE_FEISHU_|ANTIGRAVITY_(?:BOT_CONFIG|TOOLS_ROOT|SHARED_SESSIONS_ROOT|CONFIG_DIR|MCP_CONFIG|BRIDGE_DATA_ROOT)$|CFB_CLAUDE_BOT_HOME$)/i.test(key)) delete inherited[key];
+    }
+  }
   const environment = {
-    ...process.env,
+    ...inherited,
     LOCALAPPDATA: options.localAppData,
     CODEX_FEISHU_LARK_PROFILE_HOME: profileHome,
     CODEX_FEISHU_OPENAI_ACCOUNTS_ROOT: path.join(options.defaultCodexHome || path.join(os.homedir(), ".codex"), "bridge-openai-accounts"),
@@ -363,7 +371,7 @@ function processEnvironment(options, bot = null) {
     environment.CLAUDE_FEISHU_PROVIDER_ID = bot.provider?.id || '';
     environment.CLAUDE_FEISHU_BOT_CONFIG = bot.configPath;
     environment.CLAUDE_FEISHU_TOOLS_ROOT = path.join(options.dataRoot, 'claude-tools');
-    environment.CLAUDE_FEISHU_PERMISSION_MODE = bot.claude?.permissionMode || 'bypassPermissions';
+    if (bot.claude?.permissionMode) environment.CLAUDE_FEISHU_PERMISSION_MODE = bot.claude.permissionMode;
     if (options.userHome) {
       const desktopClaude = path.join(options.userHome, '.claude');
       if (fs.existsSync(desktopClaude)) environment.CLAUDE_DESKTOP_HOME = desktopClaude;
@@ -570,7 +578,7 @@ function directBridgeEnvironment(bot, codexHome, options, paths) {
     ? windowsProviderEnvironment(codexHome, bot, options)
     : macosProviderEnvironment(codexHome, bot, options);
   const merged = {
-    CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS: "3600000",
+    CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS: "0",
     ...baseEnv,
   };
   for (const [key, value] of Object.entries(platformExtra || {})) {
@@ -584,21 +592,21 @@ function directBridgeEnvironment(bot, codexHome, options, paths) {
     CODEX_FEISHU_INSTANCE_NAME: bot.name,
     CODEX_HOME: codexHome,
     CODEX_FEISHU_LARK_PROFILE: bot.profile,
-    CODEX_FEISHU_SANDBOX: merged.CODEX_FEISHU_SANDBOX || "danger-full-access",
-    CODEX_FEISHU_RUN_MODE: "app-server",
-    CODEX_FEISHU_EVENT_KEYS: "im.message.receive_v1",
-    CODEX_FEISHU_MODEL: String(bot.provider?.model || ""),
-    CODEX_FEISHU_REASONING: String(bot.provider?.reasoning || ""),
-    CODEX_FEISHU_CODEX_TIMEOUT_MS: "0",
-    CODEX_FEISHU_LIST_LIMIT: "100",
+    ...(merged.CODEX_FEISHU_SANDBOX && { CODEX_FEISHU_SANDBOX: merged.CODEX_FEISHU_SANDBOX }),
+    ...(merged.CODEX_FEISHU_APPROVAL_POLICY && { CODEX_FEISHU_APPROVAL_POLICY: merged.CODEX_FEISHU_APPROVAL_POLICY }),
+    CODEX_FEISHU_RUN_MODE: merged.CODEX_FEISHU_RUN_MODE || "app-server",
+    CODEX_FEISHU_EVENT_KEYS: merged.CODEX_FEISHU_EVENT_KEYS || "im.message.receive_v1",
+    CODEX_FEISHU_MODEL: String(bot.provider?.model ?? merged.CODEX_FEISHU_MODEL ?? ""),
+    CODEX_FEISHU_REASONING: String(bot.provider?.reasoning ?? merged.CODEX_FEISHU_REASONING ?? ""),
+    CODEX_FEISHU_CODEX_TIMEOUT_MS: merged.CODEX_FEISHU_CODEX_TIMEOUT_MS || "0",
+    CODEX_FEISHU_LIST_LIMIT: merged.CODEX_FEISHU_LIST_LIMIT || "100",
     CODEX_FEISHU_DISABLE_MCP: merged.CODEX_FEISHU_DISABLE_MCP || "0",
-    CODEX_FEISHU_MAX_CONCURRENT: "1",
-    CODEX_FEISHU_CARD_MODE: "1",
-    CODEX_FEISHU_CARD_THROTTLE_MS: "400",
-    CODEX_FEISHU_CARD_DEBUG: "0",
-    CODEX_FEISHU_SHOW_FINAL_STEPS: "1",
-    CODEX_FEISHU_REPLY_TO_MESSAGE: "0",
-    CODEX_FEISHU_REPLY_IN_THREAD: "0",
+    CODEX_FEISHU_CARD_MODE: merged.CODEX_FEISHU_CARD_MODE || "1",
+    CODEX_FEISHU_CARD_THROTTLE_MS: merged.CODEX_FEISHU_CARD_THROTTLE_MS || "400",
+    CODEX_FEISHU_CARD_DEBUG: merged.CODEX_FEISHU_CARD_DEBUG || "0",
+    CODEX_FEISHU_SHOW_FINAL_STEPS: merged.CODEX_FEISHU_SHOW_FINAL_STEPS || "1",
+    CODEX_FEISHU_REPLY_TO_MESSAGE: merged.CODEX_FEISHU_REPLY_TO_MESSAGE || "0",
+    CODEX_FEISHU_REPLY_IN_THREAD: merged.CODEX_FEISHU_REPLY_IN_THREAD || "0",
     CODEX_FEISHU_STATE_DIR: paths.stateDir,
     CODEX_FEISHU_LOG_DIR: paths.logDir,
   });
@@ -731,7 +739,8 @@ function managedBotStartArguments(bot, codexHome) {
     "-CodexHome", codexHome,
   ];
   if (bot.provider?.reasoning) args.push("-Reasoning", bot.provider.reasoning);
-  if (normalizeEngine(bot.engine) === 'claude') args.push('-AgentEngine', 'claude');
+  const engine = normalizeEngine(bot.engine);
+  if (engine !== 'codex') args.push('-AgentEngine', engine);
   return args;
 }
 

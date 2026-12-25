@@ -54,8 +54,12 @@ export function createSideThreads() {
       binding, receive, ready: host.ready, active: true,
       get closed() { return Boolean(stopping || client.closed); },
       get nativeCliVersion() { return client.nativeCliVersion; },
-      get denyServerRequests() { return client.denyServerRequests; },
-      set denyServerRequests(value) { client.denyServerRequests = value; },
+      // Per-fork consent must not change a sibling's policy.
+      denyServerRequests: true,
+      bindRequests(id, handler) {
+        if (id !== threadId || channels.get(id) !== channel || !channel.active) throw new Error("插问会话不匹配");
+        return client.bindRequests(id, handler);
+      },
       async request(method, params, timeout) {
         if (channel.closed) throw new Error("插问连接已结束");
         if (method === "thread/fork" || method === "thread/start") {
@@ -67,8 +71,9 @@ export function createSideThreads() {
             }
             threadId = id;
             channels.set(id, channel);
-            const { model, modelProvider, sandbox, approvalPolicy } = result;
-            channel.sideThread = { thread: { id, ephemeral: true }, model, modelProvider, sandbox, approvalPolicy };
+            const { model, modelProvider, sandbox, approvalPolicy, approvalsReviewer, activePermissionProfile, cwd, runtimeWorkspaceRoots } = result;
+            channel.sideThread = { thread: { id, ephemeral: true }, model, modelProvider, sandbox, approvalPolicy,
+              approvalsReviewer, activePermissionProfile, cwd, runtimeWorkspaceRoots };
             return result;
           });
           return opening;

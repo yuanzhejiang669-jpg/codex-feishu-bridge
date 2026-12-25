@@ -1,4 +1,4 @@
-const crypto = require("node:crypto");
+const { writeAtomic } = require("../utils/atomic-write.cjs");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -110,23 +110,6 @@ function setTopLevelString(text, name, value) {
     lines.splice(insertAt, 0, replacement);
   }
   return `${lines.join("\n").replace(/\n+$/g, "")}\n`;
-}
-
-function writeAtomic(destination, text) {
-  const temporary = destination + "." + crypto.randomUUID() + ".tmp";
-  fs.mkdirSync(path.dirname(destination), { recursive: true });
-  const fd = fs.openSync(temporary, "wx", 0o600);
-  try {
-    try {
-      fs.writeFileSync(fd, text, "utf8");
-      if (fs.fstatSync(fd).size !== Buffer.byteLength(text)) throw new Error("Incomplete model configuration");
-      fs.fsyncSync(fd);
-    } finally { fs.closeSync(fd); }
-    fs.renameSync(temporary, destination);
-  } catch (error) {
-    fs.rmSync(temporary, { force: true });
-    throw error;
-  }
 }
 
 function previewModelSourceSwitch(codexHome, targetProvider, options = {}) {

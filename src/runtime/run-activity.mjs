@@ -187,13 +187,23 @@ function upstreamSilentNote(silentMeta, phase, silenceMs, now) {
 }
 
 export function appServerToolStatus(item, { completed = false } = {}) {
-  const status = String(item?.status || "").toLowerCase();
-  if (["failed", "declined", "error", "cancelled", "canceled"].includes(status)) return "error";
-  if (item?.exitCode !== undefined && item.exitCode !== null && Number(item.exitCode) !== 0) return "error";
-  if (item?.success === false) return "error";
-  if (completed) return "done";
-  if (!status || status === "inprogress" || status === "pending") return "running";
-  return "done";
+  const status = String(item?.status || "").trim().toLowerCase().replace(/[_ -]/g, "");
+  if (item?.type === "subAgentActivity") {
+    if (item.kind === "interrupted") return "cancelled";
+    if (item.kind === "completed") return "done";
+    if (["started", "interacted"].includes(item.kind)) return "running";
+  }
+  const exit = item?.exitCode ?? item?.exit_code;
+  if (["cancelled", "canceled", "interrupted", "aborted"].includes(status)) return "cancelled";
+  if (["failed", "failure", "declined", "denied", "error", "rejected", "timedout"].includes(status)
+      || item?.error || item?.failure || item?.result?.isError === true || item?.result?.is_error === true
+      || item?.is_error === true || item?.isError === true || item?.success === false
+      || (exit != null && Number.isFinite(Number(exit)) && Number(exit) !== 0)) return "error";
+  if (["completed", "done", "success", "succeeded", "finished"].includes(status)) return "done";
+  // A terminal notification is evidence of completion for items without a
+  // status (e.g. webSearch). An explicit, contradictory status is not.
+  if (completed) return status ? "unconfirmed" : "done";
+  return "running";
 }
 
 function ensureRunActivity(state, now) {
@@ -243,7 +253,7 @@ function addProgressCandidate(candidates, value, priority, kind, tool, text) {
 function toolCompletionLabel(tool) {
   if (tool?.status === "failed" || tool?.status === "error") return "执行失败";
   if (tool?.status === "cancelled" || tool?.status === "canceled") return "已取消";
-  return "执行完成";
+  return ["completed", "done"].includes(tool?.status) ? "执行完成" : "结果未确认";
 }
 
 function healthLabel(activity, silenceMs, phase) {

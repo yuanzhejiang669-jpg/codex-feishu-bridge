@@ -10,6 +10,7 @@ import { createSideThreads } from "../src/codex/side-threads.mjs";
 import { askCodexSide } from "../src/codex/side-turn.mjs";
 import { createAppServerProtocol } from "../src/codex/app-server-protocol.mjs";
 import { createAttachmentManager } from "../src/feishu/attachments.mjs";
+import { mockPlanRunner } from "./fixtures/plan-runner.mjs";
 import { createTaskInteractions } from "../src/commands/task-interactions.mjs";
 import { createSideSteps } from "../src/feishu/cards/side-steps.mjs";
 import { attachmentCard, waitingCard, resultCard } from "../src/feishu/cards/task-controls.mjs";
@@ -20,7 +21,7 @@ const icon = fileURLToPath(new URL("../apps/desktop/src/renderer/icon.png", impo
 const owner = { chat_id: "oc_test", chat_type: "p2p", sender_id: "ou_me" };
 const button = (card, action) => card.body.elements.flatMap(e => e.columns || []).flatMap(c => c.elements)
   .map(b => b.behaviors?.[0]?.value).find(v => v?.action === action)?.arg;
-function setup(t, askSide, engine = "codex") {
+function setup(t, askSide, engine = "codex", hooks = {}) {
   const cards = [], notices = [], session = { id: "main", engine, messages: [{ role: "user", content: "parent text" }] };
   let n = 0, now = Date.now();
   const event = (message_type, content) => ({ ...owner, message_type, message_id: "om_" + ++n, event_id: "ev_" + n, content });
@@ -42,10 +43,12 @@ function setup(t, askSide, engine = "codex") {
       return { code:0, data:{message_id:id} };
     },
   };
-  const tasks = createTaskInteractions(rt, { now:()=>now });
+  mockPlanRunner(rt);
+  const tasks = createTaskInteractions(rt, { now:()=>now, ...hooks });
   t.after(() => tasks.dispose());
   return { cards, notices, session, tasks, runtime:rt, latest:()=>cards.at(-1),
     command:rest => tasks.handleCommand(event("text","/btw "+rest),{name:"/btw",rest}),
+    plan:rest => tasks.handleCommand(event("text","/plan "+rest),{name:"/plan",rest}),
     click:(action,arg,card=cards.at(-1))=>tasks.handleCard({action,arg,operatorOpenId:owner.sender_id,chatType:"p2p",
       chatId:owner.chat_id,runMessageId:"om_base",cardMessageId:card?.id,eventId:"ev_click_"+ ++n}),
     async send(text, count=0) {
@@ -57,6 +60,209 @@ function setup(t, askSide, engine = "codex") {
   };
 }
 const protocol = createAppServerProtocol({ config:{}, attachmentPromptBlock:createAttachmentManager().attachmentPromptBlock });
+
+test("unknown terminal PATCH never overwrites or duplicates a result. The owner can recover the cached reply once", async t => {
+  let submitted = 0;
+  const f = setup(t, async () => { submitted++; return "only-result"; });
+  const send = f.runtime.larkJsonWithData;
+  let tries = 0;
+  f.runtime.larkJsonWithData = async (args, data) => {
+    if (data.content.includes("only-result")) {
+      tries++;
+      throw new Error("ECONNRESET");
+    }
+    return send(args, data);
+  };
+  await f.command("test delivery");
+  assert.equal(tries, 1);
+  const token = f.notices.join(" ").match(/\/btw result ([a-f0-9]{16})/)?.[1];
+  assert.ok(token);
+  assert.ok(!f.notices.some(m => m.includes("only-result")));
+  f.session.id = "elsewhere";
+  await f.command("result " + token);
+  assert.ok(!f.notices.some(m => m.includes("only-result")));
+  f.session.id = "main";
+  await f.command("result " + token);
+  await f.command("result " + token);
+  assert.equal(f.notices.filter(m => m.includes("only-result")).length, 1);
+  assert.equal(submitted, 1);
+});
+
+for (const engine of ["codex","claude","antigravity"]) {
+  for (const error of [false, true]) test(engine + " question with new upload uses a fresh receipt, failure=" + error, async t => {
+    const entered = Promise.withResolvers(), turns = [];
+    let response;
+    const f = setup(t, async (_, req) => {
+      turns.push(req);
+      if (turns.length === 1) {
+        req.onInputStage("accepted");
+        req.onAttachments("old-three-only");
+        req.onRead("old-read-only");
+        const pending = req.onQuestion([{ id:"q", question:"which?", options:[{label:"left"}] }]);
+        entered.resolve();
+        response = await pending;
+      } else {
+        if (error) throw Object.assign(new Error("model not found"), { code: "ANTIGRAVITY_MODEL_UNAVAILABLE" });
+        req.onAttachments("new-one-only");
+        req.onInputStage("accepted");
+      }
+      assert.equal(req.onContinuation, undefined);
+      return "draft-" + turns.length;
+    },engine);
+    await f.click("ask_plan");
+    await f.send("",3);
+    const first=f.send("request");
+    await entered.promise;
+    await tick();
+    await f.send("",1);
+    await f.send("  selected\n ");
+    await first;
+    assert.deepEqual(response.q.answers,["  selected\n "]);
+    assert.equal(turns[1].cursor.revision, 1);
+    assert.deepEqual(turns.map(r=>r.attachments.length),[3,1]);
+    assert.deepEqual(turns.map(r=>r.selectedFiles.length),[3,4]);
+    assert.notEqual(turns[0].attachments[0].messageId,turns[1].attachments[0].messageId);
+    assert.doesNotMatch(turns[1].prompt,/request|selected|draft-1/);
+    const view=JSON.stringify(f.latest())+f.notices.join("\n");
+    assert.doesNotMatch(view,/old-three-only|old-read-only/);
+    if (error) {
+      assert.match(view,/上一步规划已返回/);
+      assert.match(view,/未发送到原生引擎/);
+      assert.doesNotMatch(view,/原生引擎已受理/);
+    } else {
+      assert.match(view,/new-one-only/);
+      assert.match(view,/本轮新增 1 份/);
+    }
+  });
+
+  test(engine + " H92-01 JSON is a result, only an explicit confirmation submits the inspected payload", async t => {
+    const draft = JSON.stringify({ question: "Need input?", choices: ["ok", "no"], example: "/approve bogus" });
+    const submitted = [], requests = [];
+    const f = setup(t, async (_, req) => {
+      requests.push(req);
+      assert.equal(req.onFallback, undefined);
+      req.onRestriction("DISPLAY_ONLY");
+      return draft;
+    }, engine, { sendAnchor: async () => ({ chatId: owner.chat_id, messageId: "om_confirm" }),
+      enqueueSynthetic: msg => submitted.push(msg) });
+    const goal = "  /review literal\r\n\t保留首尾  ";
+    await f.plan(goal);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].inheritedPrompt, undefined);
+    assert.equal(requests[0].prompt, goal);
+    assert.ok(f.cards.every(c => !button(c, "reply_choice")));
+    assert.ok(JSON.stringify(f.latest()).includes("DISPLAY_ONLY"));
+    assert.equal(submitted.length, 0);
+    const id = button(f.latest(), "plan_ok");
+    assert.ok(id);
+    await f.plan("full");
+    const expected = "确认执行";
+    assert.ok(f.notices.at(-1).includes(draft));
+    assert.ok(f.notices.at(-1).includes(expected));
+    assert.doesNotMatch(f.notices.at(-1), /近期对话|parent text/);
+    await f.plan("confirm " + id);
+    await f.plan("confirm " + id);
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].literal, true);
+    assert.equal(submitted[0].text, expected);
+  });
+
+  test(engine + " H92-02 a native answer stays in its own turn and new files do not synthesize a user message", async t => {
+    const requests = [];
+    const answer = "  只选 A\r\n ", ready = Promise.withResolvers();
+    const f = setup(t, async (_, req) => {
+      requests.push(req);
+      if (requests.length === 1) {
+        const pending = req.onQuestion([{ id: "a", question: "选择哪份资料？" }]);
+        ready.resolve();
+        const result = await pending;
+        assert.deepEqual(result.a.answers, [answer]);
+      }
+      assert.equal(req.onContinuation, undefined);
+      return "draft";
+    }, engine);
+    const opened = f.plan("准备计划");
+    await ready.promise;
+    await f.send("", 1);
+    await f.send(answer);
+    await opened;
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].cursor.revision, 1);
+    assert.equal(requests[1].prompt, "");
+    assert.equal(requests[1].inheritedPrompt, undefined);
+    assert.equal(requests[1].attachments.length, 1);
+    assert.ok(button(f.latest(), "plan_ok"));
+  });
+
+  test(engine + " plan stays in the main session, confirmation revalidates without sending selected files twice", async t => {
+    const requests = [], delivered = [];
+    const f = setup(t, async (_, req) => {
+      assert.equal(req.kind,"plan");
+      requests.push(req);
+      assert.equal(req.onContinuation, undefined);
+      return "draft-" + requests.length;
+    }, engine, {
+      sendAnchor: async () => ({chatId:owner.chat_id, messageId:"om_anchor"}),
+      enqueueSynthetic: data => delivered.push(data),
+    });
+    await f.click("ask_plan"); await f.send("",3); await f.send("request");
+    await f.plan("adjust"); await f.send("",1); await f.send("  first revision\n ");
+    await f.plan("adjust second revision");
+    assert.deepEqual(requests.map(r=>r.attachments.length),[3,1,0]);
+    assert.deepEqual(requests.map(r=>r.selectedFiles.length),[3,4,4]);
+    assert.deepEqual(requests.slice(1).map(r=>r.prompt),["  first revision\n ","second revision"]);
+    assert.deepEqual(requests.slice(1).map(r=>r.cursor.revision),[1,2]);
+    assert.equal(new Set(requests.slice(1).map(r=>r.cursor.id)).size, 1);
+    const id=button(f.latest(),"plan_ok");
+    assert.ok(id);
+    await f.plan("confirm "+id);
+    await f.plan("confirm "+id);
+    await tick();
+    assert.equal(requests.length,3);
+    assert.equal(delivered.length,1);
+    const out=delivered[0];
+    assert.equal(out.text, "确认执行");
+    assert.equal(out.literal, true);
+    const event={...owner,synthetic:true,synthetic_source:"card",sessionGuard:out.sessionGuard,planInputId:out.planInputId,
+      literalPrompt:out.literal,content:JSON.stringify({text:out.text})};
+    assert.deepEqual(await f.tasks.takePlanFiles(event), []);
+    assert.equal(await f.tasks.takePlanFiles(event),null);
+  });
+
+  test(engine + " removed files, cancellation and a revoked source cannot revive a planning context", async t => {
+    const calls=[];
+    const f=setup(t,async(_,r)=>{
+      const n=calls.length;
+      calls.push(r);
+      assert.equal(r.onContinuation, undefined);
+      return "draft-"+n;
+    },engine);
+    await f.click("ask_plan");await f.send("",2);await f.send("start");
+    await f.plan("adjust");
+    let card;
+    for (let i=0;i<200 && !card;i++) {
+      await new Promise(resolve => setTimeout(resolve,5));
+      card=f.cards.findLast(c=>button(c,"file_clear") && JSON.stringify(c).includes("调整方案 · 上次 2 份"));
+    }
+    assert.ok(card);
+    await f.click("file_clear",button(card,"file_clear"),card);
+    await f.send("",1);await f.send("use new selection");
+    assert.equal(calls.length,2);
+    assert.match(JSON.stringify(f.latest()), /原会话仍保留历史/);
+    assert.equal(calls[1].prompt, "use new selection");
+    assert.equal(calls[1].attachments.length, 1);
+    assert.notEqual(calls[0].attachments[0].messageId, calls[1].attachments[0].messageId);
+    const old = button(f.latest(),"plan_ok");
+    f.tasks.attachmentRecalled(owner.chat_id,calls[1].attachments[0].messageId);
+    await f.plan("cancel"); await tick();
+    await f.plan("fresh draft");
+    const next = button(f.latest(),"plan_ok");
+    assert.ok(old && next && next !== old);
+    await f.plan("cancel"); await tick();
+    await f.plan("confirm " + next);
+    assert.equal(calls.length,3);
+  });
+}
 
 function mockServer() {
   let threads=0, turns=0;
@@ -314,7 +520,7 @@ function testFiles(t) {
   t.after(()=>{delete process.env[key];fs.rmSync(root,{recursive:true,force:true,maxRetries:4});});
   return {root,key};
 }
-test("H88-04 Claude keeps the native no-tools stream private, stops at its history boundary", async t=>{
+test("H88-04 Claude keeps a private no-tools stream past the overlay boundary and releases it on close", async t=>{
   const {root,key}=testFiles(t);
   const catalog=path.join(root,"catalog.json");
   fs.writeFileSync(catalog,JSON.stringify({providers:[{id:"provider",envKey:key,model:"test"}]}));
@@ -334,13 +540,15 @@ test("H88-04 Claude keeps the native no-tools stream private, stops at its histo
   let continuation;
   const run=(depth=0,who=owner)=>bridge.askSide({id:"s"},{
     kind:"btw",ownerEvent:who,prompt:"test",inheritedPrompt:"test",attachments:depth?[]:[file],selectedFiles:[file],
-    signal: new AbortController().signal,continuation,previousCount:depth,
+    signal: new AbortController().signal,continuation,
     onContinuation:c=>{continuation=c;return true;},
   });
   await run();assert.ok(continuation);await run(1);
   await assert.rejects(run(2,{...owner,sender_id:"other"}),/expired/);
   await run(20);
-  assert.equal(clients.length,1);assert.equal(clients[0].closed,true);
+  assert.equal(clients.length,1);assert.notEqual(clients[0].closed,true);
+  await continuation.close();
+  assert.equal(clients[0].closed,true);
   assert.deepEqual(calls.map(list=>list.filter(x=>x.type==="image").length),[1,0,0]);
   bridge.close();
 });
@@ -386,3 +594,129 @@ test("H88-04 ACP resumes a managed temporary session only, ignores replay and fo
   await assert.rejects(run([]),/expired/);await continuation.close();
   assert.ok(fs.existsSync(transcript));
 });
+
+function claudeSideFixture(t) {
+  const { root, key } = testFiles(t);
+  const catalog = path.join(root, "catalog.json");
+  fs.writeFileSync(catalog, JSON.stringify({ providers: [{ id: "provider", envKey: key, model: "test" }] }));
+  const clients = [], inputs = [];
+  const bridge = createClaudeBridge({
+    config: { claudeProviderCatalog: catalog, claudeProviderId: "provider", claudeHome: root,
+      workspace: root, stateDir: root, claudeCli: { command: "claude" }, ownerOpenId: owner.sender_id },
+    createClient(opts) {
+      assert.equal(opts.tools, "");
+      assert.equal(opts.disableMcp, true);
+      assert.equal(opts.persistSession, false);
+      const client = {
+        closed: false,
+        async runTurn(content) {
+          assert.equal(this.closed, false);
+          inputs.push(content);
+          return { result: "answer-" + inputs.length };
+        },
+        async close() { this.closed = true; },
+      };
+      clients.push(client);
+      return client;
+    },
+  });
+  t.after(() => bridge.close());
+  const f = setup(t, bridge.askSide, "claude");
+  f.session.claudeSessionId = randomUUID();
+  f.session.claudeSessionProvider = "provider";
+  return { ...f, inputs, clients };
+}
+
+for (const photos of [false, true]) {
+  test("H94-01 Claude continues the selected native leaf for 24 turns " + (photos ? "with images" : "with text only"), async t => {
+    const f = claudeSideFixture(t);
+    const answers = [];
+    for (let n = 1; n <= 24; n++) {
+      if (n === 1) await f.click("ask_btw");
+      else await f.click("follow_btw", answers.at(-1));
+      if (photos && n <= 2) await f.send("", n === 1 ? 3 : 1);
+      const text = "  问题-" + n + "\n\t";
+      await f.send(text);
+      const token = button(f.latest(), "follow_btw");
+      assert.ok(token);
+      answers.push(token);
+      const blocks = f.inputs.at(-1);
+      assert.equal(blocks[0].text, text);
+      assert.equal(blocks.filter(b => b.type === "image").length, photos && n <= 2 ? n === 1 ? 3 : 1 : 0);
+      assert.doesNotMatch(JSON.stringify(blocks), /parent text|此前插问|此前回复|本次用户输入|answer-/);
+      assert.equal(f.clients.length, 1);
+      assert.equal(f.clients[0].closed, false);
+    }
+    assert.equal(f.inputs.length, 24);
+    // A new question follows the terminal's 20-exchange overlay. It must
+    // never take the active leaf's files or mutate that leaf.
+    await f.command("new question");
+    const overlay = f.inputs.at(-1);
+    assert.equal(overlay.length, 1);
+    assert.equal(overlay[0].text.match(/此前插问/g)?.length, 20);
+    assert.doesNotMatch(overlay[0].text, /answer-4\b|parent text/);
+    assert.match(overlay[0].text, /answer-5\b/);
+    assert.match(overlay[0].text, /answer-24\b/);
+    assert.match(JSON.stringify(f.latest()), /附带 20 组/);
+    await f.click("follow_btw", answers.at(-1));
+    await f.send("continue that one");
+    assert.equal(f.clients.length, 2);
+    assert.deepEqual(f.inputs.at(-1), [{ type: "text", text: "continue that one" }]);
+    await f.command("clear");
+    await tick();
+    assert.ok(f.clients.every(c => c.closed));
+    await f.click("follow_btw", answers.at(-1));
+    assert.match(f.notices.at(-1), /过期/);
+    assert.equal(f.inputs.length, 26);
+  });
+}
+
+test("H94-01 a text-only client is released on expiry and its old button cannot start another call", async t => {
+  const f = claudeSideFixture(t);
+  await f.command("q");
+  const id = button(f.latest(), "follow_btw");
+  assert.equal(f.clients[0].closed, false);
+  f.advance();
+  await f.click("follow_btw", id);
+  await tick();
+  assert.ok(f.clients[0].closed);
+  assert.equal(f.inputs.length, 1);
+  assert.match(f.notices.at(-1), /过期/);
+});
+
+test("H94-02 missing Claude ID never turns stored main messages into a side prompt", async t => {
+  const f = claudeSideFixture(t);
+  delete f.session.claudeSessionId;
+  f.session.messages = Array.from({ length: 16 }, () => ({ role: "user", content: "PRIVATE_MAIN".repeat(300) }));
+  await f.command("  test\n");
+  assert.deepEqual(f.inputs[0], [{ type: "text", text: "  test\n" }]);
+  assert.match(JSON.stringify(f.latest()), /未继承原生主会话/);
+  assert.doesNotMatch(JSON.stringify(f.cards), /PRIVATE_MAIN/);
+  await f.click("follow_btw", button(f.latest(), "follow_btw"));
+  await f.send("still local");
+  assert.deepEqual(f.inputs[1], [{ type: "text", text: "still local" }]);
+  assert.doesNotMatch(JSON.stringify(f.latest()), /未继承原生主会话/);
+});
+
+for (const engine of ["codex", "antigravity", "claude"]) {
+  test("H94-02 " + engine + " never constructs an implicit main transcript on a side request", async t => {
+    let submitted;
+    const f = setup(t, async (_, req) => {
+      submitted = req;
+      if (req.needsParentHistory) req.onFallback();
+      return "answer";
+    }, engine);
+    await f.command("  原文\n");
+    assert.equal(submitted.sideInput, "  原文\n");
+    assert.equal(submitted.prompt, submitted.sideInput);
+    assert.equal(submitted.inheritedPrompt, submitted.sideInput);
+    assert.equal(submitted.needsParentHistory, true);
+    assert.match(JSON.stringify(f.latest()), /未附加主对话文字/);
+    assert.doesNotMatch(JSON.stringify(f.latest()), /parent text/);
+    await f.command("clear");
+    f.session.messages = [{ role: "user", content: "unaccepted", awaitingAcceptance: true }];
+    await f.command("new input");
+    assert.equal(submitted.needsParentHistory, false);
+    assert.doesNotMatch(JSON.stringify(f.latest()), /未继承原生主会话/);
+  });
+}

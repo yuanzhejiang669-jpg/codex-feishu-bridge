@@ -57,10 +57,12 @@ export function createSeenEventsStore({
     }
   }
 
-  function rememberEvent(id, messageId = "") {
+  function rememberEvent(id, messageId = "", legacyId = "") {
     if (!id) return false;
     if (seen.has(id)) return true;
 
+    // An upgraded instance may still have an event-id-only receipt.
+    if (legacyId && legacyId !== id && (seen.has(legacyId) || fs.existsSync(eventLockPath(legacyId)))) return true;
     const file = eventLockPath(id);
     let fd;
     try {
@@ -85,7 +87,8 @@ export function createSeenEventsStore({
       }
     }
 
-    remember(id, { allowMemoryFallback: true });
+    // If neither store can record a claim, do not submit an untracked action.
+    remember(id, { allowMemoryFallback: fd !== undefined });
     return false;
   }
 

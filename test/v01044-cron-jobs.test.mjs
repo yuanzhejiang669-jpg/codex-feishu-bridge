@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { CRON_HELP, handleCronCommand } from "../src/commands/cron-command.mjs";
+import { CRON_HELP, formatJobLine, handleCronCommand } from "../src/commands/cron-command.mjs";
 import {
   CRON_LIMITS,
   createCronJobs,
@@ -47,6 +47,8 @@ test("v0.10.44 cron: parseCronAdd accepts the documented formats", () => {
   assert.deepEqual(parseCronAdd("每30分钟 检查部署", now).schedule, { kind: "interval", minutes: 30 });
   assert.deepEqual(parseCronAdd("每小时 看邮件", now).schedule, { kind: "interval", minutes: 60 });
   assert.equal(parseCronAdd("每2小时 看邮件", now).scheduleText, "每 2 小时");
+  assert.equal(parseCronAdd("每20160分钟 双周", now).schedule.minutes, 20160);
+  assert.match(parseCronAdd("每999999999999999999999小时 日期溢出", now).error, /日期范围/);
   assert.deepEqual(parseCronAdd("明天 08:30 提醒我开会", now).schedule, { kind: "once", at: at(2026, 12, 11, 8, 30) });
   assert.deepEqual(parseCronAdd("2026-12-31 20:00 跨年总结", now).schedule, { kind: "once", at: at(2026, 12, 31, 20, 0) });
   assert.equal(parseCronAdd("2026/12/31 20:00 跨年总结", now).schedule.kind, "once");
@@ -160,6 +162,52 @@ test("v0.10.44 cron: scheduler tick fires due jobs and records failures", async 
   } finally {
     scheduler.stop();
   }
+});
+
+test("S11 claims exactly once after restart at six hours, and skips the next second", t => {
+  const dir = tempDir(t, "cron-claim-");
+  const due = at(2026, 12, 10, 8);
+  let now = due - 60_000;
+  const open = file => createCronJobs({ file: path.join(dir, file + ".json"), now: () => now });
+  for (const name of ["limit", "late"]) {
+    const jobs = open(name);
+    for (let n = 0; n < 5; n++) jobs.add({ chatId: "oc_s11", chatType: "p2p", creatorOpenId: "ou",
+      prompt: String(n), schedule: { kind: "once", at: due } });
+  }
+  now = due + 6 * 60 * 60 * 1000;
+  const first = open("limit").takeDue();
+  assert.equal(first.length, CRON_LIMITS.maxFiresPerTick);
+  const second = open("limit").takeDue();
+  assert.deepEqual([...first, ...second].map(job => job.prompt), ["0", "1", "2", "3", "4"]);
+  assert.deepEqual(open("limit").takeDue(), []);
+  now += 1000;
+  assert.deepEqual(open("late").takeDue(), []);
+  for (const item of open("late").list()) {
+    assert.match(item.lastStatus, /^missed /);
+    assert.match(formatJobLine(item), /错过/);
+  }
+});
+
+test("a cron claim, dispatch and dispatch failure never imply a completed native task", async t => {
+  const dir = tempDir(t, "cron-status-");
+  let now = at(2026, 12, 10, 8);
+  const jobs = createCronJobs({ file: path.join(dir, "jobs.json"), now: () => now });
+  for (const prompt of ["success", "failure"]) jobs.add({ chatId: "oc_s11", chatType: "p2p", creatorOpenId: "ou",
+    schedule: { kind: "once", at: now + 1000 }, prompt });
+  now += 1000;
+  const lines = [];
+  const scheduler = startCronScheduler({ cronJobs: jobs, fire: async job => {
+    lines.push(formatJobLine(job));
+    if (job.id === 2) throw new Error("network Authorization: Bearer SYNTHETIC_VALUE");
+  } });
+  try { assert.equal(await scheduler.tick(), 1); }
+  finally { scheduler.stop(); }
+  assert.equal(lines.length, 2);
+  for (const line of lines) assert.match(line, /已领取.*未确认/);
+  assert.match(formatJobLine(jobs.get("oc_s11", 1)), /已派发.*任务回复/);
+  assert.match(formatJobLine(jobs.get("oc_s11", 2)), /派发失败/);
+  assert.doesNotMatch(JSON.stringify(jobs.list()), /SYNTHETIC_VALUE/);
+  for (const job of jobs.list()) assert.doesNotMatch(formatJobLine(job), /已执行完毕/);
 });
 
 function cronHarness(t, { owner = true } = {}) {

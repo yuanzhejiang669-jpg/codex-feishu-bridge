@@ -147,3 +147,38 @@ test("selectLinuxRelease respects allowPrerelease = false (P2-6)", () => {
   assert.equal(selectLinuxRelease(releases, "0.10.12", false)?.version, "0.10.14");
   assert.equal(selectLinuxRelease(releases, "0.10.12", true)?.version, "0.10.99");
 });
+
+test("S36 update recovery exposes manual or automatic failures without retrying an already recovered Bot", async t => {
+  const { computeOverviewMetrics } = await import("../src/renderer/state.js");
+  const { inspectUpdateRecovery, markerPath } = require("../src/main/services/update-recovery.cjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-recovery-ui-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const managedBots = [{ name: "manual", online: false, autoStart: false },
+    { name: "automatic", online: true, autoStart: true }];
+  const report = () => computeOverviewMetrics({ setup: { managedBots, updateRecovery: inspectUpdateRecovery(root) } })
+    .alerts.find(a => a.id === "update-recovery");
+  assert.equal(report(), undefined);
+  writeRecoveryMarker(root, ["automatic", "manual"], "local", { recoveryId: "private-ticket" });
+  const attempt = await restoreUpdateBots(root, async name => {
+    if (name === "manual") throw new Error("private-test-error");
+  });
+  assert.deepEqual(attempt.restored, ["automatic"]);
+  const raw = fs.readFileSync(markerPath(root), "utf8");
+  assert.match(report().detail, /manual/);
+  assert.doesNotMatch(JSON.stringify(inspectUpdateRecovery(root)), /private|automatic/);
+  assert.match(report().title, /1/);
+  assert.equal(report().severity, "danger");
+  managedBots[0].online = true;
+  assert.equal(report().severity, "warn");
+  assert.equal(fs.readFileSync(markerPath(root), "utf8"), raw);
+  const retry = [];
+  await restoreUpdateBots(root, async name => { retry.push(name); });
+  assert.deepEqual(retry, ["manual"]);
+  assert.equal(report(), undefined);
+  fs.writeFileSync(markerPath(root), "{private-corruption");
+  assert.equal(report().severity, "danger");
+  assert.doesNotMatch(JSON.stringify(report()), /private|corruption/);
+  assert.equal(fs.readFileSync(markerPath(root), "utf8"), "{private-corruption");
+  const source = fs.readFileSync(path.join(__dirname, "../src/main/index.cjs"), "utf8");
+  assert.match(source, /updateRecovery:\s*inspectUpdateRecovery\(managedDataRoot\(\)\)/);
+});

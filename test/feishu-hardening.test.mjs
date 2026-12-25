@@ -6,6 +6,7 @@ import test from "node:test";
 import { isTransientLarkError } from "../src/feishu/lark-cli.mjs";
 import { createFormulaImageService } from "../src/feishu/cards/formula-renderer.mjs";
 import { createEventDispatcher } from "../src/runtime/event-dispatcher.mjs";
+import { deliveryKey } from "../src/feishu/events.mjs";
 import { createSeenEventsStore } from "../src/runtime/seen-events.mjs";
 
 test("FEISHU-001: isTransientLarkError rejects HTTP 4xx business errors even when URL contains open.feishu.cn", () => {
@@ -47,7 +48,7 @@ test("FEISHU-001: pre-queue dedupe prevents duplicate event_id from triggering a
   });
 
   function ingest(event) {
-    const dedupeId = event.event_id || event.message_id;
+    const dedupeId = deliveryKey(event, "im.message.receive_v1");
     if (seen.rememberEvent(dedupeId, event.message_id)) return false;
     event._alreadyRemembered = true;
     dispatcher.enqueue(event);
@@ -58,6 +59,7 @@ test("FEISHU-001: pre-queue dedupe prevents duplicate event_id from triggering a
   assert.equal(ingest({ event_id: "ev-2", chat_id: "c1", message_id: "m2" }), true);
   // Duplicate delivery of ev-2 must be dropped BEFORE enqueue -> zero extra queued ack
   assert.equal(ingest({ event_id: "ev-2", chat_id: "c1", message_id: "m2" }), false);
+  assert.equal(ingest({ event_id: "different-id", chat_id: "c1", message_id: "m2" }), false);
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(queuedAcks, ["m2"]);
   releaseFirst();
@@ -140,7 +142,7 @@ test("FEISHU-001: bundled lark-cli 1.0.69 defaults to im.message.receive_v1 and 
   assert.deepEqual(policy.eventKeys, ["im.message.receive_v1"]);
 
   const supervisor = fs.readFileSync(path.join(repoRoot, "apps/desktop/src/main/services/supervisor.cjs"), "utf8");
-  assert.match(supervisor, /CODEX_FEISHU_EVENT_KEYS:\s*"im\.message\.receive_v1"/);
+  assert.match(supervisor, /CODEX_FEISHU_EVENT_KEYS:\s*merged\.CODEX_FEISHU_EVENT_KEYS\s*\|\|\s*"im\.message\.receive_v1"/);
 
   const startPs1 = fs.readFileSync(path.join(repoRoot, "start-codex-feishu-bridge.ps1"), "utf8");
   assert.match(startPs1, /\$EventKeys\s*=\s*"im\.message\.receive_v1"/);

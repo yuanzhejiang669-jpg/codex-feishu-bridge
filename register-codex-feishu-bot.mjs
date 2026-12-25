@@ -395,6 +395,12 @@ async function installStartup({ name, profile, workspace, codexHome, desktopCode
   addOptionalPowerShellArg(args, "-CodexTimeoutSeconds", options.codexTimeoutSeconds);
   addOptionalPowerShellArg(args, "-CodexIdleTimeoutSeconds", options.codexIdleTimeoutSeconds);
   addOptionalPowerShellArg(args, "-EventKeys", options.eventKeys);
+  addOptionalPowerShellArg(args, "-Sandbox", options.sandbox);
+  addOptionalPowerShellArg(args, "-RunMode", options.runMode);
+  addOptionalPowerShellArg(args, "-Reasoning", options.reasoning);
+  addOptionalPowerShellArg(args, "-MaxConcurrent", options.maxConcurrent);
+  if (options.disableMcp) args.push("-DisableMcp");
+  else if (options.enableMcp) args.push("-EnableMcp");
   console.log("Installing startup watchdog...");
   const result = await runRaw("powershell.exe", args, { timeoutMs: 60_000 });
   process.stdout.write(result.stdout);

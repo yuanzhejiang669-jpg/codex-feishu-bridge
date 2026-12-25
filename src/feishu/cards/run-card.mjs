@@ -1,4 +1,8 @@
 import crypto from "node:crypto";
+import { projectAnswer, rerouteNotice } from "../../codex/event-view.mjs";
+import { completionLabel } from "../../runtime/native-outcome.mjs";
+import { redactSecrets } from "../../logging/secret-values.mjs";
+import { deliveryNotice, failedDeliveryStage } from "../../attachments/delivery.mjs";
 import path from "node:path";
 import {
   cardMarkdownContent,
@@ -41,6 +45,15 @@ import {
 // Group progress is visible to multiple people. Keep the existing group-only
 // safeguard separate from the unmodified owner conversation and tool input.
 const groupSensitiveLine = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:Bearer\s+\S{8,}|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{12,})|(?:api[_-]?key|(?:access|refresh|auth)[_-]?token|password|secret|authorization|cookie)["']?\s*[:=]\s*\S|:\/\/[^/\s:]+:[^/\s@]+@/i;
+
+// Protect the progress surface only. Do not mutate the native arguments or
+// attempt to classify the owner's message, answer, or file contents.
+function publicToolValue(value) {
+  const text = String(value ?? "");
+  if (redactSecrets(text) !== text || groupSensitiveLine.test(text) ||
+      /(?:--?(?:password|token|secret|api[-_]?key)\s+|\b(?:token|passwd|auth|private[_-]?key)["']?\s*[:=]|data:[^,]+;base64,)/i.test(text)) return "";
+  return text;
+}
 
 function goalStepLabel(step, event) {
   const text = String(step || "");
@@ -154,10 +167,14 @@ export function createRunCardRenderer(deps = {}) {
   function updateToolFromAppServerItem(state, item, { completed = false } = {}) {
     const block = ensureToolBlock(state, item);
     if (!block) return false;
-    block.tool.source = toolSourceFromAppServerItem(item);
-    block.tool.name = toolNameFromAppServerItem(item);
-    block.tool.input = toolInputFromAppServerItem(item);
+    if (block.tool.completedAt && (!completed || block.tool.status !== "unconfirmed")) return false;
+    if (item.type && (item.tool || !block.tool.name)) block.tool.name = toolNameFromAppServerItem(item);
+    const input = toolInputFromAppServerItem(item);
+    if (input) block.tool.input = input;
     block.tool.status = appServerToolStatus(item, { completed });
+    if (item.type === "subAgentActivity") block.tool.statusOnly = true;
+    if (block.tool.status === "running") markToolStarted(state, block.tool);
+    else markToolCompleted(state, block.tool);
     const output = toolOutputFromAppServerItem(item);
     if (output) block.tool.output = output;
     state.footer = block.tool.status === "running" ? "tool_running" : "thinking";
@@ -167,7 +184,7 @@ export function createRunCardRenderer(deps = {}) {
   function appendToolOutputDelta(state, itemId, delta) {
     if (!itemId || !delta) return false;
     const block = state.blocks.find((entry) => entry.kind === "tool" && entry.tool.id === itemId);
-    if (!block) return false;
+    if (!block || block.tool.completedAt) return false;
     block.tool.output = `${block.tool.output || ""}${delta}`;
     state.footer = "tool_running";
     markToolProgress(state, block.tool);
@@ -191,63 +208,38 @@ export function createRunCardRenderer(deps = {}) {
       return true;
     }
 
-    if (type === "item.started") {
+    if (type === "item.started" || type === "item.completed") {
       const item = raw.item || {};
-      const name = item.name || item.type || "tool";
-      if (item.type && item.type !== "agent_message") {
-        closeStreamingBlocks(state);
-        const block = {
-          kind: "tool",
-          tool: {
-            id: item.id || crypto.randomUUID(),
-            source: toolSourceFromItem(item),
-            name,
-            input: toolInputFromItem(item),
-            status: "running",
-          },
-        };
-        state.blocks.push(block);
-        state.footer = "tool_running";
-        markToolStarted(state, block.tool);
-        return true;
-      }
-    }
-
-    if (type === "item.completed") {
-      const item = raw.item || {};
-      if (item.type === "agent_message" && typeof item.text === "string") {
+      if (["reasoning", "thinking", "redacted_thinking", "user_message", "hook_prompt"].includes(item.type)) return false;
+      const completed = type === "item.completed";
+      if (item.type === "agent_message") {
+        if (!completed || typeof item.text !== "string") return false;
+        if (item.id && state.blocks.some(b => b.kind === "text" && b.itemId === item.id)) return false;
         markModelEvent(state, "model_streaming");
-        return appendRunText(state, item.text);
+        if (item.id) closeStreamingBlocks(state);
+        const changed = appendRunText(state, item.text);
+        if (changed && item.id) state.blocks.at(-1).itemId = item.id;
+        return changed;
       }
-      if (item.id) {
-        for (const block of state.blocks) {
-          if (block.kind === "tool" && block.tool.id === item.id) {
-            block.tool.status = toolStatusFromItem(item);
-            block.tool.output = toolOutputFromItem(item);
-            state.footer = "thinking";
-            markToolCompleted(state, block.tool);
-            return true;
-          }
-        }
-      }
-      if (item.type && item.type !== "agent_message") {
+      if (!item.type) return false;
+      const existing = item.id && state.blocks.find(b => b.kind === "tool" && b.tool.id === item.id);
+      if (existing?.tool.completedAt && (!completed || existing.tool.status !== "unconfirmed")) return false;
+      const tool = existing?.tool || { id: item.id || crypto.randomUUID(), source: toolSourceFromItem(item),
+        name: item.name || item.type, input: toolInputFromItem(item) };
+      if (!existing) {
         closeStreamingBlocks(state);
-        const block = {
-          kind: "tool",
-          tool: {
-            id: item.id || crypto.randomUUID(),
-            source: toolSourceFromItem(item),
-            name: item.name || item.type || "tool",
-            input: toolInputFromItem(item),
-            output: toolOutputFromItem(item),
-            status: toolStatusFromItem(item),
-          },
-        };
-        state.blocks.push(block);
+        state.blocks.push({ kind: "tool", tool });
+      } else if (item.name && tool.name === "tool") tool.name = item.name;
+      tool.status = appServerToolStatus(item, { completed });
+      if (tool.status === "running") {
+        markToolStarted(state, tool);
+        state.footer = "tool_running";
+      } else {
+        tool.output = toolOutputFromItem(item);
+        markToolCompleted(state, tool);
         state.footer = "thinking";
-        markToolCompleted(state, block.tool);
-        return true;
       }
+      return true;
     }
 
     if (type === "turn.completed") {
@@ -283,6 +275,15 @@ export function createRunCardRenderer(deps = {}) {
     const method = raw.method;
     const params = raw.params || {};
     markCodexEvent(state);
+
+    if (method === "model/rerouted") {
+      state.meta.modelReroute = redactSecrets(rerouteNotice(params));
+      state.meta.model = params.toModel || state.meta.model;
+      return true;
+    }
+    // Output belongs to the original call. It is neither a second tool nor
+    // a user-visible model message.
+    if (params.item?.type === "functionCallOutput") return false;
 
     if (method === "thread/started") {
       state.threadId = params.thread?.id || state.threadId;
@@ -338,25 +339,25 @@ export function createRunCardRenderer(deps = {}) {
         markModelEvent(state, "model_thinking");
         return true;
       }
-      const changed = updateToolFromAppServerItem(state, item);
-      const block = state.blocks.find((entry) => entry.kind === "tool" && entry.tool.id === item.id);
-      if (block) markToolStarted(state, block.tool);
-      return changed;
+      return updateToolFromAppServerItem(state, item);
     }
 
     if (method === "item/completed") {
       const item = params.item || {};
       if (item.type === "agentMessage" && typeof item.text === "string") {
         closeStreamingBlocks(state);
-        const tools = state.blocks.filter((block) => block.kind === "tool");
-        state.blocks = item.text.trim()
-          ? [{ kind: "text", content: item.text, streaming: false }, ...tools]
-          : tools;
+        if (!projectAnswer(state, item, params.turnId)) return false;
         state.footer = "streaming";
         markModelEvent(state, "model_streaming");
         return true;
       }
       if (item.type === "contextCompaction") {
+        if (item.error || ["failed", "interrupted", "cancelled"].includes(item.status)) {
+          state.meta.compactionNotice = "原生引擎未完成压缩";
+          state.footer = "thinking";
+          return true;
+        }
+        delete state.meta.compactionNotice;
         markSessionCompacted(state.session);
         state.meta.compactedAt = state.session.lastCompactedAt;
         state.meta.contextUsage = null;
@@ -369,13 +370,11 @@ export function createRunCardRenderer(deps = {}) {
         markModelEvent(state, "model_thinking");
         return true;
       }
-      const changed = updateToolFromAppServerItem(state, item, { completed: true });
-      const block = state.blocks.find((entry) => entry.kind === "tool" && entry.tool.id === item.id);
-      if (block) markToolCompleted(state, block.tool);
-      return changed;
+      return updateToolFromAppServerItem(state, item, { completed: true });
     }
 
     if (method === "item/agentMessage/delta") {
+      if (params.itemId && state.nativeAnswer?.seen.has(params.itemId)) return false;
       markModelEvent(state, "model_streaming");
       return appendRunText(state, params.delta || "");
     }
@@ -478,9 +477,13 @@ export function createRunCardRenderer(deps = {}) {
       try { error.engine = state.meta.engine; } catch {}
     }
     const failure = classifyCodexFailure(error);
+    state.attachmentStage = failedDeliveryStage(state.inputStage, error);
     if (state.inputStage && !["goal_limit", "goal_input", "model_refusal"].includes(failure.kind)) {
       const receipt = inputReceipt(state.inputStage, error);
       if (!failure.message.startsWith(receipt)) failure.message = receipt + " " + failure.message;
+    }
+    if (state.retryable && ["sending", "accepted", "refused"].includes(state.inputStage) && state.attachmentStage !== "rejected") {
+      failure.suggestion = "重新提交会再次发送原输入，可能重复执行或计费。请先核对原会话。" + (failure.suggestion || "");
     }
     const disconnected = /app-server\s+(?:exited|ended before)|broken pipe|write after end/i.test(errorText(error));
     closeStreamingBlocks(state);
@@ -547,49 +550,14 @@ export function createRunCardRenderer(deps = {}) {
     return state;
   }
 
-  function shouldRecoverCodexRun(failure, attempt) {
-    const item = normalizeFailure(failure) || classifyCodexFailure(failure);
-    if (!CONFIG.streamRecoveryEnabled) return false;
-    if (!item.recoverable || item.kind !== "stream_disconnect") return false;
-    const maxAttempts = Math.max(0, Number(CONFIG.streamRecoveryMaxAttempts) || 0);
-    return Number(attempt || 0) < maxAttempts;
-  }
-
-  function recoveryEventFromFailure(event, state, failure, attempt) {
-    const original = String(state.userContent ?? userTextFromContent(event.content, event.message_type || event.msg_type) ?? "");
-    const partial = resultTextFromState(state);
-    const partialBlock = partial
-      ? [
-        "",
-        "上一轮已经输出过以下内容摘要/片段，请不要重复：",
-        "",
-        partial.slice(-3000),
-      ].join("\n")
-      : "";
-    const prompt = [
-      `上一轮 Codex 因「${failure.label}」在完成前中断。现在进行第 ${attempt} 次断点续跑。`,
-      "",
-      "请先根据当前 thread、工作区和已经完成的操作判断进度，然后从断点继续。",
-      "不要重复已经完成的文件修改、网页操作或已输出内容；如果无法安全继续，请直接说明原因并停止。",
-      partialBlock,
-      "",
-      "原始用户请求：",
-      "",
-      original || "(原始请求为空或只有附件)",
-    ].filter(Boolean).join("\n");
-    return {
-      ...event,
-      content: JSON.stringify({ text: prompt }),
-      attachments: [],
-    };
-  }
-
   function renderRunCard(state) {
     const elements = [];
     const elapsed = formatDuration(Date.now() - state.startedAt);
     const goal = state.goalMode ? normalizeGoal(state.goal || state.session.lastGoal) : null;
 
-    if (CONFIG.debugCards) {
+    const owner = state.event?.chat_type === "p2p" && deps.isOwnerDm?.(state.event.chat_id, state.event);
+    if (owner && state.meta.selection) elements.push(noteMd(escapeInlineMarkdown(state.meta.selection)));
+    if (owner && CONFIG.debugCards) {
       elements.push(noteMd(`会话：${state.session.title} (${state.session.id})`));
       elements.push(noteMd(`工作区：${CONFIG.workspace}`));
       if (state.threadId) elements.push(noteMd(`Codex 线程：${state.threadId}`));
@@ -599,7 +567,12 @@ export function createRunCardRenderer(deps = {}) {
       elements.push(markdown(goalRunHeaderMarkdown(state, goal, elapsed)));
     }
 
-    if (state.attachmentDelivery) elements.push(noteMd(state.attachmentDelivery));
+    if (state.meta.nativePolicy) elements.push(noteMd(escapeInlineMarkdown(state.meta.nativePolicy)));
+    if (state.meta.stopNotice) elements.push(noteMd(state.meta.stopNotice));
+    if (state.meta.approvalNotice) elements.push(noteMd(state.meta.approvalNotice));
+    if (state.terminal === "running" && state.meta.pendingApiError) elements.push(noteMd(state.meta.pendingApiError));
+    if (state.meta.modelReroute) elements.push(noteMd(escapeInlineMarkdown(state.meta.modelReroute)));
+    if (state.attachmentDelivery) elements.push(noteMd(deliveryNotice(state.attachmentDelivery, state.attachmentStage || state.inputStage, state.fileReadNotice)));
     if (state.blocks.length === 0 && state.terminal === "running") {
       elements.push(markdown(state.goalMode
         ? "**正在推进目标**\n\nCodex goal 已进入运行态，后续普通消息会作为当前目标的补充指令处理。"
@@ -613,12 +586,16 @@ export function createRunCardRenderer(deps = {}) {
     // A long goal may fill the card with output. Keep live status above it so
     // the card byte limit removes older detail before the current phase.
     if (state.goalMode && !finalized) elements.unshift(...liveStatusElements);
-    elements.push(...renderRunBlocks(state.blocks, finalized, state.goalMode ? [] : liveStatusElements));
+    const blocks = state.event?.chat_type === "group"
+      ? state.blocks.map(b => b.kind === "tool" ? { ...b, tool: { ...b.tool, statusOnly: true } } : b)
+      : state.blocks;
+    elements.push(...renderRunBlocks(blocks, finalized, state.goalMode ? [] : liveStatusElements));
     if (finalized && state.formulaSources?.length) {
       elements.push(formulaSourcePanel(state.formulaSources));
     }
 
     if (state.terminal === "running") {
+      if (state.pendingNativePrompts > 0) elements.push(noteMd("等待答复或审批 · " + state.pendingNativePrompts + " 项，请查看对应请求。"));
       const waiting = state.taskControls?.queueCount?.() || 0;
       elements.push(noteMd(renderFooterText(state.footer, elapsed, state.meta?.engine)
         + (waiting ? ` · 等待执行 ${waiting} 条` : "")));
@@ -1042,23 +1019,26 @@ export function createRunCardRenderer(deps = {}) {
     return tools.reduce((counts, tool) => {
       if (tool.status === "error") counts.error += 1;
       else if (tool.status === "running") counts.running += 1;
-      else counts.done += 1;
+      else if (tool.status === "cancelled") counts.cancelled += 1;
+      else if (tool.status === "done") counts.done += 1;
+      else counts.unknown += 1;
       return counts;
-    }, { done: 0, error: 0, running: 0 });
+    }, { done: 0, error: 0, running: 0, cancelled: 0, unknown: 0 });
   }
 
   function toolSummaryTitle(total, counts, finalized) {
-    if (finalized && (counts.error || counts.running)) {
+    if (finalized && (counts.error || counts.running || counts.unknown || counts.cancelled)) {
       return [total + " 个步骤已记录", counts.error && "失败 " + counts.error + " 个",
-        counts.running && "未确认 " + counts.running + " 个"].filter(Boolean).join(" · ");
+        counts.cancelled && "取消 " + counts.cancelled + " 个",
+        (counts.running + counts.unknown) && "未确认 " + (counts.running + counts.unknown) + " 个"].filter(Boolean).join(" · ");
     }
     if (!finalized) return `${total} 个步骤已记录`;
     return `${total} 个步骤已完成`;
   }
 
   function toolSummaryFinalBody(tools, counts) {
-    const remaining = tools.some(tool => tool.unconfirmed) ? "未确认" : "运行中";
-    const lines = [`完成 ${counts.done} 个，失败 ${counts.error} 个，${remaining} ${counts.running} 个。`];
+    const lines = [`完成 ${counts.done} 个，失败 ${counts.error} 个，未确认 ${counts.running + counts.unknown} 个`
+      + (counts.cancelled ? `，取消 ${counts.cancelled} 个` : "") + "。"];
     const visibleTools = limitRunningToolDetails(tools);
     const omitted = Math.max(0, tools.length - visibleTools.length);
     lines.push("");
@@ -1079,7 +1059,9 @@ export function createRunCardRenderer(deps = {}) {
 
   function toolCardPanel(tool, expanded = false) {
     const input = typeof tool.input === "string" ? tool.input : safeJson(tool.input);
-    const body = toolBodyMarkdown(tool, input);
+    const safeInput = publicToolValue(input);
+    const safeOutput = publicToolValue(tool.output);
+    const body = toolBodyMarkdown({ ...tool, output: safeOutput }, safeInput);
     return {
       tag: "collapsible_panel",
       expanded,
@@ -1102,7 +1084,7 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function toolHeaderText(tool, includeSummary) {
-    const status = tool.unconfirmed ? "未确认" : tool.status === "done" ? "完成" : tool.status === "error" ? "失败" : "运行中";
+    const status = tool.unconfirmed ? "未确认" : ({ done: "完成", error: "失败", cancelled: "已取消", running: "运行中" })[tool.status] || "未确认";
     const summary = includeSummary ? summarizeToolInput(tool) : "";
     const safeTool = escapeInlineMarkdown(displayToolName(tool));
     return summary
@@ -1111,6 +1093,8 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function toolBodyMarkdown(tool, input) {
+    if (tool.unconfirmed || tool.status === "unconfirmed") return "尚未确认工具结果";
+    if (tool.status === "cancelled") return "工具已取消";
     if (tool.statusOnly) {
       const label = tool.status === "running" ? "正在执行" : tool.status === "error" ? "执行失败" : "已完成";
       return label + " · 仅显示工具名称和状态";
@@ -1126,7 +1110,7 @@ export function createRunCardRenderer(deps = {}) {
       if (tool.status === "error") {
         return tool.output
           ? `**错误**\n${wrapCodeBlock(truncateCardText(tool.output, 1200))}`
-          : "_执行失败，详情已写入本机日志_";
+          : "_工具执行失败，未展示详细输出_";
       }
       if (summary) return `已执行：\`${summary.replace(/`/g, "'")}\`${output || emptyNote}`;
       return output ? `已完成${output}` : `已完成${emptyNote}`;
@@ -1204,9 +1188,8 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function displayToolName(toolOrName) {
-    const raw = typeof toolOrName === "object"
-      ? String(toolOrName?.name || "tool")
-      : String(toolOrName || "tool");
+    const raw = publicToolValue(typeof toolOrName === "object"
+      ? toolOrName?.name : toolOrName) || "tool";
     const source = typeof toolOrName === "object" ? String(toolOrName?.source || "") : "";
     const lower = raw.toLowerCase();
     if (lower === "app_server_fallback") return "Bridge · app_server_fallback";
@@ -1254,7 +1237,7 @@ export function createRunCardRenderer(deps = {}) {
 
   function summarizeToolInput(tool) {
     const input = tool.input;
-    if (!input) return "";
+    if (!input || tool.statusOnly || !publicToolValue(typeof input === "string" ? input : JSON.stringify(input))) return "";
     const command = commandTextFromInput(input);
     if (command) return summarizeCommand(command);
     if (typeof input === "string") return summarizeCommand(input);
@@ -1279,11 +1262,7 @@ export function createRunCardRenderer(deps = {}) {
   }
 
   function toolStatusFromItem(item) {
-    const code = Number(item.exit_code);
-    if (Number.isFinite(code) && code !== 0) return "error";
-    const status = String(item.status || "").toLowerCase();
-    if (["error", "failed", "failure", "cancelled", "canceled", "declined"].includes(status)) return "error";
-    return "done";
+    return appServerToolStatus(item, { completed: true });
   }
 
   function toolOutputFromItem(item) {
@@ -1318,6 +1297,7 @@ export function createRunCardRenderer(deps = {}) {
         return "mcp";
       case "dynamicToolCall":
         return "dynamic";
+      case "subAgentActivity":
       case "collabAgentToolCall":
         return "collab_agent";
       case "webSearch":
@@ -1342,6 +1322,8 @@ export function createRunCardRenderer(deps = {}) {
         return [item.server, item.tool].filter(Boolean).join(".") || "mcp_tool_call";
       case "dynamicToolCall":
         return [item.namespace, item.tool].filter(Boolean).join(".") || "dynamic_tool_call";
+      case "subAgentActivity":
+        return "agent_activity";
       case "collabAgentToolCall":
         return item.tool || "collab_agent";
       case "webSearch":
@@ -1374,7 +1356,7 @@ export function createRunCardRenderer(deps = {}) {
       case "imageView":
         return item.path || "";
       case "imageGeneration":
-        return item.revisedPrompt || item.result || "";
+        return item.revisedPrompt || "";
       case "plan":
         return item.text || "";
       default:
@@ -1384,6 +1366,7 @@ export function createRunCardRenderer(deps = {}) {
 
   function toolOutputFromAppServerItem(item) {
     if (!item || typeof item !== "object") return "";
+    if (item.type === "collabAgentToolCall" || item.type === "subAgentActivity") return "";
     if (item.type === "commandExecution") return item.aggregatedOutput || "";
     if (item.type === "mcpToolCall") {
       if (item.error?.message) return item.error.message;
@@ -1393,7 +1376,7 @@ export function createRunCardRenderer(deps = {}) {
       return item.contentItems.map(dynamicToolContentToText).filter(Boolean).join("\n");
     }
     if (item.type === "fileChange") return summarizeFileChanges(item.changes || []);
-    if (item.type === "imageGeneration") return item.savedPath || item.result || "";
+    if (item.type === "imageGeneration") return item.savedPath || "";
     return toolOutputFromItem(item);
   }
 
@@ -1525,7 +1508,8 @@ export function createRunCardRenderer(deps = {}) {
     if (context) parts.push(context);
     const peak = renderContextUsage(state.meta.contextPeakUsage, "曾达");
     if (peak && isContextUsageHigher(state.meta.contextPeakUsage, state.meta.contextUsage)) parts.push(peak);
-    parts.push(state.meta.compactedAt ? `上次压缩 ${formatTime(state.meta.compactedAt)}` : "未压缩");
+    if (state.meta.compactedAt) parts.push(`上次压缩 ${formatTime(state.meta.compactedAt)}`);
+    if (state.meta.compactionNotice || !state.meta.compactedAt) parts.push(state.meta.compactionNotice || "未观察到压缩");
     return parts.length ? parts.join(" · ") : "已完成";
   }
 
@@ -1578,7 +1562,7 @@ export function createRunCardRenderer(deps = {}) {
     const engine = engineDisplayName(state.meta?.engine);
     if (state.terminal === "error") return state.failure?.label || `${engine} 处理失败`;
     if (state.terminal === "interrupted") return `${engine} 已停止`;
-    if (state.terminal === "done") return `${engine} 已完成`;
+    if (state.terminal === "done") return `${engine} ${completionLabel(state)}`;
     if (state.footer === "recovering") return `${engine} 正在续跑`;
     if (state.footer === "reconnecting") return `${engine} 正在重连`;
     if (state.footer === "tool_running") return `${engine} 正在执行`;
@@ -1596,7 +1580,7 @@ export function createRunCardRenderer(deps = {}) {
     }
     if (state.terminal === "interrupted") return "已停止";
     if (state.terminal === "error") return state.failure?.label || "处理失败";
-    if (state.terminal === "done") return "已完成";
+    if (state.terminal === "done") return completionLabel(state);
     if (state.footer === "recovering") return "正在续跑";
     if (state.footer === "reconnecting") return "正在重连";
     if (state.footer === "tool_running") return "正在调用工具";
@@ -1617,8 +1601,6 @@ export function createRunCardRenderer(deps = {}) {
     markRunRecovering,
     markRunInterrupted,
     ensureRunDone,
-    shouldRecoverCodexRun,
-    recoveryEventFromFailure,
     renderRunCard,
     renderSupersededCard,
     goalRunHeaderMarkdown,

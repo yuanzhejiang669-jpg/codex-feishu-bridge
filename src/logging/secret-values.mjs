@@ -26,3 +26,20 @@ export function redactSecrets(value) {
   }
   return text;
 }
+
+// Apply only to diagnostics and permission previews, never to the text
+// submitted to the engine, its native tool arguments, or an answer.
+export function diagnosticField(key, value) {
+  return /^(?:.*[-_])?(?:authorization|cookie|set-cookie|password|passwd|token|secret|privateKey|apiKey|accessToken|refreshToken|authToken|idToken|clientSecret|appSecret|api[-_]key|private[-_]key|encrypted_content|thinking|redacted_thinking|signature)$/i.test(key)
+    ? "[redacted]" : value;
+}
+
+export function redactDiagnostics(value) {
+  return redactSecrets(value)
+    .replace(/-----BEGIN (?:[A-Z\d ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z\d ]+ )?PRIVATE KEY-----|$)/g, "[redacted]")
+    .replace(/(\b(?:Bearer|Authorization[ \t]*:[ \t]*Basic)[ \t]+)[a-zA-Z0-9._~+/=-]+/gi, "$1[redacted]")
+    .replace(/(:\/\/)[^/\s"@]+:[^/\s"@]*@/g, "$1[redacted]@")
+    .replace(/((?:^|[\s?&])(?:--?)?(?:api[_-]?key|password|passwd|(?:access|refresh|auth|id)[_-]?token|token|secret|client[_-]?secret)=)[^\s&"\\]{8,}/gi, "$1[redacted]")
+    .replace(/(\b(?:set-cookie|cookie)\s*:[ \t]+)[^\s=;"\\]+=[^\\\r\n"]*/gi, "$1[redacted]")
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{14,}/g, "[redacted]");
+}

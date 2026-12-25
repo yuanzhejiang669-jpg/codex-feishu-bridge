@@ -131,6 +131,9 @@ test('v0.10.33: claudeEnvironment preserves session CLAUDE_CONFIG_DIR when oauth
         write: (chunk) => {
           writtenRequest += chunk;
           const req = JSON.parse(chunk.trim());
+          child.stdout.write(JSON.stringify({ type: 'control_response', response: {
+            subtype: 'success', request_id: 'other', response: { models: [{ value: 'wrong' }] },
+          } }) + '\n');
           child.stdout.write(`${JSON.stringify({
             type: 'control_response',
             response: {
@@ -277,14 +280,17 @@ test('v0.10.33: Claude commands enforce live supportedEffortLevels and protect m
   assert.match(replies.at(-1), /官方订阅/);
   assert.match(replies.at(-1), /claude-max@example\.com/);
 
-  // Switching from third-party custom-proxy-model to official account auto-switches to compatible default model
-  await bridge.handleCommand(event, { name: '/provider', rest: savedOfficial.alias });
+  // A different model on the target account needs an explicit choice.
+  await assert.rejects(bridge.handleCommand(event, { name: '/provider', rest: savedOfficial.alias }), /原设置保留/);
+  assert.notEqual(session.providerOverride, savedOfficial.alias);
+  await bridge.handleCommand(event, { name: '/provider', rest: savedOfficial.alias + ' --model claude-opus-5-5' });
   assert.equal(session.providerOverride, savedOfficial.alias);
   assert.equal(session.modelOverride, 'claude-opus-5-5');
-  assert.match(replies.at(-1), /不在目标渠道目录中，已自动切换为 `claude-opus-5-5`/);
-
   // Switch to claude-haiku-5-5 (whose live supportedEffortLevels are ['low', 'medium']), then verify live enforcement
-  await bridge.handleCommand(event, { name: '/model', rest: 'claude-haiku-5-5' });
+  const previous = { ...session };
+  await assert.rejects(bridge.handleCommand(event, { name: '/model', rest: 'claude-haiku-5-5' }), /设置未更改/);
+  assert.deepEqual(session, previous);
+  await bridge.handleCommand(event, { name: '/model', rest: 'claude-haiku-5-5 medium' });
   await assert.rejects(
     bridge.handleCommand(event, { name: '/effort', rest: 'max' }),
     /当前实时支持的思考强度为：low、medium/,
@@ -377,7 +383,7 @@ test('v0.10.33: Codex inventory prefers liveReasoningCapabilities over static re
 
   // Effort NOT in live list is rejected by assertReasoningSupported
   session.reasoningOverride = 'max';
-  assert.throws(() => inventory.assertReasoningSupported(inventory.effectiveSessionSettings(session)), /实时上游不支持推理强度 max/);
+  assert.throws(() => inventory.assertReasoningSupported(inventory.effectiveSessionSettings(session)), /CLI 目录不含推理强度 max/);
 
   // Router /provider switch protects model compatibility when moving to a provider whose model list lacks current model
   const routerSession = {
@@ -457,9 +463,11 @@ test('v0.10.33: Codex inventory prefers liveReasoningCapabilities over static re
   });
 
   await router.handleProviderCommand('chat-1', 'openai', 'msg-1');
+  assert.equal(routerSession.providerOverride, 'third');
+  assert.match(sent.at(-1), /--model gpt-5\.4/);
+  await router.handleProviderCommand('chat-1', 'openai --model gpt-5.4', 'msg-2');
   assert.equal(routerSession.providerOverride, 'openai');
   assert.equal(routerSession.modelOverride, 'gpt-5.4');
-  assert.match(sent.at(-1), /原模型 `gpt-6\.1-sol-custom` 不适用于目标渠道\/账号，已自动切换为 `gpt-5\.4`/);
 });
 
 test('v0.10.34: src/feishu/lark-cli.mjs never passes literal "-" to +messages-send/+messages-reply text/markdown/content flags', () => {

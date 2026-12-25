@@ -1,9 +1,7 @@
-import crypto from "node:crypto";
+import { writeAtomic } from "./atomic-write.cjs";
 import fs from "node:fs";
-import path from "node:path";
 
 const TRANSIENT_RENAME_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
-const RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200, 300, 400, 500, 750];
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export function readJsonFile(file) {
@@ -67,44 +65,7 @@ export function writeJsonFileAtomicSync(file, value, { space = 2 } = {}) {
 }
 
 export function writeTextFileAtomicSync(file, text) {
-  const directory = path.dirname(file);
-  const tempFile = path.join(
-    directory,
-    `.${path.basename(file)}.${process.pid}.${crypto.randomUUID()}.tmp`,
-  );
-  let fd = null;
-  try {
-    fs.mkdirSync(directory, { recursive: true });
-    const mode = existingFileMode(file);
-    fd = fs.openSync(tempFile, "wx", mode);
-    fs.writeFileSync(fd, text, "utf8");
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = null;
-    renameWithRetrySync(tempFile, file);
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
-    try {
-      fs.rmSync(tempFile, { force: true });
-    } catch {}
-  }
-}
-
-function renameWithRetrySync(source, destination) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      fs.renameSync(source, destination);
-      return;
-    } catch (error) {
-      const delayMs = RENAME_RETRY_DELAYS_MS[attempt];
-      if (!TRANSIENT_RENAME_CODES.has(error?.code) || delayMs === undefined) throw error;
-      Atomics.wait(SLEEP_BUFFER, 0, 0, delayMs);
-    }
-  }
+  writeAtomic(file, text, existingFileMode(file));
 }
 
 export function recordsMatchColumns(current, expected, columns) {

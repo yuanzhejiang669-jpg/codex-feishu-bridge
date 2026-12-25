@@ -4,7 +4,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { redactSecrets, registerInjectedSecrets } from "../src/logging/secret-values.mjs";
 import { randomUUID } from "node:crypto";
-import { chatIdOf, eventIdOf, messageIdOf } from "../src/feishu/events.mjs";
+import { chatIdOf, deliveryKey, eventIdOf, messageIdOf } from "../src/feishu/events.mjs";
 import { extractCardContent, isCardEvent, parseEventCommand, prepareCardEvent } from "../src/feishu/card-content.mjs";
 import { parseCommand } from "../src/commands/parser.mjs";
 
@@ -85,7 +85,7 @@ function handlerHarness(enrich = async (event) => event) {
   const context = {
     bridgeRuntime: { interactionFeatures: { tasks: { beforeMessage: async () => true } } },
     redactSecrets,
-    messageIdOf, eventIdOf, chatIdOf, prepareCardEvent, parseEventCommand,
+    messageIdOf, eventIdOf, chatIdOf, deliveryKey, prepareCardEvent, parseEventCommand,
     parseCommand: (content) => parseCommand(JSON.parse(content).text),
     userTextFromContent: (content) => JSON.parse(content).text,
     isMessageRecalled: () => false, rememberEvent: () => false,

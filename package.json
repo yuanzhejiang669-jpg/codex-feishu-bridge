@@ -10,6 +10,9 @@
   },
   "scripts": {
     "check": "node scripts/check-syntax.mjs && node scripts/check-tools-python.mjs && node scripts/check-control-panel-static.mjs && node scripts/check-model-reasoning-capabilities.mjs && node --test test/*.test.mjs test/*.test.cjs",
+    "check:native": "node scripts/check-native-protocols.mjs",
+    "smoke:native-inputs": "node scripts/smoke-native-inputs.mjs",
+    "smoke:native-plans": "node scripts/smoke-native-plans.mjs",
     "smoke:app-server": "node scripts/smoke-app-server.mjs",
     "smoke:app-server-pool": "node scripts/smoke-app-server-pool.mjs",
     "smoke:formulas": "node scripts/smoke-formula-renderer.mjs",
@@ -36,6 +39,6 @@
     "unpdf": "3.1.0"
   },
   "overrides": {
-    "axios": "^1.21.1"
+    "axios": "^1.23.0"
   }
 }

@@ -10,7 +10,7 @@ const { inspectClaudeRuntime } = require('./agent-engines.cjs');
 const { desktopFetch } = require('./proxy-fetch.cjs');
 
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const { EFFORTS, effortToken, validModel } = require(path.join(sourceEngineRoot, 'src', 'claude', 'defaults.cjs'));
 
 function engineRootFor(options = {}) {
   if (options.engineRoot && fs.existsSync(path.join(options.engineRoot, 'src', 'claude', 'cli-client.mjs'))) {
@@ -28,7 +28,7 @@ function readCatalog(dataRoot) {
     return data;
   } catch (error) {
     if (error.code === 'ENOENT') return { schemaVersion: 1, providers: [] };
-    throw new Error(`Claude Provider 配置无法读取：${error.message}`);
+    throw new Error('Claude Provider 配置无法读取，请核对文件权限与 JSON 结构');
   }
 }
 
@@ -50,10 +50,10 @@ function normalizeClaudeProvider(raw = {}) {
   const baseUrl = url.toString().replace(/\/+$/, '').replace(/\/v1$/, '');
   const auth = String(raw.auth || 'bearer');
   if (!['bearer', 'x-api-key'].includes(auth)) throw new Error('Claude 鉴权方式无效');
-  const effort = String(raw.effort || 'high');
-  if (!EFFORTS.has(effort)) throw new Error('Claude 思考强度无效');
+  const effort = String(raw.effort || '').trim();
+  if (effort && !effortToken(effort)) throw new Error('Claude 思考强度无效');
   const model = String(raw.model || '').trim();
-  if (!model || /[\r\n\0]/.test(model)) throw new Error('Claude 默认模型不能为空');
+  if (!validModel(model)) throw new Error('Claude 默认模型不能为空或包含无效参数');
   return { id, name: String(raw.name || id).trim().slice(0, 120), baseUrl, auth, model, effort,
     envKey: `CLAUDE_PROVIDER_${crypto.createHash('sha256').update(id).digest('hex').slice(0, 24).toUpperCase()}_API_KEY`,
     models: Array.isArray(raw.models) ? raw.models.filter((m) => typeof m === 'string') : [] };
@@ -67,11 +67,23 @@ function listOfficialClaudeProviders(dataRoot, env = process.env) {
   }
 }
 
+// Keep runtime credentials in the main process. The renderer needs the
+// selected channel and availability, not the provider object used to spawn.
+function publicChannel(provider) {
+  const fields = [
+    'id', 'name', 'engine', 'auth', 'authMode', 'authKind', 'baseUrl', 'wireApi', 'envKey',
+    'accountAlias', 'email', 'orgName', 'subscriptionType', 'credentialAvailable',
+    'model', 'models', 'effort', 'modelCapabilities', 'updatedAt',
+  ];
+  return Object.fromEntries(fields.filter(k => Object.hasOwn(provider, k)).map(k => [k, provider[k]]));
+}
+
 function inspectClaudeProviders(dataRoot, env = process.env) {
-  const officialAccounts = listOfficialClaudeProviders(dataRoot, env);
+  const officialAccounts = listOfficialClaudeProviders(dataRoot, env).map(publicChannel);
   try {
     const providers = readCatalog(dataRoot).providers.map((provider) => ({
-      ...provider, engine: 'claude', authMode: 'api-key', wireApi: 'anthropic-messages', credentialAvailable: Boolean(env[provider.envKey]),
+      ...publicChannel(provider), engine: 'claude', authMode: 'api-key', wireApi: 'anthropic-messages',
+      credentialAvailable: Boolean(env[provider.envKey]),
     }));
     return {
       configPath: catalogPath(dataRoot),
@@ -148,13 +160,19 @@ async function probeClaudeLiveCapabilities(raw = {}, options = {}) {
     runtimeProvider = { ...normalized, authMode: 'api-key', apiKey };
   }
 
-  let httpModels = [];
+  let httpModels = null;
+  let catalogFailure = "";
   if (runtimeProvider.authMode !== 'official') {
     try {
       const body = await request(runtimeProvider, runtimeProvider.apiKey, 'models', null, options);
-      httpModels = [...new Set((Array.isArray(body.data) ? body.data : []).map((item) => String(item.id || '')).filter(Boolean))];
-    } catch {
-      httpModels = Array.isArray(runtimeProvider.models) ? runtimeProvider.models : [];
+      if (!Array.isArray(body?.data)) throw new Error("模型目录格式无效");
+      const ids = body.data.map(item => (typeof item === "string" ? item : item?.id || "")).filter(id => typeof id === "string" && id.trim());
+      if (body.data.length && !ids.length) throw new Error("模型目录格式无效");
+      httpModels = [...new Set(ids)];
+    } catch (error) {
+      const status = error.message?.match(/^HTTP (\d{3})\b/)?.[1];
+      catalogFailure = status ? `渠道模型目录查询失败（HTTP ${status}）`
+        : error.message === "模型目录格式无效" ? error.message : "渠道模型目录查询失败";
     }
   }
 
@@ -183,12 +201,23 @@ async function probeClaudeLiveCapabilities(raw = {}, options = {}) {
     throw new Error('Claude Code CLI 不可用，无法探测官方账号实时模型与思考强度');
   }
 
-  const models = runtimeProvider.authMode === 'official'
-    ? (cliProbe?.models?.length ? cliProbe.models : (officialAccount?.models || []))
-    : (httpModels.length ? httpModels : (cliProbe?.models || runtimeProvider.models || []));
-  const modelCapabilities = cliProbe?.modelCapabilities || officialAccount?.modelCapabilities || {};
+  // A live refresh is evidence only for sources that actually replied.
+  // Leave the saved catalog in place if neither source can be verified.
+  const cliModels = Array.isArray(cliProbe?.models) ? cliProbe.models : null;
+  const fromApi = httpModels !== null && (httpModels.length > 0 || !cliModels?.length);
+  const models = fromApi ? httpModels : cliModels;
+  if (!models) throw new Error(catalogFailure || "Claude CLI 未返回有效的模型目录");
+  const modelCapabilities = cliProbe?.modelCapabilities || {};
 
-  if (officialAccount && dataRoot && (models.length || Object.keys(modelCapabilities).length)) {
+  if (officialAccount && dataRoot) {
+    const current = listOfficialClaudeProviders(dataRoot, env).find(item => item.id === officialAccount.id);
+    if (!current || current.oauthToken !== officialAccount.oauthToken ||
+      current.authHome !== officialAccount.authHome || current.envKey !== officialAccount.envKey) {
+      throw new Error('探测期间 Claude 登录状态发生变化，请重新刷新');
+    }
+  }
+  if (officialAccount && dataRoot && !raw.oauthToken && !raw.authHome &&
+      (models.length || Object.keys(modelCapabilities).length)) {
     try {
       claudeAccounts.updateAccountCatalog(claudeAccounts.accountsRoot(dataRoot), officialAccount.id, {
         models,
@@ -202,11 +231,10 @@ async function probeClaudeLiveCapabilities(raw = {}, options = {}) {
     authMode: runtimeProvider.authMode,
     models,
     modelCapabilities,
-    account: cliProbe?.account || null,
+    account: cliProbe?.account ? publicChannel(cliProbe.account) : null,
     claudeCodeVersion: cliProbe?.claudeCodeVersion || '',
-    source: runtimeProvider.authMode === 'official'
-      ? 'claude-cli-live'
-      : (cliProbe ? 'provider-api+cli-live' : 'provider-api'),
+    source: fromApi ? (cliProbe ? 'provider-api+cli-live' : 'provider-api') : 'claude-cli-live',
+    catalogWarning: catalogFailure,
     observedAt: cliProbe?.observedAt || new Date().toISOString(),
   };
 }
@@ -281,7 +309,9 @@ async function saveClaudeProviderOnce(raw, options) {
   if (previous && previous.envKey !== provider.envKey) throw new Error('Provider 凭据引用不一致');
   const apiKey = String(raw.apiKey || await options.readCredential(provider.envKey) || '');
   const discovery = await listClaudeModels({ ...provider, apiKey }, options);
-  if (!discovery.models.includes(provider.model)) throw new Error('默认模型不在该密钥的模型列表中');
+  // A successful catalogue read verifies that request only. Claude Code
+  // can also accept an alias or an explicitly named provider model.
+  const modelListed = discovery.models.includes(provider.model);
   const oldKey = await options.readCredential(provider.envKey);
   await options.setCredential(provider.envKey, apiKey);
   provider.models = discovery.models;
@@ -298,7 +328,7 @@ async function saveClaudeProviderOnce(raw, options) {
   } finally {
     releaseLock();
   }
-  return { provider: { ...provider, credentialAvailable: true }, keyChanged: oldKey !== apiKey };
+  return { provider: { ...provider, credentialAvailable: true }, modelListed, keyChanged: oldKey !== apiKey };
 }
 
 async function replaceClaudeProviderKey(raw, options) {
@@ -308,6 +338,6 @@ async function replaceClaudeProviderKey(raw, options) {
   return saveClaudeProvider({ ...provider, apiKey: raw.apiKey }, options);
 }
 
-module.exports = { EFFORTS, catalogPath, inspectClaudeProviders, listClaudeModels, listOfficialClaudeProviders,
+module.exports = { EFFORTS, effortToken, catalogPath, inspectClaudeProviders, listClaudeModels, listOfficialClaudeProviders,
   normalizeClaudeProvider, probeClaudeLiveCapabilities, probeClaudeProvider, readCatalog,
   replaceClaudeProviderKey, resolveClaudeProvider, saveClaudeProvider, writeCatalog };

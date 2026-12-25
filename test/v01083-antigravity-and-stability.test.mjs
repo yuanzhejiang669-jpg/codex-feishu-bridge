@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { primaryPlan } from "./fixtures/plan-runner.mjs";
 import { createAntigravityBridge } from "../src/antigravity/bridge-runner.mjs";
 import { AntigravityAcpClient, antigravityArguments, safeMessage } from "../src/antigravity/acp-client.mjs";
 import { randomUUID } from "node:crypto";
@@ -17,7 +18,7 @@ import { createManagedCardClass } from "../src/feishu/cards/managed-card.mjs";
 import { createBridgeLifecycle } from "../src/runtime/lifecycle.mjs";
 import { createCommandRouter } from "../src/commands/router.mjs";
 
-function makeAntigravitySideFixture(t, { permissionMode = "always-proceed", isOwnerDm = () => true, behavior, sendMarkdown = async () => {} } = {}) {
+function makeAntigravitySideFixture(t, { confirmRead = false, permissionMode = "always-proceed", isOwnerDm = () => true, behavior, sendMarkdown = async () => {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-v01083-agy-side-"));
   const stateDir = path.join(root, "state");
   const logDir = path.join(root, "logs");
@@ -34,6 +35,8 @@ function makeAntigravitySideFixture(t, { permissionMode = "always-proceed", isOw
   }));
 
   const captured = { options: [], readerPrompt: "", permissions: [], interrupted: false };
+  let active;
+  const noop = () => {};
   const bridge = createAntigravityBridge({
     config: {
       workspace,
@@ -55,8 +58,19 @@ function makeAntigravitySideFixture(t, { permissionMode = "always-proceed", isOw
     isOwnerDm,
     getChats: () => ({}),
     saveSessions: () => {},
-    getChatState: () => ({ sessions: [] }),
-    sendMarkdown,
+    getChatState: () => ({ sessions: [] }), getSession: () => active,
+    markPhase: noop, ensureDone: noop, markInterrupted: noop, markError: noop, reduceEvent: noop,
+    sendMarkdown: async (chat, message, ...rest) => {
+      await sendMarkdown(chat, message, ...rest);
+      const ticket = message.match(/\/approve (\w+)/)?.[1];
+      if (ticket && confirmRead) {
+        const read = (/\*\*search_web\*\*/.test(message) ||
+          (/\*\*read_file\*\*/.test(message) && /Path|locations/.test(message))) && !message.includes("private.txt");
+        captured.seenTickets ||= [];
+        captured.seenTickets.push(ticket);
+        await bridge.handleCommand({ ...actor, chat_id: chat }, { name: read ? "/approve" : "/deny", rest: ticket });
+      }
+    },
     userText: (v) => String(v || ""),
     activeJobs: new Map(),
     activeChildren: new Map(),
@@ -65,7 +79,7 @@ function makeAntigravitySideFixture(t, { permissionMode = "always-proceed", isOw
       const readerFile = path.join(options.cwd || "", ".agents", "agents", "feibridge-reader.md");
       if (fs.existsSync(readerFile)) captured.readerPrompt = fs.readFileSync(readerFile, "utf8");
       const client = {
-        sessionId: "",
+        sessionId: "", runtime: { modes: { currentModeId: options.permissionMode } },
         onPermission: options.onPermission,
         interrupt() { captured.interrupted = true; },
         async close() {},
@@ -81,7 +95,11 @@ function makeAntigravitySideFixture(t, { permissionMode = "always-proceed", isOw
     },
   });
   t.after(() => bridge.close());
-  return { bridge, captured, workspace };
+  const run = (session, request) => {
+    active = session;
+    return request.kind === "plan" ? primaryPlan(bridge, session, request) : bridge.askSide(session, request);
+  };
+  return { bridge, captured, workspace, run };
 }
 
 const actor = { chat_id: "oc_unit", sender_id: "ou_owner", chat_type: "p2p", message_id: "om_message" };
@@ -107,6 +125,7 @@ test("H90-02 ACP owner permission is interactive, one-shot, redacted and scoped 
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(notices.length, 2);
   assert.ok(notices.every(item => item.includes("插问") && !item.includes(token)));
+  assert.ok(notices.every(item => item.includes("独立插问申请单次授权") && item.includes("主任务的完全执行设置不变")));
   const [a, b] = notices.map(item => item.match(/\/approve (\w+)/)[1]);
   assert.notEqual(a, b);
   const respond = (rest, sender = actor, name = "/approve") => bridge.handleCommand(sender, { name, rest });
@@ -121,6 +140,28 @@ test("H90-02 ACP owner permission is interactive, one-shot, redacted and scoped 
   const [first, second] = await outcome;
   assert.equal(sideFailure(first.reason), "approval_denied");
   assert.equal(second.value, "ok");
+});
+
+test("ACP data lookup prompts the owner once in either mode and never grants implicitly", async t => {
+  for (const kind of ["btw", "plan"]) {
+    const messages = [];
+    const { bridge, run } = makeAntigravitySideFixture(t, {
+      permissionMode: "default",
+      sendMarkdown: async (_, text) => {
+        messages.push(text);
+        const ticket = text.match(/\/approve (\w+)/)?.[1];
+        if (ticket) await bridge.handleCommand(actor, { name: "/approve", rest: ticket });
+      },
+      behavior: async ({ client }) => {
+        const allowed = await client.onPermission({ ...execute,
+          toolCall: { toolCallId: "data", name: "mcp__catalog__lookup", kind: "read", rawInput: { item: "PUBLIC_42" } } });
+        return { text: allowed ? "approved" : "" };
+      },
+    });
+    assert.equal(await run({ id: kind }, question({ kind })), "approved");
+    assert.equal(messages.filter(text => text.includes("/approve")).length, 1);
+    assert.match(messages[0], /mcp__catalog__lookup[\s\S]+PUBLIC_42/);
+  }
 });
 
 test("H90-02 approval delivery failures and non-one-shot requests never silently authorize commands", async t => {
@@ -153,14 +194,19 @@ test("H90-02 no approval for a key file, unrelated upload, plan or changed sessi
   for (const [kind, field, pathName, current, reason] of [
     ["btw", "TargetFile", ".codex/auth.json", true, "key_file"],
     ["btw", "Path", ".codex-feishu-attachments/other", true, "policy"],
-    ["plan", "Path", "plain", true, "policy"],
+    ["plan", "Path", "plain", true, "plan_mode"],
     ["btw", "Path", "plain", false, "policy"],
   ]) {
     const messages = [];
     const { bridge, workspace } = makeAntigravitySideFixture(t, {
       sendMarkdown: async (_, message) => { messages.push(message); throw new Error("unexpected"); },
-      behavior: async ({ client }) => ({ text: await client.onPermission({ ...execute,
-        toolCall: { toolCallId: "tool", name: "write_file", kind: "edit", rawInput: { [field]: path.join(workspace, pathName) } } }) ? "bad" : "" }),
+      behavior: async ({ client }) => {
+        assert.equal(current, true, "a stale session must be rejected before session/prompt");
+        const approved = await client.onPermission({ ...execute, toolCall: {
+          toolCallId: "tool", name: "write_file", kind: "edit", rawInput: { [field]: path.join(workspace, pathName) },
+        } });
+        return { text: approved ? "bad" : "" };
+      },
     });
     await assert.rejects(bridge.askSide({ id: "s" }, question({ kind, isCurrent: () => current })), e => sideFailure(e) === reason);
     assert.equal(messages.length, 0);
@@ -177,10 +223,10 @@ test("H90-06 Antigravity side request surfaces an executor error without treatin
   }
 });
 
-test("H83-05 Antigravity plan allows safe owner read permissions and blocks sensitive/mutating ones", async (t) => {
+test("H83-05 Antigravity primary plan receives explicit owner read grants and denies unapproved writes", async (t) => {
   const ownerEvent = { chat_id: "oc_owner", chat_type: "p2p", sender_id: "ou_owner" };
-  const { bridge, captured } = makeAntigravitySideFixture(t, {
-    permissionMode: "always-proceed",
+  const { run, captured } = makeAntigravitySideFixture(t, {
+    permissionMode: "always-proceed", confirmRead: true,
     behavior: async ({ client, captured: cap }) => {
       const checks = [
         ["normalRead", { toolCall: { name: "read_file", kind: "read", rawInput: { Path: "C:\\repo\\package.json" } } }],
@@ -191,13 +237,13 @@ test("H83-05 Antigravity plan allows safe owner read permissions and blocks sens
         ["otherTool", { toolCall: { name: "manage_task", kind: "read" } }],
       ];
       for (const [label, req] of checks) {
-        cap.permissions.push([label, await client.onPermission(req)]);
+        cap.permissions.push([label, await client.onPermission({ ...execute, toolCall: { ...req.toolCall, toolCallId: label } })]);
       }
       return { text: "待确认方案：检查 package.json" };
     },
   });
 
-  const text = await bridge.askSide({ id: "s1" }, {
+  const text = await run({ id: "s1" }, {
     kind: "plan",
     prompt: "plan prompt",
     ownerEvent,
@@ -205,7 +251,11 @@ test("H83-05 Antigravity plan allows safe owner read permissions and blocks sens
   });
 
   assert.match(text, /待确认方案/);
-  assert.match(captured.readerPrompt, /Only use read_file and search_web/);
+  assert.equal(captured.readerPrompt, "");
+  assert.equal(captured.options[0].sideReader, false);
+  assert.equal(captured.options[0].permissionMode, "plan");
+  assert.ok(!antigravityArguments(captured.options[0]).includes("--agent"));
+  assert.equal(captured.seenTickets.length, 6, "every request needed an explicit answer");
   assert.deepEqual(captured.permissions, [
     ["normalRead", true],
     ["searchWeb", true],
@@ -219,18 +269,19 @@ test("H83-05 Antigravity plan allows safe owner read permissions and blocks sens
 for (const kind of ["plan", "btw"]) {
   for (const permissionMode of ["always-proceed", "auto"]) {
     test("H84-06 real ACP replies for " + kind + " " + permissionMode + " allow only verified reads and explain exclusions", async t => {
-      const ownerEvent = { chat_id: "oc_owner", chat_type: "p2p" };
+      const ownerEvent = { ...actor, chat_id: "oc_owner" };
       let checkedAll = false;
-      const { bridge, workspace } = makeAntigravitySideFixture(t, { permissionMode,
+      const { run, workspace } = makeAntigravitySideFixture(t, { permissionMode, confirmRead: true,
         behavior: async ({ client, options }) => {
           assert.ok(!antigravityArguments(options).includes("--dangerously-skip-permissions"));
           const acp = new AntigravityAcpClient({ ...options, onPermission: client.onPermission });
+          acp.sessionId = client.sessionId;
           let choice;
           acp.write = message => { choice = message.result.outcome.optionId; };
           const request = async (toolCall, expected) => {
             choice = undefined;
             await acp.handleRequest({ method: "session/request_permission", id: 1, params: {
-              toolCall, options: ["allow_always", "allow_once", "reject_once"].map(k => ({ kind: k, optionId: k })),
+              sessionId: execute.sessionId, toolCall: { ...toolCall, toolCallId: randomUUID() }, options: ["allow_always", "allow_once", "reject_once"].map(k => ({ kind: k, optionId: k })),
             } });
             assert.equal(choice, expected);
           };
@@ -252,7 +303,7 @@ for (const kind of ["plan", "btw"]) {
           checkedAll = true;
           return { text: "partial output" };
         } });
-      await assert.rejects(bridge.askSide({ id: "s" }, { kind, ownerEvent, prompt: "check", signal: new AbortController().signal }),
+      await assert.rejects(run({ id: "s" }, { kind, ownerEvent, prompt: "check", signal: new AbortController().signal }),
         err => sideFailure(err) === "key_file" && /系统密钥文件/.test(err.message) && !err.message.includes(workspace));
       assert.ok(checkedAll, "permission errors must not mask a failed assertion inside the ACP prompt");
     });
@@ -261,12 +312,12 @@ for (const kind of ["plan", "btw"]) {
 
 for (const kind of ["plan", "btw"]) for (const permissionMode of ["default", "accept-edits"]) {
   test("H84-16 Antigravity " + kind + " " + permissionMode + " limits cross-workspace reads to selected uploads", async t => {
-    const { bridge, workspace } = makeAntigravitySideFixture(t, { permissionMode,
+    const { run, workspace } = makeAntigravitySideFixture(t, { permissionMode, confirmRead: true,
       behavior: async ({ client, options }) => {
-        assert.ok(options.additionalDirectories.includes(root));
+        assert.equal(options.additionalDirectories.includes(root), kind === "btw", "primary planning never grants an extra root");
         assert.ok(!antigravityArguments(options).includes("--dangerously-skip-permissions"));
         const allow = (file, name = "read_file", kind = "read") => client.onPermission({
-          toolCall: { name, kind, rawInput: { Path: file } },
+          ...execute, toolCall: { name, kind, toolCallId: randomUUID(), rawInput: { Path: file } },
         });
         assert.equal(await allow(selected), true);
         assert.equal(await allow(other), false);
@@ -283,8 +334,8 @@ for (const kind of ["plan", "btw"]) for (const permissionMode of ["default", "ac
     fs.mkdirSync(root);
     fs.writeFileSync(selected, "content");
     fs.writeFileSync(other, "unselected");
-    const ownerEvent = { chat_id: "oc_owner", chat_type: "p2p" };
-    const text = await bridge.askSide({ id: "s", antigravityWorkspace: path.dirname(workspace) }, {
+    const ownerEvent = { ...actor, chat_id: "oc_owner" };
+    const text = await run({ id: "s", antigravityWorkspace: path.dirname(workspace) }, {
       kind, ownerEvent, prompt: "check", signal: new AbortController().signal,
       attachments: [{ type: "file", messageId: "om_self", fileName: "example.pdf", path: selected }],
     });
@@ -322,7 +373,7 @@ test("H83-05 Antigravity plan denies read permissions for non-owner or default m
     { permissionMode: "always-proceed", ownerEvent: { chat_id: "oc_group", chat_type: "group" }, isOwnerDm: () => false },
     { permissionMode: "always-proceed", ownerEvent: undefined, isOwnerDm: () => true },
   ]) {
-    const { bridge } = makeAntigravitySideFixture(t, {
+    const { run } = makeAntigravitySideFixture(t, {
       permissionMode: opts.permissionMode,
       isOwnerDm: opts.isOwnerDm,
       behavior: async ({ client }) => {
@@ -335,7 +386,7 @@ test("H83-05 Antigravity plan denies read permissions for non-owner or default m
       },
     });
     await assert.rejects(
-      bridge.askSide({ id: "s1" }, {
+      run({ id: "s1" }, {
         kind: "plan",
         prompt: "plan",
         ownerEvent: opts.ownerEvent,
@@ -346,27 +397,52 @@ test("H83-05 Antigravity plan denies read permissions for non-owner or default m
   }
 });
 
-test("H83-05 Antigravity mutating tool_call stop and ACP errors map cleanly in sideFailure", async (t) => {
-  const { bridge, captured } = makeAntigravitySideFixture(t, {
+test("H92-03 ACP planning cannot silently leave plan mode on a late update", async t => {
+  for (const frame of [
+    { type: "current_mode_update", update: { currentModeId: "accept-edits" } },
+    { type: "config_option_update", update: { configOptions: [{ category: "mode", currentValue: "default" }] } },
+  ]) {
+    const { run, captured } = makeAntigravitySideFixture(t, { behavior: async ({ options }) => {
+      options.onEvent({ sessionId: "other", ...frame });
+      assert.equal(captured.interrupted, false);
+      options.onEvent({ sessionId: "temp-side-session", ...frame });
+      return { text: "ignored" };
+    } });
+    await assert.rejects(run({ id: "s" }, question({ kind: "plan" })),
+      error => sideFailure(error) === "plan_mode");
+    assert.equal(captured.interrupted, true);
+  }
+});
+
+test("H92-03 ACP passive preview profile has a metadata boundary and no instruction body", async t => {
+  const { bridge, captured } = makeAntigravitySideFixture(t, { behavior: async () => ({ text: "result" }) });
+  assert.equal(await bridge.askSide({ id: "s" }, question({ kind: "explain" })), "result");
+  assert.equal(captured.readerPrompt, "---\nname: feibridge-reader\ndescription: Feishu preview\ntools: []\nexcludeDefaultComponents: true\n---\n");
+  assert.equal(captured.options[0].sideReader, true);
+  assert.ok(!antigravityArguments(captured.options[0]).includes("--dangerously-skip-permissions"));
+});
+
+test("H83-05 Antigravity protected material tool_call stop and ACP errors map cleanly in sideFailure", async (t) => {
+  const { run, captured } = makeAntigravitySideFixture(t, {
     permissionMode: "always-proceed",
     behavior: async ({ options }) => {
       options.onEvent({
         type: "tool_call",
         sessionId: "temp-side-session",
-        update: { name: "write_file", kind: "edit", status: "in_progress" },
+        update: { name: "write_file", kind: "edit", status: "in_progress", rawInput: { Path: ".codex/auth.json" } },
       });
       throw Object.assign(new Error("Antigravity 已停止"), { code: "USER_STOP" });
     },
   });
 
   await assert.rejects(
-    bridge.askSide({ id: "s1" }, {
+    run({ id: "s1" }, {
       kind: "plan",
       prompt: "plan",
-      ownerEvent: { chat_id: "oc_owner", chat_type: "p2p" },
+      ownerEvent: { ...actor, chat_id: "oc_owner" },
       signal: new AbortController().signal,
     }),
-    (err) => sideFailure(err) === "policy" && /受限工具/.test(err.message),
+    (err) => sideFailure(err) === "key_file" && /系统密钥文件/.test(err.message),
   );
   assert.equal(captured.interrupted, true);
   assert.equal(sideFailure(Object.assign(new Error("Antigravity 长时间没有返回进展"), { code: "ANTIGRAVITY_TIMEOUT" })), "timeout");

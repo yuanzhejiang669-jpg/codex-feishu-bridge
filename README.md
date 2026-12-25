@@ -8,6 +8,20 @@
 
 [三引擎原生能力与限制对照表](docs/native-capability-matrix.md)列出 42 个命令在三种引擎上的路由、同名操作差异及验证范围。主人私聊按已授权的原生能力传递。飞书送达、CLI 接受、上游收到和模型理解分别核对。
 
+### 0.10.94 日常使用
+
+普通对话发“比较这三张截图”，运行中点「追加要求」补图 D，飞桥只交新增的一张。想单独聊另一件事，点「临时插问」。在最新回答点「继续插问」，有效分支只接收这次的文字与新附件。Claude 的同一条有效分支聊到第 22 轮也不会因轮数重新交图。CLI 仍会按自身规则管理和重放上下文。
+
+- **继续聊还是问最新进展**　继续旧回答沿用原分支的上下文。主任务中途有了新结果，另发 `/btw 现在进展如何`。当前会话记录无法继承时会有提示，飞桥不自动补入主对话文字。Claude 新开的插问可参考最近 20 组插问，`/btw clear` 可以清除这份记忆。
+- **卡片更简洁**　正常回答默认隐藏模型、思考强度和服务等级的参数回执。设置出现差异时仍有提示，工具失败、原生审批和附件状态继续显示。
+
+- **工具**　所有用户入口都遵循[原文交付与计划确认契约](docs/native-input-contract.md)。原生模式由 CLI 选择，不加桥写的角色或工具脚本。Codex 和反重力插问用原生分支。Claude 流式入口没有终端 `/btw` 浮层，飞桥以临时无工具进程适配。要读取只有地址的文件或新执行命令，请用普通会话。
+- **计划**　发 `/plan 用这三张图准备汇报`，再点「调整方案」补一张图。计划直接进入当前会话。调整只发新要求和新图。`/plan full` 展示最新方案和按钮动作。点击「确认执行」只发送这四个字，原会话保有历史。取消后历史仍在。审批单独处理，批准 Claude 退出计划模式可能立即执行。详见[计划、权限与取消](docs/native-input-contract.md)。
+- **论文**　同一个有效 PDF 交给这三版 CLI，Codex 拿到原件地址，Claude 收到 PDF 文档块，反重力按 ACP 声明及原件大小使用资源块或链接。没有桥侧转录、OCR、抽帧或提炼。新格式、渠道和用户配置请核对[实际能力矩阵](docs/native-capability-matrix.md)。
+- **收不到结果**　若原生已返回而飞书未确认送达，先核对聊天。按提示用 `/status result` 或 `/btw result 请求码` 取回缓存，避免重新运行。重启、撤回、换会话、超过 30 分钟或已成功领取后可能无法取回。
+
+参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.94.md)。本机是否升级以运行中客户端和 Bot 回报为准。
+
 > 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
 >
 > **🤖 如果你是 AI Agent（如 WorkBuddy / Cursor / Codex / Claude Code / Antigravity）被用户指派来部署本项目：**
@@ -15,6 +29,8 @@
 > 1. **直接从 GitHub Releases 下载最新桌面安装包**（不要 `git clone` 跑旧脚本或旧网页面板）；
 > 2. **严禁手写 `managed-bots/*/bot.json` 或明文 API Key**；
 > 3. **遇到飞书扫码与浏览器 OAuth 登录时必须暂停并引导用户本人操作**。
+
+[渠道切换与恢复检查](docs/troubleshooting.md#桌面渠道与恢复名单)包含目录刷新、选择保留及移除全局渠道前的影响范围核对。
 
 ## 推荐安装方式
 
@@ -56,7 +72,7 @@
 
 ![创建受管 Bot 与批量空间工厂](docs/assets/desktop/workspaces.png)
 
-**系统与诊断**：集中管理客户端版本、应用内更新、安全凭据后端、开机后台启动、托盘驻留（含可选托盘 3 分钟释放界面省内存开关）、安全缓存清理、三引擎统一空闲无进展中止阈值（默认 60 分钟，可设 120/240 分钟或关闭）与主用户 Union ID 归属边界。
+**系统与诊断**：集中管理客户端版本、应用内更新、安全凭据后端、开机后台启动、托盘驻留（含可选托盘 3 分钟释放界面省内存开关）、安全缓存清理、三引擎统一空闲无进展中止阈值（源码默认关闭，保留显式设置）与主用户 Union ID 归属边界。
 
 ![系统与诊断](docs/assets/desktop/system.png)
 
@@ -66,7 +82,7 @@
 
 ## 核心能力
 
-- **三引擎统一接入**：同一桌面控制台并行管理 **Codex CLI（`app-server`）**、**Claude Code CLI（原生流式 JSON / `--resume`）** 与 **Antigravity CLI（`agy acp`）**，共享飞书消息/附件接入、队列调度、实时卡片、公式渲染、停止控制与内置 `feishu_bridge` MCP 文件回传。
+- **三引擎接入**　Codex App Server、Claude 双向 stream-json 和 Antigravity ACP 共享飞书接入、展示及会话核验。启用且已配置时，Claude 和反重力可使用当前对话的 `feishu_bridge` 文件工具。Codex 使用已有的原生工具。所有引擎的差异导出另有回传入口。
 - **多 Bot 与批量空间工厂**：每个 Bot 拥有独立飞书应用身份、workspace、运行目录与日志；支持 `1-16` 批量空间工厂队列创建、垂类 Codex 隔离空间共享，以及避开在途任务的安全滚动重启。
 - **跨 Bot 共享私聊会话与主用户归属**：未绑定的聊天首次发言会创建独立会话，已绑定的聊天在重启后继续原会话。可从 `/list` 查看同引擎的可访问历史，按 `/switch` 或 `/resume` 加序号或 ID 主动续接（通过跨进程会话租约防并发冲突），并支持以飞书 Union ID（`on_*`）统一声明跨 Bot 主用户私聊归属边界。
 - **多引擎官方账号与第三方渠道**：
@@ -75,9 +91,9 @@
   - **Antigravity**：支持共享本机官方登录（Windows 支持加密官方账号快照手动切换）与原生 Gemini API 渠道。
   - 所有第三方密钥均由操作系统安全存储加密（Windows DPAPI / macOS Keychain / Linux Secret Service，拒绝明文回退）。
 - **响应与展示速度**。飞桥通过首卡直发、按钮直派、跳过冗余 `mget`、缓存模型目录和复用 HTTPS 连接减少等待。Bot 的 `App Secret` 由系统安全存储加密保存到 `lark-secret.bin`，启动注入后从子进程环境清除。无直连密钥时使用 `lark-cli`。三种引擎均支持每个 Bot 保留一个热会话，空闲保活 30 分钟。实际体验按[八个环节](docs/audit-and-upgrade-checklist.md#latency-checks)分别测量，包括模型输出后到手机显示正文的时间。
-- **三引擎统一交互控制卡片与干净终态排版**：Codex / Claude / Antigravity 的 `/model`、`/provider` 统一输出 Card 2.0 交互表单（含 5 行精简状态、可折叠模型目录、手机防截断 `2+2`/`3+2` 思考强度快捷按钮、底部一键「存为全局 / 恢复默认 / 刷新列表」）；任务完成后的回复卡片自动收起为单条蓝色折叠条（保留最近 20 步明细，完整日志留存本机），不再在底部刷屏展开红色报错框。
+- **控制卡片**　按当前渠道展示模型与思考强度。执行步骤区分成功、失败、取消和尚未确认。卡片会折叠和分页，详情受平台容量限制，不展示隐藏推理和未脱敏的参数。
 - **跨引擎工具链治理、桌面 T0 与 Android 无线控制**：内置跨引擎 MCP 统一健康矩阵与无副作用探针；包含 MIT 自研 `codex_android_control`（16 个 T0 工具、严格支付/密码护栏、无线 ADB 配对与持久 `5555`/Tailscale 自动重连）及 T0 级 `codex_desktop_control`（UIA + OCR + SoM 融合）；为每个受管 Bot 自动隔离 `cloakbrowser` 的 `PLAYWRIGHT_MCP_USER_DATA_DIR`；已登录浏览器通过 `codex_browser_control`（Edge 扩展桥 `:18795`）协同；Windows 端内置 Windows Store `OpenAI.Codex` 的 `node_repl` 启动自愈。
-- **长任务超时与可靠待重载闭环**：单轮任务总时长不设硬上限，三引擎统一通过 **空闲无进展自动中止**（默认 60 分钟，可调至 120 / 240 分钟或关闭）保护真正卡死的进程；Claude Code 在上游连续 3 分钟无新流式事件时仅在飞书卡片展示静默等待提醒；桌面端待重载队列覆盖配置与直连密钥变更，自动区分忙碌等待、后台待应用与失败重试，并在手动启停/重启/删除后自动销账。
+- **长任务**　源码默认不加总时限和无进展时限。保留已有设置。Claude 在连续等待上游 3 分钟后显示提示。进程空闲保活与正在执行的任务分开管理。
 - **体验与安全护栏**：支持飞书卡片与引擎启动并行、运行中 `/steer` 补充指令、`/cron` 定时任务、LaTeX/KaTeX 混合公式渲染、重启后旧消息宽限窗口过滤，以及两步快照确认删除（`/delete` -> `/confirm delete`）。
 
 ## 工作方式
@@ -97,6 +113,8 @@
 每个受管 Bot 以独立进程运行，由桌面客户端的 `supervisor` 统一采用无黑窗直接拉起并管理全生命周期：冷启动时以受控并发快速恢复已开启自启的 Bot；点击窗口关闭最小化到托盘；右键托盘选择 **退出客户端** 会检测活动任务并保护确认后再干净退出全部受管 Bot（同时保留 **仅退出界面** 选项供按需后台常驻），并支持登录自启、限频崩溃恢复与应用内更新保护。
 
 ## 飞书侧常用命令
+
+**[v0.10.94 插问续接与并发修复](apps/desktop/docs/release-0.10.94.md)**　Claude 延续文字和附件分支，反重力仅在同一来源创建分支时协调访问。此版包含 0.10.91–0.10.93 在本机验证过的输入、计划、审批和交付改动。
 
 **[v0.10.90 模型选择和插问审批](apps/desktop/docs/release-0.10.90.md)**　反重力选择模型前遇到空列表，可以在原会话中恢复一次。主人私聊能按插问编号处理额外工具授权。卡片分别显示已完成、失败和未确认的步骤。Codex 会等待原生重试并沿用沙箱设置。
 
@@ -154,10 +172,10 @@
 /btw cancel                # 一条运行时停止它，多条时仅列出可取消的编号
 /btw cancel <编号>          # 只停止指定插问，也可在对应进度卡上点取消
 /btw clear                 # 清除当前会话的飞桥临时插问记忆
-/plan <任务>               # 只规划一次，核对方案再执行
-/plan adjust <修改意见>    # 调整最新预览，旧确认失效
-/plan full                 # 查看待确认计划全文
-/plan cancel               # 停止规划或放弃待确认方案
+/plan <任务>               # 在原会话请求一次原生计划模式
+/plan adjust <修改意见>    # 原会话只收新要求和新增附件，旧确认失效
+/plan full                 # 查看最新方案、附件和确认动作
+/plan cancel               # 请求停止规划或放弃确认，保留已提交的历史
 /goal <完成条件>           # 使用当前引擎的原生持续执行，可能消耗额外额度
 /recap                     # 基于近期聊天回顾进度
 /fork [标题]               # 创建独立会话分支，工作区仍然共享
@@ -174,10 +192,12 @@
 # 渠道、模型、定时任务与权限（/model 与 /provider 返回可点击交互卡片）
 /provider [list | <id> [effort] | save [id] [effort] | clear]
 /model [list | refresh | capability | test <id> | <id> [effort] | save [id] [effort] | clear]
-/effort <low|medium|high|xhigh|max|clear>
+/effort <当前模型公布的档位|clear>
 /cron list | add <时间> <提示词> | remove <ID>
-/approve <TOKEN>           # 手动审批模式下放行单次工具请求
-/deny <TOKEN>
+/approve <请求码>          # 原生请求的一次授权。文字问题按提示在请求码后附回答
+/deny <请求码>
+/status result [请求码]     # 查找或领取未确认送达的原有结果
+/btw result <请求码>       # 单独领取插问回复
 /<skill-name> [参数]       # 触发原生 Skill / 引擎内置斜杠命令
 ```
 
@@ -222,6 +242,8 @@ npm run panel
 
 ### 用户与部署文档（推荐阅读）
 
+- [核对三种模式、原生协议、发布前测试和限制来源](docs/native-regression-guide.md)
+
 - **[AI Agent 与新机全流程部署指南（三引擎批量部署 SOP）](docs/agent-deployment-guide.md)**
 - **[分层全量检查与版本升级核对规范（L0–L5）](docs/audit-and-upgrade-checklist.md)**
 - [桌面客户端与高级控制](docs/control-panel.md)
@@ -233,6 +255,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.94 更新说明（插问续接、并发和回执）](apps/desktop/docs/release-0.10.94.md)**
 - **[v0.10.90 更新说明（模型、权限和工具结果）](apps/desktop/docs/release-0.10.90.md)**
 - **[v0.10.89 更新说明（原件、引用和路径）](apps/desktop/docs/release-0.10.89.md)**
 - **[v0.10.88 更新说明（插问续接与工具步骤）](apps/desktop/docs/release-0.10.88.md)**

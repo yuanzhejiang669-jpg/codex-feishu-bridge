@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { safeJson } from "./errors.mjs";
-import { redactSecrets } from "./secret-values.mjs";
+import { diagnosticField, redactDiagnostics } from "./secret-values.mjs";
 
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_BACKUPS = 3;
@@ -18,8 +18,8 @@ export function createLogger(logPath, options = {}) {
   return function log(level, message, meta = undefined) {
     const line = meta === undefined
       ? `${nowIso()} ${level} ${message}`
-      : `${nowIso()} ${level} ${message} ${safeJson(meta)}`;
-    const output = `${redactSecrets(line)}\n`;
+      : `${nowIso()} ${level} ${message} ${safeJson(meta, diagnosticField)}`;
+    const output = `${redactDiagnostics(line)}\n`;
     const outputBytes = Buffer.byteLength(output, "utf8");
     if (maxBytes > 0 && currentBytes > 0 && currentBytes + outputBytes > maxBytes) {
       rotateLogFiles(logPath, maxBackups);

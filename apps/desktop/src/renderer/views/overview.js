@@ -26,14 +26,13 @@ export function renderOverview(container, actions = {}) {
   const claudeBots = metrics.byEngine.claude;
   const agyBots = metrics.byEngine.antigravity;
 
-  const authRateClass = metrics.fullAuthCount < metrics.totalCount ? "text-warn" : "";
   const mcpClass = metrics.mcpSummary.unhealthyCount > 0 ? "text-danger" : "";
 
   const codexRuntime = state.codex || {};
   const claudeRuntime = state.claude || {};
   const agyRuntime = state.antigravity || {};
-  const agyFullAuth = agyBots.every((b) => (b.antigravity?.permissionMode || "always-proceed") === "always-proceed");
-  const claudeFullAuth = claudeBots.every((b) => (b.claude?.permissionMode || "bypassPermissions") === "bypassPermissions");
+  const agyFullAuth = agyBots.length > 0 && agyBots.every((b) => b.antigravity?.permissionMode === "always-proceed");
+  const claudeFullAuth = claudeBots.length > 0 && claudeBots.every((b) => b.claude?.permissionMode === "bypassPermissions");
 
   const codexProviderText = state.providerCatalog?.selectedId
     ? `${state.providerCatalog.selectedId} (${state.providerCatalog.selectedModel || "默认"})`
@@ -56,9 +55,9 @@ export function renderOverview(container, actions = {}) {
         <span class="kpi-meta">空闲 ${metrics.idleOnlineCount} 个 · 支持安全滚动重启</span>
       </div>
       <div class="card kpi-card">
-        <span class="kpi-label">默认完全授权一致率</span>
-        <span class="kpi-value ${authRateClass}">${metrics.fullAuthCount} / ${metrics.totalCount}</span>
-        <span class="kpi-meta">${metrics.nonFullAuthBots.length ? `${metrics.nonFullAuthBots.length} 个 Bot 仍需逐次审批` : "全部已对齐默认完全授权"}</span>
+        <span class="kpi-label">明确配置主进程完全授权</span>
+        <span class="kpi-value">${metrics.fullAuthCount} / ${metrics.totalCount}</span>
+        <span class="kpi-meta">仅统计 Bot 明确保存的授权模式，实际权限以原生端为准</span>
       </div>
       <div class="card kpi-card">
         <span class="kpi-label">工具链与 MCP 健康</span>
@@ -79,7 +78,7 @@ export function renderOverview(container, actions = {}) {
           <span class="engine-meta-k">当前渠道</span>
           <span class="engine-meta-v" title="${escapeHtml(codexProviderText)}">${escapeHtml(codexProviderText)}</span>
           <span class="engine-meta-k">授权策略</span>
-          <span class="engine-meta-v text-ok">完全授权 (never / full)</span>
+          <span class="engine-meta-v">沿用 CLI 配置与启动参数</span>
           <span class="engine-meta-k">MCP / Skills</span>
           <span class="engine-meta-v">${activeMcpCount(state.capabilities?.mcpServers)} 活跃 MCP · ${(state.capabilities?.skills || []).length} Skills</span>
         </div>
@@ -96,7 +95,7 @@ export function renderOverview(container, actions = {}) {
           <span class="engine-meta-k">渠道配置</span>
           <span class="engine-meta-v">${claudeProviderCount} 个已保存渠道</span>
           <span class="engine-meta-k">授权策略</span>
-          <span class="engine-meta-v ${claudeFullAuth ? "text-ok" : "text-warn"}">${claudeFullAuth ? "完全授权 (bypassPermissions)" : "存在手动审批 Bot"}</span>
+          <span class="engine-meta-v">${claudeFullAuth ? "完全授权 (bypassPermissions)" : "按 Bot 与原生设置"}</span>
           <span class="engine-meta-k">MCP / Skills</span>
           <span class="engine-meta-v">${activeMcpCount(state.claudeCapabilities?.mcpServers)} 活跃 MCP · ${(state.claudeCapabilities?.skills || []).length} Skills</span>
         </div>
@@ -113,7 +112,7 @@ export function renderOverview(container, actions = {}) {
           <span class="engine-meta-k">账号 / 渠道</span>
           <span class="engine-meta-v" title="${escapeHtml(agyActiveAccount)}">${escapeHtml(agyActiveAccount)} · ${agyProviderCount} 渠道</span>
           <span class="engine-meta-k">授权策略</span>
-          <span class="engine-meta-v ${agyFullAuth ? "text-ok" : "text-warn"}">${agyFullAuth ? "完全授权 (always-proceed)" : "存在需审批 Bot"}</span>
+          <span class="engine-meta-v">${agyFullAuth ? "完全授权 (always-proceed)" : "按 Bot 与原生设置"}</span>
           <span class="engine-meta-k">MCP / Skills</span>
           <span class="engine-meta-v">${activeMcpCount(state.antigravityCapabilities?.mcpServers)} 活跃 MCP · ${(state.antigravityCapabilities?.skills || []).length} Skills</span>
         </div>

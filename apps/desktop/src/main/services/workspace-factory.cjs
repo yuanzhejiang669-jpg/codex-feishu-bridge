@@ -1,4 +1,4 @@
-const crypto = require("node:crypto");
+const { writeAtomicFile: atomicWrite } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const TOML = require("smol-toml");
@@ -13,13 +13,6 @@ const NAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$/;
 
 function queuePath(dataRoot) {
   return path.join(dataRoot, "workspace-factory.json");
-}
-
-function atomicWrite(destination, text) {
-  const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
-  fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.writeFileSync(temporary, text, "utf8");
-  fs.renameSync(temporary, destination);
 }
 
 function readQueue(dataRoot) {
@@ -184,8 +177,7 @@ function createWorkspaceFactoryQueue(raw, options) {
       atomicWrite(configPath, `${TOML.stringify({
         model: preview.factory.model,
         model_provider: preview.factory.providerId,
-        model_reasoning_effort: preview.factory.reasoningPlan.effectiveEffort,
-        service_tier: "standard",
+        ...(preview.factory.reasoning ? { model_reasoning_effort: preview.factory.reasoning } : {}),
         model_providers: { [preview.factory.providerId]: provider.definition },
       }).trim()}\n`);
     }
@@ -222,7 +214,7 @@ function createWorkspaceFactoryQueue(raw, options) {
     atomicWrite(queueFile, `${JSON.stringify(state, null, 2)}\n`);
     return state;
   } catch (error) {
-    fs.rmSync(queueFile, { force: true });
+    // The queue is the last atomic write. A failed replacement still belongs to the previous batch.
     if (!configExisted) fs.rmSync(configPath, { force: true });
     if (!agentsTargetExisted) fs.rmSync(preview.factory.agentsTarget, { force: true });
     if (!codexHomeExisted) {

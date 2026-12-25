@@ -468,7 +468,6 @@ test('Claude warm idle pool reuses persistent stream-json client, updates feishu
   const storeA = makeStore(0);
   const storeB = makeStore(1);
   const spawnedClients = [];
-  const nativeSessionId = crypto.randomUUID();
 
   const bridgeA = createClaudeBridge({
     config: configs[0],
@@ -486,7 +485,8 @@ test('Claude warm idle pool reuses persistent stream-json client, updates feishu
         spawnProcess: () => makeClaudePersistentChild((msg, child) => {
           if (msg.type !== 'user') return;
           const text = msg.message?.content?.[0]?.text || '';
-          child.send({ type: 'system', subtype: 'init', session_id: nativeSessionId, model: 'claude-opus-5-5', claude_code_version: '2.1.331', permissionMode: 'bypassPermissions' });
+          assert.ok(msg.session_id);
+          child.send({ type: 'system', subtype: 'init', session_id: msg.session_id, model: 'claude-opus-5-5', claude_code_version: '2.1.331', permissionMode: 'bypassPermissions' });
           child.send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: `CLD:${text}` } } });
           child.send({ type: 'result', is_error: false, result: `CLD:${text}`, user_message_uuids: [msg.uuid], usage: { input_tokens: 10, output_tokens: 5 } });
         }),

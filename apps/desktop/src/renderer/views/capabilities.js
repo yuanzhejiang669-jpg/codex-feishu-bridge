@@ -32,12 +32,14 @@ function buildFallbackMatrix(state) {
       });
     }
     const item = byName.get(name);
+    item.perEngine ??= [];
+    item.perEngine.push({ engine, status: disabled ? "disabled" : commandAvailable === false ? "error" : "ok", detail });
     if (!item.engines.includes(engine)) item.engines.push(engine);
     if (!disabled) {
       item.disabled = false;
       item.active = true;
     }
-    if (commandAvailable === false) {
+    if (!disabled && commandAvailable === false) {
       item.commandAvailable = false;
       item.status = "error";
       item.detail = detail || "可执行命令未找到";
@@ -45,21 +47,21 @@ function buildFallbackMatrix(state) {
   };
   for (const s of state?.capabilities?.mcpServers || []) {
     add(s.name, "codex", {
-      disabled: false,
+      disabled: s.disabled === true,
       commandAvailable: s.commandAvailable,
       detail: s.commandAvailable === false ? `命令不可达：${s.command}` : (s.command || "已配置"),
     });
   }
   for (const s of state?.claudeCapabilities?.mcpServers || []) {
-    add(s.name, "claude", { disabled: s.disabled === true, detail: s.disabled ? "已禁用" : (s.command || s.url || "已配置") });
+    add(s.name, "claude", { disabled: s.disabled === true, commandAvailable: s.commandAvailable, detail: s.disabled ? "已禁用" : (s.command || s.url || "已配置") });
   }
   for (const s of state?.antigravityCapabilities?.mcpServers || []) {
-    add(s.name, "antigravity", { disabled: s.disabled === true, detail: s.disabled ? "已禁用" : (s.command || s.url || "已配置") });
+    add(s.name, "antigravity", { disabled: s.disabled === true, commandAvailable: s.commandAvailable, detail: s.disabled ? "已禁用" : (s.command || s.url || "已配置") });
   }
   return [...byName.values()].map((item) => ({
     ...item,
     status: item.disabled ? "disabled" : item.status,
-    detail: item.disabled ? "已在配置中标记 disabled: true（不计入活跃）" : (item.detail || "已配置（点击上方运行实时探针）"),
+    detail: item.disabled ? "配置已禁用，不计入启用的 MCP" : item.perEngine.map(x => x.engine + " " + (x.status === "disabled" ? "已禁用" : x.detail || "已配置")).join(" · "),
   }));
 }
 
@@ -107,11 +109,15 @@ function renderMatrixTab(state, mcpHealth, probing) {
             ${servers.map((server) => {
               const isDisabled = server.disabled === true || server.status === "disabled";
               const pillClass = isDisabled ? "pill-neutral" : server.status === "ok" ? "pill-ok" : server.status === "warn" ? "pill-warn" : "pill-danger";
-              const pillText = isDisabled ? "已禁用（不计入活跃）" : server.status === "ok" ? "正常" : server.status === "warn" ? "警告" : "异常";
+              const pillText = isDisabled ? "已禁用（不计入活跃）" : server.status === "ok" ? (mcpHealth?.checkedAt ? "检查通过" : "已配置") : server.status === "warn" ? "警告" : "异常";
               return `
                 <tr class="${isDisabled ? "row-disabled" : ""}">
                   <td class="mono">${escapeHtml(server.name)}</td>
-                  <td>${(server.engines || []).map((eng) => `<span class="pill ${eng === "claude" ? "pill-claude" : eng === "antigravity" ? "pill-agy" : "pill-codex"}">${escapeHtml(eng)}</span>`).join(" ")}</td>
+                  <td>${(server.engines || []).map((eng) => {
+                    const status = server.perEngine?.find(s => s.engine === eng)?.status;
+                    const suffix = { disabled: " 已禁用", error: " 异常", warn: " 警告" }[status] || "";
+                    return `<span class="pill ${eng === "claude" ? "pill-claude" : eng === "antigravity" ? "pill-agy" : "pill-codex"}">${escapeHtml(eng + suffix)}</span>`;
+                  }).join(" ")}</td>
                   <td><span class="pill ${pillClass}">${pillText}</span></td>
                   <td title="${escapeHtml(server.detail || "")}">${escapeHtml(server.detail || "")}</td>
                 </tr>
@@ -176,7 +182,7 @@ function renderCodexCapabilitiesTab(state) {
               <div class="item-main">
                 <div class="item-title">
                   <span class="mono">${escapeHtml(s.name)}</span>
-                  <span class="pill ${s.commandAvailable === false ? "pill-danger" : "pill-ok"}">${s.commandAvailable === false ? "命令缺失" : "配置可用"}</span>
+                  <span class="pill ${s.disabled ? "pill-neutral" : s.commandAvailable === false ? "pill-danger" : "pill-ok"}">${s.disabled ? "已禁用" : s.commandAvailable === false ? "命令缺失" : "已配置"}</span>
                 </div>
                 <div class="item-sub mono">${escapeHtml(s.command || s.configSection || "")}</div>
               </div>

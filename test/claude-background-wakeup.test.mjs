@@ -105,7 +105,6 @@ test('v0.10.39: Claude backgroundSessions keeps live process alive past warm TTL
     resetSession: (chatId, title, ctx = { ...ownerCtx, chatId }) => rawStore.resetSession(chatId, title, ctx),
   };
 
-  const nativeSessionId = crypto.randomUUID();
   const sent = [];
   const children = [];
   const bridge = createClaudeBridge({
@@ -126,7 +125,8 @@ test('v0.10.39: Claude backgroundSessions keeps live process alive past warm TTL
         const child = makeClaudeChild((msg, c) => {
           if (msg.type !== 'user') return;
           const text = msg.message?.content?.[0]?.text || '';
-          c.send({ type: 'system', subtype: 'init', session_id: nativeSessionId, model: 'claude-opus-5-5', permissionMode: 'bypassPermissions' });
+          assert.ok(msg.session_id);
+          c.send({ type: 'system', subtype: 'init', session_id: msg.session_id, model: 'claude-opus-5-5', permissionMode: 'bypassPermissions' });
           if (text.includes('start')) {
             c.send({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'bg-exp4', task_type: 'local_bash', description: 'semisup.py' }] });
             c.send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Waiting for Exp 4.' } } });
@@ -196,7 +196,6 @@ test('v0.10.39: stopBackground stops active Claude background session cleanly an
 
   const session = { id: 's-stop', title: 'S', engine: 'claude', messages: [], claudeSessionId: '' };
   const chat = { currentSessionId: 's-stop', sessions: [session] };
-  const nativeSessionId = crypto.randomUUID();
   const bridge = createClaudeBridge({
     config: { larkProfile: 'claude-1', claudeHome: root, workspace: root, stateDir: root, claudeBotConfig: botConfig, claudeProviderCatalog: catalog, claudeProviderId: 'p1', claudeCli: { command: 'claude' }, disableMcp: true, claudeIdleTtlMs: 30_000 },
     getSession: () => session,
@@ -213,7 +212,8 @@ test('v0.10.39: stopBackground stops active Claude background session cleanly an
       ...opts,
       spawnProcess: () => makeClaudeChild((msg, c) => {
         if (msg.type === 'user') {
-          c.send({ type: 'system', subtype: 'init', session_id: nativeSessionId, model: 'claude-opus-5-5' });
+          assert.ok(msg.session_id);
+          c.send({ type: 'system', subtype: 'init', session_id: msg.session_id, model: 'claude-opus-5-5' });
           c.send({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'bg-1', task_type: 'local_bash', description: 'wait' }] });
           c.send({ type: 'result', is_error: false, result: 'waiting', user_message_uuids: [msg.uuid] });
         }

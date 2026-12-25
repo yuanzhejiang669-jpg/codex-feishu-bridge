@@ -20,11 +20,11 @@ larkProfile = ""
 If WScript.Arguments.Count > 2 Then
   larkProfile = WScript.Arguments(2)
 End If
-codexTimeoutSeconds = "0"
+codexTimeoutSeconds = "inherit"
 If WScript.Arguments.Count > 3 Then
   codexTimeoutSeconds = WScript.Arguments(3)
 End If
-codexIdleTimeoutSeconds = "3600"
+codexIdleTimeoutSeconds = "inherit"
 If WScript.Arguments.Count > 4 Then
   codexIdleTimeoutSeconds = WScript.Arguments(4)
 End If
@@ -59,8 +59,24 @@ End If
 If larkProfile <> "" Then
   command = command & " -LarkProfile " & Quote(larkProfile)
 End If
-command = command & " -CodexTimeoutSeconds " & Quote(codexTimeoutSeconds)
-command = command & " -CodexIdleTimeoutSeconds " & Quote(codexIdleTimeoutSeconds)
+If codexTimeoutSeconds <> "inherit" Then command = command & " -CodexTimeoutSeconds " & Quote(codexTimeoutSeconds)
+If codexIdleTimeoutSeconds <> "inherit" Then command = command & " -CodexIdleTimeoutSeconds " & Quote(codexIdleTimeoutSeconds)
+If WScript.Arguments.Count > 9 Then
+  If WScript.Arguments(9) <> "" Then command = command & " -Sandbox " & Quote(WScript.Arguments(9))
+End If
+If WScript.Arguments.Count > 10 Then
+  If WScript.Arguments(10) <> "" Then command = command & " -RunMode " & Quote(WScript.Arguments(10))
+End If
+If WScript.Arguments.Count > 11 Then
+  If WScript.Arguments(11) <> "" Then command = command & " -Reasoning " & Quote(WScript.Arguments(11))
+End If
+If WScript.Arguments.Count > 12 Then
+  If WScript.Arguments(12) <> "inherit" Then command = command & " -MaxConcurrent " & Quote(WScript.Arguments(12))
+End If
+If WScript.Arguments.Count > 13 Then
+  If WScript.Arguments(13) = "off" Then command = command & " -DisableMcp"
+  If WScript.Arguments(13) = "on" Then command = command & " -EnableMcp"
+End If
 command = command & " -WatchdogTimeoutSeconds " & Quote(watchdogTimeoutSeconds)
 command = command & " -EventKeys " & Quote(eventKeys)
 

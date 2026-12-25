@@ -1,11 +1,12 @@
+import { scheduleTimeout, cancelTimeout } from "../runtime/duration-timer.mjs";
 export function createAppServerPool({
   createClient,
   maxSize = 1,
   idleTtlMs = 30 * 60_000,
   log = () => {},
   now = () => Date.now(),
-  setTimer = setTimeout,
-  clearTimer = clearTimeout,
+  setTimer = scheduleTimeout,
+  clearTimer = cancelTimeout,
 } = {}) {
   if (typeof createClient !== "function") {
     throw new Error("App-server pool requires createClient");
@@ -117,7 +118,11 @@ export function createAppServerPool({
       async release({ discard = false, reason = "" } = {}) {
         if (released) return;
         released = true;
-        if (discard || entry.client?.closed || closed || ttlMs === 0) {
+        // An open-ended active pool need not keep every process from a
+        // burst warm. Only retire extra idle clients after the last task.
+        const surplusIdle = !Number.isFinite(capacity) &&
+          [...entries].some(other => other !== entry && !other.busy && !other.stopping && !other.client?.closed);
+        if (discard || entry.client?.closed || closed || ttlMs === 0 || surplusIdle) {
           await stopEntry(entry, reason || (discard ? "discarded" : "released"));
           dispatchWaiters();
           return;
@@ -191,7 +196,7 @@ export function createAppServerPool({
   }
 
   function retireMismatchedIdle(options) {
-    if (entries.size < capacity) return null;
+    if (Number.isFinite(capacity) && entries.size < capacity) return null;
     for (const entry of entries) {
       if (!entry.busy && !entry.stopping && entry.identity !== identityFor(options)) {
         return stopEntry(entry, "configuration-identity-changed");
@@ -220,7 +225,7 @@ export function createAppServerPool({
       idle: entries.size - busy,
       initialized,
       waiting: waiters.length,
-      maxSize: capacity,
+      maxSize: Number.isFinite(capacity) ? capacity : "unlimited",
       idleTtlMs: ttlMs,
     };
   }

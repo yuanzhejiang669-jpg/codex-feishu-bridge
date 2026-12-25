@@ -175,7 +175,7 @@ test('Claude client ignores placeholder 0 in message_start, reads real assistant
   assert.match(replies.at(-1), /渠道实时核验：`claude-fable-5-2` 在 `dukouai` 实时目录中可见（共 2 个模型）/);
 });
 
-test('Antigravity /model capability probes live and /compact records lastCompactedAt on card footer', async (t) => {
+test('Antigravity /model capability probes live and /compact needs evidence before reporting completion', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cfb-v01018-agy-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const dataRoot = path.join(root, 'data');
@@ -266,13 +266,13 @@ test('Antigravity /model capability probes live and /compact records lastCompact
   assert.match(replies.at(-1), /来源：实时只读探针/);
   assert.match(replies.at(-1), /支持档位：`low`、`medium`、`high`/);
 
-  // Native /compact run updates session.lastCompactedAt + card footer
+  // This stub has no compact checkpoint. Keep the last known value.
   const state = helpers.createRunState(session, { ...evt, content: '/compact' }, '/compact');
   await bridge.run({ ...evt, content: '/compact' }, session, state, async () => {});
-  assert.equal(typeof session.lastCompactedAt, 'number');
+  assert.equal(session.lastCompactedAt, null);
   assert.equal(state.meta.compactedAt, session.lastCompactedAt);
   const rendered = JSON.stringify(helpers.renderRunCard(state));
-  assert.match(rendered, /上次压缩/);
+  assert.match(rendered, /已提交压缩请求，未确认完成/);
   assert.doesNotMatch(rendered, /未压缩/);
 });
 

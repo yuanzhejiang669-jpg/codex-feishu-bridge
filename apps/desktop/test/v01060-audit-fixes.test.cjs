@@ -67,7 +67,7 @@ test("v0.10.60 (P1): desktop bot-config-editor and reasoning-effort accept ultra
 
   const ultraPlan = resolveReasoningSelection({ provider: "openai", model: "gpt-6.3-astra", effort: "ultra" });
   assert.equal(ultraPlan.effectiveEffort, "ultra");
-  assert.equal(ultraPlan.upstreamValue, "ultra");
+  assert.equal(ultraPlan.upstreamValue, "", "server value is unconfirmed");
 
   const persistentPlan = resolveReasoningSelection({ provider: "openai", model: "gpt-6.3-astra", effort: "persistent" });
   assert.equal(persistentPlan.effectiveEffort, "persistent");

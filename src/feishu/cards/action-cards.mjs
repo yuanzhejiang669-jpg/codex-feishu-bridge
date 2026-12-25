@@ -1,11 +1,12 @@
 import { idempotencyKey, markdownElements, noteMd, sliceSafeUtf16, truncateCardTextByBytes } from "./primitives.mjs";
+import { ambiguousWrite } from "../write-outcome.mjs";
 import { RUN_BUTTON_MARKER } from "./run-card-buttons.mjs";
 
 const MAX_ACTION_CARD_BYTES = 28_000;
 const MAX_SELECT_OPTIONS = 100;
 const VALID_CHAT_TYPES = new Set(["p2p", "group"]);
 export const DELETE_CONFIRM_ARG_PATTERN = /^[0-9,\-\s]{1,64}$/;
-export const SWITCH_SESSION_ARG_PATTERN = /^[1-9]\d{0,3}$/;
+export const SWITCH_SESSION_ARG_PATTERN = /^[1-9]\d*$/;
 export const MODEL_ID_ARG_PATTERN = /^[A-Za-z0-9._:@\/-]{1,128}$/;
 export const PROVIDER_ID_ARG_PATTERN = /^[A-Za-z0-9._:@\/+-]{1,160}$/;
 export const EFFORT_ARG_VALUES = Object.freeze([
@@ -20,6 +21,19 @@ export const EFFORT_ARG_VALUES = Object.freeze([
   "persistent",
 ]);
 export const EFFORT_ARG_SET = new Set(EFFORT_ARG_VALUES);
+
+// Keep old buttons working. Future native levels are tagged separately and
+// revalidated against the active engine by the regular command path.
+function encodeEffort(value) {
+  return EFFORT_ARG_SET.has(value) ? value : "native@" + value;
+}
+
+export function decodeEffort(value) {
+  if (EFFORT_ARG_SET.has(value)) return value;
+  const raw = value.startsWith("native@") ? value.slice(7) : "";
+  return /^[a-z0-9][a-z0-9._-]*$/.test(raw) && !["save", "clear", "reset", "default", "view", "status"].includes(raw)
+    ? raw : null;
+}
 export const KEEP_EFFORT_SENTINEL = "__keep__";
 export const FORM_SUBMIT_NAMES = Object.freeze({
   model_p2p: "cfb_model_p2p",
@@ -157,7 +171,7 @@ export function buildQuickActionsCard({ chatId, chatType, runMessageId = "", eng
           ["新会话", "default", { ...base, action: "new" }],
         ]),
         noteMd(engine && chatType === "p2p"
-          ? "计划确认后才执行。新分支与原会话共用工作区。删除仍需预览和确认。"
+          ? "计划使用当前会话。请单独核对原生审批。新分支与原会话共用工作区。删除仍需预览和确认。"
           : "带参数命令需手动输入：/switch <序号> · /delete <区间> · /steer <补充> · /cron add <时间> <提示词>"),
       ],
     },
@@ -188,7 +202,7 @@ function normalizeSwitchOptions({ switchOptions = [], switchIndexes = [] } = {})
   if (Array.isArray(switchOptions) && switchOptions.length) {
     for (const raw of switchOptions) {
       const idx = Number(raw?.index);
-      if (!Number.isInteger(idx) || idx < 1 || idx > 9999 || seen.has(idx)) continue;
+      if (!Number.isSafeInteger(idx) || idx < 1 || seen.has(idx)) continue;
       seen.add(idx);
       const title = clipOptionText(raw?.title || raw?.label || `会话 #${idx}`, 44);
       normalized.push({
@@ -201,7 +215,7 @@ function normalizeSwitchOptions({ switchOptions = [], switchIndexes = [] } = {})
   } else if (Array.isArray(switchIndexes) && switchIndexes.length) {
     for (const raw of switchIndexes) {
       const idx = Number(raw);
-      if (!Number.isInteger(idx) || idx < 1 || idx > 9999 || seen.has(idx)) continue;
+      if (!Number.isSafeInteger(idx) || idx < 1 || seen.has(idx)) continue;
       seen.add(idx);
       normalized.push({ index: idx, current: false, label: `${idx}. 会话 #${idx}` });
       if (normalized.length >= MAX_SELECT_OPTIONS) break;
@@ -321,9 +335,9 @@ function normalizeEffortList(values = []) {
   const present = new Set();
   for (const raw of Array.isArray(values) ? values : []) {
     const val = String(raw || "").trim().toLowerCase();
-    if (EFFORT_ARG_SET.has(val)) present.add(val);
+    if (decodeEffort(encodeEffort(val))) present.add(val);
   }
-  return EFFORT_ARG_VALUES.filter((effort) => present.has(effort));
+  return [...new Set([...EFFORT_ARG_VALUES, ...present])].filter(effort => present.has(effort));
 }
 
 function normalizeModelOptions(models = [], currentModel = "") {
@@ -413,7 +427,7 @@ function effortButtonRows(efforts, currentEffort, base) {
     rows.push(weightedButtonRow(slice.map((effort) => [
       effort,
       effort === active ? "primary_filled" : "default",
-      { ...base, action: "set_effort", arg: effort },
+      { ...base, action: "set_effort", arg: encodeEffort(effort) },
     ])));
   }
   return rows;
@@ -508,7 +522,7 @@ export function buildModelControlCard({
         { text: { tag: "plain_text", content: "思考强度：保持当前 / 自动" }, value: KEEP_EFFORT_SENTINEL },
         ...formEfforts.map((effort) => ({
           text: { tag: "plain_text", content: effort === activeEffort ? `思考强度：${effort} (当前)` : `思考强度：${effort}` },
-          value: effort,
+          value: encodeEffort(effort),
         })),
       ];
       formElements.push({
@@ -650,7 +664,7 @@ export function buildProviderControlCard({
           { text: { tag: "plain_text", content: "思考强度：保持当前 / 自动" }, value: KEEP_EFFORT_SENTINEL },
           ...formEfforts.map((effort) => ({
             text: { tag: "plain_text", content: `思考强度：${effort}` },
-            value: effort,
+            value: encodeEffort(effort),
           })),
         ],
       });
@@ -720,7 +734,7 @@ export function buildProviderControlCard({
   return null;
 }
 
-export async function sendInteractiveCard(larkJsonWithData, { chatId, card, dedupeKey = "", log = () => {}, onSent } = {}) {
+export async function sendInteractiveCard(larkJsonWithData, { chatId, card, dedupeKey = "", log = () => {}, onSent, terminal = false } = {}) {
   if (!larkJsonWithData || !chatId || !card) return false;
   try {
     const result = await larkJsonWithData(
@@ -733,9 +747,14 @@ export async function sendInteractiveCard(larkJsonWithData, { chatId, card, dedu
       },
     );
     if (result?.ok === false || (result?.code && result.code !== 0)) return false;
-    onSent?.(result?.data?.message_id || result?.message_id || "");
+    const messageId = result?.data?.message_id || result?.message_id || "";
+    if (terminal && !messageId && result?.code !== 0 && result?.ok !== true) {
+      throw Object.assign(new Error("Feishu write outcome unknown"), { code: "FEISHU_DELIVERY_UNKNOWN" });
+    }
+    onSent?.(messageId);
     return true;
   } catch (error) {
+    if (terminal && (error?.code === "FEISHU_DELIVERY_UNKNOWN" || ambiguousWrite(error))) throw error;
     log("WARN", "interactive action card send failed", {
       chatId,
       error: String(error?.message || error).slice(0, 400),

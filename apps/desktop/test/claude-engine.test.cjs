@@ -87,7 +87,7 @@ test('Claude 1–10 use ten independent native homes and carry their provider th
     } });
   const bot = readManagedBots(value.dataRoot)[0];
   assert.equal(bot.engine, 'claude');
-  assert.equal(bot.claude.permissionMode, 'bypassPermissions');
+  assert.equal(bot.claude.permissionMode, '');
   assert.equal(bot.provider.model, 'claude-test');
   assert.equal(fs.readFileSync(path.join(bot.claudeHome, 'settings.json'), 'utf8').includes('private-test-key'), false);
   assert.equal(fs.existsSync(path.join(value.sourceCodexHome, 'auth.json')), false);
@@ -120,6 +120,25 @@ test('provider updates defer active bots, retain newer revisions and never start
     startBot: async () => assert.fail('must not start while active') });
   assert.deepEqual(race.pending.sort(), ['busy', 'idle']);
   assert.equal(race.failed.length, 0);
+});
+
+test('MCP transfer never silently drops enablement, directory, tool or consent settings', t => {
+  const f = fixture(t);
+  const file = path.join(f.sourceCodexHome, 'config.toml');
+  const fields = { off: 'enabled=false', subset: 'enabled_tools=["read"]', noWrite: 'disabled_tools=["edit"]',
+    policy: 'default_tools_approval_mode="prompt"', perTool: 'tools.edit.approval_mode="prompt"', cwd: 'cwd="/tmp"',
+    newPolicy: 'future_policy="native"', plain: 'enabled=true' };
+  const text = Object.entries(fields).map(([id, extra]) => '[mcp_servers.' + id + ']\ncommand="example"\n'+extra).join('\n');
+  fs.writeFileSync(file, text);
+  for (const toolEngine of ['claude', 'antigravity']) {
+    const options = { ...f, toolEngine };
+    const result = migrateClaudeCapabilities({ mcp: Object.keys(fields) }, options);
+    assert.deepEqual(result.added, ['plain']);
+    assert.equal(result.skipped.length, 7);
+    assert.match(result.skipped.find(item => item.name === 'off').reason, /禁用/);
+    assert.deepEqual(inspectClaudeCapabilities(options).mcpServers.map(s => s.name), ['plain']);
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+  }
 });
 
 test('Claude MCP/Skills migration preserves native env references and existing entries', (t) => {

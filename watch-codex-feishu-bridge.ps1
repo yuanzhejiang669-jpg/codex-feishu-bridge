@@ -6,20 +6,23 @@ param(
   [string]$DesktopCodexHome = "",
   [string]$StartScript = (Join-Path $PSScriptRoot "start-codex-feishu-bridge.ps1"),
   [string]$StopScript = (Join-Path $PSScriptRoot "stop-codex-feishu-bridge.ps1"),
-  [string]$Sandbox = "danger-full-access",
+  [string]$Sandbox = "",
   [ValidateSet("app-server", "auto", "exec")]
   [string]$RunMode = "app-server",
   [string]$Reasoning = "",
   [string]$EventKeys = "im.message.receive_v1",
   [int]$CodexTimeoutSeconds = 0,
-  [int]$CodexIdleTimeoutSeconds = 3600,
+  [int]$CodexIdleTimeoutSeconds = 0,
+  [int]$MaxConcurrent,
   [int]$ListLimit = 100,
   [int]$RestartCooldownSeconds = 60,
   [int]$WatchdogTimeoutSeconds = 180,
+  [switch]$EnableMcp,
   [switch]$DisableMcp
 )
 
 $ErrorActionPreference = "Stop"
+$watchOptions = $PSBoundParameters
 
 function Get-SafeInstanceName([string]$RawName) {
   $safe = ($RawName.Trim() -replace '[^A-Za-z0-9_.-]', '-').Trim('-')
@@ -377,20 +380,12 @@ function Restart-Bridge {
       "-ExecutionPolicy",
       "Bypass",
       "-File",
-      $StartScript,
-      "-Sandbox",
-      $Sandbox,
-      "-RunMode",
-      $RunMode,
-      "-EventKeys",
-      $EventKeys,
-      "-CodexTimeoutSeconds",
-      $CodexTimeoutSeconds,
-      "-CodexIdleTimeoutSeconds",
-      $CodexIdleTimeoutSeconds,
-      "-ListLimit",
-      $ListLimit
+      $StartScript
     )
+    if ($Sandbox.Trim()) { $startArgs += @("-Sandbox", $Sandbox.Trim()) }
+    foreach ($option in @("RunMode", "EventKeys", "CodexTimeoutSeconds", "CodexIdleTimeoutSeconds", "MaxConcurrent", "ListLimit")) {
+      if ($watchOptions.ContainsKey($option)) { $startArgs += @("-$option", [string]$watchOptions[$option]) }
+    }
     if ($Reasoning.Trim()) { $startArgs += @("-Reasoning", $Reasoning.Trim()) }
     if ($safeName) { $startArgs += @("-Name", $safeName) }
     if ($LarkProfile.Trim()) { $startArgs += @("-LarkProfile", $LarkProfile.Trim()) }
@@ -398,6 +393,7 @@ function Restart-Bridge {
     if ($CodexHome.Trim()) { $startArgs += @("-CodexHome", $CodexHome.Trim()) }
     if ($DesktopCodexHome.Trim()) { $startArgs += @("-DesktopCodexHome", $DesktopCodexHome.Trim()) }
     if ($DisableMcp) { $startArgs += "-DisableMcp" }
+    elseif ($EnableMcp) { $startArgs += "-EnableMcp" }
     & powershell.exe @startArgs | ForEach-Object {
       Write-WatchdogLog "start: $_"
     }

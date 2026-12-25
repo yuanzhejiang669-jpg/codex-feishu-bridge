@@ -1,9 +1,9 @@
-const crypto = require("node:crypto");
+const { writeAtomicFile } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { normalizeEngine } = require("./agent-engines.cjs");
 const { restoreBotFeatures, resolveBotFeatures, writeBotFeatures } = require("./bot-features.cjs");
-const { readCatalog: readClaudeCatalog, listOfficialClaudeProviders, EFFORTS: CLAUDE_EFFORTS } = require("./claude-providers.cjs");
+const { readCatalog: readClaudeCatalog, listOfficialClaudeProviders } = require("./claude-providers.cjs");
 const { queueClaudeReconfiguration } = require("./claude-reconfiguration.cjs");
 const { queueCodexBotReload } = require("./codex-reconfiguration.cjs");
 
@@ -12,28 +12,12 @@ const sourceEngineRoot = process.resourcesPath && fs.existsSync(path.join(proces
   : path.resolve(__dirname, "../../../../..");
 const antigravityConfig = require(path.join(sourceEngineRoot, "src", "antigravity", "configuration.cjs"));
 
-const CLAUDE_PERMISSION_MODES = new Set(["bypassPermissions", "manual"]);
-const CODEX_EFFORTS = new Set(["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
-
+const { CLAUDE_PERMISSION_MODES, effortToken, validModel, applyModelSettings } = require(path.join(sourceEngineRoot, "src", "claude", "defaults.cjs"));
 function atomicWriteJson(filePath, value) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const temp = `${filePath}.${crypto.randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-    fs.renameSync(temp, filePath);
-  } finally {
-    fs.rmSync(temp, { force: true });
-  }
+  writeAtomicFile(filePath, JSON.stringify(value, null, 2) + "\n");
 }
 
-function readJsonOptional(filePath) {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
-    throw error;
-  }
-}
+const { readSettings } = require(path.join(sourceEngineRoot, "src", "config", "engine-defaults.cjs"));
 
 async function updateManagedBotConfig(input = {}, options = {}) {
   const name = String(input.name || "").trim();
@@ -67,7 +51,7 @@ async function updateManagedBotConfig(input = {}, options = {}) {
   if (engine === "antigravity") {
     if (Object.prototype.hasOwnProperty.call(input, "permissionMode") && input.permissionMode !== undefined) {
       const mode = String(input.permissionMode || "").trim();
-      if (!antigravityConfig.NATIVE_MODES.has(mode)) {
+      if (mode && !antigravityConfig.NATIVE_MODES.has(mode)) {
         throw new Error(`Antigravity 权限模式无效：${mode}`);
       }
       next.antigravity = { ...(next.antigravity || {}), permissionMode: mode };
@@ -82,7 +66,7 @@ async function updateManagedBotConfig(input = {}, options = {}) {
     const targetReasoning = Object.prototype.hasOwnProperty.call(input, "reasoning") && input.reasoning !== undefined
       ? String(input.reasoning || "").trim()
       : (targetProviderId !== next.provider?.id ? (providerDef.effort || "") : (next.provider?.reasoning || ""));
-    if (targetReasoning && !antigravityConfig.EFFORTS.has(targetReasoning)) {
+    if (targetReasoning && !effortToken(targetReasoning)) {
       throw new Error(`Antigravity 思考强度无效：${targetReasoning}`);
     }
     next.provider = {
@@ -118,13 +102,11 @@ async function updateManagedBotConfig(input = {}, options = {}) {
       const targetModel = modelChanged
         ? String(input.model || "").trim()
         : (providerChanged && targetProviderId !== next.provider?.id ? providerDef.model : (next.provider?.model || providerDef.model));
-      if (!targetModel || (!isOfficial && Array.isArray(providerDef.models) && providerDef.models.length && !providerDef.models.includes(targetModel))) {
-        throw new Error(`模型不在渠道 ${providerDef.id} 列表中：${targetModel}`);
-      }
+      if ((!isOfficial || targetModel) && !validModel(targetModel)) throw new Error("Claude 模型格式无效");
       const targetReasoning = reasoningChanged
         ? String(input.reasoning || "").trim()
-        : (providerChanged && targetProviderId !== next.provider?.id ? (providerDef.effort || "high") : (next.provider?.reasoning || providerDef.effort || "high"));
-      if (!CLAUDE_EFFORTS.has(targetReasoning)) {
+        : (providerChanged && targetProviderId !== next.provider?.id ? (providerDef.effort || "") : (next.provider?.reasoning ?? providerDef.effort ?? ""));
+      if (targetReasoning && !effortToken(targetReasoning)) {
         throw new Error(`Claude 思考强度无效：${targetReasoning}`);
       }
       next.provider = isOfficial
@@ -155,23 +137,16 @@ async function updateManagedBotConfig(input = {}, options = {}) {
           };
       if (next.claudeHome) {
         const settingsPath = path.join(next.claudeHome, "settings.json");
-        const originalNative = readJsonOptional(settingsPath);
+        const originalNative = readSettings(settingsPath, null);
         const updatedNative = structuredClone(originalNative || {});
-        updatedNative.model = targetModel;
-        updatedNative.modelSettings = {
-          ...(updatedNative.modelSettings || {}),
-          [targetModel]: {
-            ...(updatedNative.modelSettings?.[targetModel] || {}),
-            effortLevel: targetReasoning,
-          },
-        };
+        applyModelSettings(updatedNative, targetModel, targetReasoning);
         claudeSettingsWrite = { settingsPath, originalNative, updatedNative };
       }
     }
   } else {
     if (Object.prototype.hasOwnProperty.call(input, "reasoning") && input.reasoning !== undefined) {
       const targetReasoning = String(input.reasoning || "").trim();
-      if (!CODEX_EFFORTS.has(targetReasoning)) throw new Error(`Codex 推理强度无效：${targetReasoning}`);
+      if (targetReasoning && !effortToken(targetReasoning)) throw new Error(`Codex 推理强度无效：${targetReasoning}`);
       next.provider = { ...(next.provider || {}), reasoning: targetReasoning };
     }
     if (Object.prototype.hasOwnProperty.call(input, "model") && input.model !== undefined) {
@@ -203,11 +178,16 @@ async function updateManagedBotConfig(input = {}, options = {}) {
     }
   } catch (error) {
     if (featuresWrite) restoreBotFeatures(featuresWrite.filePath, featuresWrite.previousRaw);
-    if (claudeSettingsWrite) {
+    if (claudeSettingsWrite && fs.existsSync(claudeSettingsWrite.settingsPath) &&
+        fs.readFileSync(claudeSettingsWrite.settingsPath, "utf8") === JSON.stringify(claudeSettingsWrite.updatedNative, null, 2) + "\n") {
       if (claudeSettingsWrite.originalNative) atomicWriteJson(claudeSettingsWrite.settingsPath, claudeSettingsWrite.originalNative);
       else fs.rmSync(claudeSettingsWrite.settingsPath, { force: true });
     }
-    fs.writeFileSync(configPath, originalRaw, "utf8");
+    // Atomic replacement leaves the previous Bot file intact on failure.
+    // A concurrent writer may have saved different preferences meanwhile.
+    if (options.writeBotConfig && fs.readFileSync(configPath, "utf8") === JSON.stringify(next, null, 2) + "\n") {
+      writeAtomicFile(configPath, originalRaw);
+    }
     throw error;
   }
 

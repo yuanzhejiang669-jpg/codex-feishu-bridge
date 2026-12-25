@@ -22,8 +22,6 @@ import { buildSyntheticEvent, sendAnchorMessage } from "./synthetic-events.mjs";
 
 export { applyFeatureConfig } from "./features.mjs";
 
-const MAX_REMEMBERED_RUN_PROMPTS = 200;
-
 function clip(text, max) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   return value.length > max ? `${value.slice(0, max)}…` : value;
@@ -52,35 +50,32 @@ export function createInteractionFeatures(runtime) {
   const notify = (chatId, text, replyToMessageId) => Promise.resolve(runtime.sendText(chatId, text, "interaction-notice", replyToMessageId))
     .catch((error) => log("WARN", "interaction notice failed", { chatId, error: String(error?.message || error).slice(0, 300) }));
 
-  // Bounded in-memory LRU cache of recent runnable prompts so the `[重试]` button works without
-  // embedding raw prompts into Feishu card callback payloads.
+  // Only the latest task card in a chat may resubmit. Do not retain prior
+  // prompts or let traffic in another chat evict a live retry.
   const runPrompts = new Map();
   function rememberRunPrompt(messageId, chatId, text, attachments = [], failed = false, originalMessageId = messageId) {
     const id = String(messageId || "").trim();
     const chat = String(chatId || "").trim();
     const body = String(text ?? "");
-    if (!id || !chat || !body) return;
-    if (runPrompts.has(id)) runPrompts.delete(id);
+    if (!id || !chat) return;
+    runPrompts.delete(chat);
+    if (!body) return;
     const stamps = attachments.map(item => {
       try { return item.sideStamp || attachmentFingerprint(fs.lstatSync(item.path)); }
       catch { return ""; }
     });
-    runPrompts.set(id, { chatId: chat, text: body, failed, originalMessageId, stamps, attachments: attachments.map(item => ({ ...item })) });
-    while (runPrompts.size > MAX_REMEMBERED_RUN_PROMPTS) {
-      const oldest = runPrompts.keys().next().value;
-      runPrompts.delete(oldest);
-    }
+    runPrompts.set(chat, { id, text: body, failed, originalMessageId, stamps, attachments: attachments.map(item => ({ ...item })) });
   }
   function getRunPrompt(messageId, chatId) {
-    const entry = runPrompts.get(String(messageId || "").trim());
-    if (!entry || entry.chatId !== String(chatId || "").trim()) return "";
+    const entry = runPrompts.get(String(chatId || "").trim());
+    if (!entry || entry.id !== String(messageId || "").trim()) return "";
     return entry.text;
   }
 
   function getRetryInput(messageId, chatId) {
     const text = getRunPrompt(messageId, chatId);
     if (!text || runtime.isMessageRecalled?.(messageId)) return null;
-    const entry = runPrompts.get(String(messageId).trim());
+    const entry = runPrompts.get(String(chatId).trim());
     if (entry.failed || runtime.isMessageRecalled?.(entry.originalMessageId)) return null;
     const cutoff = Date.now() - (CONFIG.attachmentPendingTtlMs || 30 * 60_000);
     for (const [index, item] of entry.attachments.entries()) {
@@ -119,6 +114,15 @@ export function createInteractionFeatures(runtime) {
     });
   }
 
+  // Resolve callbacks to the actual row displayed on that card. A new list
+  // or a restart must not silently reinterpret old dropdown ordinals.
+  const sessionCards = new Map();
+  function getSwitchTarget({ chatId, runMessageId, arg }) {
+    const view = sessionCards.get(chatId);
+    if (!view || view.source !== runMessageId || Date.now() - view.at > 5 * 60_000) return "";
+    return view.targets.get(Number(arg)) || "";
+  }
+
   async function sendSessionListCard({
     chatId,
     chatType,
@@ -127,9 +131,15 @@ export function createInteractionFeatures(runtime) {
     switchOptions = [],
     switchIndexes = [],
   } = {}) {
-    if (!features.cardButtons || (!switchOptions?.length && !switchIndexes?.length)) return false;
+    sessionCards.delete(chatId);
+    if (!features.cardButtons || !sourceMessageId || !switchOptions?.length) return false;
+    const targets = new Map(switchOptions.map(({ index, target }) => [index, target]));
+    if ([...targets.values()].some(value => !value || /\s/.test(value))) return false;
+    // Preserve a complete page by falling back to the segmented text channel.
+    if (Buffer.byteLength(JSON.stringify(markdownText)) > 24_000) return false;
     const card = buildSessionListCard({ markdownText, switchOptions, switchIndexes, chatId, chatType, sourceMessageId });
     if (!card) return false;
+    sessionCards.set(chatId, { source: sourceMessageId, at: Date.now(), targets });
     return sendInteractiveCard(runtime.larkJsonWithData, {
       chatId,
       card,
@@ -268,6 +278,7 @@ export function createInteractionFeatures(runtime) {
     handleTaskAction: tasks.handleCard,
     canRepeatTaskAction: tasks.canRepeatTaskAction,
     getRunGuard: tasks.getRunGuard,
+    getSwitchTarget,
     isOwner,
     isRunActive: (runMessageId, chatId = "") => {
       const runs = runtime.activeRuns?.runs || {};
@@ -287,6 +298,8 @@ export function createInteractionFeatures(runtime) {
     log,
   });
   const docComments = createDocCommentHandler({
+    larkJson: (...args) => runtime.larkJson(...args),
+    selectionGuard: tasks.selectionGuard,
     larkJsonWithData: (...args) => runtime.larkJsonWithData(...args),
     isOwner,
     sendAnchor,
@@ -337,6 +350,8 @@ export function createInteractionFeatures(runtime) {
   }
 
   function dispose() {
+    sessionCards.clear();
+    runPrompts.clear();
     tasks.dispose();
     scheduler?.stop();
     scheduler = null;

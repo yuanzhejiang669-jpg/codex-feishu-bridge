@@ -1,10 +1,9 @@
 import crypto from "node:crypto";
 import { codexAudioEncoder } from "./audio-input.mjs";
-import { checkOwnerUpload } from "../attachments/native-upload.mjs";
+import { checkOwnerUpload, uniqueUploads } from "../attachments/native-upload.mjs";
 import { attachmentSummary } from "../attachments/delivery.mjs";
 import {
   formatAttachmentFailurePromptNote,
-  formatDemotedVisionNotice,
   partitionVisionAttachments,
 } from "../attachments/vision-guard.mjs";
 
@@ -24,8 +23,9 @@ export function createAppServerProtocol({
   function startParams(session, options = {}) {
     const params = {
       cwd: session?.codexWorkspace || config.workspace,
-      approvalPolicy: "never",
-      sandbox: config.codexSandbox,
+      ...(config.codexApprovalPolicy && { approvalPolicy: config.codexApprovalPolicy }),
+      ...(config.codexSandbox && { sandbox: config.codexSandbox }),
+      allowProviderModelFallback: false,
       threadSource: "user",
       config: threadConfig(),
       serviceName: "codex-feishu-bridge",
@@ -37,8 +37,8 @@ export function createAppServerProtocol({
     const params = {
       threadId: session.codexThreadId,
       cwd: session?.codexWorkspace || config.workspace,
-      approvalPolicy: "never",
-      sandbox: config.codexSandbox,
+      ...(config.codexApprovalPolicy && { approvalPolicy: config.codexApprovalPolicy }),
+      ...(config.codexSandbox && { sandbox: config.codexSandbox }),
       config: threadConfig(),
     };
     return applySessionThreadOverrides(params, session, options);
@@ -46,8 +46,8 @@ export function createAppServerProtocol({
 
   function inputItems(event, userContent, options = {}) {
     const input = [];
-    const files = event.attachments || [];
-    const { inlineImages, demotedImages, limits } = partitionVisionAttachments(files, { engine: "codex" });
+    const files = uniqueUploads(event.attachments || []);
+    const { inlineImages, demotedImages } = partitionVisionAttachments(files, { engine: "codex" });
     const pictures = new Map(inlineImages.map(x => [x.attachment, x.mimeType]));
     const modes = new Map();
     const encodeAudio = codexAudioEncoder(options);
@@ -65,9 +65,12 @@ export function createAppServerProtocol({
         }
       }
     }
-    const text = userText(event, userContent, demotedImages, limits, modes);
+    // 0.179.0 includes each original path in the image boundary sent to
+    // the provider. Keep paths for audio, demotions and unverified versions.
+    const nativePaths = options.version === "0.179.0" ? pictures : undefined;
+    const text = userText({ ...event, attachments: files }, userContent, modes, nativePaths);
     if (text) input.unshift({ type: "text", text, text_elements: [] });
-    options.onAttachments?.(attachmentSummary(files, modes, options));
+    options.onAttachments?.(attachmentSummary(files, modes, { ...options, demotedImages }));
     if (!input.length) input.push({ type: "text", text: "(attachment only)", text_elements: [] });
     return input;
   }
@@ -78,8 +81,7 @@ export function createAppServerProtocol({
       input: inputItems(event, userContent, options),
       clientUserMessageId: event.message_id || event.id || undefined,
       cwd: session?.codexWorkspace || config.workspace,
-      approvalPolicy: "never",
-      // Omit sandboxPolicy to inherit the actual thread policy. Codex can
+      // Omit both approvalPolicy and sandboxPolicy to inherit the actual thread. Codex can
       // return a stricter policy than the one requested at start or resume.
     };
     return applySessionTurnOverrides(params, session, options);
@@ -94,18 +96,17 @@ export function createAppServerProtocol({
     };
   }
 
-  function userText(event, userContent, demotedImages = null, limits = null, modes) {
+  function userText(event, userContent, modes, nativePaths) {
     const text = String(userContent ?? userTextFromContent(event.content, event.message_type || event.msg_type) ?? "");
     const attachments = Array.isArray(event.attachments) ? event.attachments : [];
     const failures = Array.isArray(event.attachmentFailures) ? event.attachmentFailures : [];
-    const effectiveDemoted = demotedImages ?? partitionVisionAttachments(attachments, { engine: "codex" }).demotedImages;
-    const effectiveLimits = limits ?? partitionVisionAttachments(attachments).limits;
     if (!text && !attachments.length && !failures.length) return "";
     const parts = [];
     if (text) parts.push(text);
-    if (attachments.length) parts.push(attachmentPromptBlock(attachments, modes));
-    const demotedNotice = formatDemotedVisionNotice(effectiveDemoted, effectiveLimits);
-    if (demotedNotice) parts.push(demotedNotice);
+    if (attachments.length) {
+      const metadata = attachmentPromptBlock(attachments, modes, nativePaths);
+      if (metadata) parts.push(metadata);
+    }
     const failureNote = formatAttachmentFailurePromptNote(failures, config?.maxFileAttachmentBytes);
     if (failureNote) parts.push(failureNote);
     return parts.join("\n\n");

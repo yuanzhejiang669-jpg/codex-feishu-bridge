@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import crypto from "node:crypto";
+import { writeTextFileAtomicSync } from "../utils/json.mjs";
 import { registerSecret } from "../logging/secret-values.mjs";
 
 export function createCodexProviderConfig({
@@ -116,9 +116,7 @@ export function createCodexProviderConfig({
       text = next.join('\n').replace(/\n+$/g, '') + '\n';
     }
     parseToml(text);
-    const temporary = configPath + '.' + crypto.randomUUID() + '.tmp';
-    try { fs.writeFileSync(temporary, text, 'utf8'); fs.renameSync(temporary, configPath); }
-    finally { fs.rmSync(temporary, { force: true }); }
+    writeTextFileAtomicSync(configPath, text);
   }
 
   return {

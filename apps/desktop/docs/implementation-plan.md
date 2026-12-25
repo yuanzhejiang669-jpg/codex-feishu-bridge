@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
+## 2026-12-25 — Native side conversation continuity
+
+For 0.10.94, separate active Claude stream lifetime from the terminal overlay window. Verify 24 turns with text and images, one-shot approvals, branch isolation, missing parent records and quiet model receipts. Serialize only conflicting Antigravity clone operations and compare independent deliveries with the number of requests.
+
 ## 2026-12-23 — Model selection and tool results
 
 For 0.10.90, test an empty ACP model list followed by recovery in the same conversation. Check one-time approval, cancellation, cross-account isolation, restricted Codex launches, CLI retry events and failed turns. Keep tool results distinct from the outcome of a full response.

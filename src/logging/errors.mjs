@@ -1,8 +1,8 @@
-import { redactSecrets } from "./secret-values.mjs";
+import { diagnosticField, redactDiagnostics as redactSecrets } from "./secret-values.mjs";
 
-export function safeJson(value) {
+export function safeJson(value, replacer) {
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value, replacer);
   } catch {
     return String(value);
   }
@@ -14,7 +14,7 @@ export function errorText(value, fallback = "Codex 运行失败") {
 
 function formatError(value, fallback) {
   if (value instanceof Error) {
-    return [value.message || fallback, value.data ? safeJson(value.data) : ""].filter(Boolean).join("\n");
+    return [value.message || fallback, value.data ? safeJson(value.data, diagnosticField) : ""].filter(Boolean).join("\n");
   }
   if (typeof value === "string") return value || fallback;
   if (!value || typeof value !== "object") return String(value || fallback);
@@ -29,13 +29,13 @@ function formatError(value, fallback) {
   else if (error && typeof error === "object") parts.push(errorText(error, ""));
 
   if (typeof value.additionalDetails === "string") parts.push(value.additionalDetails);
-  if (value.codexErrorInfo) parts.push(`codexErrorInfo: ${safeJson(value.codexErrorInfo)}`);
+  if (value.codexErrorInfo) parts.push(`codexErrorInfo: ${safeJson(value.codexErrorInfo, diagnosticField)}`);
   if (value.threadId) parts.push(`threadId: ${value.threadId}`);
   if (value.turnId) parts.push(`turnId: ${value.turnId}`);
   if (value.willRetry !== undefined) parts.push(`willRetry: ${value.willRetry}`);
 
   const text = parts.filter(Boolean).join("\n");
-  return text || safeJson(value) || fallback;
+  return text || safeJson(value, diagnosticField) || fallback;
 }
 
 export function normalizeFailure(value) {
@@ -100,7 +100,7 @@ export function nativeRetryExhaustedFailure(failure, willRetry) {
     ...item,
     label: "Codex 响应流重连失败",
     message: "Codex 原生响应流已耗尽重连尝试，仍未恢复。",
-    suggestion: "Bridge 将仅对此类断流尝试一次断点续跑；若仍失败，再报告任务失败。",
+    suggestion: "请核对原生会话和已经执行的操作。飞桥不会自动再次提交。",
   };
 }
 
@@ -115,12 +115,20 @@ export function httpStatusFromText(text) {
 
 // Stages come from the transport, never from a user's prompt or from guessing
 // whether the model's prose looks like a refusal. Writes alone are not ACKs.
+const claudeLimits = new Map([
+  ["CLAUDE_MAX_TURNS", ["native_turn_limit", "Claude Code 已达到本轮执行次数上限"]],
+  ["CLAUDE_MAX_BUDGET", ["native_budget_limit", "Claude Code 已达到本轮费用预算"]],
+  ["CLAUDE_STRUCTURED_RETRIES", ["native_output_limit", "Claude Code 已达到结构化输出重试上限"]],
+]);
+
 export function inputReceipt(stage, error) {
   const cause = error?.cause || error;
   const code = error?.code || cause?.code;
+  if (claudeLimits.has(code)) return "原生引擎已受理，达到本轮限制后停止。请先核对已执行的操作。";
   if (stage === "refused" || code === "MODEL_REFUSAL") return "原生引擎已收到输入，模型明确拒绝了本次请求。";
   if (stage === "delivery") {
     const msg = errorText(error, "");
+    if (code === "FEISHU_RATE_LIMITED" || /\b(?:99991400|HTTP\s*429)\b/i.test(msg)) return "原生引擎已返回结果，飞书限制了发送频率。请稍后取回已有结果。";
     if (Number(code) === 230025 || /\b230025\b/.test(msg)) return "引擎已返回结果，飞书拒绝了超出大小限制的回复。";
     if (Number(code) === 230022 || /\b230022\b/.test(msg)) return "引擎已返回结果，飞书平台拒绝了这条回复。";
     return "引擎已返回结果，飞书未确认回复送达。";
@@ -160,6 +168,49 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     at: Date.now(),
   };
 
+  if (claudeLimits.has(errorCode)) {
+    const [kind, label] = claudeLimits.get(errorCode);
+    return { ...base, kind, label, message: label + "，本轮未正常完成。",
+      suggestion: "请先检查原生 CLI 的运行限制和已经完成的操作，再决定是否继续。" };
+  }
+  if (errorCode === "NATIVE_CONFIG_INVALID") {
+    return { ...base, kind: "native_config", label: "无法读取已有配置", detail: "",
+      message: "未能核对原有渠道、模型或原生设置。",
+      suggestion: "请核对 JSON 格式和当前用户的读取权限，修复后再试。飞桥未使用空配置替代原设置。" };
+  }
+  if (errorCode === "EXEC_BINDING") {
+    return { ...base, kind: "session_binding", label: "无法安全续接 Codex exec", detail: "",
+      message: "未确认当前账号、渠道、工作目录和原线程一致，或已有写入者。未启动新的回合。",
+      suggestion: "请核对当前会话、工作目录和渠道，等待活动任务结束后再继续。" };
+  }
+  if (errorCode === "NATIVE_MCP_POLICY") {
+    return { ...base, kind: "mcp_policy", label: "无法确认 MCP 限制", detail: "",
+      message: engineName + " 的原生工具配置与要求不兼容。飞桥已在提交前停止。",
+      suggestion: "请检查原生 MCP 配置中的启用状态和工具范围。未修改你的配置或切换账号。" };
+  }
+  if (errorCode === "NATIVE_FRAME_INVALID" || errorCode === "NATIVE_FRAME_LIMIT") {
+    const exceeded = errorCode === "NATIVE_FRAME_LIMIT";
+    return { ...base, kind: exceeded ? "frame_limit" : "protocol_decode", label: "原生通信中断", detail: "",
+      message: engineName + (exceeded ? " 的返回事件超过当前进程可接收的单行容量。" : " 的返回事件无法完整解码。"),
+      suggestion: "先检查原生会话中的执行结果，避免重复提交。请核对 CLI 版本、通信日志和本地单行设置。" };
+  }
+  if (errorCode === "ANTIGRAVITY_RPC_ERROR" && !httpStatus && /failed to fork trajectory/i.test(detail)
+      && !/\b(?:401|403|429|unauthenticated|quota|permission[_ ]denied)\b/i.test(detail)) {
+    return { ...base, kind: "fork_failed", detail: "", label: "Antigravity 无法创建分支",
+      message: "原生引擎未确认从当前记录派生出新会话。",
+      suggestion: "请先查看源会话，稍后再手动发起分支。飞桥没有自动重试或改用其他账号。" };
+  }
+  if (errorCode === "ANTIGRAVITY_WAITING_ANSWER" ||
+      (errorCode === "ANTIGRAVITY_RPC_ERROR" && /media attachments can't answer the agent's pending question/i.test(detail))) {
+    return { ...base, kind: "native_question", label: "等待文字答复", detail: "",
+      message: "反重力的原生提问只接收文字。本次输入没有作为答复使用。",
+      suggestion: "请由原发送人在原会话回复文字。随后可另发所需附件，自动任务需另行核对。" };
+  }
+  if (errorCode === "ANTIGRAVITY_MODE_MISMATCH" || /auto mode is not available/i.test(detail)) {
+    return { ...base, kind: "native_mode", label: "原生权限模式不可用", detail: "",
+      message: "Antigravity 未采用所选权限模式，飞桥已停止提交。",
+      suggestion: "请核对 /mode、系统沙箱和当前原生账号可用模式。" };
+  }
   if (errorCode === "ANTIGRAVITY_MODEL_CATALOG") {
     return { ...base, kind: "model_catalog", label: "未取得可用模型列表", detail: "",
       message: "Antigravity 没有返回可用列表，无法确认当前模型。已保留模型、思考强度和渠道。",
@@ -200,16 +251,47 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
       suggestion: '原会话和工作区已保留。服务恢复后可继续；本轮不会无限等待或自动重放已执行的工具。' };
   }
 
-  if (errorCode === 'CLAUDE_IDLE_TIMEOUT' || errorCode === 'CLAUDE_TOTAL_TIMEOUT' || errorCode === 'ANTIGRAVITY_TIMEOUT') {
+  if (errorCode === 'CLAUDE_IDLE_TIMEOUT' || errorCode === 'CLAUDE_TOTAL_TIMEOUT' || errorCode === 'ANTIGRAVITY_TIMEOUT' || errorCode === 'ANTIGRAVITY_TOTAL_TIMEOUT') {
     const engineLabel = value?.engine === 'antigravity' ? 'Antigravity' : 'Claude Code';
-    const isTotal = errorCode === 'CLAUDE_TOTAL_TIMEOUT';
+    const isTotal = errorCode.endsWith('_TOTAL_TIMEOUT');
     return {
       ...base,
       kind: 'timeout',
       label: isTotal ? '任务运行总时长超时' : '长时间无进展已自动中止',
       message: detail || `${engineLabel} 长时间未收到新进展，本轮已自动中止。`,
-      suggestion: '原会话和工作区已保留。可在桌面端“系统与诊断”调整或关闭空闲自动中止阈值后重试。',
+      suggestion: isTotal ? '请检查 CODEX_FEISHU_CODEX_TIMEOUT_MS 和原生会话中的已有结果。' : '原会话和工作区已保留。可在桌面端“系统与诊断”调整或关闭空闲自动中止阈值后重试。',
     };
+  }
+
+  if (/already has an active writer/i.test(detail)) {
+    return { ...base, kind: "native_writer_busy", label: "Codex 会话正在使用",
+      message: "另一个原生进程仍持有此线程的写锁。",
+      suggestion: "请回到持有写锁的会话，或等它释放后再继续。飞桥不会抢占写锁。" };
+  }
+  if (errorCode === "CODEX_BINDING_UNAVAILABLE") {
+    return { ...base, kind: "binding_unavailable", label: "会话正在使用或已删除",
+      message: "当前绑定无法继续写入。", suggestion: "请先等待原任务结束或核对原会话，飞桥未另建会话。" };
+  }
+  if (errorCode === "NATIVE_POLICY_UNKNOWN") {
+    return { ...base, kind: "native_policy", label: "原生权限未确认",
+      message: "未能核对原生引擎返回的沙箱或审批策略。", suggestion: "请核对当前 CLI 的模式和配置。" };
+  }
+  if (["CODEX_SESSION_MISMATCH", "CLAUDE_SESSION_MISMATCH", "ANTIGRAVITY_SESSION_MISMATCH"].includes(errorCode)) {
+    return { ...base, kind: "session_mismatch", label: "原生会话不匹配",
+      message: "未能确认返回的原生会话属于本次请求，已停止使用该连接。",
+      suggestion: "请核对原生会话、账号与渠道，先检查已有操作再决定是否重试。" };
+  }
+
+  if (errorCode === "PLAN_CHANGED" || errorCode === "PLAN_MODE") {
+    return { ...base, kind: "native_plan", label: "原生计划状态有变", detail: "",
+      message: errorCode === "PLAN_CHANGED" ? "任务、会话、权限或最新方案与确认时不一致。" : "原生接口未确认计划模式。",
+      suggestion: "请核对当前会话和已有进度，必要时重新规划。旧确认不能单独重试。" };
+  }
+
+  if (errorCode === "NATIVE_ACK_UNKNOWN") {
+    return { ...base, kind: "ack_unknown", label: "原生回执不完整",
+      message: "提交后未收到匹配的原生回合回执，任务可能仍在运行。",
+      suggestion: "请先核对原会话和工具记录，飞桥未重发本次输入。" };
   }
 
   if (errorCode === 'ANTIGRAVITY_AUTH_401' || (value?.engine === 'antigravity' && (httpStatus === 401 || lower.includes('unauthenticated')))) {
@@ -219,8 +301,8 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
       label: 'Antigravity 鉴权失败（HTTP 401）',
       message: value?.retried401
         ? 'Antigravity 官方登录凭证过期或失效（HTTP 401），Bridge 已重建进程自动重试一次但仍未通过。'
-        : 'Antigravity 官方登录凭证过期或失效（HTTP 401）。',
-      suggestion: '请检查 Antigravity 桌面端或客户端“渠道与账号”中的官方登录状态，重新登录后再继续；原会话已保留。',
+        : 'Antigravity 返回鉴权错误（HTTP 401），飞桥未自动重发。',
+      suggestion: '请先核对已执行的操作，再检查当前渠道的账号或密钥。原会话已保留。',
     };
   }
 
@@ -436,7 +518,7 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
       recoverable: true,
       message: `${engineName} 原生输出流在完成前断开。`,
       suggestion: engineName === "Codex"
-        ? "Bridge 会等待原生重连；如果最终仍失败，仅对这类断流尝试一次断点续跑。"
+        ? "若 Codex 明确表示会重连，飞桥将等待原生处理。不会自动再次提交。"
         : "原会话和工作区已保留。这通常是上游网络或响应流闪断，稍后重试即可继续。",
     };
   }

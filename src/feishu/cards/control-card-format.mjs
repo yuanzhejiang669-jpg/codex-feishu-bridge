@@ -17,7 +17,7 @@ export const MODEL_USAGE_NOTE =
   "用法：`/model <模型ID> [强度]` · `/model effort <强度|clear>` · `/model save [模型ID] [强度]` · `/model clear`";
 
 export const PROVIDER_USAGE_NOTE =
-  "用法：`/provider <渠道ID> [强度]` · `/provider save [渠道ID] [强度]` · `/provider clear`";
+  "用法：`/provider <渠道ID> [--model 模型ID] [强度]` · `/provider save [渠道ID] [--model 模型ID] [强度]` · `/provider clear`";
 
 export function pickCompatibleEffort(currentEffort, allowedEfforts = []) {
   const current = String(currentEffort || "").trim().toLowerCase();
@@ -87,6 +87,7 @@ export function formatModelStatusSummary({
   lines.push(`当前会话：\`${String(sessionTitle || "未命名会话")}\` (${String(sessionId || "-")})`);
   lines.push(`模型：${modelText}`);
   lines.push(`思考强度：${effortText}${effortSuffix}`);
+  lines.push("配置与可选档位不代表服务端已应用。");
   lines.push(`渠道：${providerDisplay}`);
   if (String(permissionLabel || "").trim()) {
     lines.push(`${permissionField}：${String(permissionLabel).trim()}`);

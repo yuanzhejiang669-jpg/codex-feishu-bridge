@@ -3,7 +3,11 @@ import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { ClaudeCliClient, claudeArguments, claudeEnvironment } from '../src/claude/cli-client.mjs';
+import fs from 'node:fs';
 import { claudeContent } from '../src/claude/bridge-runner.mjs';
+import { classifyCodexFailure, inputReceipt } from '../src/logging/errors.mjs';
+import { sideFailure, sideNotice } from '../src/commands/side-failure.mjs';
+import { claudeStopNotice } from '../src/runtime/native-outcome.mjs';
 import { parseCommand } from '../src/commands/parser.mjs';
 
 const sessionId = '7507f65c-a17f-4c14-b2d8-5badb5a0aa80';
@@ -32,6 +36,35 @@ function client(handle, overrides = {}) {
     } });
 }
 
+test('omitting a Claude policy leaves it native and never silently extends a user wait budget', () => {
+  const instance = client(() => {}, { upstreamTimeoutMs: 12_000 });
+  for (const argv of [claudeArguments({ sessionId, model: provider.model }), claudeArguments(instance)]) {
+    assert.equal(argv.includes('--permission-mode'), false);
+    assert.equal(argv.includes('--dangerously-skip-permissions'), false);
+    assert.equal(argv.includes('--permission-prompt-tool'), true);
+  }
+  assert.equal(instance.compactionTimeoutMs, 0);
+  assert.equal(instance.upstreamTimeoutMs, 12_000);
+});
+
+test('generated MCP configs never appear in argv and are released on exit and failed launch', async () => {
+  const raw = JSON.stringify({ mcpServers: { one: { command: 'one', env: { TEST: 'SYNTHETIC_ARGV_DETAIL' } } } });
+  for (const fail of [false, true]) {
+    let generated;
+    const c = new ClaudeCliClient({ provider, command: 'fixture', sessionId, home: 'test', mcpConfigs: [raw],
+      spawnProcess: (_, args) => {
+        assert.ok(!args.join(' ').includes('SYNTHETIC_ARGV_DETAIL'));
+        generated = args[args.indexOf('--mcp-config') + 1];
+        assert.equal(fs.readFileSync(generated, 'utf8'), raw);
+        if (fail) throw new Error('startup test');
+        return fakeProcess((m, child) => child.send({ type: 'result', result: 'ok', is_error: false }));
+      } });
+    if (fail) await assert.rejects(c.run('fixture'), /startup test/);
+    else assert.equal((await c.run('fixture')).result, 'ok');
+    assert.ok(generated && !fs.existsSync(generated));
+  }
+});
+
 test('Claude launch isolates authentication, leaves tool credentials intact and never places keys in argv', () => {
   const source = { ANTHROPIC_API_KEY: 'other', CLAUDE_CODE_OAUTH_TOKEN: 'old-login',
     CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_PROVIDER_OTHER_API_KEY: 'other-provider', TOOL_ACCESS_TOKEN: 'tool', PATH: 'path' };
@@ -45,16 +78,76 @@ test('Claude launch isolates authentication, leaves tool credentials intact and 
   assert.equal(env.CLAUDE_CODE_USE_BEDROCK, undefined);
   assert.equal(env.CLAUDE_PROVIDER_OTHER_API_KEY, undefined);
   assert.equal(env.TOOL_ACCESS_TOKEN, 'tool');
-  assert.equal(env.CLAUDE_CODE_MAX_RETRIES, '2');
+  assert.equal(env.CLAUDE_CODE_MAX_RETRIES, undefined);
+  assert.equal(claudeEnvironment({ CLAUDE_CODE_MAX_RETRIES: "7" }, { home: "x", provider }).CLAUDE_CODE_MAX_RETRIES, "7");
   assert.equal(env.PYTHONUTF8, '1');
   assert.equal(env.PYTHONIOENCODING, 'utf-8');
   assert.equal(source.ANTHROPIC_API_KEY, 'other');
+  const inherited = claudeArguments({ sessionId, model: '', permissionMode: '' });
+  for (const flag of ['--model', '--effort', '--permission-mode']) assert.ok(!inherited.includes(flag));
+  const nativeEnv = claudeEnvironment({ ANTHROPIC_MODEL:'my-alias', CLAUDE_CODE_EFFORT_LEVEL:'medium',
+    ANTHROPIC_API_KEY:'another', ANTHROPIC_BASE_URL:'https://another.invalid' }, { home:'x',provider });
+  assert.equal(nativeEnv.ANTHROPIC_MODEL, 'my-alias');
+  assert.equal(nativeEnv.CLAUDE_CODE_EFFORT_LEVEL, 'medium');
+  assert.equal(nativeEnv.ANTHROPIC_BASE_URL, 'https://provider.example');
+  assert.equal(nativeEnv.ANTHROPIC_API_KEY, undefined);
   const args = claudeArguments({ sessionId, model: provider.model, effort: 'high' });
   assert.equal(args.includes(provider.apiKey), false);
   assert.equal(args.includes('--append-system-prompt'), false);
   assert.equal(args.includes('--dangerously-skip-permissions'), false);
   assert.equal(args[args.indexOf('--effort') + 1], 'high');
   assert.throws(() => claudeArguments({ sessionId: '-'.repeat(36), model: 'model' }), /session ID/);
+});
+
+test('Claude reports failures, model fallback and attribution without guessing retries or rebinding sessions', async () => {
+  const events = [];
+  const instance = client(() => {}, { onEvent: e => events.push(e) });
+  await instance.handleEvent({ type: 'system', subtype: 'api_error', error_status: 530 });
+  await instance.handleEvent({ type: 'assistant', isApiErrorMessage: true, message: { content: 'HTTP 503' } });
+  await instance.handleEvent({ type: 'system', subtype: 'model_refusal_fallback', original_model: 'old', fallback_model: 'new' });
+  assert.equal(events.filter(e => e.type === 'api_retry').length, 0);
+  assert.deepEqual(events.filter(e => e.type === 'api_error').map(e => e.statusCode), [530, 503]);
+  assert.deepEqual(events.find(e => e.type === 'model_refusal'), { type: 'model_refusal', original: 'old', fallback: 'new' });
+  for (const packet of [{ type: 'system', subtype: 'init' }, { type: 'result' }, { type: 'control_request' }]) {
+    await assert.rejects(instance.handleEvent({ ...packet, session_id: 'foreign' }), { code: 'CLAUDE_SESSION_MISMATCH' });
+    assert.equal(instance.sessionId, sessionId);
+  }
+});
+
+test('Claude local runner limits, terminal API status and deferred results retain their meaning', async () => {
+  for (const [subtype, terminal_reason, kind] of [
+    ['error_max_turns', 'max_turns', 'native_turn_limit'],
+    ['error_max_budget_usd', 'budget_exhausted', 'native_budget_limit'],
+    ['error_max_structured_output_retries', 'structured_output_retry_exhausted', 'native_output_limit'],
+  ]) {
+    let writes = 0;
+    const instance = client((msg, child) => {
+      if (msg.type !== 'user') return;
+      writes++;
+      child.send({ type: 'system', subtype: 'api_retry', error_status: 429 });
+      child.send({ type: 'result', subtype, terminal_reason, is_error: true, errors: ['budget exhausted'] });
+    });
+    await assert.rejects(instance.run('test'), error => {
+      assert.equal(classifyCodexFailure(error).kind, kind);
+      assert.equal(sideFailure(error), kind);
+      assert.doesNotMatch(sideNotice(kind, '检查', '0001'), /undefined|额度不足/);
+      assert.match(inputReceipt('sending', error), /已受理.*限制/);
+      assert.equal(error.statusCode, undefined);
+      return true;
+    });
+    assert.equal(writes, 1);
+  }
+  const api = client((msg, child) => {
+    if (msg.type !== 'user') return;
+    child.send({ type: 'result', subtype: 'success', is_error: true, result: 'blocked', api_error_status: 403,
+      terminal_reason: 'api_error', stop_reason: 'stop_sequence' });
+  });
+  await assert.rejects(api.run('test'), { statusCode: 403 });
+  assert.equal(claudeStopNotice({ terminal_reason: 'completed', stop_reason: 'end_turn' }), '');
+  assert.equal(claudeStopNotice({ stop_reason: 'refusal' }), '');
+  for (const terminal_reason of ['tool_deferred', 'background_requested', 'hook_stopped', 'aborted_tools', 'future_stop']) {
+    assert.match(claudeStopNotice({ terminal_reason }), /未确认|不完整/);
+  }
 });
 
 test('Claude retry events expose upstream status without forwarding raw secrets', async () => {
@@ -178,7 +271,10 @@ test('thinking deltas count as progress without exposing reasoning as answer tex
 test('native Claude skills stay queued while compact and Bridge approval are managed commands', () => {
   assert.equal(parseCommand('/my-skill exact original words', { engine: 'claude' }), null);
   assert.equal(parseCommand('/compact', { engine: 'claude' }).name, '/compact');
-  assert.equal(parseCommand('/approve abc', { engine: 'claude' }).name, '/approve');
+  for (const engine of ['claude', 'antigravity', 'codex']) {
+    assert.equal(parseCommand('/approve abc', { engine }), null);
+    assert.equal(parseCommand('/approve 0123456789abcdef 答复', { engine }).name, '/approve');
+  }
   assert.equal(parseCommand('/unknown', { engine: 'codex' }), null);
   assert.equal(parseCommand('/effort high', { engine: 'codex' }).name, '/effort');
 });
@@ -224,6 +320,76 @@ test('stream text appears once, tools receive final input, and resume uses the e
   assert.equal(events.find((event) => event.type === 'tool_end').output, 'contents');
   assert.equal(events.find((event) => event.type === 'context').usedTokens, 15);
   assert.equal(claudeArguments(instance).includes('--resume'), true);
+});
+
+test('AskUserQuestion requires real answers. A generic grant cannot impersonate the user', async () => {
+  for (const result of [true, { answers: { Color: 'Green' } }, { answers: { Color: 'Green', Size: 'L', Extra: 'not requested' } }]) {
+    const questions = [{ question: 'Color' }, { question: 'Size' }];
+    let response;
+    const instance = client((m, child) => {
+      if (m.type === 'user') child.send({ type: 'control_request', request_id: 'req', request: {
+        subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions } } });
+      else if (m.type === 'control_response') {
+        response = m.response.response;
+        child.send({ type: 'result', is_error: false, result: 'done' });
+      }
+    }, { onPermission: async () => result });
+    await instance.run('question');
+    if (result?.answers?.Size) assert.deepEqual(response, { behavior: 'allow', updatedInput: { questions, answers: { Color: 'Green', Size: 'L' } } });
+    else assert.equal(response.behavior, 'deny');
+  }
+});
+
+test('a cancelled control and recycled id cannot answer the next question', async () => {
+  const requests = [], replies = [];
+  const c = client(() => {}, { onPermission: p => {
+    const ack = Promise.withResolvers(); requests.push({ ...ack, signal: p.signal }); return ack.promise;
+  } });
+  c.write = value => replies.push(value);
+  const request = { request_id: 'same', request: { subtype: 'can_use_tool', tool_name: 'Write' } };
+  const old = c.handleControl(request);
+  await c.handleEvent({ type: 'control_cancel_request', request_id: 'same' });
+  const next = c.handleControl(request);
+  requests[0].resolve(true); await old;
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(replies.length, 0);
+  requests[1].resolve(false); await next;
+  assert.equal(replies[0].response.response.behavior, 'deny');
+  assert.equal(c.pendingControls.size, 0);
+});
+
+test('stream-json reports gateway error 530 despite subtype success. Never retry another turn', async () => {
+  for (const keepAlive of [false, true]) {
+    let sent = 0;
+    const c = client((m, child) => {
+      if (m.type !== 'user') return;
+      sent++;
+      child.send({ type: 'result', subtype: 'success', is_error: true, result: 'API Error: 530 fixture' });
+    }, { keepAlive });
+    try {
+      await assert.rejects(keepAlive ? c.runTurn('fixture') : c.run('fixture'), { statusCode: 530 });
+      assert.equal(sent, 1);
+    } finally { await c.close(); }
+  }
+});
+
+test('nested agent text and stop reason stay out of the foreground answer and usage', async () => {
+  const events = [];
+  const c = client(() => {}, { onEvent: e => events.push(e) });
+  c.turnActive = true;
+  const nested = { parent_tool_use_id: 'worker' };
+  await c.handleEvent({ type: 'stream_event', event: { type: 'message_start', message: { id: 'foreground' } } });
+  for (const event of [{ type: 'message_start', message: { id: 'child' } },
+    { type: 'content_block_delta', delta: { type: 'text_delta', text: 'hidden child' } }]) {
+    await c.handleEvent({ ...nested, type: 'stream_event', event });
+  }
+  await c.handleEvent({ ...nested, type: 'assistant', message: { id: 'child', usage: { input_tokens: 9000 },
+    content: [{ type: 'text', text: 'hidden child' }, { type: 'tool_use', name: 'Read', id: 't' }] } });
+  await c.handleEvent({ ...nested, type: 'result', result: 'private', stop_reason: 'refusal' });
+  assert.equal(c.messageId, 'foreground');
+  assert.ok(events.some(e => e.type === 'tool_start' && e.name === 'Read'));
+  assert.ok(!events.some(e => ['text_delta', 'context', 'result'].includes(e.type)));
+  c.pauseUpstreamWait();
 });
 
 for (const allowed of [true, false]) test(`tool permission waits for a host answer (${allowed ? 'allow' : 'deny'})`, async () => {
