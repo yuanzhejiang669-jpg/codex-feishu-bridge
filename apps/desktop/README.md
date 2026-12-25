@@ -4,7 +4,7 @@ MCP diagnostics report each engine separately. A configured URL has not been tes
 
 **Prefer the engine’s native behavior.** The desktop client manages local Bots and credentials. Bridge routes each request to the selected session and shows progress and results in Feishu. The [integration guide](../../docs/architecture.md#native-integration) explains which actions use a native interface, which need an adapter, and which run locally in Bridge.
 
-In [v0.10.94](docs/release-0.10.94.md), a live side conversation accepts new input on the same branch. Start a new side question for more recent main-session context. Normal parameter receipts stay hidden unless card diagnostics are enabled. Plans, revisions, and confirmations still use the same primary native session. See [planning, approvals and recovery](../../docs/native-input-contract.md).
+In [v0.10.95](docs/release-0.10.95.md), a live side conversation accepts new input on the same branch. Start a new side question for more recent main-session context. Normal parameter receipts stay hidden unless card diagnostics are enabled. Plans, revisions, and confirmations still use the same primary native session. See [planning, approvals and recovery](../../docs/native-input-contract.md).
 
 Follow the [seven maintenance principles](../../docs/audit-and-upgrade-checklist.md#core-principles) when changing a control. Check the target session, permissions and attachments before comparing speed. [Measure delivery](../../docs/audit-and-upgrade-checklist.md#latency-checks) through the moment text appears on the device. An API acknowledgement alone cannot establish that time.
 

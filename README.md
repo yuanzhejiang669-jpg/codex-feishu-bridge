@@ -8,7 +8,7 @@
 
 [三引擎原生能力与限制对照表](docs/native-capability-matrix.md)列出 42 个命令在三种引擎上的路由、同名操作差异及验证范围。主人私聊按已授权的原生能力传递。飞书送达、CLI 接受、上游收到和模型理解分别核对。
 
-### 0.10.94 日常使用
+### 0.10.95 日常使用
 
 普通对话发“比较这三张截图”，运行中点「追加要求」补图 D，飞桥只交新增的一张。想单独聊另一件事，点「临时插问」。在最新回答点「继续插问」，有效分支只接收这次的文字与新附件。Claude 的同一条有效分支聊到第 22 轮也不会因轮数重新交图。CLI 仍会按自身规则管理和重放上下文。
 
@@ -20,7 +20,7 @@
 - **论文**　同一个有效 PDF 交给这三版 CLI，Codex 拿到原件地址，Claude 收到 PDF 文档块，反重力按 ACP 声明及原件大小使用资源块或链接。没有桥侧转录、OCR、抽帧或提炼。新格式、渠道和用户配置请核对[实际能力矩阵](docs/native-capability-matrix.md)。
 - **收不到结果**　若原生已返回而飞书未确认送达，先核对聊天。按提示用 `/status result` 或 `/btw result 请求码` 取回缓存，避免重新运行。重启、撤回、换会话、超过 30 分钟或已成功领取后可能无法取回。
 
-参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.94.md)。本机是否升级以运行中客户端和 Bot 回报为准。
+参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.95.md)。本机是否升级以运行中客户端和 Bot 回报为准。
 
 > 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
 >
@@ -114,7 +114,7 @@
 
 ## 飞书侧常用命令
 
-**[v0.10.94 插问续接与并发修复](apps/desktop/docs/release-0.10.94.md)**　Claude 延续文字和附件分支，反重力仅在同一来源创建分支时协调访问。此版包含 0.10.91–0.10.93 在本机验证过的输入、计划、审批和交付改动。
+**[v0.10.95 插问续接与并发修复](apps/desktop/docs/release-0.10.95.md)**　Claude 延续文字和附件分支，反重力仅在同一来源创建分支时协调访问。此版包含 0.10.91–0.10.93 在本机验证过的输入、计划、审批和交付改动。
 
 **[v0.10.90 模型选择和插问审批](apps/desktop/docs/release-0.10.90.md)**　反重力选择模型前遇到空列表，可以在原会话中恢复一次。主人私聊能按插问编号处理额外工具授权。卡片分别显示已完成、失败和未确认的步骤。Codex 会等待原生重试并沿用沙箱设置。
 
@@ -255,7 +255,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.94 更新说明（插问续接、并发和回执）](apps/desktop/docs/release-0.10.94.md)**
+- **[v0.10.95 更新说明（插问续接、并发和回执）](apps/desktop/docs/release-0.10.95.md)**
 - **[v0.10.90 更新说明（模型、权限和工具结果）](apps/desktop/docs/release-0.10.90.md)**
 - **[v0.10.89 更新说明（原件、引用和路径）](apps/desktop/docs/release-0.10.89.md)**
 - **[v0.10.88 更新说明（插问续接与工具步骤）](apps/desktop/docs/release-0.10.88.md)**

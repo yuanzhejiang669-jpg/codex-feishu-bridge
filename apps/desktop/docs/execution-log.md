@@ -1953,3 +1953,7 @@ Adversarial review for the three most likely failures after three months:
 ## 2026-12-25 · 0.10.94 side conversations
 
 The Windows loopback comparison used Codex 0.179.0, Claude Code 2.1.355 and Antigravity 1.6.3. Each CLI received four new image blocks over 24 turns. Claude also completed 24 text turns on one explicit branch. A concurrent Antigravity run initially produced four results for five questions. The native log reported a SQLite checkpoint conflict. After limiting the critical section to the same parent copy, five groups of five questions each delivered all corresponding result cards in the test transport. These checks used simulated providers and Feishu actions. See [release notes](release-0.10.94.md).
+
+## 2026-12-25 · 0.10.95 isolated desktop checks
+
+Both release jobs for 0.10.94 failed the same three Antigravity tests. A clean checkout with only desktop and staged dependencies reproduced all three missing-package errors. The tests now load the staged ACP client. An additional check compares the staged TOML package with the lockfile before importing the client. All 24 tests in these four files passed on Windows with no repository-root dependencies installed. No runtime or permission settings changed in this patch.

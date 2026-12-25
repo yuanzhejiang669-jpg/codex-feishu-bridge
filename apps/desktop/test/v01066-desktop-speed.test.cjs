@@ -45,7 +45,7 @@ test("v0.10.66: saveAntigravityProvider reuses a single ACP session instead of s
     { id: "gemini-fast", mode: "gemini-api", baseUrl: "https://example.invalid", apiKey: "secret-key", model: "gemini-2.5-pro" },
     {
       dataRoot: dir,
-      engineRoot: REPO_ROOT,
+      engineRoot: path.join(DESKTOP_ROOT, "generated", "engine"),
       inspectRuntime: async () => ({ available: true, version: "1.5.30", runtimePath: "agy-mock" }),
       readCredential: async (k) => credentials.get(k) || "",
       setCredential: async (k, v) => { credentials.set(k, v); },

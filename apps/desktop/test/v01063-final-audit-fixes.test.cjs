@@ -63,7 +63,7 @@ test("v0.10.63 (P2-2): listAntigravityModels honors providerId alias and bot-dra
     { providerId: "my-gemini" },
     {
       dataRoot: root,
-      engineRoot: path.resolve(__dirname, "../../.."),
+      engineRoot: path.resolve(__dirname, "../generated/engine"),
       environment: { TEST_AGY_MY_GEMINI_KEY: "test-key-123" },
       inspectRuntime: async () => ({ available: true, runtimePath: "agy", version: "1.5.30" }),
       createClient: (cfg) => {

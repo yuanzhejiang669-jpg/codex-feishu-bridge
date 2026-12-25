@@ -1,6 +1,6 @@
 # 0.10.91 至 0.10.93 本机候选变更记录
 
-本文保留候选版本的验证范围。相关改动并入 [0.10.94](release-0.10.94.md)。对照为 2026-12-24 的 Codex CLI 0.179.0、Claude Code 2.1.355、Antigravity CLI 1.6.3。当前行为见[能力矩阵](../../../docs/native-capability-matrix.md)。
+本文保留候选版本的验证范围。相关改动并入 [0.10.95](release-0.10.95.md)。对照为 2026-12-24 的 Codex CLI 0.179.0、Claude Code 2.1.355、Antigravity CLI 1.6.3。当前行为见[能力矩阵](../../../docs/native-capability-matrix.md)。
 
 ## 0.10.93 的变更
 

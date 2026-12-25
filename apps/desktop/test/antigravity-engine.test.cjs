@@ -17,7 +17,7 @@ function fixture(t) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const credentials = new Map(); const calls = [];
   const options = { dataRoot: root, userHome: root, workspaceRoot: path.join(root, 'workspaces'),
-    sourceCodexHome: path.join(root, '.codex'), engineRoot: path.resolve(__dirname, '../../..'),
+    sourceCodexHome: path.join(root, '.codex'), engineRoot: path.resolve(__dirname, '../generated/engine'),
     larkCliPath: 'fixture-lark', inspectRuntime: async () => ({ available: true, version: '1.5.14', runtimePath: 'fixture-agy' }),
     readCredential: async (name) => credentials.get(name) || '', setCredential: async (name, value) => credentials.set(name, value),
     createClient: () => ({ openSession: async () => ({ models: { currentModelId: 'native', availableModels: [{ modelId: 'native', name: 'Native' }] } }),

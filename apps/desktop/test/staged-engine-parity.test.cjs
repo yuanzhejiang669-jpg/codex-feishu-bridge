@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { pathToFileURL } = require("node:url");
 const { TOOL_ENTRIES, shouldStageToolEntry, stageTools } = require("../scripts/stage-engine.cjs");
 
 function walkFiles(directory, relative = "") {
@@ -24,6 +25,15 @@ test("staged desktop Bridge engine matches the repository engine", () => {
     fs.readFileSync(repositoryEnginePath, "utf8"),
     "run npm run stage:engine after changing the Bridge engine so a later client build cannot restore stale code",
   );
+});
+
+test("the staged Antigravity client loads with its own TOML dependency", async () => {
+  const engineRoot = path.resolve(__dirname, "..", "generated", "engine");
+  const entry = path.join(engineRoot, "src", "antigravity", "acp-client.mjs");
+  const manifest = path.join(engineRoot, "node_modules", "smol-toml", "package.json");
+  const lock = JSON.parse(fs.readFileSync(path.join(engineRoot, "package-lock.json"), "utf8"));
+  assert.equal(JSON.parse(fs.readFileSync(manifest, "utf8")).version, lock.packages["node_modules/smol-toml"].version);
+  assert.equal(typeof (await import(pathToFileURL(entry).href)).AntigravityAcpClient, "function");
 });
 
 test("staged desktop Bridge engine includes formula runtime dependencies", () => {

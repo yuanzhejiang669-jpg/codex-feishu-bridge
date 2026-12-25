@@ -1334,11 +1334,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | [本地 0.10.92](native-input-contract.md) | 5 | `v01092-native-intent.test.mjs`、`native-consent.test.mjs`、`antigravity-acp.test.mjs`、`v01088-side-sessions.test.mjs`、`v01083-antigravity-and-stability.test.mjs` | 计划原文、追问、审批隔离、工具配置、跨入口负对照 |
 | [本地 0.10.93](native-input-contract.md) | 11 | `v01093-native-plans.test.mjs`、`native-protocol-drift.test.mjs`、`npm run smoke:native-plans` | 原会话、增量附件、执行凭据、模式恢复、审批、旧接口负对照及 Windows 队列 |
 | [0.10.94](../apps/desktop/docs/release-0.10.94.md) | 4 | `v01088-side-sessions.test.mjs`、`native-events.test.mjs`、`v01090-native-errors.test.mjs`、`v01083-antigravity-and-stability.test.mjs` | 24 轮、历史缺失、正常回执隐藏、同父复制冲突与单次审批 |
+| [0.10.95](../apps/desktop/docs/release-0.10.95.md) | 1 | 桌面端 `antigravity-engine.test.cjs`、`v01063-final-audit-fixes.test.cjs`、`v01066-desktop-speed.test.cjs`、`staged-engine-parity.test.cjs` | 根目录未安装依赖时验证随包引擎、TOML 版本和 ACP 导入 |
 
-在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
+先在独立检出目录按[桌面构建步骤](native-regression-guide.md)运行桌面检查，再安装根目录依赖。在仓库根目录复跑这组历史测试。逐个运行测试文件，减少计时用例相互干扰。记录 Node 版本、测试清单、失败和跳过原因。
 
 ```powershell
+npm --prefix apps/desktop run stage:engine
+if ($LASTEXITCODE -ne 0) { throw 'Desktop engine staging failed.' }
 $historyTests = @(
+  'apps/desktop/test/antigravity-engine.test.cjs', 'apps/desktop/test/staged-engine-parity.test.cjs',
   'test/v01090-native-errors.test.mjs', 'apps/desktop/test/v01041-lightweight-convergence.test.cjs',
   'test/v01087-native-attachments.test.mjs', 'test/v01088-side-sessions.test.mjs',
   'test/v01060-audit-fixes.test.mjs', 'apps/desktop/test/v01060-audit-fixes.test.cjs',

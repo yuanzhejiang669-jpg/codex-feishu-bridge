@@ -1,6 +1,6 @@
 # 飞书交互升级执行记录（v0.10.44）
 
-> 此页记录 v0.10.44 当时的行为。当前版本的评论来源、原生追问和执行边界见[原文交付契约](native-input-contract.md)，当前版本变更见[0.10.94 说明](../apps/desktop/docs/release-0.10.94.md)。
+> 此页记录 v0.10.44 当时的行为。当前版本的评论来源、原生追问和执行边界见[原文交付契约](native-input-contract.md)，当前版本变更见[0.10.95 说明](../apps/desktop/docs/release-0.10.95.md)。
 
 状态：已通过本地全量验证，进入 v0.10.44 发布流程  
 计划：`docs/interaction-upgrades-plan.md`  
