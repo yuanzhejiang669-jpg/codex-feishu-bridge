@@ -112,7 +112,7 @@ export function planFixture({ root, cwd, engine, model, bin, env, baseUrl = "htt
     return rt.runCodex(e, session, s, noop, { sessionUpdatedAtBeforeTurn: session.updatedAt });
   }
   function token() {
-    return JSON.stringify(cards.at(-1)).match(/"action":"plan_ok","arg":"([a-f0-9]+)"/)?.[1];
+    return JSON.stringify(cards.at(-1) ?? null).match(/"action":"plan_ok","arg":"([a-f0-9]+)"/)?.[1];
   }
   async function close() {
     tasks.dispose();

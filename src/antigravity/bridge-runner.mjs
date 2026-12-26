@@ -674,7 +674,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return true;
   }
 
-  function parkBackgroundSession({ chatId, session, client, target, selected, fingerprint, releaseAccount, releaseSession, replyMessageId, event }) {
+  function parkBackgroundSession({ chatId, session, client, target, selected, fingerprint, releaseAccount, releaseSession, replyMessageId, event, planUploads }) {
     const entry = {
       chatId,
       session,
@@ -694,6 +694,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       maxTimer: null,
       lastEventAt: Date.now(),
       idleStreak: 0,
+      backgroundActivity: false,
+      pendingApprovals: 0,
       parkedAt: Date.now(),
       retired: false,
       leasesReleased: false,
@@ -707,9 +709,24 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       entry.flushTimer?.unref?.();
     };
 
-    client.onPermission = (request) => requestPermission(event, request, null, session);
+    client.onPermission = async (request) => {
+      if (entry.retired || backgroundSessions.get(chatId) !== entry) return false;
+      entry.backgroundActivity = true;
+      if (planUploads) {
+        const decision = sideReadDecision(request.toolCall || {}, client.cwd || config.workspace, planUploads);
+        if (decision === 'key' || decision === 'unselected') return false;
+      }
+      entry.pendingApprovals++;
+      try { return await requestPermission(event, request, null, session); }
+      finally {
+        entry.pendingApprovals--;
+        entry.lastEventAt = Date.now();
+        entry.idleStreak = 0;
+      }
+    };
     client.onEvent = (item) => {
       if (entry.retired || backgroundSessions.get(chatId) !== entry) return;
+      entry.backgroundActivity = true;
       const update = item.update || {};
       entry.lastEventAt = Date.now();
       entry.idleStreak = 0;
@@ -749,7 +766,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         ? getAntigravityConversationState({ geminiDir: target.geminiDir, appDataDir: target.appDataDir, conversationId: session.antigravitySessionId })
         : { exists: false, running: false, notFullyIdle: false };
       const recentEvent = Date.now() - entry.lastEventAt < BG_POLL_MS;
-      const stillActive = hasTools || recentEvent || (dbState.exists && (dbState.running || dbState.notFullyIdle));
+      const stillActive = hasTools || entry.pendingApprovals > 0 || recentEvent || (dbState.exists && (dbState.running || dbState.notFullyIdle));
       if (stillActive) {
         entry.idleStreak = 0;
       } else {
@@ -774,6 +791,28 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       }
     });
     return entry;
+  }
+
+  // ACP can return end_turn before the summary DB commits IDLE. Keep the
+  // existing background handler and both leases before the next turn or plan.
+  // A real event or inconclusive read leaves the normal background poll in charge.
+  async function settleTurnSummary(entry, signal) {
+    const { chatId, client, session, target } = entry;
+    const conversationId = session.antigravitySessionId;
+    let consecutiveIdle = 0;
+    for (let sample = 0; sample < 10; sample++) {
+      await new Promise(resolve => setTimeout(resolve, 160));
+      if (signal?.aborted || entry.retired || backgroundSessions.get(chatId) !== entry ||
+          entry.backgroundActivity || client.closed || client.stopped || client.hasPendingTools?.() ||
+          !conversationId || conversationId !== session.antigravitySessionId || conversationId !== client.sessionId) return;
+      const state = getAntigravityConversationState({ geminiDir: target.geminiDir, appDataDir: target.appDataDir, conversationId });
+      if (!state.exists || !state.status) return;
+      consecutiveIdle = state.status === 'CASCADE_RUN_STATUS_IDLE' && !state.notFullyIdle ? consecutiveIdle + 1 : 0;
+      if (consecutiveIdle >= 2) {
+        await demoteBackgroundToWarm(chatId, entry);
+        return;
+      }
+    }
   }
 
   function nativeConversationStamp(target, conversationId) {
@@ -1300,6 +1339,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     activeJobs.set(event.chat_id, job);
     let runSucceeded = false;
     let shouldPark = false;
+    let settlingSummary = false;
     const unwatch = watchPlanAbort(planning, () => client.interrupt());
     try {
       checkCursor();
@@ -1481,6 +1521,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         Boolean(client.hasPendingTools?.())
         || Boolean(dbState.exists && (dbState.running || dbState.notFullyIdle))
       );
+      settlingSummary = result.stopReason === 'end_turn' && dbState.status === 'CASCADE_RUN_STATUS_RUNNING' && !client.hasPendingTools?.();
       if (planning) planning.onRestriction(client.runtime?.modes?.currentModeId === 'plan'
         ? '反重力已回报原会话 plan 模式。' : '已请求原会话 plan 模式，尚未收到模式回报。');
       return { text: result.text || '(Antigravity 没有返回文字)', durationMs: Date.now() - startedAt,
@@ -1502,7 +1543,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       if (activeJobs.get(event.chat_id)?.client === client) activeJobs.delete(event.chat_id);
       resolveFinished?.();
       if (runSucceeded && shouldPark && !client.closed && !client.stopped) {
-        parkBackgroundSession({
+        const parked = parkBackgroundSession({
           chatId: event.chat_id,
           session,
           client,
@@ -1513,7 +1554,12 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           releaseSession,
           replyMessageId: event.message_id || event.id,
           event,
+          planUploads,
         });
+        if (settlingSummary) await settleTurnSummary(parked, planning?.signal);
+        if (planning && backgroundSessions.get(event.chat_id) === parked) {
+          planning.onRestriction('原生会话尚未确认空闲。请等后台活动结束后再调整或确认计划。');
+        }
       } else if (runSucceeded && IDLE_TTL_MS > 0 && !client.closed && !client.stopped && session.antigravitySessionId && typeof client.prompt === 'function') {
         // Release cross-Bot leases immediately so other Bots can switch/run this session while warm!
         releaseAccount?.();
@@ -1581,13 +1627,14 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         if (/^[\\/]{2}/.test(file) || file.includes('\0')) return 'deny';
         const exact = path.resolve(cwd, file);
         if (isSystemKeyFile(exact)) return 'key';
-        if (uploads?.contains(exact)) {
+        const managed = uploads?.contains(exact);
+        if (managed) {
           if (!fileRead || !uploads.matches(exact)) return 'unselected';
           selected++;
         }
         const real = fs.realpathSync.native(exact);
         if (isSystemKeyFile(real)) return 'key';
-        if (uploads?.contains(real) && !samePath(real, exact)) return 'unselected';
+        if (uploads?.contains(real) && (!managed || !samePath(real, uploads.expected(exact)))) return 'unselected';
       } catch (error) {
         // A nonexistent target is reported by read_file, not a key-file refusal.
         if (error?.code !== 'ENOENT') return 'deny';
@@ -1600,24 +1647,41 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
 
   function sideUploads(files) {
     const root = path.resolve(config.workspace, config.attachmentRelDir || '.codex-feishu-attachments');
-    const contains = file => {
-      const rel = path.relative(root, file);
+    const within = (base, file) => {
+      const rel = path.relative(base, file);
       return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
     };
-    const selected = files.filter(file => file?.path && path.isAbsolute(file.path) && contains(file.path));
-    const matches = file => {
-      const item = selected.find(entry => samePath(entry.path, file));
-      if (!item || isSystemKeyFile(file)) return false;
+    // Win32 can expand the same directory from RUNNER~1 to runneradmin.
+    // Recognise only the verified directory prefix. Resolving an arbitrary
+    // tool path first would also accept junctions pointing at selected files.
+    let nativeRoot = root;
+    if (process.platform === 'win32' && /~\d+(?:\.|[\\/]|$)/.test(root)) {
+      try {
+        if (samePath(root, fs.realpathSync(root))) nativeRoot = fs.realpathSync.native(root);
+      } catch { /* Missing or unverified root retains the strict spelling check. */ }
+    }
+    const contains = file => within(root, file) || (nativeRoot !== root && within(nativeRoot, file));
+    const expected = file => nativeRoot !== root && within(root, file)
+      ? path.join(nativeRoot, path.relative(root, file)) : file;
+    const selected = files.filter(file => file?.path && path.isAbsolute(file.path) && contains(file.path))
+      .map(file => ({ path: file.path, real: expected(file.path), stamp: file.sideStamp }));
+    const matches = (file, original) => {
+      const real = expected(file);
+      const item = original || selected.find(entry => samePath(entry.real, real));
+      if (!item || isSystemKeyFile(file) || isSystemKeyFile(real)) return false;
       try {
         const st = fs.lstatSync(file);
-        return st.isFile() && st.nlink === 1 && samePath(file, fs.realpathSync.native(file)) &&
-          (!item.sideStamp || item.sideStamp === attachmentFingerprint(st));
+        if (!st.isFile() || st.nlink !== 1 || !samePath(real, fs.realpathSync.native(file)) ||
+            (nativeRoot !== root && !samePath(file, fs.realpathSync(file)))) return false;
+        const stamp = attachmentFingerprint(st);
+        if (!item.stamp) item.stamp = stamp;
+        return item.stamp === stamp;
       } catch { return false; }
     };
-    if (selected.some(file => !matches(file.path))) {
+    if (selected.some(file => !matches(file.path, file))) {
       throw Object.assign(new Error('本次附件已变化或不可读取'), { code: 'SIDE_INPUT' });
     }
-    return { contains, matches, roots: selected.length ? [root] : [] };
+    return { contains, matches, expected, roots: selected.length ? [root] : [] };
   }
 
   async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onTool, onInputStage, onAttachments,

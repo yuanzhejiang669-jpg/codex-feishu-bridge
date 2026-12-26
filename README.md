@@ -8,7 +8,9 @@
 
 [三引擎原生能力与限制对照表](docs/native-capability-matrix.md)列出 42 个命令在三种引擎上的路由、同名操作差异及验证范围。主人私聊按已授权的原生能力传递。飞书送达、CLI 接受、上游收到和模型理解分别核对。
 
-### 0.10.97 日常使用
+### 0.10.98 日常使用
+
+从 0.10.96 升级请使用 [v0.10.98 的版本说明](apps/desktop/docs/release-0.10.98.md)。0.10.97 标签在独立 Windows 回归中停止，未发布安装包。0.10.98 补上 Windows 短路径附件校验与共享会话锁的修复。
 
 普通对话发“比较这三张截图”，运行中点「追加要求」补图 D，飞桥只交新增的一张。想单独聊另一件事，点「临时插问」。在最新回答点「继续插问」，有效分支只接收这次的文字与新附件。Claude 的同一条有效分支聊到第 22 轮也不会因轮数重新交图。CLI 仍会按自身规则管理和重放上下文。
 
@@ -22,7 +24,7 @@
 - **论文**　同一个有效 PDF 交给这三版 CLI，Codex 拿到原件地址，Claude 收到 PDF 文档块，反重力按 ACP 声明及原件大小使用资源块或链接。没有桥侧转录、OCR、抽帧或提炼。新格式、渠道和用户配置请核对[实际能力矩阵](docs/native-capability-matrix.md)。
 - **收不到结果**　若原生已返回而飞书未确认送达，先核对聊天。按提示用 `/status result` 或 `/btw result 请求码` 取回缓存，避免重新运行。重启、撤回、换会话、超过 30 分钟或已成功领取后可能无法取回。
 
-参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.97.md)。本机是否升级以运行中客户端和 Bot 回报为准。
+参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.98.md)。本机是否升级以运行中客户端和 Bot 回报为准。
 
 > 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
 >
@@ -34,9 +36,9 @@
 
 [渠道切换与恢复检查](docs/troubleshooting.md#桌面渠道与恢复名单)包含目录刷新、选择保留及移除全局渠道前的影响范围核对。
 
-## 0.10.97 输入、交付与恢复
+## 0.10.98 输入、交付与恢复
 
-[修订与复验记录](docs/native-reliability-update.md)列出了从 0.10.96 到 0.10.97 的实际变化和适配边界。可先看[故障处理表](docs/troubleshooting.md)和[原生能力对照](docs/native-capability-matrix.md)。
+[修订与复验记录](docs/native-reliability-update.md)列出了从 0.10.96 到 0.10.98 的实际变化和适配边界。可先看[故障处理表](docs/troubleshooting.md)和[原生能力对照](docs/native-capability-matrix.md)。
 
 - 粘贴含 `/stop` 的 JSON 示例会作为完整正文传递。附件先发三张，再发一张，再单发文字，桥分别只附上三张、一张、零张。原生 CLI 仍可沿用历史。
 - 普通任务或目标任务的回复送达不明时，先检查原会话。出现取回提示后，在有效期内按提示发 `/status result`，已有回复可以取回。
@@ -125,7 +127,7 @@
 
 ## 飞书侧常用命令
 
-**[v0.10.97 插问、原件与可靠交付](apps/desktop/docs/release-0.10.97.md)**　新问题与历史问答分开传递。预检失败保留有效附件，送达不明时可按提示取回原回答。
+**[v0.10.98 插问、原件与可靠交付](apps/desktop/docs/release-0.10.98.md)**　新问题与历史问答分开传递。预检失败保留有效附件，送达不明时可按提示取回原回答。
 
 **[v0.10.96 反重力均完全执行](apps/desktop/docs/release-0.10.96.md)**　一次明确选择覆盖本人私聊插问和续问。原生仍要求批准时，按请求码尾号核对回执。
 
@@ -270,7 +272,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
-- **[v0.10.97 更新说明（原生输入、附件和结果恢复）](apps/desktop/docs/release-0.10.97.md)**
+- **[v0.10.98 更新说明（原生输入、附件和结果恢复）](apps/desktop/docs/release-0.10.98.md)**
 - **[v0.10.96 更新说明（反重力工具授权与审批回执）](apps/desktop/docs/release-0.10.96.md)**
 
 - **[v0.10.95 更新说明（插问续接、并发和回执）](apps/desktop/docs/release-0.10.95.md)**

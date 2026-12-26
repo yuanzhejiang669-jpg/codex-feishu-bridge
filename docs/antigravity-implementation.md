@@ -6,7 +6,11 @@ The explicit setting pairs `permissionMode: "always-proceed"` with `fullAccessSc
 
 ## Current protocol verification (2026-12-24)
 
-Version 0.10.97 targets ACP v1 as observed in agy 1.6.4 on 2026-12-26. Recheck the [current matrix](native-capability-matrix.md) after a CLI upgrade. Body and session evidence come from separate experiments. The 1.5.14 notes below describe an earlier deployment and cannot verify the current installed account, quota, command set or tools.
+An ordinary turn or plan may return ACP end_turn while its summary still reports running. The background owner keeps both leases. Before handing back the session, the Bridge briefly rechecks that same native session. Two explicit idle samples with no outstanding tools or new activity can return it to normal handling. Otherwise the normal background poll continues. Pending approvals prevent an idle transition. A late request still respects the plan's selected uploads.
+
+On Windows, the managed upload directory may have an 8.3 spelling. Match its verified long prefix while retaining the exact selection, link and fingerprint checks. A different file, a junction or a native approval request still requires the original policy. See H84-16.
+
+Version 0.10.98 targets ACP v1 as observed in agy 1.6.4 on 2026-12-26. Recheck the [current matrix](native-capability-matrix.md) after a CLI upgrade. Body and session evidence come from separate experiments. The 1.5.14 notes below describe an earlier deployment and cannot verify the current installed account, quota, command set or tools.
 
 The 1.6.3 and 1.6.4 ACP main requests retained 41 linked paths out of 81 selected uploads. A separate `attachmentPaths` block for the 40 verified inline originals preserved all 81 locations in the main request. No second blob is sent. Recheck with the same files after a CLI upgrade. Auxiliary requests may be incomplete.
 

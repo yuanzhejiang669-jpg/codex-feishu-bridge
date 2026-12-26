@@ -1,6 +1,6 @@
 # 飞桥 FeiBridge Desktop
 
-## [0.10.97](docs/release-0.10.97.md) · Delivery and recovery
+## [0.10.98](docs/release-0.10.98.md) · Delivery and recovery
 
 This version includes [recovery and transport changes](../../docs/native-reliability-update.md). The UI reports unavailable components separately. A damaged account file or pending queue blocks the affected operations. Other engines can still show their state. Provider synchronization compares nested values. Drafts and log scroll position survive background progress updates. A failed update check retains the previously downloaded artifact for the usual installation checks.
 

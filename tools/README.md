@@ -1,6 +1,6 @@
 # Codex MCP Tools
 
-## Validation for 0.10.97
+## Validation for 0.10.98
 
 Browser, desktop and Android action tests use disposable profiles or synthetic devices. A successful protocol response cannot establish that a real device changed state. Keep private fields out of snapshots and traces. An uncertain action must be reconciled before retrying.
 

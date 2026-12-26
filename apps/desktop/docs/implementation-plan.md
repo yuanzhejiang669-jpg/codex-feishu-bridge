@@ -1,6 +1,10 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
-## 2026-12-26 · 0.10.97
+## 2026-12-26 · 0.10.98
+
+Validate the Windows path aliases and concurrent catalog acquisition encountered during the 0.10.97 release gate. Keep the failed tag for traceability. Retain the existing time budget, single writer, managed file checks and independent approvals.
+
+## 2026-12-26 · 0.10.97 candidate
 
 Preserve literal input and file ownership across regular turns, steering, plans and side conversations. Keep sender checks and lock ownership ahead of submission. Handle observation errors separately after acceptance. Verify native input, CLI retry, display recovery and release checks on independent fixtures. Check the release assets and every running Bot separately when installing.
 

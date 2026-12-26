@@ -59,8 +59,9 @@ test("discovers future Codex Homes and deduplicates Bot bindings", () => {
         { codexHome: value.writing, source: "script", bot: { name: "writer-1", owner: "script" } },
       ],
     });
-    const writingHome = fs.realpathSync(value.writing);
-    const drawingHome = fs.realpathSync(value.drawing);
+    // Node's non-native realpath can retain a Windows 8.3 temp prefix.
+    const writingHome = fs.realpathSync.native(value.writing);
+    const drawingHome = fs.realpathSync.native(value.drawing);
     assert.equal(homes.length, 3);
     assert.equal(homes.find((item) => item.codexHome === writingHome).bots.length, 1);
     assert.ok(homes.some((item) => item.codexHome === drawingHome));
@@ -167,7 +168,8 @@ test("starts official login with the exact Codex Home and never handles token da
     assert.ok(job.expiresAt);
     assert.equal(invocation.command, codexPath);
     assert.deepEqual(invocation.args, ["login"]);
-    assert.equal(invocation.options.env.CODEX_HOME, fs.realpathSync(value.writing));
+    assert.equal(invocation.options.env.CODEX_HOME, fs.realpathSync.native(value.writing));
+    assert.equal(fs.statSync(invocation.options.env.CODEX_HOME).ino, fs.statSync(value.writing).ino);
     assert.equal(JSON.stringify(job).includes("token"), false);
     child.emit("exit", 0);
     assert.equal(manager.get(value.writing).status, "completed");

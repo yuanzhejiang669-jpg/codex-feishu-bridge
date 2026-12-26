@@ -434,12 +434,19 @@ for (const kind of ["plan", "btw"]) for (const permissionMode of ["default", "ac
           ...execute, toolCall: { name, kind, toolCallId: randomUUID(), rawInput: { Path: file } },
         });
         assert.equal(await allow(selected), true);
+        // ACP may report the long Windows name even when TEMP uses the 8.3 alias.
+        assert.equal(await allow(fs.realpathSync.native(selected)), true);
         assert.equal(await allow(other), false);
+        assert.equal(await allow(fs.realpathSync.native(other)), false);
+        assert.equal(await allow(path.join(alias, "example.pdf")), false);
+        assert.equal(await allow(hardlink), false);
         assert.equal(await allow(path.join(workspace, "private.txt")), false);
         assert.equal(await allow(selected, "write_file", "edit"), false);
         assert.equal(await allow(selected, "run_command", "execute"), false);
         assert.equal(await client.onPermission({ toolCall: { name: "read_file", kind: "read",
           rawInput: { Path: selected }, locations: [{ path: other }] } }), false);
+        fs.writeFileSync(selected, "replacement contents");
+        assert.equal(await allow(selected), false);
         return { text: "verified" };
       },
     });
@@ -448,6 +455,12 @@ for (const kind of ["plan", "btw"]) for (const permissionMode of ["default", "ac
     fs.mkdirSync(root);
     fs.writeFileSync(selected, "content");
     fs.writeFileSync(other, "unselected");
+    const alias = path.join(workspace, "external");
+    fs.symlinkSync(root, alias, process.platform === "win32" ? "junction" : "dir");
+    const hardlink = path.join(root, "additional.pdf");
+    const aliasSource = path.join(root, "unselected-source.pdf");
+    fs.writeFileSync(aliasSource, "unselected");
+    fs.linkSync(aliasSource, hardlink);
     const ownerEvent = { ...actor, chat_id: "oc_owner" };
     const text = await run({ id: "s", antigravityWorkspace: path.dirname(workspace) }, {
       kind, ownerEvent, prompt: "check", signal: new AbortController().signal,
@@ -717,4 +730,30 @@ test("ACP side end_turn never erases a quoted HTTP warning or infers success fro
     if (usageAfterText) assert.deepEqual(partial, []);
     else assert.match(partial[0], /无法确认/);
   }
+});
+
+test("H84-16 an extra hard link or an intervening junction cannot establish an upload selection", async t => {
+  const { run, workspace, captured } = makeAntigravitySideFixture(t, {
+    permissionMode: "default", behavior: async () => assert.fail("no native prompt expected"),
+  });
+  const root = path.join(workspace, ".codex-feishu-attachments");
+  const outside = path.join(workspace, "other");
+  fs.mkdirSync(root);
+  fs.mkdirSync(outside);
+  const source = path.join(outside, "source.pdf");
+  const linked = path.join(root, "linked.pdf");
+  fs.writeFileSync(source, "fixture");
+  fs.linkSync(source, linked);
+  const junction = path.join(root, "alias");
+  fs.symlinkSync(outside, junction, process.platform === "win32" ? "junction" : "dir");
+  const target = path.join(outside, "target.pdf");
+  fs.writeFileSync(target, "fixture");
+  for (const file of [linked, path.join(junction, "target.pdf")]) {
+    await assert.rejects(run({ id: "s" }, {
+      kind: "btw", ownerEvent: { ...actor, chat_id: "oc_owner" }, prompt: "read",
+      signal: new AbortController().signal,
+      attachments: [{ type: "file", messageId: "om_self", fileName: path.basename(file), path: file }],
+    }), { code: "SIDE_INPUT" });
+  }
+  assert.equal(captured.opened.length, 0);
 });

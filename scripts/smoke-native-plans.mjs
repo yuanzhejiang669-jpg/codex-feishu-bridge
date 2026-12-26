@@ -186,9 +186,11 @@ async function probe(engine, root, warm, cwd, key, direct) {
     for (phase = 1; phase <= 3; phase++) {
       await connect();
       currentFiles = media(cwd, filesPerTurn[phase]);
+      const previous = f.token();
       await f.command((phase === 1 ? "/plan " : "/plan adjust ") + prompts[phase], currentFiles);
       if (f.errors.length) throw f.errors[0];
       assert.ok(f.token(), "missing confirmation " + phase + " " + f.replies.at(-1) + " " + JSON.stringify(f.cards.at(-1))?.slice(0, 570));
+      assert.notEqual(f.token(), previous, "stale confirmation after revision");
       ids.push(id());
     }
     const token = f.token();
@@ -245,5 +247,7 @@ try {
   if (process.argv.includes("--list-temp")) report.temporary = fs.readdirSync(root, { recursive: true, withFileTypes: true })
     .filter(e => e.isFile()).map(e => path.join(e.parentPath, e.name));
   console.log(JSON.stringify(report, null, 2));
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  // The Windows ACP worker may keep its log open briefly after router exit.
+  // Retry only removal of this run's temporary profile, never an input.
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 }

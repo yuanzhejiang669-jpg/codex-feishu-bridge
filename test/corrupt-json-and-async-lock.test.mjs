@@ -190,3 +190,46 @@ test("lockDirectoryAsync recovers stale dead-PID lock and shared session store a
   const afterRemove = JSON.parse(fs.readFileSync(store.shared.catalogFile, "utf8"));
   assert.equal(afterRemove.sessions[session.id], undefined);
 });
+
+for (const asyncLock of [false, true]) {
+  test("catalog lock " + (asyncLock ? "async" : "sync") + " retries transient directory removal without stealing a lock", async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-catalog-busy-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const lock = path.join(dir, ".catalog.lock");
+    const api = asyncLock ? fs.promises : fs;
+    const key = asyncLock ? "mkdir" : "mkdirSync";
+    const mkdir = api[key].bind(api);
+    const pending = ["EPERM", "EBUSY", "EACCES"];
+    let failure = "";
+    let calls = 0;
+    t.mock.method(api, key, (target, ...args) => {
+      if (target === lock) {
+        calls++;
+        const code = failure || pending.shift();
+        if (code) throw Object.assign(Error(code), { code, syscall: "mkdir", path: target });
+      }
+      return mkdir(target, ...args);
+    });
+    const acquire = async ms => (asyncLock ? nativeLock.lockDirectoryAsync : nativeLock.lockDirectory)(
+      lock, { bot: "first", purpose: "catalog" }, ms);
+    const unlock = await acquire(1500);
+    assert.equal(calls, 4);
+    const owner = path.join(lock, "owner.json");
+    const current = fs.readFileSync(owner, "utf8");
+    await assert.rejects(acquire(0), /共享会话/);
+    assert.equal(fs.readFileSync(owner, "utf8"), current);
+    unlock();
+    assert.equal(fs.existsSync(lock), false);
+    failure = "EPERM";
+    const before = calls;
+    await assert.rejects(acquire(0), { code: failure });
+    assert.equal(calls, before + 1);
+    await assert.rejects(acquire(55), { code: failure });
+    assert.ok(calls > before + 2);
+    failure = "ENOSPC";
+    const after = calls;
+    await assert.rejects(acquire(1500), { code: failure });
+    assert.equal(calls, after + 1);
+    assert.equal(fs.existsSync(lock), false);
+  });
+}

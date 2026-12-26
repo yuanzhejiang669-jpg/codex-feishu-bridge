@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { setImmediate as tick } from "node:timers/promises";
 import { environment } from "../scripts/native-smoke-fixtures.mjs";
 import { planFixture } from "../scripts/native-plan-fixture.mjs";
@@ -413,4 +414,101 @@ test("H93-10 CLI exit request needs a distinct owner's decision and cannot gener
   assert.equal(f.sent.length, 1);
   assert.equal(f.token(), undefined);
   assert.match(JSON.stringify(f.cards.at(-1)), /不会再次提交执行/);
+});
+
+function writeAcpSummary(client, sql) {
+  const dir = path.join(client.geminiDir, client.appDataDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(path.join(dir, "conversation_summaries.db"));
+  try { db.exec(sql); } finally { db.close(); }
+}
+
+function pendingAcpSummary(client) {
+  writeAcpSummary(client, "CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, not_fully_idle INTEGER, " +
+    "step_count INTEGER, last_modified_time TEXT);" +
+    "INSERT INTO conversation_summaries VALUES ('acp-1','CASCADE_RUN_STATUS_RUNNING',1,3,'2026-12-26');");
+}
+
+const idleSummary = "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0";
+
+for (const after of ["idle", "tool", "event", "unknown", "running"]) {
+  test("Antigravity confirm waits for the same idle plan without releasing ongoing work: " + after, async t => {
+    let timer;
+    const f = streaming(t, "antigravity", "default", async c => {
+      pendingAcpSummary(c);
+      c.hasPendingTools = () => after === "tool";
+      if (after !== "running") timer = setTimeout(() => {
+        if (after === "event") c.onEvent({ type: "tool_call", update: { toolCallId: "still-live" } });
+        writeAcpSummary(c, after === "unknown" ? "DELETE FROM conversation_summaries" : idleSummary);
+      }, 40);
+      return { text: "settling", stopReason: "end_turn" };
+    });
+    try {
+      await f.command("/plan original");
+      assert.equal(f.errors.length, 0, f.errors[0]?.message);
+      assert.ok(f.token());
+      if (after === "idle") {
+        assert.equal(f.bridge.hasBackground("oc_fixture"), false);
+        assert.equal(f.bridge.hasWarm("oc_fixture"), true);
+        await confirmed(f);
+      } else {
+        assert.equal(f.bridge.hasBackground("oc_fixture"), true);
+        await f.command("/plan confirm " + f.token());
+        assert.equal(f.queue.length, 0);
+        assert.equal(f.clients[0].closed, false);
+        assert.ok(f.token());
+      }
+      assert.equal(f.sent.length, 1);
+    } finally { clearTimeout(timer); }
+  });
+}
+
+test("Parked Antigravity plan retains selected-file protection and waits for an actual permission response", async t => {
+  const f = streaming(t, "antigravity", "default", async c => {
+    c.hasPendingTools = () => true;
+    return { text: "plan", stopReason: "end_turn" };
+  }, { overrides: { antigravityBackgroundPollMs: 25 } });
+  await f.command("/plan original");
+  assert.ok(f.token());
+  const c = f.clients[0];
+  const request = (file, signal) => c.onPermission({
+    sessionId: c.sessionId, signal,
+    toolCall: { name: "read_file", kind: "read", toolCallId: "after", rawInput: { Path: file } },
+    options: [{ kind: "allow_once", optionId: "one" }, { kind: "reject_once", optionId: "deny" }],
+  });
+  const other = path.join(f.cwd, ".codex-feishu-attachments", "unselected.pdf");
+  fs.mkdirSync(path.dirname(other));
+  fs.writeFileSync(other, "other");
+  assert.equal(await request(other, AbortSignal.timeout(500)), false);
+  assert.equal(f.replies.length, 0);
+  const owner = new AbortController();
+  const decision = request(path.join(f.cwd, "regular.txt"), owner.signal);
+  c.hasPendingTools = () => false;
+  try {
+    await new Promise(resolve => setTimeout(resolve, 160));
+    assert.ok(f.replies.some(msg => msg.includes("/approve")));
+    assert.equal(f.bridge.hasBackground("oc_fixture"), true);
+    assert.equal(f.queue.length, 0);
+  } finally { owner.abort(); }
+  assert.equal(await decision, false);
+});
+
+test("A just-finished cold ACP turn can enter plan mode once its summary is idle", async t => {
+  let timer;
+  const f = streaming(t, "antigravity", "default", async (c, input, n) => {
+    if (n === 1) {
+      pendingAcpSummary(c);
+      timer = setTimeout(() => writeAcpSummary(c, idleSummary), 40);
+    }
+    return { text: "response", stopReason: "end_turn" };
+  }, { warm: false });
+  try {
+    await f.run(f.event("first"));
+    await f.command("/plan next");
+    assert.equal(f.errors.length, 0, f.errors[0]?.message);
+    assert.ok(f.token(), f.replies.at(-1));
+    assert.equal(f.sent.length, 2);
+    assert.deepEqual(f.opens.map(o => o.mode), ["default", "plan"]);
+    assert.equal(f.opens[1].sessionId, "acp-1");
+  } finally { clearTimeout(timer); }
 });

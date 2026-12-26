@@ -1,6 +1,6 @@
 # Codex Desktop Control MCP
 
-## Action outcomes in 0.10.97
+## Action outcomes in 0.10.98
 
 Check the current window and element identity before acting on a previous snapshot. A failed observation leaves visibility unknown. An out-of-range selection fails explicitly. After a timeout, inspect the returned cancellation status before sending another action. A blocked native call can leave a side effect unconfirmed.
 

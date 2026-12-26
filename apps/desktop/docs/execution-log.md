@@ -1,6 +1,10 @@
 # Codex Feishu Bridge Desktop Execution Log
 
-## 2026-12-26 · 0.10.97
+## 2026-12-26 · 0.10.98
+
+The [0.10.97 run](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/actions/runs/51938255713) stopped before publication. A local short-path run reproduced six failures. A controlled directory removal error reproduced the lock failure in both acquisition paths. All 57 focused checks passed after correction. Forty two-process trials each retained all 40 expected records. A separate warm ACP test exposed a delayed idle summary. A cold transition test verifies that a normal turn can be followed immediately by planning. Added regression tests for delayed idle, tool activity, pending approvals and missing state. See the [0.10.98 notes](release-0.10.98.md).
+
+## 2026-12-26 · 0.10.97 candidate
 
 The local source pass exercised three installed CLIs with a loopback provider, simulated Feishu transport, isolated accounts and an Edge renderer with simulated IPC. It covered old-card branching, additional attachments, approvals, terminal delivery and recovery. A separate direct and bridged Codex check identified the same synthetic color swatch on the live service. A packaged startup check exposed a missing Windows Documents folder. The desktop now isolates the failed path lookup, refreshes discovery when the folder returns and still requires a valid path for changes. The release workflow now installs the Python MCP dependency in a clean environment before the engine tests. See the [release notes](release-0.10.97.md) and [validation matrix](../../../docs/native-capability-matrix.md) for scope and remaining gaps. Installation state requires its own receipt.
 
