@@ -1,6 +1,10 @@
 # Codex Feishu Bridge Desktop Execution Log
 
-## 2026-12-26 · 0.10.98
+## 2026-12-26 · 0.10.99
+
+The [0.10.98 workflow](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/actions/runs/51941811952) stopped before publication. A fixed-time assertion on a six-video batch failed on the first attempt. The unchanged engine passed on rerun, then both desktop jobs failed to resolve a root-only dependency in a test. Reproduced the module failure locally in a desktop-only checkout. The revised check now loads the staged writer and verifies its source and TOML dependency. See the [0.10.99 notes](release-0.10.99.md).
+
+## 2026-12-26 · 0.10.98 candidate
 
 The [0.10.97 run](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/actions/runs/51938255713) stopped before publication. A local short-path run reproduced six failures. A controlled directory removal error reproduced the lock failure in both acquisition paths. All 57 focused checks passed after correction. Forty two-process trials each retained all 40 expected records. A separate warm ACP test exposed a delayed idle summary. A cold transition test verifies that a normal turn can be followed immediately by planning. Added regression tests for delayed idle, tool activity, pending approvals and missing state. See the [0.10.98 notes](release-0.10.98.md).
 

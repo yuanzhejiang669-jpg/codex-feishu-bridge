@@ -1,4 +1,6 @@
-# 飞桥 0.10.98
+# 飞桥 0.10.98 候选版本
+
+此标签在独立桌面测试阶段停止，未形成正式 Release。参见 [0.10.99 说明](release-0.10.99.md)。
 
 从 0.10.96 直接升级。0.10.97 在 [Windows 自动测试](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/actions/runs/51938255713) 中停止，未发布安装包。以下变化包括两次源码修订。
 

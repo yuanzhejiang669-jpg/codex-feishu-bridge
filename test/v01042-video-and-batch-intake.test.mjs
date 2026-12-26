@@ -289,11 +289,17 @@ test("v0.10.42: 6-video burst emits ZERO fake queue spam, downloads concurrently
   }
 });
 
-test("v0.10.42: immediate text after 6-video burst waits for all downloads, cancels redundant ack, and respects enqueueSeq isolation", async () => {
+test("v0.10.42: immediate text after 6-video burst waits for all downloads, cancels redundant ack, and respects enqueueSeq isolation", { timeout: 15_000 }, async () => {
   const dir = makeTmpDir();
   try {
     const ackSent = [];
     const executedTurns = [];
+    const sixthStarted = Promise.withResolvers();
+    const allowSixth = Promise.withResolvers();
+    const fastHandled = Promise.withResolvers();
+    const lastHandled = Promise.withResolvers();
+    const downloaded = [];
+    const fetchAttachment = createFakeLarkRunner(dir, { delayMs: 45 });
     let releaseTurnA;
     const turnABlocked = new Promise((resolve) => { releaseTurnA = resolve; });
 
@@ -308,7 +314,16 @@ test("v0.10.42: immediate text after 6-video burst waits for all downloads, canc
       },
       log: () => {},
       safeFilePart: (v) => String(v || "").replace(/[^A-Za-z0-9._-]+/g, "_"),
-      runLark: createFakeLarkRunner(dir, { delayMs: 45 }),
+      runLark: async args => {
+        const key = args[args.indexOf("--file-key") + 1];
+        if (key === "file_fast_6") {
+          sixthStarted.resolve();
+          await allowSixth.promise;
+        }
+        const result = await fetchAttachment(args);
+        downloaded.push(key);
+        return result;
+      },
       pendingAttachmentStore: pendingStore,
     });
 
@@ -344,6 +359,8 @@ test("v0.10.42: immediate text after 6-video burst waits for all downloads, canc
         const taken = await pendingStore.withAttachmentLock(chatId, () => pendingStore.take(chatId, { maxSeq: ev.enqueueSeq }));
         intake.consumePendingAck(chatId);
         executedTurns.push({ text, files: taken.map((x) => x.fileName) });
+        if (chatId === "oc_fast") fastHandled.resolve();
+        if (text === "TEXT_B") lastHandled.resolve();
       },
     });
 
@@ -365,7 +382,15 @@ test("v0.10.42: immediate text after 6-video burst waits for all downloads, canc
       content: JSON.stringify({ text: "总结这6个视频" }),
     });
 
-    await new Promise((r) => setTimeout(r, 260));
+    // Exercise the ordering contract even on a slow runner. The only fixed
+    // observation window starts after consumption and covers the 120ms ack.
+    await sixthStarted.promise;
+    const prematureTurns = executedTurns.length;
+    allowSixth.resolve();
+    await fastHandled.promise;
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(prematureTurns, 0, "no turn can start with the last download held");
+    assert.deepEqual(downloaded.slice().sort(), [1, 2, 3, 4, 5, 6].map(i => "file_fast_" + i));
     assert.equal(executedTurns.length, 1);
     assert.equal(executedTurns[0].text, "总结这6个视频");
     assert.deepEqual(executedTurns[0].files, ["v1.mp4", "v2.mp4", "v3.mp4", "v4.mp4", "v5.mp4", "v6.mp4"]);
@@ -411,7 +436,8 @@ test("v0.10.42: immediate text after 6-video burst waits for all downloads, canc
 
     await pendingStore.waitForDownloads("oc_iso");
     releaseTurnA();
-    await new Promise((r) => setTimeout(r, 150));
+    await lastHandled.promise;
+    assert.deepEqual(executedTurns.map(turn => turn.text), ["总结这6个视频", "TURN_HOLD", "TEXT_A", "TEXT_B"]);
 
     const turnA = executedTurns.find((t) => t.text === "TEXT_A");
     const turnB = executedTurns.find((t) => t.text === "TEXT_B");

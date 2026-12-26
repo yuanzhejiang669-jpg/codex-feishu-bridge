@@ -1,6 +1,10 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
-## 2026-12-26 · 0.10.98
+## 2026-12-26 · 0.10.99
+
+Exercise the staged configuration writer in a fresh desktop checkout without root dependencies. Verify the last download gates attachment consumption. Keep a separate test of the acknowledgement window and queue isolation.
+
+## 2026-12-26 · 0.10.98 candidate
 
 Validate the Windows path aliases and concurrent catalog acquisition encountered during the 0.10.97 release gate. Keep the failed tag for traceability. Retain the existing time budget, single writer, managed file checks and independent approvals.
 

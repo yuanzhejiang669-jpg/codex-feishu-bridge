@@ -16,7 +16,19 @@ const { inspectUpgradeState } = require("../src/main/services/upgrade-guard.cjs"
 const { createWindowsStartup } = require("../src/main/services/windows-startup.cjs");
 const { queueCodexBotReload } = require("../src/main/services/codex-reconfiguration.cjs");
 const { queueClaudeReconfiguration } = require("../src/main/services/claude-reconfiguration.cjs");
-const { writeAtomic: writeSource } = require("../../../src/codex/model-source.cjs");
+// The desktop jobs install only desktop dependencies. Exercise the real
+// packaged module, which resolves its own engine lockfile dependencies.
+const staged = path.resolve(__dirname, "../generated/engine");
+const { writeAtomic: writeSource } = require(path.join(staged, "src/codex/model-source.cjs"));
+
+test("atomic writes exercise the exact engine source and its own TOML dependency", () => {
+  for (const file of ["src/codex/model-source.cjs", "src/utils/safe-toml.cjs", "src/utils/atomic-write.cjs"]) {
+    assert.deepEqual(fs.readFileSync(path.join(staged, file)), fs.readFileSync(path.resolve(__dirname, "../../..", file)), file);
+  }
+  const from = path.join(staged, "src/codex");
+  const resolved = require.resolve("smol-toml", { paths: [from] });
+  assert.ok(resolved.startsWith(path.join(staged, "node_modules", "smol-toml") + path.sep), resolved);
+});
 
 function folder(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-atomic-"));
