@@ -68,6 +68,30 @@ export function writeTextFileAtomicSync(file, text) {
   writeAtomic(file, text, existingFileMode(file));
 }
 
+// The official client does not take the bridge's sidebar lock. Re-read the
+// exact input after fsync, before every rename, and recompute on conflict.
+// A caller changing the scope of a destructive action must use attempts=1.
+export function mergeTextFileAtomicSync(file, change, { attempts = 3, beforeReplace } = {}) {
+  const read = () => {
+    try { return fs.readFileSync(file, "utf8"); }
+    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  };
+  for (let attempt = 1; ; attempt++) {
+    const previous = read();
+    const next = change(previous);
+    if (next == null || next === false || next === previous) return false;
+    try {
+      writeAtomic(file, next, existingFileMode(file), () => {
+        beforeReplace?.();
+        if (read() !== previous) throw Object.assign(new Error("目标文件已被其他进程更新。"), { code: "STATE_CHANGED" });
+      });
+      return true;
+    } catch (error) {
+      if (error.code !== "STATE_CHANGED" || attempt >= attempts) throw error;
+    }
+  }
+}
+
 export function recordsMatchColumns(current, expected, columns) {
   if (!current || !expected) return false;
   return [...columns].every((column) => {

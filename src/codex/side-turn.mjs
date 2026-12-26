@@ -9,7 +9,7 @@ import { recapInput } from "./recap.mjs";
 // Fork the persisted transcript without ever resuming the parent's writer.
 // A direct follow-up already owns the child thread and its notification queue.
 export async function askCodexSide(client, { provider, model, reasoning, serviceTier, cwd, kind, prompt, onSelection,
-  native = false, sourceId = "", inheritedPrompt, parentScope, sideInput, webSearch, protocol, attachments = [], signal, onFallback, onInputStage, onAttachments,
+  native = false, sourceId = "", inheritedPrompt, parentScope, sideInput, sideContext, webSearch, protocol, attachments = [], signal, onFallback, onInputStage, onAttachments,
   inheritTools = false, sandbox, approvalPolicy, debugCards, onThread, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress, onTool, onRecap, onRestriction, hasRecentText }) {
   rejectSidePlan(kind);
   const review = kind === "review";
@@ -111,14 +111,18 @@ export async function askCodexSide(client, { provider, model, reasoning, service
     signal?.throwIfAborted();
     onReview?.(nativeReview);
   }
-  if (!nativeReview) turn = await client.request("turn/start", {
-    threadId: started.thread.id, model: started.model, ...(reasoning && { effort: reasoning }),
-    ...(research && turnTier && { serviceTier: turnTier }),
-    ...(research && !side && { approvalPolicy: "never" }),
-    ...(research && !side && { sandboxPolicy: { type: "readOnly", networkAccess: false } }),
-    input: attachments.length ? protocol.inputItems({ attachments }, textInput, { ...inputOptions, onAttachments })
-      : [{ type: "text", text: textInput, text_elements: [] }],
-  }, 30000);
+  if (!nativeReview) {
+    const input = attachments.length ? protocol.inputItems({ attachments }, textInput, { ...inputOptions, onAttachments })
+      : [{ type: "text", text: textInput, text_elements: [] }];
+    if (kind === "btw" && sideContext) input.push({ type: "text", text: sideContext, text_elements: [] });
+    turn = await client.request("turn/start", {
+      threadId: started.thread.id, model: started.model, ...(reasoning && { effort: reasoning }),
+      ...(research && turnTier && { serviceTier: turnTier }),
+      ...(research && !side && { approvalPolicy: "never" }),
+      ...(research && !side && { sandboxPolicy: { type: "readOnly", networkAccess: false } }),
+      input,
+    }, 30000);
+  }
   if (!turn?.turn?.id || (turn.turn.threadId && turn.turn.threadId !== started.thread.id)) {
     throw Object.assign(new Error("Codex 插问缺少匹配的回合回执。"), { code: "NATIVE_ACK_UNKNOWN" });
   }

@@ -242,11 +242,12 @@ test("v0.10.19: vision guardrail gracefully demotes >10 images, >totalBytes, or 
     });
     const input = proto.inputItems({ content: "看图", attachments: files, attachmentFailures: [{ kind: "file", fileName: "miss.pdf", reason: "download_failed" }] }, "看图");
     assert.equal(input.filter((i) => i.type === "localImage").length, 12);
-    assert.doesNotMatch(input[0].text, /图片附件降级保留/);
+    assert.equal(input[0].text, "看图");
+    assert.ok(input.every(block => !block.text?.includes("图片附件降级保留")));
     const overflow = proto.inputItems({ attachments: [...files, { ...files[0], path: hugeFp, sizeBytes: 5000 }] }, "看图");
     assert.equal(overflow.filter(i => i.type === "localImage").length, 13);
-    assert.doesNotMatch(overflow[0].text, /图片附件降级保留/);
-    assert.match(input[0].text, /miss\.pdf/);
+    assert.ok(overflow.every(block => !block.text?.includes("图片附件降级保留")));
+    assert.match(input[1].text, /miss\.pdf/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

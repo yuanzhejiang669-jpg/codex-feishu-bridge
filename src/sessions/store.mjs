@@ -1,3 +1,4 @@
+import { lockDirectory } from "./native-lock.cjs";
 import { loadJsonWithCorruptBackup, writeJsonFileAtomicSync } from "../utils/json.mjs";
 
 export function createSessionStore({
@@ -8,7 +9,11 @@ export function createSessionStore({
   preserveSessionIdentity = false,
   log = () => {},
 } = {}) {
-  const sessions = loadSessions(sessionsPath, log);
+  // The instance lock is held for the life of this process. Serialize the
+  // initial read with any offline maintenance already in progress.
+  const release = lockDirectory(sessionsPath + ".writer", { purpose: "initial-state" }, 2000);
+  let sessions;
+  try { sessions = loadSessions(sessionsPath, log); } finally { release(); }
 
   function saveSessions() {
     writeJsonFileAtomicSync(sessionsPath, sessions);

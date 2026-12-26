@@ -68,8 +68,10 @@ export function createAppServerProtocol({
     // 0.179.0 includes each original path in the image boundary sent to
     // the provider. Keep paths for audio, demotions and unverified versions.
     const nativePaths = options.version === "0.179.0" ? pictures : undefined;
-    const text = userText({ ...event, attachments: files }, userContent, modes, nativePaths);
-    if (text) input.unshift({ type: "text", text, text_elements: [] });
+    // All app-server modes support multiple text inputs. Keep the original
+    // text block byte-for-byte intact even when a path or failure is needed.
+    const parts = textParts({ ...event, attachments: files }, userContent, modes, nativePaths);
+    input.unshift(...parts.map(text => ({ type: "text", text, text_elements: [] })));
     options.onAttachments?.(attachmentSummary(files, modes, { ...options, demotedImages }));
     if (!input.length) input.push({ type: "text", text: "(attachment only)", text_elements: [] });
     return input;
@@ -96,20 +98,17 @@ export function createAppServerProtocol({
     };
   }
 
-  function userText(event, userContent, modes, nativePaths) {
+  function textParts(event, userContent, modes, nativePaths) {
     const text = String(userContent ?? userTextFromContent(event.content, event.message_type || event.msg_type) ?? "");
     const attachments = Array.isArray(event.attachments) ? event.attachments : [];
     const failures = Array.isArray(event.attachmentFailures) ? event.attachmentFailures : [];
-    if (!text && !attachments.length && !failures.length) return "";
-    const parts = [];
-    if (text) parts.push(text);
-    if (attachments.length) {
-      const metadata = attachmentPromptBlock(attachments, modes, nativePaths);
-      if (metadata) parts.push(metadata);
-    }
-    const failureNote = formatAttachmentFailurePromptNote(failures, config?.maxFileAttachmentBytes);
-    if (failureNote) parts.push(failureNote);
-    return parts.join("\n\n");
+    const metadata = attachments.length ? attachmentPromptBlock(attachments, modes, nativePaths) : "";
+    const failure = formatAttachmentFailurePromptNote(failures, config?.maxFileAttachmentBytes);
+    return [text, [metadata, failure].filter(Boolean).join("\n\n")].filter(Boolean);
+  }
+
+  function userText(...args) {
+    return textParts(...args).join("\n\n");
   }
 
   return {

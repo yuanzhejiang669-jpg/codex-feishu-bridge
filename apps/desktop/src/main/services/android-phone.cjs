@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 const { readMcp, saveClaudeMcp } = require("./claude-capabilities.cjs");
 
 const execFileAsync = promisify(execFile);

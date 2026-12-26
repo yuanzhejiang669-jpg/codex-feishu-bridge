@@ -5,6 +5,7 @@
 $ErrorActionPreference = "Stop"
 
 $scriptRoot = $PSScriptRoot
+. (Join-Path $scriptRoot 'scripts\bridge-health.ps1')
 $bundledInstancesConfigPath = Join-Path $scriptRoot "bridge.instances.json"
 $localInstancesConfigPath = Join-Path $scriptRoot "bridge.instances.local.json"
 $instancesConfigPath = if ($env:CODEX_FEISHU_INSTANCES_CONFIG) {
@@ -129,7 +130,7 @@ function Get-PidFileProcess {
     return [pscustomobject]$result
   }
 
-  $pidText = (Get-Content -LiteralPath $PidFile -Raw -ErrorAction SilentlyContinue).Trim()
+  $pidText = ([string](Get-Content -LiteralPath $PidFile -Raw -ErrorAction SilentlyContinue)).Trim()
   if ($pidText -notmatch '^\d+$') {
     return [pscustomobject]$result
   }
@@ -139,28 +140,17 @@ function Get-PidFileProcess {
   $processObject = Get-Process -Id $processIdValue -ErrorAction SilentlyContinue
 
   $result.pid = $processIdValue
-  if ($processInfo) {
-    $result.alive = $true
+  if ($processInfo -and $processObject) {
+    $entry = [regex]::Escape((Join-Path $scriptRoot 'control-panel.mjs'))
     $result.processName = [string]$processInfo.Name
-    $result.commandLine = [string]$processInfo.CommandLine
+    $result.alive = ($processInfo.Name -ieq 'node.exe' -and
+      $processInfo.CommandLine -match ('^\s*(?:"[^"]*"|\S+)\s+(?:"' + $entry + '"|' + $entry + ')(?:\s|$)'))
   }
   if ($processObject) {
     try { $result.startTime = $processObject.StartTime.ToString("o") } catch {}
   }
 
   return [pscustomobject]$result
-}
-
-function Get-ActiveRunCount {
-  param([string]$Path)
-  if (-not (Test-FilePath -Path $Path)) { return 0 }
-  try {
-    $active = Read-Utf8Json -Path $Path
-    if (-not $active -or -not $active.runs) { return 0 }
-    return @($active.runs.PSObject.Properties | Where-Object { $null -ne $_.Value }).Count
-  } catch {
-    return 0
-  }
 }
 
 function Get-TaskState {
@@ -419,7 +409,7 @@ foreach ($instance in @($config.instances)) {
     sessionsDir = (Join-Path $codexHome "sessions")
   }
 
-  $process = Get-PidFileProcess -PidFile $paths.bridgePidFile
+  $process = Get-BridgeHealthIdentity -StateDir $stateDir -Root $scriptRoot
   $activeRunCount = Get-ActiveRunCount -Path $paths.activeRunsFile
   $task = Get-TaskState -TaskName ([string]$instance.taskName)
   $watchdog = Get-WatchdogHealth -LogPath $paths.watchdogLogFile
@@ -431,22 +421,27 @@ foreach ($instance in @($config.instances)) {
     name = [string]$instance.name
     label = [string]$instance.label
     larkProfile = [string]$instance.larkProfile
-    online = [bool]$process.alive
+    online = if ($process.status -eq 'unknown') { $null } else { $process.status -eq 'alive' }
+    processStatus = $process.status
     pid = $process.pid
-    activeRunCount = $activeRunCount
+    activeRunCount = if ($activeRunCount -lt 0) { $null } else { $activeRunCount }
     task = $task
     watchdog = $watchdog
     sidebarIndexFilesOk = $sidebarOk
     paths = [pscustomobject]$paths
   }
 
-  if ($process.alive) {
+  if ($process.status -eq 'unknown') {
+    $checks += New-Check -Group "Bot" -Name $instance.name -Status "warn" -Message "未核实 Bridge 进程归属。" -Path $paths.bridgePidFile
+  } elseif ($process.status -eq 'alive') {
     $checks += New-Check -Group "Bot" -Name $instance.name -Status "ok" -Message ("Bridge 在线，PID {0}。" -f $process.pid) -Path $paths.bridgePidFile
   } else {
     $checks += New-Check -Group "Bot" -Name $instance.name -Status "bad" -Message "Bridge 不在线。" -Path $paths.bridgePidFile -Impact "这个 Bot 无法响应飞书消息。" -NextStep "如果没有 active run，用 watchdog 或启动脚本拉起该 Bot。"
   }
 
-  if ($activeRunCount -gt 0) {
+  if ($activeRunCount -lt 0) {
+    $checks += New-Check -Group "Bot" -Name ("{0} active run" -f $instance.name) -Status "warn" -Message "活动记录缺失或损坏，无法确认空闲。" -Path $paths.activeRunsFile
+  } elseif ($activeRunCount -gt 0) {
     $checks += New-Check -Group "Bot" -Name ("{0} active run" -f $instance.name) -Status "warn" -Message ("当前有 {0} 个运行中任务。" -f $activeRunCount) -Path $paths.activeRunsFile -Impact "此 Bot 不应被重启。" -NextStep "等待任务结束，或确认 active-runs.json 是否残留。"
   } else {
     $checks += New-Check -Group "Bot" -Name ("{0} active run" -f $instance.name) -Status "ok" -Message "当前空闲。" -Path $paths.activeRunsFile

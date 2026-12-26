@@ -80,6 +80,7 @@ def fuse_desktop_elements(
     yolo_detections: list[dict[str, Any]] | None = None,
     max_elements: int = 100,
     iou_merge_threshold: float = 0.45,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fuse UIA controls + OCR lines + YOLO icon detections into a unified Set-of-Marks element list.
 
@@ -239,8 +240,10 @@ def fuse_desktop_elements(
     # Sort deterministically in natural reading order (row bands of 16px, then left-to-right)
     merged.sort(key=lambda item: (int(item['rect'][1] // 16), item['rect'][0], 0 if item['source'] == 'uia' else 1))
 
-    cap = max(1, min(int(max_elements), 300))
+    cap = max(1, int(max_elements))
     selected = merged[:cap]
+    if stats is not None:
+        stats.update(total_candidates=len(merged), truncated=len(selected) < len(merged))
 
     final_elements: list[dict[str, Any]] = []
     live_controls: dict[str, Any] = {}

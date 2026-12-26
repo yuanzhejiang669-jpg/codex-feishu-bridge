@@ -4,7 +4,7 @@ const { createHash } = require("node:crypto");
 const { isDeepStrictEqual } = require("node:util");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 const { writeWindowsUserEnvironment } = require('./windows-environment.cjs');
 const { readManagedBots } = require("./bot-setup.cjs");
 const {
@@ -26,6 +26,7 @@ function readConfig(configPath) {
   } catch (error) {
     if (error?.code === "ENOENT") return { text: "", config: {} };
     // Parser messages may include the offending line and an inline credential.
+    if (error?.code === "CONFIG_TOML_INVALID") throw new Error("无法解析 Codex 配置，请检查 TOML 格式");
     throw new Error(error?.code ? `无法读取 Codex 配置（${error.code}）` : "无法解析 Codex 配置，请检查 TOML 格式");
   }
 }
@@ -545,10 +546,6 @@ function hasInlineSecret(value) {
   ));
 }
 
-function comparable(value) {
-  return JSON.stringify(value || {}, Object.keys(value || {}).sort());
-}
-
 function providerSyncPlan(options, apply = false) {
   const sourcePath = configPathFor(options.codexHome);
   const source = readConfig(sourcePath).config;
@@ -568,7 +565,7 @@ function providerSyncPlan(options, apply = false) {
     const unchanged = [];
     for (const [id, definition] of Object.entries(safeDefinitions)) {
       if (!target.model_providers[id]) added.push(id);
-      else if (comparable(target.model_providers[id]) === comparable(definition)) unchanged.push(id);
+      else if (isDeepStrictEqual(target.model_providers[id], definition)) unchanged.push(id);
       else updated.push(id);
     }
     if (added.length || updated.length) {

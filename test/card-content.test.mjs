@@ -77,19 +77,21 @@ test("large and deeply nested card content is bounded and marked partial", () =>
 });
 
 // Execute the real handler preflight without starting a bot or sending live messages.
-function handlerHarness(enrich = async (event) => event) {
+function handlerHarness(enrich = async (event) => event, {
+  isOwnerDm, attachSenderUnionId = async (event) => event,
+} = {}) {
   const source = fs.readFileSync(new URL("../codex-feishu-bridge.mjs", import.meta.url), "utf8");
   const start = source.indexOf("async function handleEvent(");
-  const end = source.indexOf("  await syncChatSessionsWithCodex(", start);
+  const end = source.indexOf("  async function reportPreflightFailure(", start);
   const calls = { sent: [], downloads: 0, commands: 0, pendingTaken: 0, previews: [] };
   const context = {
-    bridgeRuntime: { interactionFeatures: { tasks: { beforeMessage: async () => true } } },
+    bridgeRuntime: { isOwnerDm, interactionFeatures: { tasks: { beforeMessage: async () => true } } },
     redactSecrets,
     messageIdOf, eventIdOf, chatIdOf, deliveryKey, prepareCardEvent, parseEventCommand,
     parseCommand: (content) => parseCommand(JSON.parse(content).text),
     userTextFromContent: (content) => JSON.parse(content).text,
     isMessageRecalled: () => false, rememberEvent: () => false,
-    enrichEvent: enrich, attachSenderUnionId: async (event) => event,
+    enrichEvent: enrich, attachSenderUnionId,
     log: (_level, _name, data) => { if (data?.contentPreview) calls.previews.push(data.contentPreview); },
     stats: { events: 0, commands: 0 },
     sendText: async (...args) => calls.sent.push(args),
@@ -131,4 +133,47 @@ test("real message handler explains inaccessible cards without consuming pending
   assert.equal(harness.calls.sent[0][2], "card-unreadable");
   assert.equal(harness.calls.pendingTaken, 0);
   assert.equal(harness.calls.downloads, 0);
+});
+
+import { isAttachmentOnlyEvent } from "../src/attachments/intake.mjs";
+
+test("a partial card preview cannot discard trailing text or decide the owner image budget", async () => {
+  const keys = Array.from({ length: 31 }, (_, i) => "img_card_" + i);
+  const event = { chat_type: "p2p", sender_id: "ou_alt", chat_id: "oc_1", message_id: "om_many",
+    message_type: "interactive", content: { body: { elements: [
+      ...keys.map(img_key => ({ tag: "img", img_key })), { tag: "markdown", content: "完整正文" },
+    ] } } };
+  const identity = {
+    isOwnerDm: (_, e) => e.sender_union_id === "on_test",
+    attachSenderUnionId: async e => ({ ...e, sender_union_id: "on_test" }),
+  };
+  assert.equal(isAttachmentOnlyEvent(event), false);
+  const owner = handlerHarness(undefined, identity);
+  const result = await owner.handle(event);
+  assert.deepEqual(result.event.cardImageKeys, keys);
+  assert.equal(result.event.cardPartial, undefined);
+  assert.match(JSON.parse(result.userContent).text, /完整正文/);
+  assert.equal(owner.calls.sent.length, 0);
+  const group = handlerHarness(undefined, identity);
+  const other = await group.handle({ ...event, chat_type: "group" });
+  assert.deepEqual(other.event.cardImageKeys, keys.slice(0, 24));
+  assert.equal(other.event.cardPartial, true);
+  assert.equal(group.calls.sent[0][2], "card-partial");
+});
+
+test("an owner card larger than the preview retains text, order and visible sparse table cells", () => {
+  let nested = { tag: "markdown", content: "尾部" };
+  for (let i = 0; i < 16000; ++i) nested = { elements: [nested] };
+  const sample = { tag: "markdown", content: "原文" };
+  const table = { tag: "table", columns: [{ name: "item", display_name: "名称" }, { name: "count" }],
+    rows: [{ item: "a", hidden: "private" }, { count: 32, callback: "/delete" }] };
+  const event = { chat_type: "p2p", chat_id: "oc_1", message_type: "interactive",
+    content: { elements: [sample, sample, table, nested] } };
+  const result = prepareCardEvent(event, () => true);
+  const { text, partial } = JSON.parse(JSON.parse(result.content).text);
+  assert.equal(partial, undefined);
+  assert.match(text, /^原文\n原文\n.*名称.*"item":"a".*"count":"32".*\n尾部$/);
+  assert.doesNotMatch(text, /private|delete/);
+  nested.elements = [nested];
+  assert.equal(prepareCardEvent(event, () => true).cardPartial, true);
 });

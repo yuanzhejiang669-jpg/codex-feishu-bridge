@@ -1,7 +1,7 @@
-const crypto = require("node:crypto");
+const { replaceChecked } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 const { normalizeReasoningEffort, resolveReasoningSelection } = require("./reasoning-effort.cjs");
 const { catalogUrl } = require("./provider-capacity.cjs");
 const { desktopFetch } = require("./proxy-fetch.cjs");
@@ -93,6 +93,22 @@ function inspectProvider(codexHome, env = process.env) {
   }
 }
 
+function configTransaction(configPath, original, config) {
+  const next = TOML.stringify(config).trim() + "\n";
+  let committed = false;
+  return {
+    commit() {
+      replaceChecked(configPath, original, next);
+      committed = true;
+    },
+    rollback() {
+      if (!committed) return;
+      replaceChecked(configPath, next, original);
+      committed = false;
+    },
+  };
+}
+
 function prepareProviderConfiguration(bot, raw, options) {
   if (!raw || typeof raw !== "object" || !Object.keys(raw).length) return null;
   const provider = normalizeProviderInput(raw, bot.name);
@@ -120,9 +136,6 @@ function prepareProviderConfiguration(bot, raw, options) {
     if (provider.reasoning) config.model_reasoning_effort = provider.reasoning;
     config.model_providers ||= {};
     config.model_providers[provider.id] = structuredClone(definition);
-    const temporaryConfig = `${configPath}.cfb-${crypto.randomUUID()}.tmp`;
-    const backupConfig = `${configPath}.cfb-${crypto.randomUUID()}.bak`;
-    let committed = false;
     return {
       publicConfig: {
         mode: "global",
@@ -138,24 +151,7 @@ function prepareProviderConfiguration(bot, raw, options) {
         reasoningCapability: provider.reasoningPlan.capabilityName,
         credentialStorage: options.credentialStorage || "windows-user-environment",
       },
-      commit() {
-        fs.mkdirSync(bot.codexHome, { recursive: true });
-        fs.writeFileSync(temporaryConfig, `${TOML.stringify(config).trim()}\n`, "utf8");
-        if (originalExists) fs.renameSync(configPath, backupConfig);
-        fs.renameSync(temporaryConfig, configPath);
-        committed = true;
-        fs.rmSync(backupConfig, { force: true });
-      },
-      rollback() {
-        fs.rmSync(temporaryConfig, { force: true });
-        if (fs.existsSync(backupConfig)) {
-          fs.rmSync(configPath, { force: true });
-          fs.renameSync(backupConfig, configPath);
-        } else if (committed) {
-          if (original) fs.writeFileSync(configPath, original);
-          else fs.rmSync(configPath, { force: true });
-        }
-      },
+      ...configTransaction(configPath, original, config),
     };
   }
   if (bot.codexHomeMode !== "isolated") throw new Error("自定义 Provider 必须使用隔离 Codex Home");
@@ -180,11 +176,7 @@ function prepareProviderConfiguration(bot, raw, options) {
   const secretPath = path.join(options.transactionRoot, "provider-secret.bin");
   const encrypted = options.encryptSecret(provider.apiKey);
   if (!Buffer.isBuffer(encrypted) || encrypted.length === 0) throw new Error("Provider API Key 加密失败");
-  fs.writeFileSync(secretPath, encrypted);
-  const temporaryConfig = `${configPath}.cfb-${crypto.randomUUID()}.tmp`;
-  const backupConfig = `${configPath}.cfb-${crypto.randomUUID()}.bak`;
-  let committed = false;
-
+  replaceChecked(secretPath, null, encrypted);
   return {
     publicConfig: {
       mode: provider.mode,
@@ -201,24 +193,7 @@ function prepareProviderConfiguration(bot, raw, options) {
       reasoningCapability: provider.reasoningPlan.capabilityName,
       credentialStorage: options.credentialStorage || "windows-dpapi",
     },
-    commit() {
-      fs.mkdirSync(bot.codexHome, { recursive: true });
-      fs.writeFileSync(temporaryConfig, `${TOML.stringify(config).trim()}\n`, "utf8");
-      if (originalExists) fs.renameSync(configPath, backupConfig);
-      fs.renameSync(temporaryConfig, configPath);
-      committed = true;
-      fs.rmSync(backupConfig, { force: true });
-    },
-    rollback() {
-      fs.rmSync(temporaryConfig, { force: true });
-      if (fs.existsSync(backupConfig)) {
-        fs.rmSync(configPath, { force: true });
-        fs.renameSync(backupConfig, configPath);
-      } else if (committed) {
-        if (original) fs.writeFileSync(configPath, original);
-        else fs.rmSync(configPath, { force: true });
-      }
-    },
+    ...configTransaction(configPath, original, config),
   };
 }
 

@@ -5,7 +5,7 @@ const { readManagedBots } = require("./bot-setup.cjs");
 const { inspectManagedBots, startManagedBot, stopManagedBot } = require("./supervisor.cjs");
 const { isTrustedCodexHome, trustCodexHome } = require("./trusted-codex-homes.cjs");
 const { accountState } = require("./openai-accounts.cjs");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 const { clientVersion, inspectProviderCapacity } = require("./provider-capacity.cjs");
 const { reasoningRegistry } = require("./reasoning-effort.cjs");
 const { desktopFetch } = require("./proxy-fetch.cjs");
@@ -39,7 +39,7 @@ function discoveredHomes(options) {
   if (typeof options?.discoveredHomes === "function") return options.discoveredHomes(options);
   return sharedModule(options).discoverCodexHomes({
     globalHome: options.defaultCodexHome,
-    roots: [options.codexHomeRoot],
+    roots: options.codexHomeRoot ? [options.codexHomeRoot] : [],
     bindings: bindings(options),
   });
 }

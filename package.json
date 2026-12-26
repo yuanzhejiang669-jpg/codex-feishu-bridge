@@ -13,6 +13,7 @@
     "check:native": "node scripts/check-native-protocols.mjs",
     "smoke:native-inputs": "node scripts/smoke-native-inputs.mjs",
     "smoke:native-plans": "node scripts/smoke-native-plans.mjs",
+    "smoke:bridge-transport": "node scripts/smoke-bridge-transport.mjs",
     "smoke:app-server": "node scripts/smoke-app-server.mjs",
     "smoke:app-server-pool": "node scripts/smoke-app-server-pool.mjs",
     "smoke:formulas": "node scripts/smoke-formula-renderer.mjs",

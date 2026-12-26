@@ -549,9 +549,10 @@ test("v0.10.42: all three engines receive video metadata, mimeType, and local pa
       attachmentPromptBlock: mgr.attachmentPromptBlock,
     });
     const input = proto.inputItems({ content: "分析视频", attachments }, "分析视频");
-    assert.match(input[0].text, /Local media \(video\/audio\) attachments:/);
-    assert.match(input[0].text, /clip\.mp4/);
-    assert.match(input[0].text, /12s/);
+    assert.equal(input[0].text, "分析视频");
+    assert.match(input[1].text, /Local media \(video\/audio\) attachments:/);
+    assert.match(input[1].text, /clip\.mp4/);
+    assert.match(input[1].text, /12s/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from workflow_runtime import workflow_checkpoint, workflow_sleep
 from ctypes import Structure, Union, byref, c_long, c_size_t, c_ubyte, c_ulong, c_ushort, sizeof, windll
 
 import win32api
@@ -95,10 +96,11 @@ def send_hotkey(vk_codes: list[int], *, delay_seconds: float = 0.02) -> None:
     pressed: list[int] = []
     try:
         for code in vk_codes:
+            workflow_checkpoint()
             _send_vk_input(int(code), key_up=False)
             pressed.append(int(code))
             if delay_seconds > 0:
-                time.sleep(delay_seconds)
+                workflow_sleep(delay_seconds)
     finally:
         for code in reversed(pressed):
             try:
@@ -113,6 +115,7 @@ def move_mouse(x: int, y: int, *, duration_ms: int = 0) -> None:
     start_x, start_y = win32api.GetCursorPos()
     steps = max(1, min(120, int(duration_ms) // 16))
     for index in range(1, steps + 1):
+        workflow_checkpoint()
         ratio = index / steps
         target_x = round(start_x + (x - start_x) * ratio)
         target_y = round(start_y + (y - start_y) * ratio)
@@ -122,7 +125,7 @@ def move_mouse(x: int, y: int, *, duration_ms: int = 0) -> None:
             ax, ay = _to_virtual_absolute(target_x, target_y)
             _send_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)
         if duration_ms > 0:
-            time.sleep(duration_ms / 1000.0 / steps)
+            workflow_sleep(duration_ms / 1000.0 / steps)
 
 
 def mouse_button(
@@ -141,6 +144,7 @@ def mouse_button(
     try:
         move_mouse(x, y)
         if action == 'down':
+            workflow_checkpoint()
             _send_mouse_input(down)
             return
         if action == 'up':
@@ -149,10 +153,13 @@ def mouse_button(
         if action != 'click':
             raise ValueError(f'unsupported mouse action: {action}')
         for _ in range(max(1, int(clicks))):
+            workflow_checkpoint()
             _send_mouse_input(down)
-            time.sleep(0.035)
-            _send_mouse_input(up)
-            time.sleep(0.045)
+            try:
+                workflow_sleep(0.035)
+            finally:
+                _send_mouse_input(up)
+            workflow_sleep(0.045)
     finally:
         if saved_pos is not None:
             try:
@@ -163,8 +170,10 @@ def mouse_button(
 
 def scroll(delta_y: int, delta_x: int = 0) -> None:
     if delta_y:
+        workflow_checkpoint()
         _send_mouse_input(win32con.MOUSEEVENTF_WHEEL, mouse_data=int(delta_y))
     if delta_x:
+        workflow_checkpoint()
         horizontal = getattr(win32con, 'MOUSEEVENTF_HWHEEL', 0x01000)
         _send_mouse_input(horizontal, mouse_data=int(delta_x))
 
@@ -174,6 +183,7 @@ def drag(start_x: int, start_y: int, end_x: int, end_y: int, *, duration_ms: int
         raise ValueError(f'unsupported mouse button: {button}')
     down, up = _BUTTONS[button]
     move_mouse(start_x, start_y)
+    workflow_checkpoint()
     _send_mouse_input(down)
     try:
         move_mouse(end_x, end_y, duration_ms=duration_ms)
@@ -190,10 +200,16 @@ def _send_unicode_unit(unit: int, key_up: bool) -> None:
 
 
 def type_text(text: str, *, interval_ms: int = 0) -> None:
-    units = text.encode('utf-16-le')
+    for character in text:
+        workflow_checkpoint()
+        _send_character(character)
+        if interval_ms > 0:
+            workflow_sleep(interval_ms / 1000.0)
+
+
+def _send_character(character: str) -> None:
+    units = character.encode('utf-16-le')
     for offset in range(0, len(units), 2):
         unit = int.from_bytes(units[offset:offset + 2], 'little')
         _send_unicode_unit(unit, False)
         _send_unicode_unit(unit, True)
-        if interval_ms > 0:
-            time.sleep(interval_ms / 1000.0)

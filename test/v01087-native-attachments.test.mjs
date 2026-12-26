@@ -72,17 +72,18 @@ test("H87-01 an audio-capable model receives the verified bytes, other models ge
   assert.equal(opts.audio, true);
   let summary;
   const turn = protocol.turnParams("a", { attachments: files }, objective, {}, { ...opts, onAttachments: s => { summary = s; } });
-  assert.ok(turn.input[0].text.startsWith(objective));
-  for (const file of files) assert.ok(turn.input[0].text.includes(file.path));
+  assert.equal(turn.input[0].text, objective);
+  for (const file of files) assert.ok(turn.input[1].text.includes(file.path));
   assert.match(summary, /原生音频 第 1–5 份.*仅路径 第 6–7 份/);
-  assert.deepEqual(turn.input.slice(1).map(b => b.url.split(",")[0]), ["ogg","wav","mpeg","mp4","webm"].map(s => "data:audio/" + s + ";base64"));
-  assert.deepEqual(turn.input.slice(1).map(b => Buffer.from(b.url.split(",")[1], "base64")), files.slice(0,5).map(f => fs.readFileSync(f.path)));
+  assert.deepEqual(turn.input.slice(2).map(b => b.url.split(",")[0]), ["ogg","wav","mpeg","mp4","webm"].map(s => "data:audio/" + s + ";base64"));
+  assert.deepEqual(turn.input.slice(2).map(b => Buffer.from(b.url.split(",")[1], "base64")), files.slice(0,5).map(f => fs.readFileSync(f.path)));
   for (const model of ["plain", "", "missing"]) {
     const disabled = await codexAudioOptions(client, model, files, "b");
     assert.equal(disabled.audio, false);
     const input = protocol.steerParams("a", "turn", { attachments: files }, objective, disabled).input;
-    assert.equal(input.length, 1);
-    assert.ok(files.every(f => input[0].text.includes(f.path)));
+    assert.equal(input.length, 2);
+    assert.equal(input[0].text, objective);
+    assert.ok(files.every(f => input[1].text.includes(f.path)));
   }
 });
 
@@ -100,8 +101,9 @@ test("H87-01 lookup failure, repeated cursor, no eligible file and a native size
   assert.equal((await codexAudioOptions({request: async () => { throw Error("offline"); }}, "voice", [file])).audio, false);
   const large = { ...file, sizeBytes: 50 * 1024 * 1024 + 1 };
   const input = protocol.inputItems({ attachments: [large] }, objective, { audio: true, version: "0.179.0" });
-  assert.equal(input.length, 1);
-  assert.ok(input[0].text.includes(file.path));
+  assert.equal(input.length, 2);
+  assert.equal(input[0].text, objective);
+  assert.ok(input[1].text.includes(file.path));
 });
 
 test("H87-01 plan, btw and goals use the selected model before publishing, including active goals", async t => {
@@ -115,8 +117,8 @@ test("H87-01 plan, btw and goals use the selected model before publishing, inclu
         if (method === "thread/start") return { thread: { id: "a" }, modelProvider: kind === "plan" ? "fixture" : "test", model: "voice" };
         if (method === "model/list") return withAudio;
         if (method === "thread/goal/set") return { goal: { status: p.status } };
-        assert.equal(p.input[1].type, "audio");
-        assert.ok(p.input[0].text.startsWith(objective));
+        assert.equal(p.input[2].type, "audio");
+        assert.equal(p.input[0].text, objective);
         return { turnId: "turn", turn: { id: "turn" } };
       },
       nextNotification: async () => {
@@ -181,12 +183,17 @@ test("H87-02 verified native pictures and AVIF never impersonate MP4 or JPEG, li
   assert.deepEqual(ag.slice(1).map(b => Buffer.from(b.data, "base64")), files.map(f => fs.readFileSync(f.path)));
   assert.equal(antigravityContent("test", files, { promptCapabilities: { image: false } }).filter(b => b.type === "resource_link").length, 3);
   const turn = protocol.inputItems({ attachments: files }, "test");
-  assert.deepEqual(turn.slice(1), [{type:"localImage",path:files[1].path}]);
+  assert.equal(turn[0].text, "test");
+  assert.ok(files.every(file => turn[1].text.includes(file.path)));
+  assert.deepEqual(turn.slice(2), [{type:"localImage",path:files[1].path}]);
   assert.equal(partitionVisionAttachments(files, { engine: "antigravity", maxImages: 1 }).demotedImages.length, 2);
   assert.equal(partitionVisionAttachments(files, { engine: "codex", maxSingleBytes: 1 }).demotedImages.length, 1);
   const fake = add("disguised.jpg", "0000ftypavif", "image");
   assert.equal(claudeContent("test", [fake]).find(b => b.type === "image")?.source.media_type, "image/avif");
-  assert.equal(protocol.inputItems({ attachments: [fake] }, "test").length, 1);
+  const opaque = protocol.inputItems({ attachments: [fake] }, "test");
+  assert.deepEqual(opaque.map(block => block.type), ["text", "text"]);
+  assert.equal(opaque[0].text, "test");
+  assert.ok(opaque[1].text.includes(fake.path));
   assert.equal(antigravityContent("test", [fake], {promptCapabilities:caps})[1].mimeType, "image/avif");
 });
 

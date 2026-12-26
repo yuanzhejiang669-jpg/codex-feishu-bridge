@@ -498,14 +498,15 @@ const WINDOWS_KNOWN_USER_ENV_KEYS = Object.freeze([
   "NODE_EXTRA_CA_CERTS",
 ]);
 
-function parseWindowsRegQueryOutput(output) {
+function parseWindowsRegQueryOutput(output, environment = process.env) {
   const result = {};
+  const lookup = new Map(Object.entries(environment).map(([key, value]) => [key.toLowerCase(), value]));
   for (const line of String(output || "").split(/\r?\n/)) {
-    const match = /^\s+([A-Za-z_][A-Za-z0-9_]*)\s+REG_(?:EXPAND_)?SZ\s+(.*)$/.exec(line);
+    const match = /^\s+([A-Za-z_][A-Za-z0-9_]*)\s+REG_(EXPAND_)?SZ\s+(.*)$/.exec(line);
     if (!match) continue;
-    const key = match[1];
-    const value = String(match[2] || "").trim();
-    if (value) result[key] = value;
+    const [, key, expand, raw] = match;
+    const value = expand ? raw.replace(/%([^%]+)%/g, (token, name) => lookup.get(name.toLowerCase()) ?? token) : raw;
+    if (value.trim()) Object.defineProperty(result, key, { value: value.trim(), enumerable: true, configurable: true });
   }
   return result;
 }
@@ -515,7 +516,7 @@ const WINDOWS_USER_ENV_CACHE_TTL_MS = 20_000;
 
 function readWindowsUserEnvironment(options = {}) {
   if ((options.platform || process.platform) !== "win32") return {};
-  const useCache = !options.execFileSync && !options.bypassCache;
+  const useCache = !options.execFileSync && !options.bypassCache && !options.environment;
   if (useCache && cachedWindowsUserEnv.values && (Date.now() - cachedWindowsUserEnv.at) < WINDOWS_USER_ENV_CACHE_TTL_MS) {
     return cachedWindowsUserEnv.values;
   }
@@ -527,7 +528,7 @@ function readWindowsUserEnvironment(options = {}) {
       timeout: 5_000,
       maxBuffer: 512 * 1024,
     });
-    const parsed = parseWindowsRegQueryOutput(output);
+    const parsed = parseWindowsRegQueryOutput(output, options.environment || process.env);
     if (useCache) cachedWindowsUserEnv = { at: Date.now(), values: parsed };
     return parsed;
   } catch {
@@ -579,6 +580,7 @@ function directBridgeEnvironment(bot, codexHome, options, paths) {
     : macosProviderEnvironment(codexHome, bot, options);
   const merged = {
     CODEX_FEISHU_CODEX_IDLE_TIMEOUT_MS: "0",
+    CODEX_FEISHU_LOG_MIRROR: "0",
     ...baseEnv,
   };
   for (const [key, value] of Object.entries(platformExtra || {})) {
@@ -612,6 +614,27 @@ function directBridgeEnvironment(bot, codexHome, options, paths) {
   });
 }
 
+function openDiagnosticStream(directory, name, maxBytes) {
+  const file = path.join(directory, name);
+  const regularSize = file => {
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile()) throw new Error("诊断输出路径不是普通文件");
+      return stat.size;
+    } catch (error) {
+      if (error.code === "ENOENT") return -1;
+      throw error;
+    }
+  };
+  const size = regularSize(file);
+  if (size > 0 && maxBytes > 0 && size >= maxBytes) {
+    const prior = file + ".1";
+    regularSize(prior);
+    try { fs.renameSync(file, prior); } catch { /* A viewer may still hold the file. */ }
+  }
+  return fs.openSync(file, "a", 0o600);
+}
+
 async function startManagedBotDirect(bot, codexHome, options) {
   const paths = posixRuntimePaths(options, bot.name);
   fs.mkdirSync(bot.workspace, { recursive: true });
@@ -627,27 +650,32 @@ async function startManagedBotDirect(bot, codexHome, options) {
     desktopCodexHome: options.defaultCodexHome || "",
     updatedAt: new Date().toISOString(),
   });
-  const stdoutFd = fs.openSync(path.join(paths.logDir, "bridge.stdout.log"), "a");
-  const stderrFd = fs.openSync(path.join(paths.logDir, "bridge.stderr.log"), "a");
+  const env = directBridgeEnvironment(bot, codexHome, options, paths);
+  const maxBytes = Number(env.CODEX_FEISHU_LOG_MAX_BYTES || 5 * 1024 * 1024);
+  const stdoutFd = openDiagnosticStream(paths.logDir, "bridge.stdout.log", maxBytes);
+  let stderrFd;
   const spawnProcess = options.spawnProcess || spawn;
   try {
-    await new Promise((resolve, reject) => {
+    stderrFd = openDiagnosticStream(paths.logDir, "bridge.stderr.log", maxBytes);
+    return await new Promise((resolve, reject) => {
       const child = spawnProcess(options.nodePath, [options.bridgeEntry], {
         cwd: options.engineRoot,
         detached: true,
         windowsHide: true,
-        env: directBridgeEnvironment(bot, codexHome, options, paths),
+        env,
         stdio: ["ignore", stdoutFd, stderrFd],
       });
       child.once("error", reject);
+      const launch = { exit: null };
+      child.once("exit", (code, signal) => { launch.exit = { code, signal }; });
       child.once("spawn", () => {
         child.unref?.();
-        resolve();
+        resolve(launch);
       });
     });
   } finally {
     fs.closeSync(stdoutFd);
-    fs.closeSync(stderrFd);
+    if (stderrFd !== undefined) fs.closeSync(stderrFd);
   }
 }
 
@@ -753,8 +781,16 @@ function managedBotStopArguments(name, force = false) {
 function clearManagedBotActiveRuns(name, options) {
   const statePath = path.join(managedRuntimeRoot(options.localAppData, name), "state", "active-runs.json");
   const previous = readJson(statePath);
+  if (!previous && !fs.existsSync(statePath)) return 0;
+  if (!previous?.runs || typeof previous.runs !== "object" || Array.isArray(previous.runs)) {
+    throw new Error("无法核对中断的任务，已保留原活动记录。");
+  }
   const cleared = activeRunCount(previous);
-  writeJsonAtomic(statePath, { runs: {} });
+  const pending = { ...previous.pendingCardRepairs };
+  for (const [id, record] of Object.entries(previous.runs)) {
+    if (record?.cardId && record.messageId === id) pending[id] = record;
+  }
+  writeJsonAtomic(statePath, { ...previous, runs: {}, ...(Object.keys(pending).length && { pendingCardRepairs: pending }) });
   return cleared;
 }
 
@@ -819,6 +855,7 @@ async function startManagedBotOnce(name, options) {
   const current = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData, name)).find((item) => item.name === name);
   if (current?.online) return current;
   const engine = normalizeEngine(bot.engine);
+  if (options.blockedEngines?.includes(engine)) throw new Error(engine + " 的账号、权限或队列无法核对，请处理状态提示后刷新。");
   const cacheKey = runtimeKey(engine, options);
   try {
     return await launchBot(bot, engine, options);
@@ -848,12 +885,18 @@ async function launchBot(bot, engine, options) {
   const codexHome = engine === 'antigravity' ? bot.antigravityHome : engine === 'claude' ? bot.claudeHome : bot.codexHome || options.defaultCodexHome;
   if (!fs.existsSync(options.bridgeEntry || "")) throw new Error("客户端 Bridge 入口缺失");
   if (engine === 'codex' && !options.codexPath) throw new Error("未检测到可用的 Codex 桌面运行时");
-  await startManagedBotDirect(bot, codexHome, options);
+  const launch = await startManagedBotDirect(bot, codexHome, options);
 
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     const state = (await inspectManagedBotsAsync(options.dataRoot, options.localAppData, name)).find((item) => item.name === name);
     if (state?.online) return state;
+    if (launch?.exit) {
+      const { code, signal } = launch.exit;
+      const reason = Number.isInteger(code) ? "退出码 " + code : "信号 " + (signal || "未知");
+      throw Object.assign(new Error("Bridge 就绪前已退出（" + reason + "）。请检查此 Bot 的配置和启动诊断日志。"),
+        { code: "BRIDGE_START_EXIT", exitCode: code });
+    }
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
   throw new Error("Bridge 启动命令已返回，但 30 秒内没有检测到存活进程");

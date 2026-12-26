@@ -157,7 +157,7 @@ function boxIou(a, b) {
 }
 
 export function extractCompactElements(xmlText, options = {}) {
-  const maxElements = Math.max(10, Math.min(250, Number(options.maxElements || 120)));
+  const maxElements = options.forGuard === true ? Infinity : Math.max(10, Math.min(250, Number(options.maxElements || 120)));
   const includeNonInteractiveText = options.includeText !== false;
   const screenWidth = Number(options.screenWidth || 0);
   const screenHeight = Number(options.screenHeight || 0);
@@ -333,6 +333,14 @@ export class AndroidSnapshotCache {
     for (const el of elements) {
       byRef.set(el.ref, el);
     }
+    // Bare eN references are usable while their meaning stays unique.
+    const reused = new Set(prev?.reused);
+    for (const [ref, old] of prev?.by_ref || []) {
+      const next = byRef.get(ref);
+      if (!next || prev.package_name !== packageName || prev.activity !== activity
+          || old.full_resource_id !== next.full_resource_id || old.package !== next.package
+          || old.is_password !== next.is_password || elementSignature(old) !== elementSignature(next)) reused.add(ref);
+    }
     const guardContext = inspectSensitiveContext({ packageName, activity, elements });
     const entry = {
       snapshot_id: snapshotId,
@@ -343,6 +351,7 @@ export class AndroidSnapshotCache {
       screen_size: screenSize,
       elements,
       by_ref: byRef,
+      reused,
       fingerprint,
       screenshot_path: screenshotPath,
       som_path: somPath,
@@ -352,7 +361,9 @@ export class AndroidSnapshotCache {
     this.latestByDevice.set(deviceId, entry);
     while (this.byId.size > this.maxSnapshots) {
       const oldestKey = this.byId.keys().next().value;
+      const oldest = this.byId.get(oldestKey);
       this.byId.delete(oldestKey);
+      if (this.latestByDevice.get(oldest.device_id) === oldest) this.latestByDevice.delete(oldest.device_id);
     }
     return { entry, diff };
   }

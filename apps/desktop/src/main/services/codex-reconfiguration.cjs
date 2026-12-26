@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { writeAtomicFile } = require('./atomic-file.cjs');
-const TOML = require('smol-toml');
+const { TOML } = require("./diagnostics.cjs");
 const fileFor = root => path.join(root, 'codex-pending-reloads.json');
 function read(root) {
   try {

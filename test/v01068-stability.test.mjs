@@ -176,13 +176,13 @@ for (const action of ["pause", "delete", "shutdown", "write failure"]) {
 test("retry uses original images and scheduled inputs leave the next user's files and replies alone", async () => {
   const source = fs.readFileSync(new URL("../codex-feishu-bridge.mjs",import.meta.url), "utf8");
   const start = source.indexOf("  const retry = event.synthetic");
-  const end = source.indexOf("  if (attachmentFailures.length && userContent)", start);
+  const end = source.indexOf("  async function reportPreflightFailure(", start);
   assert.ok(start > 0 && end > start);
   const { runInNewContext } = await import("node:vm");
   const queued = ["next"], notices = [], acks = [];
   const assemble = runInNewContext("(async event => {const attachmentFailures = [], downloadedAttachments = [];\n"
     + source.slice(start,end) + "\nreturn event.attachments;})", {
-    chatId:"c",messageId:"m",bridgeRuntime:{interactionFeatures:{getRetryInput:id=>id==="original"?{attachments:["original"]}:null}},
+    chatId:"c",messageId:"m",userContent:"retry",attachmentScope:"",bridgeRuntime:{interactionFeatures:{getRetryInput:id=>id==="original"?{attachments:["original"]}:null}},
     sendText: async (_, msg) => notices.push(msg),
     pendingAttachmentStore: {waitForDownloads: async () => {}},
     withAttachmentLock: (_,fn) => fn(), takePendingAttachments: () => queued.splice(0),

@@ -1,3 +1,4 @@
+const { replaceChecked, parseUtf8Json } = require("./atomic-file.cjs");
 const { saveRegistrationSecret } = require("./lark-secret-store.cjs");
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -164,7 +165,7 @@ function assignClaudeProvider(raw, options, bots) {
   });
   const writes = targets.map((bot) => {
     const original = fs.readFileSync(bot.configPath, 'utf8');
-    const value = JSON.parse(original);
+    const value = parseUtf8Json(original);
     if (value.engine !== 'claude') throw new Error(`目标内核已改变：${bot.name}`);
     value.provider = provider; value.configurationChangedAt = new Date().toISOString();
     const temporary = `${bot.configPath}.${crypto.randomUUID()}.tmp`;
@@ -178,7 +179,7 @@ function assignClaudeProvider(raw, options, bots) {
     }
   } catch (error) {
     for (const write of writes.filter((item) => item.applied)) {
-      if (fs.readFileSync(write.bot.configPath, 'utf8') === write.contents) fs.writeFileSync(write.bot.configPath, write.original, 'utf8');
+      if (fs.readFileSync(write.bot.configPath, 'utf8') === write.contents) replaceChecked(write.bot.configPath, write.contents, write.original);
     }
     throw error;
   } finally {

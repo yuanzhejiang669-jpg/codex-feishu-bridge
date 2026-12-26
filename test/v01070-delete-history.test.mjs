@@ -757,3 +757,40 @@ test('H71-04 Antigravity uses exact padded IDs and rejects conflicting aliases a
   assert.deepEqual(parseDeleteSelectionSpec('00000000'), { target: '00000000' });
   assert.ok([f.active, f.old, f.external, f.keep].every((id) => fs.existsSync(f.file(id))));
 });
+
+test("P2-06 retry only the remainder of an approved thread deletion", async t => {
+  const f = fixture(t);
+  const approved = await f.deps.previewCodexThreadFiles(f.current);
+  const original = fs.rmSync;
+  let interruptions = 0;
+  try {
+    fs.rmSync = (file, ...args) => {
+      if (file === f.logs[1] && !interruptions++) throw Object.assign(new Error("temporary"), { code: "EBUSY" });
+      return original(file, ...args);
+    };
+    const result = await f.deps.deleteCodexLocalThread(f.current, approved);
+    assert.ok(result.rolloutDeleted);
+    assert.equal(interruptions, 2);
+    assert.equal(fs.existsSync(f.logs[1]), false);
+    assert.equal(fs.existsSync(f.logs[0]), true);
+  } finally { fs.rmSync = original; }
+});
+
+test("P2-06 a changed file during cleanup is never silently covered by the previous approval", async t => {
+  const f = fixture(t);
+  const approved = await f.deps.previewCodexThreadFiles(f.current);
+  const original = fs.rmSync;
+  let interrupted = false;
+  try {
+    fs.rmSync = (file, ...args) => {
+      if (file === f.logs[1] && !interrupted) {
+        interrupted = true;
+        fs.appendFileSync(file, "\n{}\n");
+        throw Object.assign(new Error("temporary"), { code: "EBUSY" });
+      }
+      return original(file, ...args);
+    };
+    await assert.rejects(f.deps.deleteCodexLocalThread(f.current, approved), { code: "DELETE_PLAN_CHANGED" });
+    assert.ok(fs.existsSync(f.logs[1]));
+  } finally { fs.rmSync = original; }
+});

@@ -432,3 +432,22 @@ test("channel removal rechecks revision before touching a newly affected space, 
     assert.deepEqual(writes, [globalPath, path.join(targetHome, "config.toml")]);
   } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
+
+test("P3-07 provider sync detects nested changes but ignores key order", t => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  const isolated = path.join(f.root, "isolated");
+  const bot = path.join(f.dataRoot, "managed-bots", "bot");
+  fs.mkdirSync(bot, { recursive: true });
+  fs.mkdirSync(isolated);
+  fs.writeFileSync(path.join(bot, "bot.json"), JSON.stringify({ name: "bot", codexHomeMode: "isolated", codexHome: isolated }));
+  const input = fs.readFileSync(path.join(f.codexHome, "config.toml"), "utf8");
+  const write = (dir, q) => fs.writeFileSync(path.join(dir, "config.toml"), input + "query_params = { " + q + " }\n");
+  write(f.codexHome, 'abc = "x", other = "1"');
+  write(isolated, 'other = "1", abc = "x"');
+  assert.equal(providerSyncPlan(f).updateCount, 0);
+  write(isolated, 'other = "1", abc = "y"');
+  assert.equal(providerSyncPlan(f).updateCount, 1);
+  assert.equal(providerSyncPlan(f, true).writtenCount, 1);
+  assert.equal(providerSyncPlan(f).updateCount, 0);
+});

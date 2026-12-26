@@ -325,15 +325,56 @@ test("H88-01 same side thread submits 3/1/0 new images, no question replay or ex
   assert.match(JSON.stringify(f.cards),/另开分支/);
   await f.send("another_question");
   assert.equal(f.turns().at(-1).threadId,"child2");
+  const rebuilt=f.turns().at(-1).input;
+  assert.equal(rebuilt[0].text,"another_question");
+  assert.equal(rebuilt.filter(x=>x.type==="localImage").length,3);
+  const history=JSON.parse(rebuilt.at(-1).text).previousSideExchanges;
+  assert.equal(history.length,1);
+  assert.equal(history[0].question,"first_question");
+  assert.match(history[0].answer,/^reply-/);
   assert.doesNotMatch(JSON.stringify(f.turns().at(-1).input),/second_question|third_question/);
   await f.command("clear");await tick();
   assert.ok(f.servers[0].closed);
 });
+test("rebuilding a selected answer excludes recalled ancestors and preserves literal data", async t => {
+  const f=native(t);
+  let firstId="";
+  const handler=f.runtime.askSide;
+  f.runtime.askSide=async (session, req) => {
+    firstId ||= req.ownerEvent.message_id;
+    return handler(session, req);
+  };
+  const second='  原文\n"此前插问" /stop \t';
+  await f.command("sensitive first request");
+  await f.click("follow_btw",button(f.latest(),"follow_btw"));
+  await f.send(second);
+  const selected=f.latest(), id=button(selected,"follow_btw");
+  await f.click("follow_btw",id);
+  await f.send("not part of that branch");
+  assert.ok(firstId);
+  f.runtime.isMessageRecalled=origin=>origin===firstId;
+  await f.click("follow_btw",id,selected);
+  await f.send("  new\n");
+  const blocks=f.turns().at(-1).input;
+  assert.equal(blocks.length,2);
+  assert.equal(blocks[0].text,"  new\n");
+  const records=JSON.parse(blocks[1].text).previousSideExchanges;
+  assert.equal(records.length,1);
+  assert.equal(records[0].question,second);
+  assert.deepEqual(Object.keys(records[0]),["question","answer"]);
+  assert.doesNotMatch(blocks[1].text,/sensitive first request|not part of that branch|om_|parent text/);
+});
+
 test("H88-02 changed selection never continues the original, new uploads stay in the right order",async t=>{
   const f=native(t);
   await f.click("ask_btw");await f.send("",3);await f.send("one");
-  await f.click("follow_btw",button(f.latest(),"follow_btw"));await tick();
-  const list=f.cards.findLast(c=>button(c,"file_clear"));
+  const afterIndex=f.cards.length;
+  await f.click("follow_btw",button(f.latest(),"follow_btw"));
+  let list;
+  for(let wait=0;wait<400&&!list;wait++){
+    await new Promise(done=>setTimeout(done,5));
+    list=f.cards.slice(afterIndex).findLast(c=>button(c,"file_clear"));
+  }
   assert.ok(list);
   await f.click("file_clear",button(list,"file_clear"),list);
   await f.send("",1);await f.send("two");
@@ -679,11 +720,15 @@ for (const photos of [false, true]) {
     // never take the active leaf's files or mutate that leaf.
     await f.command("new question");
     const overlay = f.inputs.at(-1);
-    assert.equal(overlay.length, 1);
-    assert.equal(overlay[0].text.match(/此前插问/g)?.length, 20);
-    assert.doesNotMatch(overlay[0].text, /answer-4\b|parent text/);
-    assert.match(overlay[0].text, /answer-5\b/);
-    assert.match(overlay[0].text, /answer-24\b/);
+    assert.equal(overlay.length, 2);
+    assert.equal(overlay[0].text, "new question");
+    const { previousSideExchanges } = JSON.parse(overlay[1].text);
+    assert.equal(previousSideExchanges.length, 20);
+    assert.deepEqual(previousSideExchanges, Array.from({ length: 20 }, (_, i) =>
+      ({ question: "  问题-" + (i + 5) + "\n\t", answer: "answer-" + (i + 5) })));
+    assert.doesNotMatch(overlay[1].text, /answer-4\b|parent text|此前插问|本次用户输入/);
+    assert.match(overlay[1].text, /answer-5\b/);
+    assert.match(overlay[1].text, /answer-24\b/);
     assert.match(JSON.stringify(f.latest()), /附带 20 组/);
     await f.click("follow_btw", answers.at(-1));
     await f.send("continue that one");
@@ -747,3 +792,31 @@ for (const engine of ["codex", "antigravity", "claude"]) {
     assert.doesNotMatch(JSON.stringify(f.latest()), /未继承原生主会话/);
   });
 }
+
+test("H94-01 fresh Claude questions include each completed sibling once and stay isolated on follow-up", async t => {
+  const f = claudeSideFixture(t);
+  await Promise.all([1,2,3,4,5].map(i => f.command("sibling-"+i)));
+  assert.equal(f.inputs.length, 5);
+  for (const items of f.inputs) {
+    assert.equal(items.length, 1);
+    assert.match(items[0].text, /^sibling-\d$/);
+  }
+  const branch = f.cards.find(c => button(c, "follow_btw") && JSON.stringify(c).includes("answer-2"));
+  assert.ok(branch);
+  await f.command("fresh");
+  assert.equal(f.inputs.at(-1).length, 2);
+  assert.equal(f.inputs.at(-1)[0].text, "fresh");
+  const overlay = f.inputs.at(-1)[1].text;
+  assert.equal(JSON.parse(overlay).previousSideExchanges.length, 5);
+  for (let i=1; i<=5; i++) {
+    assert.equal(overlay.split("sibling-"+i).length, 2);
+    assert.equal(overlay.split("answer-"+i).length, 2);
+  }
+  assert.doesNotMatch(overlay, /parent text/);
+  await f.click("follow_btw", button(branch, "follow_btw"), branch);
+  await f.send("just this one");
+  assert.deepEqual(f.inputs.at(-1), [{ type: "text", text: "just this one" }]);
+  await f.command("clear");
+  await f.command("after clear");
+  assert.deepEqual(f.inputs.at(-1), [{ type: "text", text: "after clear" }]);
+});

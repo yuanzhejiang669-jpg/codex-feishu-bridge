@@ -9,6 +9,21 @@ export function createPendingAttachmentStore({
   // The Feishu chat can switch threads during a download. Bind at arrival,
   // without exporting session ids in attachment objects or button values.
   const owners = new WeakMap();
+  // Keep only the delivery notice. The original path and the bytes do not
+  // belong in expiry state, and a session switch must not expose a filename.
+  const expired = new Map();
+  function expiredFor(chatId, { maxSeq = Infinity } = {}) {
+    cleanup(chatId);
+    const scope = sessionForChat(chatId);
+    return (expired.get(chatId) || []).filter(item => item.scope === scope &&
+      (!maxSeq || !item.seq || item.seq <= maxSeq));
+  }
+  function forgetExpired(chatId, items) {
+    const remove = new Set(items);
+    const next = (expired.get(chatId) || []).filter(item => !remove.has(item));
+    if (next.length) expired.set(chatId, next);
+    else expired.delete(chatId);
+  }
   function visible(chatId, items) {
     const scope = sessionForChat(chatId);
     return items.filter(item => {
@@ -92,7 +107,16 @@ export function createPendingAttachmentStore({
     if (!current?.length) return [];
     const cutoff = Date.now() - pendingTtlMs;
     const next = current.filter((item) => Number(item.receivedAt || 0) >= cutoff);
-    if (next.length !== current.length) notify(chatId);
+    if (next.length !== current.length) {
+      const keep = new Set(next);
+      const notices = expired.get(chatId) || [];
+      for (const item of current) if (!keep.has(item)) {
+        notices.push({ scope: owners.get(item) || sessionForChat(chatId), seq: item.enqueueSeq,
+          messageId: item.messageId, name: String(item.fileName || item.name || item.type || "附件").split(/[\\/]/).pop() });
+      }
+      expired.set(chatId, notices);
+      notify(chatId);
+    }
     if (next.length) pendingAttachmentsByChat.set(chatId, next);
     else pendingAttachmentsByChat.delete(chatId);
     return visible(chatId, next);
@@ -132,6 +156,9 @@ export function createPendingAttachmentStore({
     const target = String(messageId || "").trim();
     if (!target) return [];
     const dropped = [];
+    for (const [key, items] of expired) {
+      if (!chatId || key === chatId) forgetExpired(key, items.filter(item => item.messageId === target));
+    }
     for (const [key, items] of pendingAttachmentsByChat) {
       if (chatId && key !== chatId) continue;
       const next = [];
@@ -270,6 +297,8 @@ export function createPendingAttachmentStore({
     dropForMessage,
     dropItemsForMessage,
     dropSelected,
+    expiredFor,
+    forgetExpired,
     endDownload,
     hasInFlightDownloads,
     isDownloadCancelled,

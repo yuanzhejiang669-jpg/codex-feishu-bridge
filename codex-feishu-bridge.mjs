@@ -32,6 +32,8 @@ import {
   parseEventCommand,
   prepareCardEvent,
 } from "./src/feishu/card-content.mjs";
+import { recordNativeProgress } from "./src/runtime/native-progress.mjs";
+import { deliverTerminalCard } from "./src/feishu/cards/terminal-delivery.mjs";
 import { createManagedCardClass, observeRunText } from "./src/feishu/cards/managed-card.mjs";
 import { createFormulaImageService, simplifySimpleFormulasInMarkdown } from "./src/feishu/cards/formula-renderer.mjs";
 import {
@@ -69,7 +71,6 @@ import {
   registerPendingSteerOnEnqueue,
 } from "./src/runtime/steer-generation.mjs";
 import { createSessionStore } from "./src/sessions/store.mjs";
-import { suggestLocalTitle } from "./src/sessions/local-title.mjs";
 import { createSharedClaudeSessionStore } from "./src/claude/shared-sessions.mjs";
 import {
   OWNER_OPEN_ID_PATTERN,
@@ -224,6 +225,7 @@ registerInjectedSecrets(process.env);
 const log = createLogger(logPath, {
   maxBytes: CONFIG.logMaxBytes,
   maxBackups: CONFIG.logMaxBackups,
+  mirrorToConsole: process.env.CODEX_FEISHU_LOG_MIRROR !== "0",
 });
 const seenPath = path.join(CONFIG.stateDir, "seen-events.json");
 const sessionsPath = path.join(CONFIG.stateDir, "sessions.json");
@@ -264,20 +266,6 @@ const seenEvents = createSeenEventsStore({
   log,
 });
 const { rememberEvent } = seenEvents;
-const activeRunStore = createActiveRunStore({
-  activeRunsPath,
-  bridgePid: process.pid,
-  workspace: CONFIG.workspace,
-  log,
-});
-const {
-  activeRuns,
-  clearActiveRun,
-  recordActiveRun,
-  saveActiveRuns,
-  touchActiveRun,
-} = activeRunStore;
-
 function clearActiveRunSafely(messageId, reason) {
   try {
     clearActiveRun(messageId);
@@ -357,6 +345,20 @@ const {
   release: releaseSingleInstanceLock,
 } = singleInstanceLock;
 acquireSingleInstanceLock();
+const activeRunStore = createActiveRunStore({
+  activeRunsPath,
+  bridgePid: process.pid,
+  workspace: CONFIG.workspace,
+  log,
+});
+const {
+  activeRuns,
+  clearActiveRun,
+  recordActiveRun,
+  saveActiveRuns,
+  touchActiveRun,
+} = activeRunStore;
+
 if (!fs.existsSync(activeRunsPath)) saveActiveRuns();
 try {
   fs.rmSync(stopPath, { force: true });
@@ -369,6 +371,7 @@ const activeCodexJobs = new Map();
 const activeGoalRuns = new Map();
 const pendingDeleteConfirmations = new Map();
 const stoppedJobs = new Set();
+const startingRuns = new Map();
 const processRunner = createProcessRunner({
   activeChildren,
   workspace: CONFIG.workspace,
@@ -706,6 +709,7 @@ const { removeByMessageId: removePendingEventsByMessageId, clearForChat: clearPe
   countForChat: pendingEventsForChat, cancelForChat: cancelQueuedExecution, summary: queueSummary } = eventDispatcher;
 let interactionFeatures = null;
 const bridgeRuntime = {
+  startingRuns,
   acceptedEfforts, capabilityOutcomeLines, loadReasoningRegistry, mapReasoningEffort, reasoningReviewStatus,
   ROOT, DEFAULT_TOOLS, DEFAULT_DATA_ROOT, LARK_PROFILE, LARK_PROFILE_HOME, EVENT_KEYS,
   CODEX_HOME_PATH, CONFIGURED_DESKTOP_CODEX_HOME, DESKTOP_CODEX_HOME_PATH, CONFIG, engineDisplayName, ENGINE_LABEL,
@@ -746,7 +750,7 @@ const {
   formatAttachmentCounts, formatAttachmentFailureNotice, prepareCommandAttachments, formatBytes, parseCommand, attachmentPromptBlock,
 } = attachments;
 const attachmentIntake = createAttachmentIntake({
-  CONFIG, log, pendingAttachmentStore, enrichEvent, downloadAllAttachments, userTextFromContent,
+  CONFIG, log, isOwnerDm, attachSenderUnionId, pendingAttachmentStore, enrichEvent, downloadAllAttachments, userTextFromContent,
   imageKeysFromContent: attachments.imageKeysFromContent, fileEntriesFromContent: attachments.fileEntriesFromContent,
   formatAttachmentCounts, formatAttachmentFailureNotice, formatBytes, sendText,
   rememberEvent, isMessageRecalled, rememberRecalledMessage, cleanupClearedDownloads, stats,
@@ -829,8 +833,8 @@ const claudeBridge = CONFIG.engine === 'claude' ? createClaudeBridge({
 shutdownCallbacks.add(() => claudeBridge?.close());
 const antigravityBridge = CONFIG.engine === 'antigravity' ? createAntigravityBridge({
   config: CONFIG, getSession, getChatState, getChats: () => sessions.chats, resetSession, saveSessions, userText: userTextFromContent,
-  interruptedRuns: Object.values(activeRuns.runs), isOwnerDm,
-  sendMarkdown, activeChildren, activeJobs: activeCodexJobs, appendText: appendRunText,
+  interruptedRuns: [...Object.values(activeRuns.pendingCardRepairs || {}), ...Object.values(activeRuns.runs)], isOwnerDm,
+  sendText, sendMarkdown, activeChildren, activeJobs: activeCodexJobs, appendText: appendRunText,
   reduceEvent: reduceCodexJsonEvent, markPhase: markRunPhase, ensureDone: ensureRunDone,
   markInterrupted: markRunInterrupted, markError: markRunError, queueSummary, sharedSessions: sessionStore.shared, log,
   pendingAttachments: pendingAttachmentStore,
@@ -996,7 +1000,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   // Reuse complete events and already verified intake fallbacks.
   const canSkipEnrich = rawEvent?.synthetic === true || !dispatchControl.wasQueued
     && (dispatchControl.enriched || (typeof canSkipMessageEnrich === "function" && canSkipMessageEnrich(rawEvent, { wasQueued: false })));
-  let event = prepareCardEvent(canSkipEnrich ? rawEvent : await enrichEvent(rawEvent), bridgeRuntime.isOwnerDm);
+  let event = canSkipEnrich ? rawEvent : await enrichEvent(rawEvent);
   if (event.sourceMismatch) {
     if (event.chat_id) await sendText(event.chat_id, "无法核对原消息来源，本次未提交。请在本聊天重新发送。", "message-source", messageId);
     return;
@@ -1011,12 +1015,12 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     log("INFO", "queued message cleared during preflight", { messageId, chatId: chatIdOf(event) });
     return;
   }
-  const chatId = event.chat_id;
+  const chatId = event.chat_id || event.event?.message?.chat_id || event.message?.chat_id;
   if (!chatId) {
-    log("WARN", "event missing chat_id", event);
+    log("WARN", "event missing chat_id", { messageId, eventId: event.event_id });
     return;
   }
-  event = await attachSenderUnionId(event);
+  event = prepareCardEvent(await attachSenderUnionId(event), bridgeRuntime.isOwnerDm);
 
   const msgType = String(event?.message_type || event?.msg_type || "").trim().toLowerCase();
   const userContent = userTextFromContent(event.content, msgType);
@@ -1057,6 +1061,9 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     return;
   }
 
+  if (event.cardPartial) {
+    await sendText(chatId, "这张卡片只能转交部分可见内容。如需完整内容，请提供原文和原件。", "card-partial", messageId);
+  }
   const attachmentScope = bridgeRuntime.pendingAttachmentStore?.sessionForChat?.(chatId);
   const downloadedAttachments = event.cardReference
     ? (event.cardImageKeys?.length ? await downloadImageAttachments(event, { keys: event.cardImageKeys }) : [])
@@ -1106,57 +1113,95 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     await sendText(chatId, "确认的附件已失效或会话已切换，未执行。请重新核对。", "plan-files-expired", messageId);
     return;
   }
-  const pendingAttachments = event.synthetic ? retry?.attachments || planFiles : await withAttachmentLock(chatId, () => (
-    event.enqueueSeq ? takePendingAttachments(chatId, { maxSeq: event.enqueueSeq }) : takePendingAttachments(chatId)
-  ));
-  const consumedAck = !event.synthetic && typeof attachmentIntake !== "undefined" ? attachmentIntake.consumePendingAck(chatId, { maxSeq: event.enqueueSeq }) : { failures: [] };
-  if (consumedAck.failures.length) {
-    attachmentFailures.push(...consumedAck.failures);
-    event.attachmentFailures = attachmentFailures;
-  }
-  event.attachments = [...pendingAttachments, ...downloadedAttachments];
-  if (await bridgeRuntime.interactionFeatures?.tasks?.beforeMessage?.(event, consumedAck) === false) return;
+  let pendingAttachments = [];
+  try {
+    pendingAttachments = event.synthetic ? retry?.attachments || planFiles : await withAttachmentLock(chatId, () => (
+      event.enqueueSeq ? takePendingAttachments(chatId, { maxSeq: event.enqueueSeq }) : takePendingAttachments(chatId)
+    ));
+    const consumedAck = !event.synthetic && typeof attachmentIntake !== "undefined" ? attachmentIntake.consumePendingAck(chatId, { maxSeq: event.enqueueSeq }) : { failures: [] };
+    if (consumedAck.failures.length) {
+      attachmentFailures.push(...consumedAck.failures);
+      event.attachmentFailures = attachmentFailures;
+    }
+    event.attachments = [...pendingAttachments, ...downloadedAttachments];
+    if (await bridgeRuntime.interactionFeatures?.tasks?.beforeMessage?.(event, consumedAck) === false) return;
 
-  if (attachmentFailures.length && userContent) {
-    await sendText(
-      chatId,
-      formatAttachmentFailureNotice(attachmentFailures, {
-        partial: event.attachments.length > 0,
-        withText: true,
-      }),
-      "attachment-failure-notice",
-      messageId,
-    ).catch((error) => {
-      log("WARN", "failed to send attachment failure notice", {
-        messageId,
+    if (attachmentFailures.length && userContent) {
+      await sendText(
         chatId,
-        error: String(error?.message || error).slice(0, 500),
+        formatAttachmentFailureNotice(attachmentFailures, {
+          partial: event.attachments.length > 0,
+          withText: true,
+        }),
+        "attachment-failure-notice",
+        messageId,
+      ).catch((error) => {
+        log("WARN", "failed to send attachment failure notice", {
+          messageId,
+          chatId,
+          error: String(error?.message || error).slice(0, 500),
+        });
       });
-    });
+    }
+
+    if (event.message_type && event.message_type !== "text" && event.message_type !== "post" && !event.cardReadable && !event.attachments.length) {
+      await sendText(chatId, `我收到了 ${event.message_type} 消息，但当前桥接版本还不能处理这种类型。`, "unsupported", messageId);
+      return;
+    }
+
+  } catch (error) {
+    return reportPreflightFailure(error);
   }
 
-  if (event.message_type && event.message_type !== "text" && event.message_type !== "post" && !event.cardReadable && !event.attachments.length) {
-    await sendText(chatId, `我收到了 ${event.message_type} 消息，但当前桥接版本还不能处理这种类型。`, "unsupported", messageId);
-    return;
+  async function reportPreflightFailure(error) {
+    return attachmentIntake.reportPreflightFailure({ error, event, pendingAttachments, downloadedAttachments, attachmentScope });
   }
 
-  await syncChatSessionsWithCodex(chatId, { ensureRunnableCurrent: false, reason: "message-preflight", event });
-  const accessCtx = recordChatScope(chatId, event);
-  const session = getSession(chatId, accessCtx);
-  const tasks = bridgeRuntime.interactionFeatures?.tasks;
-  if (event.synthetic && event.sessionGuard && !tasks?.matches(event, session)) {
-    await sendText(chatId, "会话、渠道或任务进度已变化，已取消旧卡片的操作。", "stale-action", messageId);
-    return;
+  let routingGoal = false;
+  async function prepareMessageTurn() {
+    await syncChatSessionsWithCodex(chatId, { ensureRunnableCurrent: false, reason: "message-preflight", event });
+    const accessCtx = recordChatScope(chatId, event);
+    const session = getSession(chatId, accessCtx);
+    const tasks = bridgeRuntime.interactionFeatures?.tasks;
+    if (event.synthetic && event.sessionGuard && !tasks?.matches(event, session)) {
+      await sendText(chatId, "会话、渠道或任务进度已变化，已取消旧卡片的操作。", "stale-action", messageId);
+      return;
+    }
+    if (!event.synthetic && attachmentScope && bridgeRuntime.pendingAttachmentStore?.sessionForChat(chatId) !== attachmentScope) {
+      throw Object.assign(new Error("会话已切换"), { code: "SCOPE_CHANGED" });
+    }
+    const executingPlan = isPlanExecution(event);
+    if (!executingPlan) {
+      routingGoal = true;
+      if (await maybeRouteMessageToGoal(chatId, event, session, userContent, messageId)) return;
+      routingGoal = false;
+    }
+    const cardState = createRunState(session, event, userContent);
+    tasks?.prepareRun(cardState);
+    if (executingPlan) cardState.retryable = false;
+    bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, executingPlan ? "" : userContent,
+      event.attachments, attachmentFailures.length > 0, event.retryOriginalMessageId || messageId);
+    const sessionUpdatedAtBeforeTurn = session.updatedAt ?? null;
+    const titleHint = event.chat_type === "p2p" && isOwnerDm(chatId, event)
+      ? (event.synthetic ? event.titleHint : userContent) : "";
+    const acceptHistory = appendHistory(session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`,
+      { awaitAcceptance: true, titleHint });
+    return { session, tasks, executingPlan, cardState, sessionUpdatedAtBeforeTurn, acceptHistory };
   }
-  const executingPlan = isPlanExecution(event);
-  if (!executingPlan && await maybeRouteMessageToGoal(chatId, event, session, userContent, messageId)) {
-    return;
+  let prepared;
+  try {
+    prepared = await prepareMessageTurn();
+  } catch (error) {
+    if (routingGoal) {
+      stats.failed += 1;
+      log("ERROR", "goal handoff unconfirmed", { messageId, code: error?.code });
+      return sendText(chatId, "目标会话接收状态未确认，请先核对进度，避免重复提交。", "goal-unconfirmed", messageId);
+    }
+    return reportPreflightFailure(error);
   }
-  const cardState = createRunState(session, event, userContent);
-  tasks?.prepareRun(cardState);
-  if (executingPlan) cardState.retryable = false;
-  bridgeRuntime.interactionFeatures?.rememberRunPrompt(messageId, chatId, executingPlan ? "" : userContent,
-    event.attachments, attachmentFailures.length > 0, event.retryOriginalMessageId || messageId);
+  if (!prepared) return;
+  const { session, tasks, cardState } = prepared;
+  bridgeRuntime.startingRuns?.set(chatId, { messageId, state: cardState });
   let card = null;
   let activeRunRecorded = recordActiveRunSafely({
     chatId,
@@ -1166,7 +1211,8 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     cardMessageId: "",
     startedAt: cardState.startedAt,
   }, "message-start");
-  let finalCardFlushOk = true;
+  let finalCardFlushOk = false;
+  let finalCardDelivery = null;
   let latestCardState = cardState;
   let lastCardTickAt = Date.now();
   const updateCard = async (state) => {
@@ -1176,78 +1222,26 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     if (!card) return;
     if (activeRunRecorded && state.terminal === "running") touchActiveRunSafely(messageId);
     if (card.closed) return;
-    if (state.terminal === "done" && state.formulaRenderPromise && !state.formulaRenderComplete) {
-      return;
-    }
     if (state.terminal === "running") {
-      lastCardTickAt = Date.now();
-      card.update(renderRunCard(state));
-      return;
-    }
-    if (state.terminal === "done") {
-      const shouldRenderFormulas = !state.formulaRenderComplete
-        && !state.formulaRenderPromise
-        && Boolean(formulaImageService.hasPlannedFormulas?.(state.blocks));
-      const snapshotBlocks = shouldRenderFormulas
-        ? state.blocks.map((block) => ({ ...block }))
-        : null;
-      if (!state.formulaRenderComplete && !state.formulaRenderPromise && typeof formulaImageService.simplifyBlocks === "function") {
-        state.blocks = formulaImageService.simplifyBlocks(state.blocks);
-      }
-      const ok = await card.flush(renderRunCard(state));
-      finalCardFlushOk = ok !== false;
-      if (shouldRenderFormulas && finalCardFlushOk && !card.closed) {
-        const targetCard = card;
-        state.formulaRenderPromise = (async () => {
-          const formulaStartedAt = Date.now();
-          try {
-            const result = await formulaImageService.enrichBlocks(snapshotBlocks);
-            state.blocks = result.blocks;
-            state.formulaSources = result.sources;
-            state.formulaRenderStats = result.stats;
-            state.formulaRenderComplete = true;
-            log("INFO", "formula rendering completed", {
-              messageId,
-              async: true,
-              durationMs: Date.now() - formulaStartedAt,
-              ...result.stats,
-            });
-            if (!targetCard.closed && (Number(result.stats?.rendered || 0) > 0 || Number(result.stats?.failed || 0) > 0)) {
-              const upgradedOk = await targetCard.flush(renderRunCard(state));
-              log("INFO", "formula card upgraded asynchronously", {
-                messageId,
-                ok: upgradedOk !== false,
-                rendered: result.stats.rendered,
-                durationMs: Date.now() - formulaStartedAt,
-              });
-            }
-          } catch (error) {
-            state.formulaRenderComplete = true;
-            state.formulaRenderStats = { failed: true };
-            log("WARN", "formula rendering pipeline failed; preserving original markdown", {
-              messageId,
-              async: true,
-              error: String(error?.message || error).slice(0, 1200),
-            });
-          } finally {
-            targetCard.close();
-          }
-        })();
-      } else {
-        state.formulaRenderComplete = true;
-        card.close();
+      if (!finalCardDelivery) {
+        lastCardTickAt = Date.now();
+        card.update(renderRunCard(state));
       }
       return;
     }
-    const ok = await card.flush(renderRunCard(state));
-    finalCardFlushOk = ok !== false;
-    card.close();
+    finalCardDelivery ??= deliverTerminalCard({ messageId, state, card, formulaImageService, renderRunCard, log })
+      .then(ok => { finalCardFlushOk = ok; });
+    return finalCardDelivery;
   };
 
   let cardOpenAbandoned = false;
   const CARD_OPEN_DELIVERY_GRACE_MS = 1500;
   const awaitCardOpenBounded = async (graceMs = CARD_OPEN_DELIVERY_GRACE_MS) => {
-    if (!CONFIG.useCards || card || cardOpenAbandoned) return card;
+    if (!CONFIG.useCards || cardOpenAbandoned) return card;
+    if (card) {
+      await finalCardDelivery;
+      return card;
+    }
     let timer;
     const settled = await Promise.race([
       cardOpenPromise.then(() => true),
@@ -1264,6 +1258,7 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
         graceMs,
       });
     }
+    if (card) await finalCardDelivery;
     return card;
   };
 
@@ -1351,14 +1346,8 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
   });
   let deliveringReply = false;
   let completedText;
-  let acceptHistory;
+  let { acceptHistory, sessionUpdatedAtBeforeTurn } = prepared;
   try {
-    const sessionUpdatedAtBeforeTurn = session.updatedAt ?? null;
-    if (event.chat_type === "p2p" && isOwnerDm(chatId, event)) {
-      const subject = event.synthetic ? event.titleHint : userContent;
-      if (subject) suggestLocalTitle(session, subject);
-    }
-    acceptHistory = appendHistory(session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`, { awaitAcceptance: true });
     const result = await runCodex(event, session, cardState, updateCard, { sessionUpdatedAtBeforeTurn });
     completedText = result.text;
     if (cardState.inputStage !== "refused") {
@@ -1368,8 +1357,13 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     acceptHistory = null;
     tasks?.finishRun(cardState);
     await awaitCardOpenBounded();
-    appendHistory(session, "assistant", result.text);
+    recordNativeProgress(() => appendHistory(session, "assistant", result.text),
+      { engine: CONFIG.engine, phase: "history", state: cardState, log });
     codexRunner.syncWarmSessionStamp?.(chatId, session);
+    if (!finalCardFlushOk && card?.lastFlushUnconfirmed) {
+      deliveringReply = true;
+      throw Object.assign(new Error("Feishu write outcome unknown"), { code: "FEISHU_DELIVERY_UNKNOWN" });
+    }
     if (!card || !finalCardFlushOk) {
       const formatted = formatAnswer(result, session, cardState);
       deliveringReply = true;
@@ -1441,6 +1435,8 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
     }
     throw error;
   } finally {
+    if (bridgeRuntime.startingRuns?.get(chatId)?.messageId === messageId) bridgeRuntime.startingRuns.delete(chatId);
+    stoppedJobs.delete(messageId);
     tasks?.bindRunResult?.(cardState);
     tasks?.endSteerInput?.(chatId, messageId);
     queueViews.delete(chatId);
@@ -1476,12 +1472,14 @@ process.on("exit", () => {
   releaseSingleInstanceLock();
 });
 
-repairStaleActiveRunsOnStartup()
-  .catch((error) => log("WARN", "stale active run repair failed", { error: String(error.stack || error) }))
-  .finally(() => {
-    void hydrateOwnerUnionIdOnStartup().catch((error) => {
-      log("WARN", "owner union_id startup hydration failed", { error: String(error?.stack || error) });
-    });
-    startConsumer();
-    bridgeRuntime.interactionFeatures?.start();
+// Detach stale records under the instance lock. Delivery runs independently
+// and never replaces the map containing newly accepted turns.
+function startBridge() {
+  repairStaleActiveRunsOnStartup();
+  void hydrateOwnerUnionIdOnStartup().catch((error) => {
+    log("WARN", "owner union_id startup hydration failed", { error: String(error?.stack || error) });
   });
+  startConsumer();
+  bridgeRuntime.interactionFeatures?.start();
+}
+startBridge();

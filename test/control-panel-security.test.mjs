@@ -179,3 +179,40 @@ test("--allow-writes enforces Origin, Content-Type, and X-CFB-Panel-Token", asyn
   const parsed = JSON.parse(okRes.body);
   assert.equal(parsed.ok, true);
 });
+
+test("P1-16 writable panel passes the value only on private stdin, even on a failed write", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const source = fs.readFileSync(PANEL_SCRIPT, "utf8");
+  const code = source.slice(source.indexOf("async function setUserEnvironmentVariable("), source.indexOf("function redactTomlString("));
+  const value = "合成样本-123";
+  const process = { env: { FIXTURE: "previous" } };
+  let calls = 0;
+  const update = runInNewContext(code + "\nsetUserEnvironmentVariable", {
+    Buffer, process, execFile(bin, args, options, cb) {
+      assert.ok(options.windowsHide);
+      assert.ok(!JSON.stringify([bin, args, options.env]).includes(value));
+      return { stdin: { once() {}, end(encoded) {
+        assert.equal(Buffer.from(encoded, "base64").toString(), value);
+        cb(++calls === 1 ? Error(value) : null);
+      } } };
+    }
+  });
+  await assert.rejects(update("FIXTURE", value), e => !e.message.includes(value));
+  assert.equal(process.env.FIXTURE, "previous");
+  await update("FIXTURE", value);
+  assert.equal(process.env.FIXTURE, value);
+  assert.doesNotMatch(code, /writeFile|tmpdir|VALUE_FILE/);
+});
+
+test("P3-27 incomplete scheduler cleanup cannot be reported as a successful uninstall", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const source = fs.readFileSync(PANEL_SCRIPT, "utf8");
+  const code = source.slice(source.indexOf("async function uninstallFormalBot("), source.indexOf("async function uninstallSpace("));
+  const uninstall = runInNewContext(code + "\nuninstallFormalBot", { path,
+    requireString: value => value, loadInstancesConfig: () => ({}), instanceDescriptors: () => [{ name: "test", workspace: "local" }],
+    isUninstallAllowedInstance: () => true, hasActiveRun: async () => ({ count: 0 }),
+    cleanupRoots: () => ({ registrationsRoot: "test" }), directoryRecord: () => ({}), readPidForDescriptor: () => 0,
+    runScript: async () => ({ ok: true }), stopBridgeScript: "fixture", scriptArgsForInstance: () => [],
+    unregisterScheduledTask: async () => ({ ok: false }), removeDirectoryRecord: assert.fail, removeInstanceFromConfig: assert.fail });
+  await assert.rejects(uninstall({ name: "test", confirm: "test" }), /计划任务清理未确认/);
+});

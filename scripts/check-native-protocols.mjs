@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { resolveDefaultTools } from "../src/config/env.mjs";
 import { AntigravityAcpClient } from "../src/antigravity/acp-client.mjs";
 
-export const baseline = { codex: "0.179.0", claude: "2.1.355", antigravity: "1.6.3" };
+export const baseline = { codex: "0.179.0", claude: "2.1.355", antigravity: "1.6.4" };
 const methods = {
   ClientRequest: ["thread/start", "thread/resume", "thread/fork", "thread/compact/start", "turn/start", "turn/steer", "turn/interrupt", "model/list",
     "review/start", "thread/turns/list", "collaborationMode/list"],

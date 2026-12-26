@@ -1,7 +1,7 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 const { inspectCapabilities } = require("./capabilities.cjs");
 const { readManagedBots } = require("./bot-setup.cjs");
 

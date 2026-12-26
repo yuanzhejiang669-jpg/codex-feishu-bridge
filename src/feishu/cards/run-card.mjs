@@ -63,6 +63,8 @@ function goalStepLabel(step, event) {
   return truncateCardText(label.replace(/\s+/g, " "), 120);
 }
 
+import { startCardRecovery } from "../../runtime/card-recovery.mjs";
+
 export function createRunCardRenderer(deps = {}) {
   const {
     CONFIG,
@@ -294,7 +296,7 @@ export function createRunCardRenderer(deps = {}) {
     if (method === "thread/status/changed") {
       if (params.threadId) state.threadId = params.threadId;
       const statusType = params.status?.type;
-      updateSessionThreadStatus(state.session, statusType || "");
+      updateSessionThreadStatus(state.session, statusType || "", state);
       if (statusType === "active") state.footer = state.footer || "thinking";
       markRunPhase(state, state.activity?.phase || "initializing", {
         connection: statusType === "active" ? "connected" : undefined,
@@ -305,13 +307,13 @@ export function createRunCardRenderer(deps = {}) {
 
     if (method === "thread/goal/updated") {
       if (params.threadId) state.threadId = params.threadId;
-      updateSessionGoal(state.session, params.goal || null);
+      updateSessionGoal(state.session, params.goal || null, state);
       return true;
     }
 
     if (method === "thread/goal/cleared") {
       if (params.threadId) state.threadId = params.threadId;
-      updateSessionGoal(state.session, null);
+      updateSessionGoal(state.session, null, state);
       return true;
     }
 
@@ -358,7 +360,7 @@ export function createRunCardRenderer(deps = {}) {
           return true;
         }
         delete state.meta.compactionNotice;
-        markSessionCompacted(state.session);
+        markSessionCompacted(state.session, state);
         state.meta.compactedAt = state.session.lastCompactedAt;
         state.meta.contextUsage = null;
         state.footer = "thinking";
@@ -414,14 +416,14 @@ export function createRunCardRenderer(deps = {}) {
       state.meta.outputTokens = last.outputTokens;
       state.meta.reasoningOutputTokens = last.reasoningOutputTokens;
       state.meta.totalTokens = total.totalTokens;
-      updateSessionTokenUsage(state.session, params.tokenUsage);
+      updateSessionTokenUsage(state.session, params.tokenUsage, state);
       state.meta.contextUsage = state.session.lastContextUsage || null;
       state.meta.contextPeakUsage = state.session.lastContextPeakUsage || null;
       return true;
     }
 
     if (method === "thread/compacted") {
-      markSessionCompacted(state.session);
+      markSessionCompacted(state.session, state);
       state.meta.compactedAt = state.session.lastCompactedAt;
       state.meta.contextUsage = null;
       state.meta.contextPeakUsage = null;
@@ -463,7 +465,7 @@ export function createRunCardRenderer(deps = {}) {
       closeStreamingBlocks(state);
       state.terminal = "error";
       state.footer = null;
-      updateSessionFailure(state.session, failure);
+      updateSessionFailure(state.session, failure, state);
       state.meta.durationMs = Date.now() - state.startedAt;
       markRunPhase(state, "error", { connection: "connected" });
       return true;
@@ -492,7 +494,7 @@ export function createRunCardRenderer(deps = {}) {
     state.failure = failure;
     state.errorMsg = failureDetailText(failure).slice(0, 1500);
     state.meta.durationMs = Date.now() - state.startedAt;
-    updateSessionFailure(state.session, failure);
+    updateSessionFailure(state.session, failure, state);
     markRunPhase(state, "error", {
       connection: disconnected ? "disconnected" : (state.activity?.connection || "connected"),
     });
@@ -527,7 +529,7 @@ export function createRunCardRenderer(deps = {}) {
       suggestion: "",
       detail: "",
       at: Date.now(),
-    });
+    }, state);
     markRunPhase(state, "interrupted", { connection: "disconnected" });
     return state;
   }
@@ -545,7 +547,7 @@ export function createRunCardRenderer(deps = {}) {
     state.terminal = "done";
     state.footer = null;
     state.meta.durationMs = Date.now() - state.startedAt;
-    clearSessionFailure(state.session);
+    clearSessionFailure(state.session, state);
     markRunPhase(state, "done", { connection: "connected" });
     return state;
   }
@@ -568,6 +570,7 @@ export function createRunCardRenderer(deps = {}) {
     }
 
     if (state.meta.nativePolicy) elements.push(noteMd(escapeInlineMarkdown(state.meta.nativePolicy)));
+    if (state.meta.persistenceWarning) elements.push(noteMd(state.meta.persistenceWarning));
     if (state.meta.stopNotice) elements.push(noteMd(state.meta.stopNotice));
     if (state.meta.approvalNotice) elements.push(noteMd(state.meta.approvalNotice));
     if (state.terminal === "running" && state.meta.pendingApiError) elements.push(noteMd(state.meta.pendingApiError));
@@ -797,7 +800,7 @@ export function createRunCardRenderer(deps = {}) {
       },
       body: {
         elements: [
-          markdown(`**上一轮 ${CONFIG.engine === 'antigravity' ? 'Antigravity' : CONFIG.engine === 'claude' ? 'Claude Code' : 'Codex'} 任务状态已丢失**\n\nBridge 启动时发现这张卡片仍处于运行状态，但原进程已经不在当前 Bridge 内。为避免误判为仍在执行，已将它标记为中断。`),
+          markdown(`**上一轮 ${CONFIG.engine === 'antigravity' ? 'Antigravity' : CONFIG.engine === 'claude' ? 'Claude Code' : 'Codex'} 状态未确认**\n\n桥接已中断，未自动重提。原生任务可能已执行部分操作，请先核对原会话。`),
           noteMd(`原始消息：${record?.messageId || ""}`),
           noteMd(`会话：${record?.sessionId || ""}`),
           startedAt ? noteMd(`开始时间：${formatTime(startedAt)}`) : null,
@@ -820,40 +823,10 @@ export function createRunCardRenderer(deps = {}) {
     return true;
   }
 
-  async function repairStaleActiveRunsOnStartup() {
-    const entries = Object.values(activeRuns.runs || {});
-    if (!entries.length) return;
-    log("INFO", "repairing stale active runs", { count: entries.length });
-    let repaired = 0;
-    const remaining = {};
-    for (const record of entries) {
-      try {
-        if (record?.cardId) {
-          await updateCardById(record.cardId, renderStaleRunCard(record), {
-            sequence: staleCardUpdateSequence(record),
-          });
-        }
-        repaired += 1;
-      } catch (error) {
-        const key = String(record?.messageId || "").trim();
-        if (key) {
-          remaining[key] = {
-            ...record,
-            repairAttempts: Number(record?.repairAttempts || 0) + 1,
-            lastRepairAt: Date.now(),
-            lastRepairError: String(error.message || error).slice(0, 1000),
-          };
-        }
-        log("WARN", "stale active run card update failed", {
-          messageId: record?.messageId || "",
-          cardId: record?.cardId || "",
-          error: String(error.message || error).slice(0, 1000),
-        });
-      }
-    }
-    activeRuns.runs = remaining;
-    saveActiveRuns();
-    log("INFO", "stale active runs repaired", { repaired, remaining: Object.keys(remaining).length });
+  function repairStaleActiveRunsOnStartup() {
+    startCardRecovery({ state: activeRuns, isAlive: deps.isProcessAlive, save: saveActiveRuns, log,
+      shutdownCallbacks: deps.shutdownCallbacks, update: record => updateCardById(
+        record.cardId, renderStaleRunCard(record), { sequence: staleCardUpdateSequence(record) }) });
   }
 
   function renderRunBlocks(blocks, finalized, beforeFirstTool = []) {

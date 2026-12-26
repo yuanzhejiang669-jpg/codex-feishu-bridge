@@ -13,8 +13,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  engine-regression:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install the Python MCP runtime used by the router tests
+        run: python -m pip install --disable-pip-version-check "mcp==1.26.0"
+      - name: Install from the engine lockfile
+        run: npm ci
+      - name: Test the engine including offline protocol drift fixtures
+        run: npm run check
+      - name: Verify real native protocols when CLIs are installed
+        shell: pwsh
+        run: |
+          $missing = @('codex', 'claude', 'agy') | Where-Object { -not (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue) }
+          if ($missing) {
+            Write-Output "::warning::Real CLI probes unverified. Missing $($missing -join ', '). Run npm run check:native on the target workstation."
+          } else {
+            npm run check:native
+            if ($LASTEXITCODE -ne 0) { throw 'Native protocol drift requires review.' }
+          }
+
   build-windows:
     if: ${{ !contains(github.ref_name, '-linux.') }}
+    needs: engine-regression
     runs-on: windows-latest
     defaults:
       run:
@@ -64,6 +96,7 @@ jobs:
             apps/desktop/out/checksums-windows.txt
 
   build-linux:
+    needs: engine-regression
     runs-on: ubuntu-24.04
     defaults:
       run:

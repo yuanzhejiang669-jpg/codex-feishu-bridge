@@ -33,13 +33,14 @@ const { readSettings, readDefaults, changeDefaults } = require('../config/engine
 function readEngineDefaults(dataRoot) {
   return readDefaults(dataRoot && defaultsPath(dataRoot));
 }
-function writeEngineDefaults(dataRoot, patch = {}, { currentBotConfig = '', propagateManagedBots = true } = {}) {
+function writeEngineDefaults(dataRoot, patch = {}, { currentBotConfig = '', propagateManagedBots = true, onSkipped } = {}) {
   const nowIso = new Date().toISOString();
   let saved = null;
   if (dataRoot) {
     const prev = readEngineDefaults(dataRoot);
     saved = changeDefaults(prev, patch, nowIso);
     atomicJson(defaultsPath(dataRoot), saved);
+    const skipped = [];
     if (propagateManagedBots) {
       const managedRoot = path.join(dataRoot, 'managed-bots');
       if (fs.existsSync(managedRoot)) {
@@ -65,10 +66,11 @@ function writeEngineDefaults(dataRoot, patch = {}, { currentBotConfig = '', prop
               ...(applyReasoning ? { reasoning: saved.reasoning } : {}),
             };
             atomicJson(file, { ...bot, provider: nextProvider, configurationChangedAt: nowIso });
-          } catch {}
+          } catch { skipped.push(entry.name); }
         }
       }
     }
+    if (skipped.length) onSkipped?.(skipped);
   }
   return saved;
 }

@@ -2335,69 +2335,29 @@ function providerRuntimeKey(provider, apiKey = "") {
   return apiKey || environmentVariableValue(provider.envKey) || "";
 }
 
-async function setUserEnvironmentVariable(name, value, options = {}) {
-  const clearExisting = Boolean(options.clearExisting);
-  const tempName = `codex-feishu-env-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  const scriptPath = path.join(os.tmpdir(), `${tempName}.ps1`);
-  const valuePath = path.join(os.tmpdir(), `${tempName}.txt`);
+async function setUserEnvironmentVariable(name, value) {
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(name) || typeof value !== "string" || /[\r\n\0]/.test(value)) {
+    throw new Error("环境变量名称或值格式无效");
+  }
+  // Only the fixed program and name are process arguments/environment.
+  // The value travels through this child's private stdin, never a temp file.
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "$name = $env:CODEX_FEISHU_ENV_NAME",
-    "$valuePath = $env:CODEX_FEISHU_ENV_VALUE_FILE",
-    "$clearExisting = $env:CODEX_FEISHU_ENV_CLEAR_EXISTING -eq '1'",
-    "if ([string]::IsNullOrWhiteSpace($name)) { throw 'Environment variable name is empty.' }",
-    "if ([string]::IsNullOrWhiteSpace($valuePath)) { throw 'Environment variable value file is empty.' }",
-    "if (-not (Test-Path -LiteralPath $valuePath)) { throw 'Environment variable value file is missing.' }",
-    "$value = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($valuePath))",
-    "if ($clearExisting) {",
-    "  Remove-Item -Path ('Env:' + $name) -ErrorAction SilentlyContinue",
-    "  [Environment]::SetEnvironmentVariable($name, $null, 'User')",
-    "}",
+    "$data = [Console]::In.ReadToEnd()",
+    "if ([string]::IsNullOrWhiteSpace($data)) { throw 'Credential was not received.' }",
+    "$value = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($data))",
     "[Environment]::SetEnvironmentVariable($name, $value, 'User')",
   ].join("\n");
-
-  try {
-    await writeFile(valuePath, value, "utf8");
-    await writeFile(scriptPath, script, "utf8");
-    await new Promise((resolve, reject) => {
-      execFile(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-File",
-          scriptPath,
-        ],
-        {
-          encoding: "utf8",
-          windowsHide: true,
-          timeout: 15_000,
-          maxBuffer: 256 * 1024,
-          env: {
-            ...process.env,
-            CODEX_FEISHU_ENV_NAME: name,
-            CODEX_FEISHU_ENV_VALUE_FILE: valuePath,
-            CODEX_FEISHU_ENV_CLEAR_EXISTING: clearExisting ? "1" : "0",
-          },
-        },
-        (error, stdout, stderr) => {
-          if (error) {
-            const detail = [stderr, stdout, error.message].filter(Boolean).join("\n").trim();
-            reject(new Error(redactSensitiveText(`PowerShell user environment update failed: ${detail}`, [value])));
-            return;
-          }
-          resolve();
-        },
-      );
-    });
-    if (clearExisting) delete process.env[name];
-    process.env[name] = value;
-  } finally {
-    await Promise.all([
-      unlink(valuePath).catch(() => {}),
-      unlink(scriptPath).catch(() => {}),
-    ]);
-  }
+  await new Promise((resolve, reject) => {
+    const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script],
+      { windowsHide: true, timeout: 15_000, maxBuffer: 256 * 1024,
+        env: { ...process.env, CODEX_FEISHU_ENV_NAME: name } },
+      error => error ? reject(new Error("写入用户环境变量未得到确认，请核对原有配置。")) : resolve());
+    child.stdin.once("error", () => reject(new Error("凭据传递未得到确认。")));
+    child.stdin.end(Buffer.from(value, "utf8").toString("base64"));
+  });
+  process.env[name] = value;
 }
 
 function redactTomlString(value) {
@@ -2452,7 +2412,7 @@ async function replaceProviderEnvironmentVariable(providerId, apiKey, model, sub
 
   const models = await providerModels(provider, apiKey);
   const test = await providerResponsesTest(provider, model, apiKey);
-  await setUserEnvironmentVariable(provider.envKey, apiKey, { clearExisting: true });
+  await setUserEnvironmentVariable(provider.envKey, apiKey);
   return {
     provider,
     model,
@@ -3384,9 +3344,12 @@ async function unregisterScheduledTask(taskName) {
   const script = `
 $ErrorActionPreference = "Stop"
 $taskName = '${escaped}'
-$task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-if ($task) {
-  Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+$task = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq $taskName -and $_.TaskPath -eq '\\' })
+if ($task.Count -gt 0) {
+  $task | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop
+  if (Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq $taskName -and $_.TaskPath -eq '\\' }) {
+    throw 'Scheduled task is still present'
+  }
   [pscustomobject]@{ ok = $true; action = "unregistered"; taskName = $taskName } | ConvertTo-Json -Depth 4
 } else {
   [pscustomobject]@{ ok = $true; action = "missing"; taskName = $taskName } | ConvertTo-Json -Depth 4
@@ -3439,7 +3402,11 @@ async function uninstallFormalBot(payload) {
     throw new Error(`停止 ${name} Bridge 失败：${stopResult.error || stopResult.stderr || "unknown error"}`);
   }
   const taskResult = await unregisterScheduledTask(descriptor.taskName);
+  if (!taskResult?.ok || (!taskResult.skipped && !["unregistered", "missing"].includes(taskResult.action))) {
+    throw new Error(`${name} 已执行停止步骤，计划任务清理未确认。配置、运行目录和工作区已保留，请核对计划任务后重试。`);
+  }
   const configResult = await removeInstanceFromConfig(name);
+  if (!configResult.removed) throw new Error(`${name} 已停止并核对计划任务，配置清理未确认，保留本地目录。`);
 
   const removed = [];
   if (removeRuntime) removed.push(await removeDirectoryRecord(runtimeRecord));
@@ -3505,7 +3472,7 @@ async function uninstallSpace(payload) {
   }
 
   const codexHomeResults = [];
-  if (removeCodexHome) {
+  if (removeCodexHome && !residualResults.some(item => item.ok === false)) {
     const refreshed = await cleanupPlan();
     const refreshedSpace = (refreshed.spaces || []).find((item) => item.group === group) || space;
     for (const record of refreshedSpace.records || space.records || []) {
@@ -3514,12 +3481,14 @@ async function uninstallSpace(payload) {
   }
 
   return {
-    ok: true,
+    ok: residualResults.every(item => item.ok !== false),
     action: "uninstall-space",
     group,
     formalResults: formalResults.map((item) => ({
       name: item.name,
       beforePid: item.beforePid,
+      taskResult: item.taskResult,
+      configResult: item.configResult,
       removed: item.removed,
       kept: item.kept,
     })),
@@ -3543,7 +3512,16 @@ async function readPidForDescriptor(descriptor) {
 
 async function hasActiveRun(descriptor) {
   const activeFile = path.join(descriptor.runtimeRoot, "state", "active-runs.json");
-  const runs = getActiveRuns(await readJsonFile(activeFile));
+  let state;
+  try {
+    state = JSON.parse((await readFile(activeFile, "utf8")).replace(/^\uFEFF/, ""));
+    if (!state?.runs || typeof state.runs !== "object" || Array.isArray(state.runs)) throw new Error("invalid active state");
+  } catch (error) {
+    if (error.code !== "ENOENT" || existsSync(path.join(descriptor.runtimeRoot, "state", "bridge.lock.json"))) {
+      throw new Error("无法核对活动任务状态，已暂停维护操作。");
+    }
+  }
+  const runs = getActiveRuns(state);
   return {
     count: runs.length,
     file: activeFile,

@@ -1,3 +1,4 @@
+import { recordNativeProgress, flushBackgroundResult } from '../runtime/native-progress.mjs';
 import { checkPlan, planError, rejectSidePlan, watchPlanAbort } from "../runtime/native-plan.mjs";
 import { scheduleTimeout, cancelTimeout } from "../runtime/duration-timer.mjs";
 import { acpSelection } from "../runtime/native-selection.mjs";
@@ -78,32 +79,28 @@ const { readCatalog, readJson, atomicJson, readEngineDefaults, writeEngineDefaul
 export const pendingProbeCleanups = new Set();
 const EFFORT_ORDER = [...EFFORTS].filter(Boolean);
 const EFFORT_SUFFIX_RE = /-(none|low|medium|high|xhigh|max)$/i;
-const ANTIGRAVITY_RESULT_ERROR_RE = /^\s*⚠\uFE0F?\s*(?:agent executor error:|UNAUTHENTICATED\b|PERMISSION_DENIED\b|RESOURCE_EXHAUSTED\b|INTERNAL\b|UNAVAILABLE\b|DEADLINE_EXCEEDED\b|INVALID_ARGUMENT\b|FAILED_PRECONDITION\b|CANCELLED\b|UNKNOWN\b|ABORTED\b|DATA_LOSS\b|[^\n]{0,80}\(code\s*(?:4\d\d|5\d\d)\))/iu;
-const ANTIGRAVITY_TRAILING_ERROR_LINE_RE = /^\s*⚠\uFE0F?\s*(?:agent executor error:|(?:UNAUTHENTICATED|PERMISSION_DENIED|RESOURCE_EXHAUSTED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|INVALID_ARGUMENT|FAILED_PRECONDITION)\s*(?:\(code\s*(?:4\d\d|5\d\d)\))?\s*:)/iu;
+// ACP can end with an executor diagnostic in the last text chunk.
+// A warning, a translated explanation or a quoted status is still prose.
+const ANTIGRAVITY_TRAILING_ERROR_LINE_RE = /^\s*⚠\uFE0F?\s*(?:agent executor error:|(?:UNAUTHENTICATED|PERMISSION_DENIED|RESOURCE_EXHAUSTED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|INVALID_ARGUMENT|FAILED_PRECONDITION|CANCELLED|UNKNOWN|ABORTED|DATA_LOSS|NOT_FOUND|ALREADY_EXISTS|OUT_OF_RANGE|UNIMPLEMENTED)\s*\(code\s*[45]\d{2}\)\s*:)/u;
 const ANTIGRAVITY_AUTH_401_RE = /UNAUTHENTICATED|\(code\s*401\)|invalid authentication credentials/i;
 
 export function detectAntigravityResultError(text) {
-  const trimmed = String(text || '').trim();
-  if (!trimmed) return null;
-  if (ANTIGRAVITY_RESULT_ERROR_RE.test(trimmed)) {
-    return {
-      message: trimmed,
-      isAuth401: ANTIGRAVITY_AUTH_401_RE.test(trimmed),
-    };
-  }
-  const lines = trimmed.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i].trim();
-    if (!line) continue;
-    if (ANTIGRAVITY_TRAILING_ERROR_LINE_RE.test(line)) {
-      return {
-        message: line,
-        isAuth401: ANTIGRAVITY_AUTH_401_RE.test(line),
-      };
-    }
-    break;
-  }
-  return null;
+  const body = String(text || '').trimEnd();
+  const line = body.slice(body.lastIndexOf('\n') + 1).trim();
+  if (!ANTIGRAVITY_TRAILING_ERROR_LINE_RE.test(line)) return null;
+  return { message: line, isAuth401: ANTIGRAVITY_AUTH_401_RE.test(line) };
+}
+
+// agy 1.6.4 can end both a quoted diagnostic and an HTTP failure with
+// identical ACP text + end_turn. Aggregate usage can belong to an earlier
+// tool step. Never erase the text, infer a login change or retry on it.
+function acpResultSignal(result, text = result?.text) {
+  if (result?.stopReason && result.stopReason !== 'end_turn') return {};
+  if (result?.awaitingAnswer || result?.usageAfterText) return {};
+  const error = detectAntigravityResultError(text);
+  if (!error) return {};
+  if (!result?.stopReason) return { error };
+  return { notice: '原生回合已结束。末尾有错误提示格式的文字，无法确认是报错还是引用。已保留原文，请先核对结果，未自动重试。' };
 }
 
 const AUTO_COMPACT_MIN_PREV_TOKENS = 80_000;
@@ -123,10 +120,6 @@ function stripTrailingAntigravityErrorBlock(state) {
   if (!Array.isArray(state?.blocks) || !state.blocks.length) return;
   const last = state.blocks[state.blocks.length - 1];
   if (last?.kind !== 'text' || typeof last.content !== 'string') return;
-  if (ANTIGRAVITY_RESULT_ERROR_RE.test(last.content.trim())) {
-    state.blocks.pop();
-    return;
-  }
   const lines = last.content.split(/\r?\n/);
   while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
   if (lines.length && ANTIGRAVITY_TRAILING_ERROR_LINE_RE.test(lines[lines.length - 1])) {
@@ -208,7 +201,7 @@ export function extractAntigravityModelCatalog(models, configOptions) {
 }
 
 export function createAntigravityBridge({ config, getSession, getChatState, getChats, resetSession, saveSessions,
-  userText, sendMarkdown, activeChildren, activeJobs, appendText, reduceEvent, markPhase,
+  userText, sendText, sendMarkdown, activeChildren, activeJobs, appendText, reduceEvent, markPhase,
   ensureDone, markInterrupted, markError, queueSummary, sharedSessions, log = null,
   interruptedRuns = [], isOwnerDm,
   pendingAttachments = null, cleanupClearedDownloads = null,
@@ -216,7 +209,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   createClient = (options) => new AntigravityAcpClient(options) }) {
   const getInteractionFeatures = () => (typeof interactionFeatures === 'function' ? interactionFeatures() : interactionFeatures);
   async function warnLongInput(event, content) {
-    if (!event?.chat_id || !content.some(item => item.type === 'text' && mayClipAntigravityInput(item.text))) return;
+    if (!event?.chat_id || !mayClipAntigravityInput(content)) return;
     try { await sendMarkdown(event.chat_id, antigravityInputNotice, 'antigravity-input-size', event.message_id || event.id); }
     catch { log?.('WARN', 'Antigravity input-size notice delivery failed', { messageId: event.message_id }); }
   }
@@ -382,7 +375,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       }
     }
     const effectiveModel = configuredModel || catalog?.currentBaseModel || catalog?.currentModelId || '';
-    const effectiveEffort = configuredEffort || catalog?.currentEffort || '';
+    const catalogModel = catalog?.currentBaseModel || catalog?.currentModelId || '';
+    const effectiveEffort = configuredEffort || (catalogModel === effectiveModel && catalog?.currentEffort) || '';
+    const unlisted = Boolean(configuredModel && catalog && !catalog.baseModels?.some(item => item.id === configuredModel));
     const modelSource = session.modelOverride
       ? '会话覆盖'
       : active.model ? '引擎默认' : sameBotSource && bot.provider?.model ? 'Bot 默认' : provider.model ? '渠道默认' : '官方默认';
@@ -395,6 +390,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       catalog,
       effectiveModel,
       effectiveEffort,
+      unlisted, catalogModel,
       modelSource,
       effortSource,
       modelText: effectiveModel ? `${effectiveModel}（${modelSource}）` : '官方默认（首次运行或 `/model list` 后可见具体 ID）',
@@ -610,34 +606,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   }
 
   function flushBackgroundBuffer(entry) {
-    if (!entry) return Promise.resolve();
-    clearTimeout(entry.flushTimer);
-    entry.flushTimer = null;
-    const text = entry.outOfTurnText.trim();
-    if (!text) {
-      entry.outOfTurnText = '';
-      return entry.flushChain;
-    }
-    entry.outOfTurnText = '';
-    if (entry.client && !entry.client.turnActive) entry.client.text = '';
-    entry.flushSeq = (entry.flushSeq || 0) + 1;
-    const flushSeq = entry.flushSeq;
-    entry.flushChain = entry.flushChain.catch(() => {}).then(async () => {
-      try {
-        entry.session.messages ||= [];
-        entry.session.messages.push({ role: 'assistant', content: text, at: Date.now() });
-        saveSessions();
-      } catch {}
-      try {
-        await sendMarkdown(
-          entry.chatId,
-          `**Antigravity 后台任务进展**\n\n${text}`,
-          `antigravity-background-wakeup-${flushSeq}`,
-          entry.replyMessageId,
-        );
-      } catch {}
-    });
-    return entry.flushChain;
+    return flushBackgroundResult(entry, { engine: "Antigravity", log, saveSessions, sendMarkdown, sendText, getInteractionFeatures });
   }
 
   function clearBackgroundTimers(entry) {
@@ -746,7 +715,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       entry.idleStreak = 0;
       if (item.type === 'session_info_update' && update.title && !session.userRenamed) {
         session.title = update.title;
-        saveSessions();
+        recordNativeProgress(saveSessions, { engine: 'antigravity', phase: 'title', log });
       }
       if (item.type === 'usage_update') {
         const prevUsed = Number(session.lastContextUsage?.usedTokens || 0);
@@ -760,7 +729,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         syncAntigravityCompaction(session, target, null, {
           usageDrop: detectAntigravityContextDropCompaction(prevUsed, update.used),
         });
-        saveSessions();
+        recordNativeProgress(saveSessions, { engine: 'antigravity', phase: 'usage', log });
         if (entry.outOfTurnText.trim()) scheduleOutOfTurnFlush(BG_USAGE_FLUSH_MS);
       }
       if (item.type === 'agent_message_chunk' && update.content?.type === 'text') {
@@ -1239,7 +1208,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       }
       const update = item.update;
       if (item.type === 'tool_call' || item.type === 'tool_call_update') state?.captureChange?.(update);
-      if (item.type === 'session_info_update' && update.title && !session.userRenamed) { session.title = update.title; saveSessions(); }
+      if (item.type === 'session_info_update' && update.title && !session.userRenamed) { session.title = update.title; recordNativeProgress(saveSessions, { engine: 'antigravity', phase: 'title', log, state }); }
       if (item.type === 'usage_update') {
         const prevUsed = Number(session.lastContextUsage?.usedTokens || 0);
         session.lastContextUsage = { usedTokens: update.used, contextWindow: update.size,
@@ -1252,11 +1221,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         syncAntigravityCompaction(session, target, state, {
           usageDrop: detectAntigravityContextDropCompaction(prevUsed, update.used),
         });
-        saveSessions();
+        recordNativeProgress(saveSessions, { engine: 'antigravity', phase: 'usage', log, state });
       }
       if (activeAttempt && !activeAttempt.settled) {
         if (state && ['agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(item.type)) state.inputStage = 'accepted';
-        if (item.type === 'agent_message_chunk' && update.content?.type === 'text') {
+        if (ERROR_STALL_MS > 0 && item.type === 'agent_message_chunk' && update.content?.type === 'text') {
           const chunkText = String(update.content.text || '');
           if (chunkText) {
             activeAttempt.segmentText += chunkText;
@@ -1279,7 +1248,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
               armAttemptWatchdog(activeAttempt, detected);
             }
           }
-        } else if (item.type === 'agent_thought_chunk' || item.type === 'tool_call' || item.type === 'tool_call_update') {
+        } else if (['agent_thought_chunk', 'tool_call', 'tool_call_update', 'usage_update'].includes(item.type)) {
           if (activeAttempt.detectedError || activeAttempt.watchdogTimer) {
             clearAttemptWatchdog(activeAttempt);
             activeAttempt.detectedError = null;
@@ -1362,10 +1331,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           saveSessions();
           const observedCatalog = extractAntigravityModelCatalog(opened.models, opened.configOptions);
           if (observedCatalog.baseModels.length) rememberCatalog(sourceKey, opened, observedCatalog);
-          atomicJson(runtimePath, { engine: 'antigravity', version: client.runtime.agentInfo?.version,
+          recordNativeProgress(() => atomicJson(runtimePath, { engine: 'antigravity', version: client.runtime.agentInfo?.version,
             sessionId: opened.sessionId, pid: client.child?.pid, provider: selected.provider,
             accountId: selected.accountAlias, catalogSource: catalogCacheKey(provider), models: opened.models, configOptions: opened.configOptions,
-            modes: opened.modes, observedAt: new Date().toISOString(), geminiDir: target.geminiDir, appDataDir: effectiveAppDataDir });
+            modes: opened.modes, observedAt: new Date().toISOString(), geminiDir: target.geminiDir, appDataDir: effectiveAppDataDir }), { engine: 'antigravity', phase: 'diagnostic', log });
           Object.assign(job, { pid: client.child?.pid, threadId: opened.sessionId });
           if (state) {
             state.threadId = opened.sessionId;
@@ -1376,7 +1345,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             schedule();
           }
         } else {
-          if (syncAntigravityCompaction(session, target, state)) saveSessions();
+          if (syncAntigravityCompaction(session, target, state)) recordNativeProgress(saveSessions, { engine: 'antigravity', phase: 'compaction', log, state });
           if (state) {
             state.threadId = session.antigravitySessionId || client.sessionId;
             const info = displayModelInfo(session);
@@ -1412,6 +1381,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         let turnResult = null;
         let resultErr = null;
         if (state) {
+          if (state.stopRequested) throw Object.assign(new Error('任务已停止'), { code: 'USER_STOP' });
           state.inputStage = 'sending';
           if (state.meta) state.meta.selection = acpSelection(selected, client.runtime, reusedClient, config.debugCards);
         }
@@ -1458,9 +1428,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             if (state) state.inputStage = turnResult.stopReason === 'refusal' ? 'refused' : 'accepted';
             await warnLongInput(event, promptInput);
             if (turnResult.stopReason === 'refusal' && !turnResult.text) throw Object.assign(new Error('模型拒绝回答'), { code: 'MODEL_REFUSAL' });
-            resultErr = turnResult.stopReason === 'refusal' ? null : attemptCtx.recoveredAfterError
-              ? detectAntigravityResultError(attemptCtx.segmentText)
-              : detectAntigravityResultError(turnResult?.text);
+            const signal = acpResultSignal(turnResult,
+              ERROR_STALL_MS > 0 && attemptCtx.recoveredAfterError ? attemptCtx.segmentText : turnResult.text);
+            resultErr = signal.error;
+            if (signal.notice) turnResult = { ...turnResult, diagnosticNotice: signal.notice };
           }
         } finally {
           attemptCtx.settled = true;
@@ -1480,7 +1451,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         }
         if (pendingHandoff) {
           session.pendingProviderHandoff = null;
-          saveSessions();
+          recordNativeProgress(saveSessions, { engine: 'antigravity', phase: 'handoff', log, state });
         }
         if (state?.meta?.upstreamRetry) delete state.meta.upstreamRetry;
         result = turnResult;
@@ -1489,14 +1460,18 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const rawPromptText = String(contentOverride ?? userText(event.content, event.message_type || event.msg_type) ?? '');
       const manualCompact = /^\s*\/compact(?:\s|$)/i.test(rawPromptText);
       syncAntigravityCompaction(session, target, state, { requested: manualCompact && session.lastCompactedAt === compactBefore });
-      session.lastTokenUsage = { total: { inputTokens: usage.inputTokens || 0, outputTokens: usage.outputTokens || 0,
-        totalTokens: usage.totalTokens || 0 }, modelContextWindow: session.lastContextUsage?.contextWindow || null };
+      const counted = Number.isFinite(usage.inputTokens) && Number.isFinite(usage.outputTokens);
+      session.lastTokenUsage = counted ? { total: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+        totalTokens: usage.totalTokens ?? usage.inputTokens + usage.outputTokens },
+        modelContextWindow: session.lastContextUsage?.contextWindow || null } : null;
       session.updatedAt = Date.now();
-      saveSessions();
-      if (state) { state.meta.inputTokens = usage.inputTokens || 0; state.meta.outputTokens = usage.outputTokens || 0;
+      recordNativeProgress(saveSessions, { engine: 'antigravity', phase: 'result', log, state });
+      if (state) {
+        state.meta.inputTokens = usage.inputTokens;
+        state.meta.outputTokens = usage.outputTokens;
         state.meta.awaitingAnswer = Boolean(result.awaitingAnswer);
         state.meta.stopNotice = result.awaitingAnswer ? '原生提问等待答复。请由原发送人在此会话直接发文字，附件可在答复后另发。'
-          : result.unconfirmedStop ? '原生结束原因未识别，未确认任务完整结束。' : stopNotice(result.stopReason);
+          : result.unconfirmedStop ? '原生结束原因未识别，未确认任务完整结束。' : result.diagnosticNotice || stopNotice(result.stopReason);
         ensureDone(state, result.text); state.meta.durationMs = Date.now() - startedAt; await flush(); }
       runSucceeded = true;
       const dbState = session.antigravitySessionId
@@ -1512,7 +1487,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         ...(planning && { planCursor: { id: session.antigravitySessionId, binding: acpProcessBinding(session, target, provider),
           revision: nativeConversationStamp(target, session.antigravitySessionId) },
           partial: state.meta.stopNotice || (!result.text?.trim() ? '未收到方案正文。' : '') }),
-        tokens: `${usage.inputTokens || 0}↑ ${usage.outputTokens || 0}↓` };
+        tokens: counted ? `${usage.inputTokens}↑ ${usage.outputTokens}↓` : "" };
     } catch (error) {
       if (planning && !planning.signal.aborted && (protectedFile || planModeChanged)) error = protectedFile || planError('PLAN_MODE');
       error.engine = 'antigravity';
@@ -1647,7 +1622,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
 
   async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onTool, onInputStage, onAttachments,
     continuation, onContinuation, selectedFiles = attachments, sideId, isCurrent, onApproval, onRestriction, onPartial, onRead, onSelection,
-    sideInput, needsParentHistory = false, onQuestion }) {
+    sideInput, sideContext, needsParentHistory = false, onQuestion }) {
     rejectSidePlan(kind);
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
@@ -1814,6 +1789,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           : (continuation || forkFrom) && inheritedPrompt ? inheritedPrompt : prompt;
         const content = antigravityContent(input, attachments,
           { ...acpAttachmentOptions(client), onAttachments });
+        if (kind === 'btw' && sideContext) content.push({ type: 'text', text: sideContext });
         onInputStage?.('sending');
         onSelection?.(acpSelection(selected, client.runtime, false, config.debugCards));
         let result = await client.prompt(content);
@@ -1832,10 +1808,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           result = await client.prompt([{ type: 'text', text: value }]);
           onInputStage?.(result.stopReason === 'refusal' ? 'refused' : 'accepted');
         }
-        const notice = result.unconfirmedStop ? '原生结束原因未识别，未确认任务完整结束。' : stopNotice(result.stopReason);
+        const { error: upstream, notice: diagnostic } = acpResultSignal(result);
+        const notice = result.unconfirmedStop ? '原生结束原因未识别，未确认任务完整结束。' : diagnostic || stopNotice(result.stopReason);
         if (notice) onPartial?.(notice);
         text = result.text;
-        const upstream = result.stopReason === 'refusal' ? null : detectAntigravityResultError(text);
         if (upstream) throw Object.assign(new Error(upstream.message), {
           engine: 'antigravity', code: upstream.isAuth401 ? 'ANTIGRAVITY_AUTH_401' : 'ANTIGRAVITY_EXECUTOR_ERROR',
         });
@@ -2567,7 +2543,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         ? activeBase.efforts
         : (info.catalog?.thoughtLevels?.length ? info.catalog.thoughtLevels : []);
       return formatModelStatusSummary({
-        notice,
+        notice: [notice, info.unlisted && '本次目录未列出所选型号，未确认可用。', info.catalogModel &&
+          info.catalogModel !== info.effectiveModel && '原生目录当前报告 ' + info.catalogModel + '，本轮实际使用情况待确认。'].filter(Boolean).join('\n'),
         sessionTitle: targetSession.title || '未命名会话',
         sessionId: targetSession.id,
         model: info.effectiveModel,
@@ -2579,7 +2556,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         efforts: effortChoices,
         provider: info.selected.provider,
         providerLabel: info.provider?.name || '',
-        permissionLabel: `\`${info.selected.permissionMode}\``,
+        permissionLabel: `\`${info.selected.permissionMode || "沿用原生设置"}\``,
       });
     };
     const modelCapabilityMarkdown = (targetSession, explicitCatalog = null, { sourceNote = '' } = {}) => {
@@ -2607,9 +2584,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       atomicJson(config.antigravityBotConfig, bot);
     };
     const persistEngineDefaults = (patch) => {
+      const onSkipped = items => defaults.reportSkipped(items, event, log, sendText);
       const scope = patch.modelProvider || patch.reasoningProvider;
       if (catalogRoot && !patch.provider && scope && scope !== (botConfiguration().provider?.id || 'official')) {
-        writeEngineDefaults(catalogRoot, patch, { currentBotConfig: config.antigravityBotConfig });
+        writeEngineDefaults(catalogRoot, patch, { currentBotConfig: config.antigravityBotConfig, onSkipped });
         return;
       }
       persistBotConfig((bot) => {
@@ -2621,7 +2599,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         };
       });
       if (catalogRoot) {
-        writeEngineDefaults(catalogRoot, patch, { currentBotConfig: config.antigravityBotConfig });
+        writeEngineDefaults(catalogRoot, patch, { currentBotConfig: config.antigravityBotConfig, onSkipped });
       }
     };
     const assertSessionIdleIgnoringOwnBg = (targetSession) => {
@@ -2642,7 +2620,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       const activeBase = baseModels.find((m) => m.id === info.effectiveModel);
       const efforts = activeBase?.efforts?.length
         ? activeBase.efforts
-        : (info.catalog?.thoughtLevels?.length ? info.catalog.thoughtLevels : [...EFFORTS].filter(Boolean));
+        : info.catalogModel === info.effectiveModel ? info.catalog?.thoughtLevels || [] : [];
       const modelOptions = baseModels.map((item) => ({
         id: item.id,
         label: item.name || '',
@@ -2770,7 +2748,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         `队列：${queueSummary?.(event.chat_id) || '未知'}`,
         '内核：`Antigravity CLI / ACP`',
         `会话库：${inDesktopSidebar ? 'Antigravity 客户端侧边栏（互通）' : 'Bridge 原生库（飞书独立管理）'}`,
-        `权限模式：\`${info.selected.permissionMode}\``,
+        `权限模式：\`${info.selected.permissionMode || "沿用原生设置"}\``,
         `工作区：\`${session.antigravityWorkspace || config.workspace}\``,
         backgroundSessions.has(event.chat_id) ? '后台保活：活跃（等待后台任务/定时器唤醒，结果会自动发到本聊天；可发消息续问或 `/stop` 停止）' : '',
         !backgroundSessions.has(event.chat_id) && warmSessions.has(event.chat_id) ? '温热保活：就绪（下轮免冷启动）' : '',
@@ -2963,9 +2941,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         }
       }
       const matchedFlat = (result.models?.availableModels || []).some((item) => item.modelId === requestedModel);
-      if (!matchedBase && !matchedFlat) {
-        throw new Error('模型不在当前 CLI 原生目录中，请 /model list 查看');
-      }
+      if (!requestedModel || /^-|[\s\x00-\x1f\x7f]/u.test(requestedModel)) throw new Error('缺少有效模型 ID');
+      // The directory is a discovery aid. ACP session/set_model remains
+      // authoritative for a user-specified custom ID.
+      const unlisted = !matchedBase && !matchedFlat;
       if (requestedEffort) {
         const allowed = matchedBase?.efforts?.length ? matchedBase.efforts
           : (catalog.currentBaseModel === requestedModel && catalog.thoughtLevels) || [];
@@ -2994,6 +2973,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       saveSessions();
       await sendModelCardOrReply(session, modelStatusMarkdown(
         session,
+        unlisted ? '已记录指定的型号，目录未列出。下轮由 CLI 确认，未切换到其他型号。' :
         `${persist ? '已保存为当前渠道的 Antigravity 引擎默认模型设置（下轮按设置请求，实际档位以原生回执为准）' : '已切换当前会话模型设置（下轮按设置请求，实际档位以原生回执为准）'}`,
         catalog,
       ), { explicitCatalog: catalog });

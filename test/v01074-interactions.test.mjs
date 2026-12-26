@@ -225,7 +225,10 @@ for (const engine of engines) {
     f.service = async () => "OK";
     await f.type(input(f), "接着说");
     assert.equal(f.questions.length, 2);
-    for (const literal of [question, answer, "接着说"]) assert.ok(f.questions[1].prompt.includes(literal));
+    const next = f.questions[1];
+    assert.equal(next.prompt, "接着说");
+    assert.equal(next.sideInput, next.prompt);
+    assert.deepEqual(JSON.parse(next.sideContext), { previousSideExchanges: [{ question, answer }] });
   });
 }
 

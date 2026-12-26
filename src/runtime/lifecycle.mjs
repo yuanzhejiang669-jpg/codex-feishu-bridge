@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { fromCliMessage } from "../feishu/message-content.mjs";
 import { buildLarkCliEnv } from "../config/env.mjs";
 import {
   deliveryKey,
@@ -39,6 +40,20 @@ function hasUnfinishedWork(deps) {
     || Object.values(deps.activeRuns?.runs || {}).some(run => run != null)
     || Object.keys(deps.sessions?.chats || {}).some(id =>
       deps.antigravityBridge?.hasBackground(id) || deps.claudeBridge?.hasBackground(id)));
+}
+
+// Both watches already have a polling path. A missing/replaced directory
+// can fail asynchronously, after fs.watch has returned successfully.
+export function superviseWatcher(watcher, callbacks, log, label) {
+  const close = () => {
+    callbacks.delete(close);
+    try { watcher.close(); } catch {}
+  };
+  watcher.on("error", error => {
+    close();
+    log("WARN", "watcher failed; using existing poller", { label, code: error?.code });
+  });
+  callbacks.add(close);
 }
 
 export function createBridgeLifecycle(deps = {}, options = {}) {
@@ -124,9 +139,7 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
         const stopWatcher = fs.watch(stopDir, { persistent: false }, (_eventType, filename) => {
           if (!filename || String(filename) === path.basename(stopPath)) checkStopFile();
         });
-        shutdownCallbacks.add(() => {
-          try { stopWatcher.close(); } catch {}
-        });
+        superviseWatcher(stopWatcher, shutdownCallbacks, log, "stop");
       }
     } catch {}
   }
@@ -159,7 +172,7 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
       const watcher = fs.watch(globalStatePath, { persistent: false }, () => {
         scheduleSidebarReconcile(`global-state/${label}`, 500);
       });
-      shutdownCallbacks.add(() => watcher.close());
+      superviseWatcher(watcher, shutdownCallbacks, log, label);
     } catch (error) {
       log("WARN", "codex global state watcher unavailable", {
         label,
@@ -209,7 +222,8 @@ export function createBridgeLifecycle(deps = {}, options = {}) {
       const trimmed = line.trim();
       if (!trimmed) return;
       try {
-        const event = JSON.parse(trimmed);
+        const received = JSON.parse(trimmed);
+        const event = eventKey === "im.message.receive_v1" ? fromCliMessage(received) : received;
         const replay = eventReplayGuard.inspect(event);
         if (replay.stale && !isRecallEvent(event)) {
           const messageId = messageIdOf(event);

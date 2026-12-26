@@ -131,6 +131,7 @@ test("H66-14 a slow poll cannot publish half a desktop state, overwrite a newer 
   const blank = () => ({});
   const context = {
     __dirname, path, process: { platform: process.platform }, app: { getPath: () => "fixture", getVersion: () => "test" },
+    componentState: require("../src/main/services/component-state.cjs").componentState, credentialErrors: [],
     currentState: null, startupError: "", safeStorage: {}, protocolProxyService: null, updaterService: null,
     recoverySupervisor: null, operationCoordinator: { snapshot: blank }, modelSourceOptions: blank,
     managedDataRoot: () => "data", codexHomeRoot: () => "homes", runtimeLocalAppData: () => "local",
@@ -174,4 +175,88 @@ test("H66-14 a slow poll cannot publish half a desktop state, overwrite a newer 
   await assert.rejects(load({ force: true }), /failed/);
   assert.equal(context.currentState.modelSources.root, "fresh");
   assert.equal((await load()).modelSources.root, "fresh");
+});
+
+test("P1-07 isolate each unreadable state component, preserve healthy data and do not expose parse input", async () => {
+  const src = renderer("../main/index.cjs", "const COLD_CACHE_TTL_MS", "function cancelTrayWindowReleaseTimer(");
+  const { componentState, pendingByEngine } = require("../src/main/services/component-state.cjs");
+  for (const [name, blocked] of [
+    ["inspectClaudeProviders", "claude"], ["claudeAccountState", "claude"], ["inspectAntigravity", "antigravity"],
+    ["readClaudePending", "claude"], ["readClaudePending", "antigravity"], ["readPendingCodexReload", "codex"],
+    ["readWorkspaceFactoryQueue", ""], ["listDesktopModelSources", ""],
+    ["workspaceRoot", ""], ["codexHomeRoot", ""],
+  ]) {
+    const blank = () => ({});
+    const context = { __dirname, path, process: { platform: process.platform }, app: { getPath: () => "fixture", getVersion: () => "test" },
+      componentState, credentialErrors: [], currentState: null, startupError: "", safeStorage: {}, protocolProxyService: null,
+      updaterService: null, recoverySupervisor: null, operationCoordinator: { snapshot: blank }, modelSourceOptions: blank,
+      managedDataRoot: () => "data", codexHomeRoot: () => "homes", runtimeLocalAppData: () => "local", workspaceRoot: () => "work",
+      inspectManagedBotsAsync: async () => [{ name: "working" }], inspectEngine: async () => ({ engineRoot: "healthy" }),
+      assessCompatibility: () => ({}) };
+    for (const method of ["repairStaleStoreCodexConfig", "detectorScriptPath", "inspectCodex", "discoverBridge", "inspectCapabilities",
+      "inspectClaudeRuntime", "inspectAntigravityRuntime", "inspectProviderCatalog", "inspectProvider", "inspectClaudeCapabilities",
+      "claudeOptions", "antigravityOptions", "inspectCapabilityHomes", "inspectSecureStorage", "inspectClaudeProviders",
+      "claudeAccountState", "readClaudePending", "inspectAntigravity", "readPendingCodexReload", "inspectDesktopSettings",
+      "isolatedSpaces", "publicPermissionPolicy", "inspectDataSchema", "inspectUpdateRecovery", "readWorkspaceFactoryQueue",
+      "reasoningRegistry", "listDesktopModelSources"]) context[method] = blank;
+    context[name] = (_, engine = "claude") => {
+      if (name === "readClaudePending" && engine !== blocked) return {};
+      throw new SyntaxError("private fixture");
+    };
+    const roots = [];
+    context.modelSourceOptions = (_, root) => {
+      roots.push(root);
+      return {};
+    };
+    const load = vm.runInNewContext(src + "\nloadState", context);
+    const snapshot = await load();
+    if (name === "workspaceRoot" || name === "codexHomeRoot") {
+      assert.equal(snapshot.setup.workspaceRoot, "");
+      assert.equal(snapshot.setup.codexHomeRoot, "");
+      assert.match(snapshot.setup.componentErrors[0].message, /文档/);
+      assert.deepEqual(roots, [""]);
+      context.workspaceRoot = () => "work";
+      context.codexHomeRoot = () => "homes";
+      const restored = await load();
+      assert.equal(restored.setup.workspaceRoot, "work");
+      assert.equal(restored.setup.codexHomeRoot, "homes");
+      assert.deepEqual(roots, ["", "homes"]);
+      assert.equal(restored.setup.componentErrors.length, 0);
+      context.workspaceRoot = () => { throw Error("gone"); };
+      const lost = await load();
+      assert.equal(lost.setup.codexHomeRoot, "");
+      assert.deepEqual(roots, ["", "homes", ""]);
+      assert.equal(lost.setup.componentErrors.length, 1);
+    }
+    assert.equal(snapshot.engine.engineRoot, "healthy");
+    assert.equal(snapshot.setup.managedBots[0].name, "working");
+    assert.equal(snapshot.setup.componentErrors.length, 1);
+    assert.deepEqual([...snapshot.setup.blockedEngines], blocked ? [blocked] : []);
+    assert.doesNotMatch(JSON.stringify(snapshot), /private fixture/);
+  }
+  const counts = pendingByEngine("root", (_, engine) => {
+    if (engine === "antigravity") throw Error();
+    return { bots: {} };
+  }, () => ({ bots: { one: {} } }));
+  assert.deepEqual(counts, { claude: 0, antigravity: null, codex: 1 });
+});
+
+test("Unavailable Documents only omits discovery in snapshots, with no substitute write path", () => {
+  const paths = renderer("../main/index.cjs", "function workspaceRoot()", "function runtimeLocalAppData()");
+  const model = renderer("../main/index.cjs", "function modelSourceOptions(", "function workspaceFactoryOptions(");
+  const opts = renderer("../main/index.cjs", "function workspaceFactoryOptions()", "function legacyAdoptionOptions()");
+  const context = {
+    path, app: { isPackaged: true, getPath: key => {
+      if (key === "documents") throw Error("offline");
+      return "test-home";
+    } },
+    managedDataRoot: () => "data", runtimeLocalAppData: () => "local",
+    supervisorOptions: () => ({}), currentState: null,
+  };
+  const api = vm.runInNewContext(paths + model + opts +
+    "\n({ modelSourceOptions, workspaceFactoryOptions, removalOptions })", context);
+  assert.equal(api.modelSourceOptions({}, "").codexHomeRoot, "");
+  for (const getOptions of [api.modelSourceOptions, api.workspaceFactoryOptions, api.removalOptions]) {
+    assert.throws(() => getOptions(), /offline/);
+  }
 });

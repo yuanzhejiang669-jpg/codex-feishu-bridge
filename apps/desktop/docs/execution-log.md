@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Execution Log
 
+## 2026-12-26 · 0.10.97
+
+The local source pass exercised three installed CLIs with a loopback provider, simulated Feishu transport, isolated accounts and an Edge renderer with simulated IPC. It covered old-card branching, additional attachments, approvals, terminal delivery and recovery. A separate direct and bridged Codex check identified the same synthetic color swatch on the live service. A packaged startup check exposed a missing Windows Documents folder. The desktop now isolates the failed path lookup, refreshes discovery when the folder returns and still requires a valid path for changes. The release workflow now installs the Python MCP dependency in a clean environment before the engine tests. See the [release notes](release-0.10.97.md) and [validation matrix](../../../docs/native-capability-matrix.md) for scope and remaining gaps. Installation state requires its own receipt.
+
 ## 2026-12-24 · Unreleased local audit
 
 Follow-up tests used an isolated renderer, simulated IPC, synthetic account stores and a CLI with a local endpoint. They covered delayed catalog and log responses, incomplete recovery, roster checks and the scope of global provider removal. See the [regression guide](../../../docs/native-regression-guide.md) for the distinction between local evidence and an installed upgrade.

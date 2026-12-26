@@ -1,3 +1,4 @@
+import { fetchCatalog } from "../providers/catalog-request.mjs";
 import { sessionStatusLines } from '../sessions/session-status.mjs';
 import { taskHelp } from "../commands/task-context.mjs";
 import fs from 'node:fs';
@@ -80,7 +81,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
   activeJobs, getChatState, getSession, queueSummary = () => '无', testModel,
   refreshModels = null, probeCapabilities = null, now = Date.now, sharedSessions, resolveSession, accessContextFor,
   onConfigChange = null, onProviderSwitched = null, hasWarm = null, hasBackground = null, backgroundTaskCount = null,
-  getInteractionFeatures = null, log = null }) {
+  getInteractionFeatures = null, log = null, sendText }) {
   const dataRoot = claudeDataRootFromConfig(config);
   const MODEL_LIST_TTL_MS = 5 * 60_000;
   const modelListCache = new Map();
@@ -178,13 +179,14 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     });
     if (!sentAsCard) await reply(combineFallbackMarkdown(markdownText, collapsibleMarkdown, usageNote));
   }
-  function persistDefaults(patch, { enginePatch = null, providerMeta = null } = {}) {
+  function persistDefaults(event, patch, { enginePatch = null, providerMeta = null } = {}) {
+    const onSkipped = items => defaults.reportSkipped(items, event, log, sendText);
     if (!config.claudeBotConfig) throw new Error('当前 Bot 没有可写的默认配置路径');
     const bot = botConfiguration();
     const scope = enginePatch?.modelProvider || enginePatch?.reasoningProvider;
     if (dataRoot && !providerMeta && scope && bot.provider?.id && scope !== bot.provider.id) {
       // Saving a model in a session override must not switch this Bot.
-      writeClaudeEngineDefaults(dataRoot, enginePatch, { currentBotConfig: config.claudeBotConfig });
+      writeClaudeEngineDefaults(dataRoot, enginePatch, { currentBotConfig: config.claudeBotConfig, onSkipped });
       return;
     }
     const provider = { ...bot.provider, ...patch };
@@ -206,7 +208,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     }
     if (dataRoot) {
       writeClaudeEngineDefaults(dataRoot, enginePatch || patch, {
-        currentBotConfig: config.claudeBotConfig,
+        currentBotConfig: config.claudeBotConfig, onSkipped,
         providerMeta,
         nowIso,
       });
@@ -279,8 +281,11 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     const headers = { 'anthropic-version': '2023-06-01',
       ...(provider.auth === 'x-api-key' ? { 'x-api-key': apiKey } : { authorization: `Bearer ${apiKey}` }) };
     let response;
-    try { response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) }); }
-    catch { throw new Error('渠道 /models 查询超时或网络不可用'); }
+    try { response = await fetchCatalog(url, { headers, signal: AbortSignal.timeout(15_000) }); }
+    catch (error) {
+      if (error?.code === "MODEL_CATALOG_ORIGIN") throw error;
+      throw new Error('渠道 /models 查询超时或网络不可用');
+    }
     if (!response.ok) throw new Error(`渠道 /models 返回 HTTP ${response.status}`);
     let body;
     try { body = await response.json(); } catch { throw new Error('渠道 /models 未返回有效 JSON'); }
@@ -431,7 +436,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
         const p = currentProvider(session);
         if (!p || !isProviderReady(p)) throw new Error('Claude 渠道或官方账号凭据不可用，请在客户端配置并登录/应用');
         await onConfigChange?.(event.chat_id, 'provider-change');
-        persistDefaults(
+        persistDefaults(event,
           { mode: 'claude', id: p.id, name: p.name, authMode: p.authMode || 'api-key',
             ...(p.authMode === 'official' ? { accountAlias: p.accountAlias || p.id, authKind: p.authKind || 'oauth-token', authHome: p.authHome || '' } : {}),
             baseUrl: p.baseUrl, envKey: p.envKey, wireApi: p.wireApi || 'anthropic-messages', model: current.model, reasoning: current.reasoning },
@@ -485,7 +490,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
       await onConfigChange?.(event.chat_id, 'provider-change');
       guard.check();
       if (persist) {
-        persistDefaults(
+        persistDefaults(event,
           { mode: 'claude', id: p.id, name: p.name, authMode: p.authMode || 'api-key',
             ...(p.authMode === 'official' ? { accountAlias: p.accountAlias || p.id, authKind: p.authKind || 'oauth-token', authHome: p.authHome || '' } : {}),
             baseUrl: p.baseUrl, envKey: p.envKey, wireApi: p.wireApi || 'anthropic-messages', model: nextModel, reasoning: nextEffort },
@@ -660,7 +665,7 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     if (persist && !args.length) {
       const current = settings(session);
       await onConfigChange?.(event.chat_id, 'model-change');
-      persistDefaults(
+      persistDefaults(event,
         { mode: 'claude', id: provider.id, name: provider.name, authMode: provider.authMode || 'api-key',
           ...(provider.authMode === 'official' ? { accountAlias: provider.accountAlias || provider.id, authKind: provider.authKind || 'oauth-token', authHome: provider.authHome || '' } : {}),
           baseUrl: provider.baseUrl, envKey: provider.envKey, wireApi: provider.wireApi || 'anthropic-messages', model: current.model, reasoning: current.reasoning },
@@ -702,11 +707,11 @@ export function createClaudeCommands({ config, settings, botConfiguration, provi
     guard.check();
     if (persist) {
       if (effortOnly) {
-        persistDefaults({ reasoning: effort }, { enginePatch: { reasoning: effort, reasoningProvider: provider.id } });
+        persistDefaults(event, { reasoning: effort }, { enginePatch: { reasoning: effort, reasoningProvider: provider.id } });
         session.reasoningOverride = '';
       } else {
         const nextEffort = effort || settings(session).reasoning;
-        persistDefaults(
+        persistDefaults(event,
           { mode: 'claude', id: provider.id, name: provider.name, authMode: provider.authMode || 'api-key',
             ...(provider.authMode === 'official' ? { accountAlias: provider.accountAlias || provider.id, authKind: provider.authKind || 'oauth-token', authHome: provider.authHome || '' } : {}),
             baseUrl: provider.baseUrl, envKey: provider.envKey, wireApi: provider.wireApi || 'anthropic-messages',

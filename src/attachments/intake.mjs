@@ -34,7 +34,11 @@ export function hasMessageAttachments(event, reader = {}) {
 }
 
 export function isAttachmentOnlyEvent(event, reader = {}) {
-  if (messageTypeOf(event) === "interactive" && !event.cardReference) return Boolean(extractCardContent(messageContentOf(event)).imageOnly);
+  if (messageTypeOf(event) === "interactive" && !event.cardReference) {
+    const preview = extractCardContent(messageContentOf(event));
+    // A partial preview cannot prove that no user text follows the images.
+    return !preview.truncated && Boolean(preview.imageOnly);
+  }
   if (!hasMessageAttachments(event, reader)) return false;
   if (event.cardReference) return !event.cardHasBody;
   const content = messageContentOf(event);
@@ -250,7 +254,7 @@ export function createAttachmentIntake(deps = {}) {
           log("INFO", "recalled attachment skipped before enrich", { messageId, chatId: resolvedChatId });
           return;
         }
-        const event = canSkipMessageEnrich(rawEvent, { wasQueued: false }) ? rawEvent : await enrichEvent(rawEvent);
+        let event = canSkipMessageEnrich(rawEvent, { wasQueued: false }) ? rawEvent : await enrichEvent(rawEvent);
         if (event.sourceMismatch) {
           if (initialChatId) await sendText(initialChatId, "附件来源与原消息不一致，未加入清单。请在本聊天重新发送。", "attachment-source", messageId);
           return;
@@ -266,7 +270,7 @@ export function createAttachmentIntake(deps = {}) {
 
         const chatId = chatIdOf(event) || resolvedChatId;
         if (!chatId) {
-          log("WARN", "attachment event missing chat_id", event);
+          log("WARN", "attachment event missing chat_id", { messageId });
           return;
         }
         if (chatId !== resolvedChatId) {
@@ -275,6 +279,10 @@ export function createAttachmentIntake(deps = {}) {
           activeHandle = pendingAttachmentStore.beginDownload(chatId, { messageId, enqueueSeq });
         }
 
+        if (event.chat_type === "p2p" && deps.attachSenderUnionId && !deps.isOwnerDm?.(chatId, event)) {
+          event = await deps.attachSenderUnionId(event);
+          if (isMessageRecalled(messageId) || pendingAttachmentStore.isDownloadCancelled(messageId)) return;
+        }
         const msgType = messageTypeOf(event);
         const text = userTextFromContent(event.content, msgType);
         if (text.trim() && !isAttachmentOnlyEvent(event, deps) && typeof forwardText === "function") {
@@ -359,12 +367,47 @@ export function createAttachmentIntake(deps = {}) {
     }
   }
 
+  async function reportPreflightFailure({ error, event, pendingAttachments, downloadedAttachments, attachmentScope }) {
+    const chatId = chatIdOf(event);
+    const messageId = messageIdOf(event);
+    if (stats) stats.failed += 1;
+    let restored = 0;
+    const store = pendingAttachmentStore;
+    if (store && !event.synthetic) {
+      try {
+        await store.withAttachmentLock(chatId, () => {
+          const keep = [...pendingAttachments, ...downloadedAttachments].filter(
+            item => !item.messageId || !isMessageRecalled(item.messageId));
+          if (!keep.length) return;
+          const result = store.add(chatId, keep, attachmentScope);
+          restored = result.total.filter(item => keep.includes(item)).length;
+        });
+      } catch { log("WARN", "failed to restore pending files", { messageId }); }
+    }
+    const changed = error?.code === "SCOPE_CHANGED";
+    const hint = changed ? "请切回原会话，用 /queue files 核对附件。"
+      : restored ? '已恢复暂存 ' + restored + ' 份，请用 /queue files 核对后重发要求。'
+      : (event.attachments?.length || event.attachmentFailures?.length) ? "请核对原会话和附件后重发。" : "请核对当前会话与渠道后再试。";
+    log("ERROR", "message preflight failed before native submission", { messageId, code: error?.code, restored });
+    await sendText(chatId, (changed ? "会话已切换" : "飞桥在会话或输入预检时出错") + "，本条未提交到原生引擎。" + hint,
+      "message-preflight-failed", messageId);
+  }
+
   async function canConsume(event, text, scope) {
     const chatId = chatIdOf(event);
     const messageId = messageIdOf(event);
     if (isMessageRecalled(messageId)) return false;
     if (scope && pendingAttachmentStore.sessionForChat?.(chatId) !== scope) {
       await sendText(chatId, "接收期间会话已切换。本条消息没有提交，请切回原会话核对附件后重发。", "upload-scope-changed", messageId);
+      return false;
+    }
+    const expired = pendingAttachmentStore.expiredFor?.(chatId, { maxSeq: event.enqueueSeq }) || [];
+    if (expired.length) {
+      const labels = expired.slice(0, 4).map(item => item.name.replace(/[\r\n]/g, " ").slice(0, 80));
+      const more = expired.length > labels.length ? "等" : "";
+      await sendText(chatId, `暂存的 ${expired.length} 份附件已过期（${labels.join("、")}${more}），本条未提交。请核对 /queue files 后重发所需原件和要求。`,
+        "uploads-expired", messageId);
+      pendingAttachmentStore.forgetExpired(chatId, expired);
       return false;
     }
     if (!text.trim() && pendingAttachmentStore.cleanup(chatId).some(file =>
@@ -387,6 +430,7 @@ export function createAttachmentIntake(deps = {}) {
 
   return {
     canConsume,
+    reportPreflightFailure,
     cancelPendingAck,
     consumePendingAck,
     failuresForSelection,

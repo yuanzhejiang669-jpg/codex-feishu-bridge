@@ -40,6 +40,9 @@ import {
   acknowledgeNativeInput,
 } from "../sessions/native-inputs.mjs";
 import { parseCodexCliVersion } from "./runtime-version.mjs";
+import { fetchCatalog } from "../providers/catalog-request.mjs";
+import { recordNativeProgress } from "../runtime/native-progress.mjs";
+import { deliverTerminalCard } from "../feishu/cards/terminal-delivery.mjs";
 import { fetchOpenaiModelCatalog } from "../providers/openai-model-catalog.mjs";
 import {
   buildCrossProviderHandoff,
@@ -713,14 +716,14 @@ export function createCodexRunner(deps = {}) {
     if (next) {
       run.goalCleared = false;
       run.goal = setRunGoalState(run.state, next);
-      updateSessionGoal(run.session, run.goal);
+      updateSessionGoal(run.session, run.goal, run.state);
       return run.goal;
     }
 
     run.goalCleared = true;
     run.goal = null;
     setRunGoalState(run.state, null);
-    updateSessionGoal(run.session, null);
+    updateSessionGoal(run.session, null, run.state);
     return null;
   }
 
@@ -733,7 +736,7 @@ export function createCodexRunner(deps = {}) {
     } catch (error) {
       if (!isNoGoalExistsError(error)) throw error;
       if (goalStatusIsTerminal(normalizeGoal(run.goal)?.status)) {
-        updateSessionGoal(run.session, run.goal);
+        updateSessionGoal(run.session, run.goal, run.state);
         return run.goal;
       }
       return applyGoalRunNativeState(run, null);
@@ -950,14 +953,17 @@ export function createCodexRunner(deps = {}) {
       if (run.activeRunRecorded && run.state.terminal === "running") touchActiveRunSafely(run.messageId);
       if (!run.card || run.card.closed) return;
       lastRenderAt = Date.now();
-      observeRunText(run.state, run.card);
-      const rendered = renderRunCard(run.state);
-      if (run.state.terminal === "running") {
-        run.card.update(rendered);
-      } else {
-        const ok = await run.card.flush(rendered);
-        run.finalCardFlushOk = ok !== false;
-        run.card.close();
+      try {
+        observeRunText(run.state, run.card);
+        if (run.state.terminal === "running") {
+          run.card.update(renderRunCard(run.state));
+        } else {
+          run.terminalDelivery ??= deliverTerminalCard({ messageId, state: run.state,
+            card: run.card, formulaImageService: deps.formulaImageService || {}, renderRunCard, log });
+          run.finalCardFlushOk = await run.terminalDelivery;
+        }
+      } catch (error) {
+        log("WARN", "goal card projection failed", { messageId, code: error?.code });
       }
     };
 
@@ -1209,7 +1215,8 @@ export function createCodexRunner(deps = {}) {
       steer.outcome = "accepted";
       run.state.goalSteerCount += 1;
       run.state.footer = "thinking";
-      appendHistory(run.session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`);
+      recordNativeProgress(() => appendHistory(run.session, "user", userContent || `${event.attachments?.length || 0} attachment(s)`),
+        { engine: "codex", phase: "goal-steer-history", state: run.state, log });
       await run.updateCard?.();
     }
     return true;
@@ -1284,7 +1291,8 @@ export function createCodexRunner(deps = {}) {
       state.inputStage = "accepted";
       watchdog.touch();
       applyGoalRunNativeState(run, result?.goal || previewGoalFromPatch(session, goalPatch));
-      appendHistory(session, "user", "/goal " + (goalPatch.objective || run.goal?.objective || ""));
+      recordNativeProgress(() => appendHistory(session, "user", "/goal " + (goalPatch.objective || run.goal?.objective || "")),
+        { engine: "codex", phase: "goal-history", state, log });
       log("INFO", "codex goal native state set", {
         chatId,
         messageId,
@@ -1391,9 +1399,13 @@ export function createCodexRunner(deps = {}) {
       ensureRunDone(state, finalText);
       deps.interactionFeatures?.tasks?.finishRun(state);
       state.meta.durationMs = Date.now() - startedAt;
+      recordNativeProgress(() => appendHistory(session, "assistant", finalText),
+        { engine: "codex", phase: "goal-history", state, log });
       await run.updateCard?.();
-      appendHistory(session, "assistant", finalText);
       try {
+        if (!run.finalCardFlushOk && run.card?.lastFlushUnconfirmed) {
+          throw Object.assign(new Error("Feishu write outcome unknown"), { code: "FEISHU_DELIVERY_UNKNOWN" });
+        }
         if (!run.card || !run.finalCardFlushOk) {
           await sendMarkdown(chatId, goalRunResultMarkdown(run), "goal-done", messageId);
         } else if (state.cardOverflowText) {
@@ -1403,7 +1415,9 @@ export function createCodexRunner(deps = {}) {
         stats.failed += 1;
         const receipt = inputReceipt("delivery", error);
         log("ERROR", "goal answer delivery failed", { messageId, receipt, error: errorText(error).slice(0, 500) });
-        await sendText(chatId, receipt + " 请先用 /goal status 核对，避免重复执行。", "goal-delivery-error", messageId).catch(() => {});
+        const key = deps.interactionFeatures?.tasks?.keepResult?.(run.event, session, finalText);
+        const hint = key ? " 若未收到，30 分钟内可用 /status result " + key + " 取回回复。" : "";
+        await sendText(chatId, receipt + " 请先用 /goal status 核对，避免重复执行。" + hint, "goal-delivery-error", messageId).catch(() => {});
         return;
       }
       stats.answered += 1;
@@ -1528,7 +1542,7 @@ export function createCodexRunner(deps = {}) {
     try {
       const headers = { Accept: "application/json" };
       if (provider.envKey) headers.Authorization = `Bearer ${process.env[provider.envKey]}`;
-      const response = await fetch(url, { method: "GET", headers, signal: controller.signal });
+      const response = await fetchCatalog(url, { headers, signal: controller.signal });
       const bodyText = await response.text();
       let body = null;
       if (bodyText.trim()) {
@@ -1897,7 +1911,7 @@ export function createCodexRunner(deps = {}) {
         session.pendingProviderHandoff = null;
       }
       acknowledgeNativeInput(session, inputId);
-      saveSessions();
+      recordNativeProgress(saveSessions, { engine: "codex", phase: "accepted", state: liveState, log });
       const turnStartedAt = Date.now();
       watchdog.touch();
       markModelEvent(liveState, "model_thinking");
@@ -2059,7 +2073,7 @@ export function createCodexRunner(deps = {}) {
       if (!activeJob.turnId && typeof error.code === 'number' && error.method === 'turn/start') {
         const pending = session.pendingNativeInputs?.find(input => input.messageId === inputId);
         if (pending) pending.state = 'received';
-        saveSessions();
+        recordNativeProgress(saveSessions, { engine: "codex", phase: "rejected", state: liveState, log });
       }
       if (stoppedJobs.has(messageId) || stoppedJobs.has(activeJob.rootMessageId)) {
         markRunInterrupted(liveState);
@@ -2070,7 +2084,7 @@ export function createCodexRunner(deps = {}) {
           liveState.footer = "thinking";
           liveState.failure = failure;
           liveState.errorMsg = failureDetailText(failure).slice(0, 1500);
-          updateSessionFailure(liveState.session, failure);
+          updateSessionFailure(liveState.session, failure, liveState);
         } else if (
           !plan && !activeJob.turnRequestSubmitted && !options.crossProviderHistoryFallbackAttempt
           && !liveState.blocks.some((block) => block.kind === "tool")
@@ -2208,6 +2222,7 @@ export function createCodexRunner(deps = {}) {
   }
 
   async function runCodex(event, session, state = null, onState = null, options = {}) {
+    if (state?.stopRequested) throw Object.assign(new Error("codex job stopped by user"), { code: "USER_STOP" });
     const plan = options.nativePlan || claimPlanExecution(event);
     if (plan) {
       if (!deps.isOwnerDm?.(event.chat_id, event) || event.chat_type !== "p2p" || session.pendingProviderHandoff) throw planError();
@@ -2335,6 +2350,7 @@ export function createCodexRunner(deps = {}) {
     const finalArgs = [...CONFIG.codexCli.argsPrefix, ...args];
     markNativeInputSubmitting(session, inputId);
     saveSessions();
+    if (state?.stopRequested || stoppedJobs.has(messageId)) throw Object.assign(new Error("codex job stopped by user"), { code: "USER_STOP" });
     const child = spawn(CONFIG.codexCli.command, finalArgs, {
       cwd: bound.cwd,
       env: {
@@ -2420,7 +2436,7 @@ export function createCodexRunner(deps = {}) {
             }
             if (threadId && session.pendingProviderHandoff) {
               session.pendingProviderHandoff = null;
-              saveSessions();
+              recordNativeProgress(saveSessions, { engine: "codex", phase: "exec-handoff", log, state });
             }
           } else if (item.type === "turn.completed") {
             completed = true;
@@ -2500,7 +2516,7 @@ export function createCodexRunner(deps = {}) {
     }
     acknowledgeNativeInput(session, inputId);
     if (session.pendingProviderHandoff) session.pendingProviderHandoff = null;
-    saveSessions();
+    recordNativeProgress(saveSessions, { engine: "codex", phase: "exec-result", log, state });
     if (!bound.threadId) {
       try { await syncCodexSidebarThread({ event, session, outFile, stdoutRaw }); }
       catch { log("WARN", "finished exec turn, sidebar sync failed", { messageId }); }

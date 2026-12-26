@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 
 function parseMcpServers(configText, configPath = "") {
   const config = TOML.parse(String(configText || "").replace(/^\uFEFF/, ""));

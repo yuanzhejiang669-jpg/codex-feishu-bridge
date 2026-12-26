@@ -80,6 +80,13 @@ function inspectUpgradeState(root, inspect = resolveBridgeIdentityModule().inspe
   return validate(bots, inspect(owners));
 }
 
+// Read-only coverage reporting may have no subjects. Installation always uses inspectUpgradeState.
+function inspectUpgradeCoverage(root, inspect = resolveBridgeIdentityModule().inspectBridgeOwners) {
+  const { bots, owners } = collect(root, true);
+  const snapshot = validate(bots, inspect(owners), true);
+  return { ...snapshot, onlineVerification: bots.length ? "snapshot-only" : "unverified-no-online-bots" };
+}
+
 async function inspectDesktopUpgrade(root, inspect = resolveBridgeIdentityModule().inspectBridgeOwnersAsync) {
   const { bots, owners } = collect(root, true);
   validate(bots, await inspect(owners), true);
@@ -106,4 +113,4 @@ function ensureStopped(root) {
   }
 }
 
-module.exports = { inspectDesktopUpgrade, inspectUpgradeState, ensureStopped };
+module.exports = { inspectDesktopUpgrade, inspectUpgradeState, inspectUpgradeCoverage, ensureStopped };

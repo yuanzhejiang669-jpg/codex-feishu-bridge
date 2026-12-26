@@ -99,8 +99,11 @@ for (const engine of engines) {
     await f.click("follow_btw", lastId);
     const follow = f.sendMessage("continue-7");
     await tick();
-    assert.match(f.requests.at(-1).prompt, /result-question-7/);
-    assert.doesNotMatch(f.requests.at(-1).prompt, /result-question-[0-6]|other-\d/);
+    assert.equal(f.requests.at(-1).prompt, "continue-7");
+    const { sideContext } = f.requests.at(-1);
+    assert.match(sideContext, /result-question-7/);
+    assert.equal(JSON.parse(sideContext).previousSideExchanges.length, 1);
+    assert.doesNotMatch(sideContext, /result-question-[0-6]|other-\d/);
     f.requests.at(-1).gate.resolve("done");
     await follow;
     assert.equal(f.runs.size, 0);
@@ -158,8 +161,11 @@ test("H86-03 65 independent answers cannot evict a live follow-up or leak histor
     const work = f.sendMessage("continue-" + i);
     await tick();
     const request = f.requests.at(-1);
-    assert.match(request.prompt, /a-q-0-original/);
-    assert.doesNotMatch(request.prompt, /a-q-1-original/);
+    assert.equal(request.prompt, "continue-" + i);
+    const history = JSON.parse(request.sideContext).previousSideExchanges;
+    assert.equal(history.length, i + 1);
+    assert.equal(history[0].answer, "a-q-0-original");
+    assert.doesNotMatch(request.sideContext, /a-q-1-original/);
     request.gate.resolve("reply-" + i);
     await work;
     token = control([...f.cards.values()].at(-1), "follow_btw");
@@ -252,8 +258,12 @@ test("H86-03 Claude inherits the native 20 exchanges and expires stale follow-up
     f.requests.at(-1).gate.resolve("answer-" + i + "-marker");
     await work;
   }
-  assert.doesNotMatch(f.requests.at(-1).prompt, /private-0-marker/);
-  assert.match(f.requests.at(-1).prompt, /private-1-marker/);
+  assert.equal(f.requests.at(-1).prompt, "private-21-marker");
+  const { sideContext } = f.requests.at(-1);
+  assert.doesNotMatch(sideContext, /private-0-marker/);
+  assert.match(sideContext, /private-1-marker/);
+  assert.deepEqual(JSON.parse(sideContext).previousSideExchanges, Array.from({length: 20}, (_, i) =>
+    ({ question: "private-" + (i + 1) + "-marker", answer: "answer-" + (i + 1) + "-marker" })));
   const last = control([...f.cards.values()].at(-1), "follow_btw");
   t.mock.timers.tick(1800001);
   await f.click("follow_btw", last);

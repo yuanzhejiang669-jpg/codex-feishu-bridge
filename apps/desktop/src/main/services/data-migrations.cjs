@@ -18,7 +18,7 @@ function readState(dataRoot) {
     return { exists: true, filePath, value, schemaVersion, error: "" };
   } catch (error) {
     if (error?.code === "ENOENT") return { exists: false, filePath, value: null, schemaVersion: 0, error: "" };
-    return { exists: true, filePath, value: null, schemaVersion: null, error: error.message };
+    return { exists: true, filePath, value: null, schemaVersion: null, error: error instanceof SyntaxError ? "desktop-state.json 格式错误" : error.message };
   }
 }
 

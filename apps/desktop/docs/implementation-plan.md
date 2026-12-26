@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
+## 2026-12-26 · 0.10.97
+
+Preserve literal input and file ownership across regular turns, steering, plans and side conversations. Keep sender checks and lock ownership ahead of submission. Handle observation errors separately after acceptance. Verify native input, CLI retry, display recovery and release checks on independent fixtures. Check the release assets and every running Bot separately when installing.
+
 ## 2026-12-25 — Native side conversation continuity
 
 For 0.10.94, separate active Claude stream lifetime from the terminal overlay window. Verify 24 turns with text and images, one-shot approvals, branch isolation, missing parent records and quiet model receipts. Serialize only conflicting Antigravity clone operations and compare independent deliveries with the number of requests.

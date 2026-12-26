@@ -1,3 +1,4 @@
+import { recordNativeProgress } from "../src/runtime/native-progress.mjs";
 import test from "node:test";
 import { runPlanTurn } from "../src/runtime/native-plan.mjs";
 import assert from "node:assert/strict";
@@ -20,7 +21,7 @@ import { buildSyntheticEvent } from "../src/runtime/synthetic-events.mjs";
 import { parseCronAdd } from "../src/runtime/cron-jobs.mjs";
 import { prependProviderHandoff } from "../src/providers/context-handoff.mjs";
 import { createSideMaterials } from "../src/commands/side-materials.mjs";
-import { recentText, sidePrompt } from "../src/commands/task-context.mjs";
+import { recentText, sideHistoryText, sidePrompt } from "../src/commands/task-context.mjs";
 import { classifyCodexFailure, inputReceipt } from "../src/logging/errors.mjs";
 import { mayClipAntigravityInput } from "../src/antigravity/prompt-size.mjs";
 
@@ -70,9 +71,19 @@ test("H84-11 Antigravity signals native byte risk and keeps the question before 
   assert.equal(mayClipAntigravityInput("x".repeat(191986)), true);
   const text = "中".repeat(65000) + "end-of-file";
   const question = "  这段配置的结尾是什么？\n  ";
-  const prompt = sidePrompt("btw", question, { engine: "antigravity" }, { previous: [{ question: "first", answer: text }] });
-  assert.ok(mayClipAntigravityInput(prompt));
-  assert.ok(prompt.includes(text) && prompt.includes(question) && prompt.indexOf(question) < prompt.indexOf(text));
+  const exchange = { question: "first", answer: text };
+  const prompt = sidePrompt("btw", question, { engine: "antigravity" });
+  const previous = sideHistoryText([exchange]);
+  assert.equal(prompt, question);
+  assert.deepEqual(JSON.parse(previous), { previousSideExchanges: [exchange] });
+  const input = [{ type: "text", text: prompt }, { type: "text", text: previous }];
+  assert.ok(mayClipAntigravityInput(input));
+  const joined = input.map(item => item.text).join("");
+  assert.ok(joined.includes(text) && joined.startsWith(question + "\n\n"));
+  assert.equal(sideHistoryText([]), "");
+  const near = [{ type: "text", text: "x".repeat(191982) }, { type: "image", data: "x".repeat(191986) }];
+  assert.equal(mayClipAntigravityInput([...near, { type: "text", text: "中" }]), false);
+  assert.equal(mayClipAntigravityInput([...near, { type: "text", text: "中!" }]), true);
 });
 
 for (const engine of ["codex", "claude", "antigravity"]) {
@@ -175,14 +186,14 @@ test("H84-11 Feishu delivery errors never count as successful answers or trigger
     const notices = [];
     let calls = 0, hooks = 0;
     const context = {
-      session: {}, event: {}, userContent: sample, tasks: null, cardState: {}, CONFIG: {}, ENGINE_LABEL: "test",
+      prepared: {}, session: {}, event: {}, userContent: sample, tasks: null, cardState: {}, CONFIG: {}, ENGINE_LABEL: "test",
       card: mode === "overflow" ? { closed: true } : null, latestCardState: { cardOverflowText: "tail" },
       messageId: event.message_id, chatId: event.chat_id, stats, stoppedJobs: new Set(), finalCardFlushOk: true,
       bridgeRuntime: { interactionFeatures: { onRunAnswered() { hooks++; } } }, codexRunner: {},
       activeRunRecorded: false, queueViews: new Map(), heartbeatTimer: null, cardOpenAbandoned: false,
       runCodex: async () => { calls++; return { text: "answer" }; }, formatAnswer: r => r.text,
       isOwnerDm: () => true, suggestLocalTitle() {}, markRunError(_state, error) { throw error; },
-      appendHistory() {}, updateCard() {}, awaitCardOpenBounded() {}, inputReceipt, errorText: e => e.message, log() {},
+      recordNativeProgress, appendHistory() {}, updateCard() {}, awaitCardOpenBounded() {}, inputReceipt, errorText: e => e.message, log() {},
       async sendMarkdown() { if (mode !== "reminder") throw new Error("Feishu code 230025"); },
       async sendText(chat, text) { notices.push(text); },
       async maybeSendThreadHealthReminder() { throw new Error("reminder failed"); },
@@ -267,10 +278,12 @@ test("H84-09 multiple confirmed text attachments keep all original files without
     { notes: [{ name: "a.md", text: longText }] });
   assert.ok(!prompt.includes(longText));
   const protocol = createAppServerProtocol(createAttachmentManager({ CONFIG: {} }));
-  const [input] = protocol.inputItems({ attachments: selected }, prompt);
-  assert.ok(!input.text.includes(longText));
+  const blocks = protocol.inputItems({ attachments: selected }, prompt);
+  assert.equal(blocks.length, 2);
+  equalText(blocks[0].text, prompt);
+  assert.ok(blocks.every(b => !b.text.includes(longText)));
   for (let i = 0; i < files.length; i++) {
     equalText(fs.readFileSync(selected[i].path, "utf8"), longText + i);
-    assert.ok(input.text.includes(selected[i].path));
+    assert.equal(blocks[1].text.split(selected[i].path).length, 2);
   }
 });

@@ -238,6 +238,13 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
       message: inputReceipt("refused"), suggestion: "", detail: "" };
   }
 
+  const waitingForLogin = errorCode === "OPENAI_ACCOUNT_LOCK_TIMEOUT" || detail.includes("账号正在刷新或重新登录，请稍后重试");
+  if (waitingForLogin || errorCode === "OPENAI_ACCOUNT_REFRESH_TIMEOUT") {
+    const locked = waitingForLogin;
+    return { ...base, kind: "timeout", label: locked ? "等待账号写入超时" : "账号刷新超时",
+      message: locked ? "账号仍在刷新或登录，未完成本次操作。" : "原生 CLI 未在等待时间内返回刷新结果。",
+      suggestion: "先核对原账号状态，再决定是否重试。当前错误不能确定登录已失效。", detail: "" };
+  }
   if (errorCode === "OPENAI_ACCOUNT_AUTH" || /账号[^\n]*刷新失败|没有可保存的 ChatGPT 登录|无法确认 ChatGPT 账号身份|账号不存在或已移除|账号登录已变化|OpenAI 当前账号模型目录查询失败：HTTP 401/.test(detail)) {
     return { ...base, kind: "auth", label: "OpenAI 账号验证失败",
       message: "当前账号登录信息不可用或刷新失败。",
@@ -473,13 +480,20 @@ export function classifyCodexFailure(value, fallback = "Codex 运行失败") {
     };
   }
 
+  if (["INVALID_ARGUMENT", "INVALID_REQUEST_ERROR", "INVALID_PARAMS", "-32602"].includes(errorCode)
+      || /\b(?:invalid[_ ](?:argument|parameter|request)|unsupported parameter|unexpected (?:field|argument)|unknown parameter)\b/i.test(detail)
+      || /\bbudget[_ ]tokens\b.*(?:must be|invalid|unsupported)/i.test(detail)) {
+    return { ...base, kind: "bad_request", label: engineName + " 参数错误",
+      message: "上游拒绝了请求参数。", suggestion: "核对原生错误中的参数名、类型与允许值后再试。" };
+  }
+
   if (
     lower.includes("insufficient_quota")
     || lower.includes("quota")
     || lower.includes("billing")
     || lower.includes("credit")
     || lower.includes("usage limit")
-    || lower.includes("budget")
+    || /\b(?:budget (?:exceeded|exhausted|depleted|limit)|(?:exceeded|exhausted) (?:the |your )?(?:spending )?budget)\b/i.test(detail)
   ) {
     return {
       ...base,

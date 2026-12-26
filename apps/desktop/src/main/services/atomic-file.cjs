@@ -35,4 +35,25 @@ function writeAtomicFile(destination, content, { beforeReplace, retrySync = true
   }
 }
 
-module.exports = { writeAtomicFile };
+function parseUtf8Json(text) {
+  return JSON.parse(String(text).replace(/^\uFEFF/, ""));
+}
+
+function replaceChecked(destination, expected, content) {
+  const beforeReplace = () => {
+    let current;
+    try { current = fs.readFileSync(destination); } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      current = null;
+    }
+    if (expected == null ? current !== null : !current?.equals(Buffer.from(expected))) {
+      throw Object.assign(new Error("配置已被其他操作修改，请刷新后重试。"), { code: "CONFIG_CONFLICT" });
+    }
+  };
+  if (content == null) {
+    beforeReplace();
+    if (expected != null) fs.unlinkSync(destination);
+  } else writeAtomicFile(destination, content, { beforeReplace });
+}
+
+module.exports = { writeAtomicFile, replaceChecked, parseUtf8Json };

@@ -1,3 +1,4 @@
+import { recordNativeProgress, flushBackgroundResult } from '../runtime/native-progress.mjs';
 import { scheduleTimeout, cancelTimeout } from "../runtime/duration-timer.mjs";
 import { checkPlan, planError, rejectSidePlan, watchPlanAbort } from "../runtime/native-plan.mjs";
 import { claudeSelection } from "../runtime/native-selection.mjs";
@@ -221,7 +222,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   function claudeProcessBinding(provider, home, workspace, configs = []) {
     return processBinding([provider.id, provider.authMode, provider.baseUrl, provider.auth, provider.authHome,
-      provider.apiKey, provider.oauthToken, config.claudeCli?.command, config.claudeToolsRoot, config.claudeHome,
+      provider.apiKey, provider.oauthToken, config.claudeCli?.command, config.claudeCli?.argsPrefix, config.claudeToolsRoot, config.claudeHome,
       config.disableMcp, configs], [
       ...(provider.authHome ? [path.join(provider.authHome, '.credentials.json')] : []),
       ...(home ? [path.join(home, 'settings.json'), path.join(home, '.credentials.json')] : []),
@@ -352,34 +353,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
   }
 
   function flushBackgroundBuffer(entry) {
-    if (!entry) return Promise.resolve();
-    clearTimeout(entry.flushTimer);
-    entry.flushTimer = null;
-    const text = entry.outOfTurnText.trim();
-    if (!text) {
-      entry.outOfTurnText = '';
-      return entry.flushChain;
-    }
-    entry.outOfTurnText = '';
-    entry.flushSeq = (entry.flushSeq || 0) + 1;
-    const flushSeq = entry.flushSeq;
-    entry.flushChain = entry.flushChain.catch(() => {}).then(async () => {
-      try {
-        entry.session.messages ||= [];
-        entry.session.messages.push({ role: 'assistant', content: text, at: Date.now() });
-        entry.session.updatedAt = Date.now();
-        saveSessions();
-      } catch {}
-      try {
-        await sendMarkdown(
-          entry.chatId,
-          `**Claude 后台任务进展**\n\n${text}`,
-          `claude-background-wakeup-${flushSeq}`,
-          entry.replyMessageId,
-        );
-      } catch {}
-    });
-    return entry.flushChain;
+    return flushBackgroundResult(entry, { engine: "Claude", log, saveSessions, sendMarkdown, sendText, getInteractionFeatures });
   }
 
   async function retireBackgroundSession(chatId, _reason = 'retired', { interrupt = false, flush = true } = {}) {
@@ -501,7 +475,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         session.lastCompactedAt = item.at;
         session.lastContextUsage = null;
         session.lastContextPeakUsage = null;
-        saveSessions();
+        recordNativeProgress(saveSessions, { engine: 'claude', phase: 'compaction', log });
         return;
       }
       if (item.type === 'context') {
@@ -511,7 +485,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           const percent = existingWindow ? Math.min(100, Math.round((used / existingWindow) * 1000) / 10) : null;
           session.lastContextUsage = { usedTokens: used, contextWindow: existingWindow, percent, updatedAt: Date.now() };
           session.lastContextPeakUsage = higherContextUsage(session.lastContextPeakUsage, session.lastContextUsage);
-          saveSessions();
+          recordNativeProgress(saveSessions, { engine: 'claude', phase: 'usage', log });
         }
         return;
       }
@@ -553,7 +527,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           };
         }
         session.updatedAt = Date.now();
-        saveSessions();
+        recordNativeProgress(saveSessions, { engine: 'claude', phase: 'background', log });
         const fallbackText = String(msg.result || '').trim();
         if (!entry.outOfTurnText.trim() && fallbackText) entry.outOfTurnText = fallbackText;
         scheduleOutOfTurnFlush(BG_RESULT_FLUSH_MS, { demoteIfIdle: !client.hasBackgroundTasks?.() });
@@ -794,17 +768,18 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     return dataRoot ? claudeAccounts.accountsRoot(dataRoot) : '';
   }
 
-  function resolveProviderRuntimePayload(definition, modelOverride = '') {
+  function resolveProviderRuntimePayload(definition, modelOverride = '', sessionHome = config.claudeHome) {
     if (!definition) throw new Error('Claude 渠道未找到');
     const model = modelOverride || definition.model;
     if (definition.authMode === 'official') {
-      const cred = claudeAccounts.resolveAccountCredential(definition, process.env);
-      if (!cred.available) {
+      const cred = claudeAccounts.resolveAccountCredential(definition, process.env, sessionHome);
+      if (!cred.available && !cred.nativeRefresh) {
         throw new Error(`Claude 官方账号 ${definition.accountAlias || definition.id} 凭据不可用，请在客户端重新登录`);
       }
       return {
         ...definition,
         model,
+        credentialSource: cred.source,
         oauthToken: cred.oauthToken,
         authHome: cred.authHome,
       };
@@ -826,7 +801,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       return { ...cached, fromCache: true };
     }
     const probed = await probeCapabilitiesImpl({
-      command: config.claudeCli?.command,
+      command: config.claudeCli?.command, argsPrefix: config.claudeCli?.argsPrefix,
       cwd: config.workspace,
       home: config.claudeHome,
       provider: payload,
@@ -852,7 +827,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     return { ...entry, fromCache: false };
   }
 
-  const commands = createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions,
+  const commands = createClaudeCommands({ config, settings, botConfiguration, providers, saveSessions, sendText,
     activeJobs, getChatState, getSession, queueSummary, refreshModels, sharedSessions, resolveSession, accessContextFor,
     hasWarm, hasBackground, backgroundTaskCount, probeCapabilities, getInteractionFeatures, log,
     onConfigChange: async (chatId, reason) => {
@@ -865,7 +840,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const definition = providers().find((p) => p.id === selected.provider);
       const runtimeProvider = resolveProviderRuntimePayload(definition, model);
       const started = Date.now();
-      const client = createClient({ command: config.claudeCli.command, cwd: config.workspace, home: config.claudeHome,
+      const client = createClient({ command: config.claudeCli.command, argsPrefix: config.claudeCli.argsPrefix, cwd: config.workspace, home: config.claudeHome,
         provider: runtimeProvider, model, effort: selected.reasoning,
         disableMcp: true, tools: '', persistSession: false, permissionMode: selected.permissionMode,
         totalTimeoutMs: 90_000, upstreamTimeoutMs: 60_000, upstreamNoticeMs: 0,
@@ -990,10 +965,11 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onTool, onRecap, hasRecentText, onInputStage, onAttachments,
     ownerEvent, continuation, onContinuation, selectedFiles = attachments,
-    onRestriction, onPartial, onRead, onSelection, sideInput, needsParentHistory = false }) {
+    onRestriction, onPartial, onRead, onSelection, sideInput, sideContext, needsParentHistory = false }) {
     rejectSidePlan(kind);
     const selected = settings(session);
-    const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model);
+    const home = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
+    const provider = resolveProviderRuntimePayload(providers().find(p => p.id === selected.provider), selected.model, home);
     const recap = kind === 'recap';
     const native = kind === 'btw' ||
       (recap && (session.claudeSessionId ? session.claudeSessionProvider : session.claudeForkProvider) === selected.provider);
@@ -1008,7 +984,6 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     // Interactive /btw isn't available in stream-json. Resume a non-persistent
     // fork to include prior tool results without granting the question any tools.
     const workspace = session.claudeWorkspace || config.workspace;
-    const home = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
     const owner = ownerEvent?.chat_type === 'p2p' && isOwnerDmContext(accessContextFor(ownerEvent));
     const eligible = kind === 'btw' && onContinuation && owner && !session.pendingProviderHandoff;
     const binding = eligible && crypto.createHash('sha256').update(JSON.stringify([
@@ -1027,7 +1002,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const denySidePermission = async () => false;
     const separate = kind === 'btw' && eligible && typeof sideInput === 'string';
     const client = continuation?.client || createClient({
-      command: config.claudeCli.command, cwd: workspace, home,
+      command: config.claudeCli.command, argsPrefix: config.claudeCli.argsPrefix, cwd: workspace, home,
       toolHome: config.claudeHome, provider, sessionId: crypto.randomUUID(), resume: false, forkFrom: source,
       model: selected.model, effort: selected.reasoning, permissionMode: '',
       persistSession: false, keepAlive: false,
@@ -1047,6 +1022,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const input = separate ? sideInput : (continuation || source) && inheritedPrompt ? inheritedPrompt : prompt;
       const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
         : claudeContent(input, attachments, { toolFree: kind === 'btw', onAttachments });
+      if (kind === 'btw' && sideContext) content.push({ type: 'text', text: sideContext });
       onProgress?.(continuation || source ? 'restoring' : 'connecting');
       onInputStage?.('sending');
       if (continuation) onSelection?.(claudeSelection(selected, client, null, true, config.debugCards));
@@ -1091,7 +1067,8 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     const configuredMode = selected.permissionMode;
     if (planning) selected.permissionMode = 'plan';
     const definition = providers().find((item) => item.id === selected.provider);
-    const runtimeProvider = resolveProviderRuntimePayload(definition, selected.model);
+    const nativeHome = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
+    const runtimeProvider = resolveProviderRuntimePayload(definition, selected.model, nativeHome);
     const forkFrom = !session.claudeSessionId && session.claudeForkFrom || '';
     if (forkFrom && session.claudeForkProvider !== selected.provider) throw new Error('请切回建立分支时的渠道，再发送分支的首条消息。');
     const handoffPrepared = prepareClaudeCrossProviderHandoff(session, selected.provider);
@@ -1112,7 +1089,6 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
     let contextTokens = null;
     const sessionId = session.claudeSessionId || crypto.randomUUID();
     const text = contentOverride ?? userText(event.content, event.message_type || event.msg_type);
-    const nativeHome = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
     const workspace = sharedSessions ? session.claudeWorkspace || config.workspace : config.workspace;
     const mcpConfigs = claudeMcpConfigs(config, workspace);
     if (config.larkCli && event) {
@@ -1148,7 +1124,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       session.claudeSessionId = id;
       session.claudeSessionProvider = selected.provider;
       planning?.bind(id);
-      saveSessions();
+      recordNativeProgress(saveSessions, { engine: 'claude', phase: 'binding', log, state });
     };
     const turnOnPermission = request => withPendingPrompt(state, schedule, async () => {
       planning?.onApproval(true);
@@ -1180,7 +1156,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           state.meta.contextUsage = null;
           state.meta.contextPeakUsage = null;
         }
-        saveSessions();
+        recordNativeProgress(saveSessions, { engine: 'claude', phase: 'compaction', log, state });
       }
       if (!state) return;
       if (['model_progress', 'text_delta', 'tool_start', 'result', 'api_retry'].includes(item.type)) delete state.meta.pendingApiError;
@@ -1211,12 +1187,12 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         state.threadId = item.sessionId;
         state.meta.engine = 'claude'; state.meta.model = item.model || selected.model;
         state.meta.selection = claudeSelection(selected, client, item, reusedWarm, config.debugCards);
-        writeJsonFileAtomicSync(path.join(config.stateDir, 'claude-runtime.json'), {
+        recordNativeProgress(() => writeJsonFileAtomicSync(path.join(config.stateDir, 'claude-runtime.json'), {
           engine: 'claude', pid: client.child?.pid, sessionId: item.sessionId,
           version: item.version, model: item.model, permissionMode: item.permissionMode,
           tools: item.tools, mcpServers: item.mcpServers, skills: item.skills,
           configHome: nativeHome, botConfigHome: config.claudeHome, workspace, observedAt: new Date().toISOString(),
-        });
+        }), { engine: 'claude', phase: 'diagnostic', log });
         markPhase(state, 'model_thinking', { connection: 'connected' });
       } else if (item.type === 'text_delta') {
         delete state.meta.upstreamRetry;
@@ -1282,7 +1258,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           last: { inputTokens: usedTokens || 0 },
           modelContextWindow: contextWindow,
         };
-        saveSessions();
+        recordNativeProgress(saveSessions, { engine: 'claude', phase: 'usage', log, state });
       }
       schedule();
     };
@@ -1366,7 +1342,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       }
 
       if (!reusedWarm) {
-        client = createClient({ command: config.claudeCli.command, cwd: workspace,
+        client = createClient({ command: config.claudeCli.command, argsPrefix: config.claudeCli.argsPrefix, cwd: workspace,
           home: nativeHome, toolHome: config.claudeHome, provider: runtimeProvider,
           sessionId, resume: Boolean(session.claudeSessionId), forkFrom, model: selected.model, effort: selected.reasoning,
           permissionMode: captureMode ? '' : selected.permissionMode, disableMcp: config.disableMcp, keepAlive: IDLE_TTL_MS > 0,
@@ -1427,6 +1403,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       }
       if (planning && (!planning.isCurrent() || planning.signal.aborted)) throw planError();
       if (planning && reusedWarm) planning.bind(session.claudeSessionId);
+      if (state?.stopRequested) throw Object.assign(new Error('任务已停止'), { code: 'USER_STOP' });
       if (state) state.inputStage = 'sending';
       planning?.onInputStage('sending');
       const result = supportsWarm
@@ -1438,7 +1415,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       if (pendingHandoff) session.pendingProviderHandoff = null;
       session.claudeSessionProvider = selected.provider;
       session.updatedAt = Date.now();
-      saveSessions();
+      recordNativeProgress(saveSessions, { engine: 'claude', phase: 'result', log, state });
       runSucceeded = true;
       if (state) { state.meta.stopNotice = claudeStopNotice(result);
         ensureDone(state, result.result || ''); state.meta.durationMs = Date.now() - startedAt; await flush(); }

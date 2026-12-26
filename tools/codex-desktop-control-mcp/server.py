@@ -19,6 +19,7 @@ from diagnostics import ui_model_install_payload as _build_ui_model_install_payl
 from som_renderer import render_som_image as _render_som_image
 from uia_engine import (
     SnapshotRefRegistry,
+    matches_snapshot_control,
     collect_pruned_controls as _collect_pruned_controls,
     extract_control_semantics as _extract_control_semantics,
     perform_uia_action as _perform_uia_action,
@@ -26,7 +27,7 @@ from uia_engine import (
 )
 from vision_fusion import DesktopSnapshotCache, fuse_desktop_elements as _fuse_desktop_elements
 from workflow_runtime import compare_images as _compare_images
-from workflow_runtime import execute_workflow as _execute_workflow
+from workflow_runtime import execute_workflow as _execute_workflow, workflow_checkpoint, workflow_sleep
 
 IS_MACOS = sys.platform == 'darwin'
 IS_LINUX = sys.platform.startswith('linux')
@@ -393,6 +394,7 @@ def _resolve_hwnd(hwnd: int | None = None, title_contains: str | None = None) ->
 
 
 def _activate(hwnd: int) -> dict[str, Any]:
+    workflow_checkpoint()
     if IS_MACOS:
         return _macos.activate_window(hwnd)
     if IS_LINUX:
@@ -402,7 +404,8 @@ def _activate(hwnd: int) -> dict[str, Any]:
         win32gui.ShowWindow(hwnd, 9)
     else:
         win32gui.ShowWindow(hwnd, 5)
-    time.sleep(0.1)
+    workflow_sleep(0.1)
+    workflow_checkpoint()
     last_error = None
     try:
         win32gui.SetForegroundWindow(hwnd)
@@ -427,7 +430,9 @@ def _activate(hwnd: int) -> dict[str, Any]:
                     windll.user32.AttachThreadInput(current_thread, target_thread, False)
         except Exception as fallback_exc:
             raise RuntimeError(f'failed to activate window: {fallback_exc}; initial error: {last_error}') from fallback_exc
-    time.sleep(0.2)
+    workflow_sleep(0.2)
+    if win32gui.GetForegroundWindow() != hwnd:
+        raise RuntimeError('Unable to verify foreground target')
     title = win32gui.GetWindowText(hwnd)
     rect = list(win32gui.GetWindowRect(hwnd))
     return {'ok': True, 'hwnd': int(hwnd), 'title': title, 'rect': rect, 'coordinate_system': 'virtual_screen_physical_pixels'}
@@ -668,6 +673,7 @@ def _capture_source(
 
 
 def _send_hotkey(keys: list[str], delay_seconds: float = 0.02) -> None:
+    workflow_checkpoint()
     if IS_MACOS:
         _macos.send_hotkey(keys, delay_seconds=delay_seconds)
         return
@@ -876,7 +882,7 @@ def _matches_uia_payload(
     if query:
         haystack = ' '.join(str(payload.get(key, '')) for key in ('name', 'automation_id', 'class_name', 'control_type'))
         if exact:
-            if haystack != query:
+            if haystack != query and not any(str(payload.get(k, '')) == query for k in ('name', 'automation_id', 'class_name', 'control_type')):
                 return False
         elif query.lower() not in haystack.lower():
             return False
@@ -898,10 +904,10 @@ def _macos_uia_find(
     hwnd: int | None = None,
     title_contains: str | None = None,
     exact: bool = False,
-    limit: int = 50,
+    limit: int | None = 50,
 ) -> tuple[int, list[dict[str, Any]]]:
     resolved = _resolve_hwnd(hwnd=hwnd, title_contains=title_contains)
-    scan_limit = max(50, min(500, int(limit) * 10))
+    scan_limit = 500 if limit is None else max(50, min(500, int(limit) * 10))
     elements = _macos.accessibility_elements(resolved, limit=scan_limit)
     found = [
         item for item in elements
@@ -915,7 +921,9 @@ def _macos_uia_find(
             exact=exact,
         )
     ]
-    return resolved, found[:max(1, min(int(limit), 200))]
+    if limit is None and len(elements) >= scan_limit:
+        raise RuntimeError('Truncated Accessibility result: absence unverified')
+    return resolved, found if limit is None else found[:max(1, int(limit))]
 
 
 def _uia_find_controls(
@@ -929,14 +937,17 @@ def _uia_find_controls(
     title_contains: str | None = None,
     exact: bool = False,
     max_depth: int = 4,
-    limit: int = 50,
+    limit: int | None = 50,
 ) -> list[dict[str, Any]]:
     root = _uia_root(hwnd=hwnd, title_contains=title_contains)
-    limit = max(1, min(int(limit), 200))
+    if root is None:
+        raise RuntimeError('UIA root unavailable')
+    limit = max(1, int(limit)) if limit is not None else None
     max_depth = max(0, min(int(max_depth), 12))
     found: list[dict[str, Any]] = []
     queue: list[tuple[Any, int]] = [(root, 0)]
-    while queue and len(found) < limit:
+    while queue and (limit is None or len(found) < limit):
+        workflow_checkpoint()
         control, depth = queue.pop(0)
         payload = _uia_control_payload(control, depth=depth)
         if _matches_uia_payload(
@@ -950,7 +961,8 @@ def _uia_find_controls(
         ):
             found.append({'control': control, 'payload': payload})
         if depth < max_depth:
-            for child in _uia_control_children(control):
+            children = control.GetChildren() if limit is None else _uia_control_children(control)
+            for child in children:
                 queue.append((child, depth + 1))
     return found
 
@@ -973,18 +985,14 @@ def _uia_tree_payload(control, depth: int, max_depth: int, limit_state: dict[str
 def _uia_click_control(control, *, invoke: bool = True, restore_cursor: bool = False) -> dict[str, Any]:
     if invoke:
         semantic = _perform_uia_action(control, 'invoke', prefer_semantic=True)
-        if semantic.get('ok'):
+        if semantic.get('ok') or semantic.get('fallback_needed') is False:
             return semantic
     try:
+        workflow_checkpoint()
         control.Click()
         return {'ok': True, 'method': 'uia_click'}
     except Exception as exc:
-        payload = _uia_control_payload(control, depth=0)
-        center = payload.get('center')
-        if not center:
-            return _fail(f'UIA click failed and no center is available: {exc}', 'UIA_UNAVAILABLE')
-        fallback = _click_payload(center[0], center[1], restore_cursor=restore_cursor)
-        return {'ok': bool(fallback.get('ok')), 'method': 'coordinate_fallback', 'uia_error': str(exc), 'fallback': fallback}
+        return _fail(exc, 'ACTION_UNCONFIRMED', retry_safe=False)
 
 
 def _post_action_verification(
@@ -994,7 +1002,7 @@ def _post_action_verification(
     delay_seconds: float = 0.2,
     enhance: bool = False,
 ) -> dict[str, Any]:
-    time.sleep(max(0.0, float(delay_seconds)))
+    workflow_sleep(max(0.0, float(delay_seconds)))
     normalized = _normalize_bbox(bbox)
     img = _capture_screen(normalized)
     result: dict[str, Any] = {
@@ -1222,7 +1230,10 @@ def codex_desktop_control_uia_click(
             )
             if not found:
                 return _fail('no matching Accessibility control found', 'UIA_UNAVAILABLE')
-            selected = found[max(0, min(int(index), len(found) - 1))]
+            if not 0 <= int(index) < len(found):
+                return _fail('index is outside the matching controls', 'VALIDATION_ERROR', count=len(found))
+            selected = found[int(index)]
+            workflow_checkpoint()
             clicked = _macos.accessibility_press(resolved, selected['accessibility_index'])
             result: dict[str, Any] = {'ok': bool(clicked.get('ok')), 'selected': selected, 'click': clicked}
             if verify_after:
@@ -1247,7 +1258,9 @@ def codex_desktop_control_uia_click(
         )
         if not found:
             return _fail('no matching UIA control found', 'UIA_UNAVAILABLE')
-        selected = found[max(0, min(int(index), len(found) - 1))]
+        if not 0 <= int(index) < len(found):
+            return _fail('index is outside the matching controls', 'VALIDATION_ERROR', count=len(found))
+        selected = found[int(index)]
         clicked = _uia_click_control(selected['control'], invoke=invoke, restore_cursor=restore_cursor)
         result: dict[str, Any] = {'ok': bool(clicked.get('ok')), 'selected': selected['payload'], 'click': clicked}
         if verify_after:
@@ -1464,11 +1477,12 @@ def _workflow_dispatch(action: str, arguments: dict[str, Any]) -> dict[str, Any]
     }
     if normalized == 'sleep':
         duration_ms = max(0, min(int(arguments.get('duration_ms', 0)), 60_000))
-        time.sleep(duration_ms / 1000.0)
+        workflow_sleep(duration_ms / 1000.0)
         return {'ok': True, 'duration_ms': duration_ms}
     target = actions.get(normalized)
     if target is None:
         return _fail(f'unsupported workflow action: {action}', 'VALIDATION_ERROR', supported_actions=sorted([*actions, 'sleep']))
+    workflow_checkpoint()
     return target(**arguments)
 
 
@@ -1669,7 +1683,7 @@ def _wait_for_text(
         )
         if last.get('ok') and last.get('count', 0) > 0:
             return {'ok': True, 'elapsed_ms': int((time.time() - started) * 1000), 'result': last}
-        time.sleep(max(50, interval_ms) / 1000)
+        workflow_sleep(max(50, interval_ms) / 1000)
     return _fail(f'text not found before timeout: {query}', 'TIMEOUT', elapsed_ms=int((time.time() - started) * 1000), last_result=last)
 
 
@@ -1810,8 +1824,13 @@ def _screen_point(x: float, y: float) -> tuple[int, int, dict[str, Any]]:
 
 
 def _activate_if_requested(title_contains: str | None) -> None:
+    workflow_checkpoint()
     if title_contains:
-        _activate(_resolve_hwnd(title_contains=title_contains))
+        target = _resolve_hwnd(title_contains=title_contains)
+        _activate(target)
+        if _foreground_window_info().get('hwnd') != target:
+            raise RuntimeError('Foreground window changed before input')
+    workflow_checkpoint()
 
 
 def _mouse_button_payload(
@@ -2066,7 +2085,7 @@ def codex_desktop_control_double_click(
     first = _click_payload(x=x, y=y, activate_title_contains=activate_title_contains)
     if not first.get('ok'):
         return first
-    time.sleep(0.05)
+    workflow_sleep(0.05)
     second = _click_payload(x=x, y=y)
     result: dict[str, Any] = {'ok': bool(second.get('ok')), 'x': x, 'y': y, 'coordinate_system': _get_screen_info()['coordinate_system'], 'second': second}
     if verify_after:
@@ -2087,8 +2106,7 @@ def codex_desktop_control_hotkey(
 ) -> dict[str, Any]:
     """Send a key chord to the foreground or selected window. Use command on macOS and ctrl on Windows for platform-native shortcuts; verify_after captures visual evidence."""
     try:
-        if activate_title_contains:
-            _activate(_resolve_hwnd(title_contains=activate_title_contains))
+        _activate_if_requested(activate_title_contains)
         _send_hotkey(keys)
         result: dict[str, Any] = {'ok': True, 'keys': keys}
         if verify_after:
@@ -2115,7 +2133,7 @@ def codex_desktop_control_press_key(
         for index in range(count):
             _send_hotkey([key])
             if index + 1 < count and interval_ms > 0:
-                time.sleep(int(interval_ms) / 1000.0)
+                workflow_sleep(int(interval_ms) / 1000.0)
         return {'ok': True, 'key': key, 'presses': count, 'interval_ms': max(0, int(interval_ms))}
     except Exception as exc:
         return _fail(exc)
@@ -2134,7 +2152,7 @@ def codex_desktop_control_type_text(
             if interval_ms > 0:
                 for char in text:
                     _macos.type_text(char)
-                    time.sleep(int(interval_ms) / 1000.0)
+                    workflow_sleep(int(interval_ms) / 1000.0)
             else:
                 _macos.type_text(text)
         elif IS_LINUX:
@@ -2167,8 +2185,7 @@ def codex_desktop_control_paste_text(
     win32clipboard = None
     result: dict[str, Any] | None = None
     try:
-        if activate_title_contains:
-            _activate(_resolve_hwnd(title_contains=activate_title_contains))
+        _activate_if_requested(activate_title_contains)
         if IS_MACOS:
             if restore_clipboard:
                 clipboard_snapshot = _macos.clipboard_read_text()
@@ -2183,6 +2200,7 @@ def codex_desktop_control_paste_text(
             try:
                 if restore_clipboard:
                     clipboard_snapshot = _clipboard_snapshot(win32clipboard, win32con)
+                workflow_checkpoint()
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardText(text, win32con.CF_UNICODETEXT)
             finally:
@@ -2231,6 +2249,38 @@ def codex_desktop_control_paste_text(
                 restored = _fail(exc, 'CLIPBOARD_RESTORE_FAILED')
             if result is not None:
                 result['clipboard_restore'] = restored
+
+
+def _windows_owner(hwnd: int | None = None, point=None) -> tuple[int, int]:
+    import win32gui
+    import win32process
+    window = hwnd or (win32gui.WindowFromPoint(tuple(round(v) for v in point)) if point else None)
+    if not window or not win32gui.IsWindow(window):
+        raise RuntimeError('No live target window')
+    root = win32gui.GetAncestor(window, 2) or window
+    return int(root), int(win32process.GetWindowThreadProcessId(root)[1])
+
+
+def _snapshot_owners(elements, hwnd):
+    owners = {}
+    for element in elements:
+        try:
+            owners[element['ref']] = _windows_owner(hwnd, element.get('screen_center'))
+        except Exception:
+            continue
+    return owners
+
+
+def _verify_physical_target(owner, target_hwnd, point):
+    workflow_checkpoint()
+    if owner is not None:
+        if _windows_owner(point=point) != owner:
+            raise RuntimeError('Target at snapshot coordinates has changed')
+        if _windows_owner(hwnd=_foreground_window_info().get('hwnd')) != owner:
+            raise RuntimeError('Window focus changed before input')
+    elif target_hwnd and _foreground_window_info().get('hwnd') != target_hwnd:
+        raise RuntimeError('The original window is no longer focused')
+    workflow_checkpoint()
 
 
 @mcp.tool()
@@ -2355,7 +2405,9 @@ def codex_desktop_control_snapshot(
                     pass
 
         # 4. Fuse all three streams into unified `[e1..eN]` elements + register live handles
+        stats = {}
         elements, live_controls = _fuse_desktop_elements(
+            stats=stats,
             image_size=(img.width, img.height),
             origin=origin,
             coordinate_space=coordinate_space,
@@ -2364,7 +2416,9 @@ def codex_desktop_control_snapshot(
             yolo_detections=yolo_detections,
             max_elements=max_elements,
         )
-        snapshot_id = _REF_REGISTRY.register(hwnd=resolved_hwnd, elements=elements, live_controls=live_controls)
+        owners = _snapshot_owners(elements, resolved_hwnd) if IS_WINDOWS and not image_path else {}
+        snapshot_id = _REF_REGISTRY.register(hwnd=resolved_hwnd, elements=elements, live_controls=live_controls,
+                                            owners=owners, static=bool(image_path))
 
         # 5. Render Set-of-Marks annotated preview image
         som_payload = None
@@ -2395,6 +2449,8 @@ def codex_desktop_control_snapshot(
             'uia': uia_meta,
             'detector': detector_used,
             'count': len(elements),
+            'total_candidates': stats['total_candidates'],
+            'truncated': stats['truncated'] or bool(uia_meta.get('truncated')),
             'som': som_payload,
             'diff': diff,
             'warnings': warnings,
@@ -2436,22 +2492,32 @@ def codex_desktop_control_act(
 
     element, live_control, snap = _REF_REGISTRY.resolve(ref, snapshot_id=snapshot_id)
     if element is None:
-        return _fail(f'element reference not found in snapshot registry: {ref}', 'VALIDATION_ERROR')
+        return _fail(f'element reference is missing or ambiguous: {ref}. Supply the matching snapshot_id.', 'VALIDATION_ERROR')
 
-    target_hwnd = snap.get('hwnd') if snap else None
+    if snap.get('static'):
+        return _fail('File snapshot has no addressable window. Capture a live snapshot.', 'VALIDATION_ERROR')
+    target_hwnd = snap.get('hwnd')
+    owner = snap.get('owners', {}).get(element['ref'])
+    if IS_WINDOWS:
+        try:
+            if not owner or _windows_owner(hwnd=owner[0]) != owner:
+                raise RuntimeError('Cannot verify the original desktop window')
+        except Exception as exc:
+            return _fail(exc, 'STALE_REFERENCE')
+    ctrl = live_control
+    if IS_WINDOWS and element.get('source') == 'uia':
+        if not matches_snapshot_control(ctrl, element):
+            try:
+                ctrl = _relink_control_by_locator(_uia_root(hwnd=owner[0]), element)
+            except Exception:
+                ctrl = None
+        if ctrl is None:
+            return _fail('UI Automation control changed. Refresh the snapshot.', 'STALE_REFERENCE')
     screen_center = element.get('screen_center') or element.get('center')
     semantic_error: str | None = None
 
     # 1. Try silent Windows UIA semantic pattern first when applicable
     if IS_WINDOWS and prefer_semantic and element.get('source') == 'uia' and act in {'invoke', 'click', 'set_value', 'toggle', 'select', 'expand', 'collapse', 'scroll', 'focus'}:
-        ctrl = live_control
-        # Verify or relink control if live handle is missing or stale
-        if ctrl is None and _module_available('uiautomation'):
-            try:
-                root = _uia_root(hwnd=target_hwnd) if target_hwnd else _uia_root()
-                ctrl = _relink_control_by_locator(root, element)
-            except Exception:
-                ctrl = None
         if ctrl is not None:
             sem = _perform_uia_action(
                 ctrl,
@@ -2480,11 +2546,16 @@ def codex_desktop_control_act(
         return _fail(f'element {ref} has no screen coordinates for physical fallback (semantic_error={semantic_error})', 'COORD_OUT_OF_BOUNDS', element=element)
 
     cx, cy = float(screen_center[0]), float(screen_center[1])
-    if target_hwnd:
-        try:
+    try:
+        if target_hwnd:
             _activate(int(target_hwnd))
-        except Exception:
-            pass
+        if IS_WINDOWS and element.get('source') == 'uia':
+            current = _uia_control_payload(ctrl, depth=0)
+            if current.get('rect') != element.get('screen_rect') or not matches_snapshot_control(ctrl, element):
+                raise RuntimeError('Control has moved or changed')
+        _verify_physical_target(owner, target_hwnd, (cx, cy))
+    except Exception as exc:
+        return _fail(exc, 'STALE_REFERENCE')
 
     if act in {'invoke', 'click', 'toggle', 'select', 'expand', 'collapse'}:
         exec_res = _click_payload(cx, cy, restore_cursor=restore_cursor)
@@ -2513,9 +2584,14 @@ def codex_desktop_control_act(
         clicked = _click_payload(cx, cy, restore_cursor=restore_cursor)
         if not clicked.get('ok'):
             return _fail(clicked.get('error') or 'focus click failed', clicked.get('code'), element=element)
-        time.sleep(0.05)
-        _send_hotkey(['command', 'a'] if IS_MACOS else ['ctrl', 'a'])
-        time.sleep(0.03)
+        try:
+            workflow_sleep(0.05)
+            _verify_physical_target(owner, target_hwnd, (cx, cy))
+            _send_hotkey(['command', 'a'] if IS_MACOS else ['ctrl', 'a'])
+            workflow_sleep(0.03)
+            _verify_physical_target(owner, target_hwnd, (cx, cy))
+        except Exception as exc:
+            return _fail(exc, 'STALE_REFERENCE', clicked=True)
         typed = codex_desktop_control_type_text(str(value))
         exec_res = {'ok': bool(typed.get('ok')), 'method': 'physical_select_all_and_type', 'click': clicked, 'type': typed}
     else:
@@ -2568,21 +2644,21 @@ def codex_desktop_control_wait_for_uia(
                 _resolved, matches = _macos_uia_find(
                     query=query, name_contains=name_contains, automation_id=automation_id,
                     class_name=class_name, control_type=control_type, hwnd=hwnd,
-                    title_contains=title_contains, exact=exact, limit=10,
+                    title_contains=title_contains, exact=exact,
+                    limit=None if normalized_state == 'hidden' else 10,
                 )
             else:
                 found = _uia_find_controls(
                     query=query, name_contains=name_contains, automation_id=automation_id,
                     class_name=class_name, control_type=control_type, hwnd=hwnd,
-                    title_contains=title_contains, exact=exact, max_depth=max_depth, limit=10,
+                    title_contains=title_contains, exact=exact, max_depth=max_depth,
+                    limit=None if normalized_state == 'hidden' else 10,
                 )
                 matches = [item['payload'] for item in found]
         except Exception as exc:
-            if normalized_state == 'hidden':
-                return {'ok': True, 'state': normalized_state, 'elapsed_ms': int((time.monotonic() - started) * 1000), 'matches': []}
             if time.monotonic() >= deadline:
-                return _fail(exc, 'TIMEOUT', elapsed_ms=int((time.monotonic() - started) * 1000))
-            time.sleep(poll_sleep)
+                return _fail(exc, 'TIMEOUT', observation='unknown', elapsed_ms=int((time.monotonic() - started) * 1000))
+            workflow_sleep(poll_sleep)
             continue
 
         last_matches = matches
@@ -2603,7 +2679,7 @@ def codex_desktop_control_wait_for_uia(
                 elapsed_ms=int((time.monotonic() - started) * 1000),
                 last_count=len(last_matches),
             )
-        time.sleep(poll_sleep)
+        workflow_sleep(poll_sleep)
 
 
 @mcp.tool()
@@ -2639,7 +2715,7 @@ def codex_desktop_control_window_action(
                     if matches:
                         waited_window = matches[0]
                         break
-                    time.sleep(0.15)
+                    workflow_sleep(0.15)
             return {'ok': True, 'action': 'launch', 'pid': int(proc.pid), 'window': waited_window}
 
         resolved = _resolve_hwnd(hwnd=hwnd, title_contains=title_contains)
@@ -2664,7 +2740,7 @@ def codex_desktop_control_window_action(
             nw = (cur_r - cur_l) if width is None else max(80, int(width))
             nh = (cur_b - cur_t) if height is None else max(60, int(height))
             win32gui.MoveWindow(resolved, nx, ny, nw, nh, True)
-        time.sleep(0.1)
+        workflow_sleep(0.1)
         rect = list(win32gui.GetWindowRect(resolved)) if win32gui.IsWindow(resolved) else None
         return {'ok': True, 'action': act, 'hwnd': int(resolved), 'rect': rect}
     except Exception as exc:

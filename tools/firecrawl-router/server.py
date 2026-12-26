@@ -37,8 +37,10 @@ STATE_LOCK = threading.RLock()
 def read_json(path: Path, fallback: Any) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception:
+    except FileNotFoundError:
         return fallback
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Cannot read {path.name} ({type(exc).__name__}). Original file preserved. Check the file before retrying.") from None
 
 
 def write_json(path: Path, data: Any) -> None:
@@ -85,8 +87,10 @@ def load_pool() -> dict[str, Any]:
 
 def load_state() -> dict[str, Any]:
     state = read_json(STATE_PATH, {})
-    if not isinstance(state, dict):
-        state = {}
+    if (not isinstance(state, dict) or not isinstance(state.get("keys", {}), dict)
+            or not isinstance(state.get("cursor", 0), int)
+            or any(not isinstance(item, dict) for item in state.get("keys", {}).values())):
+        raise RuntimeError("Invalid Firecrawl state. Original file preserved. Check the cursor and key records.")
     state.setdefault("cursor", 0)
     state.setdefault("keys", {})
     return state
@@ -143,21 +147,53 @@ def sanitize(text: str, extra_secrets: Iterable[str] = (), *, max_chars: int = 1
     return clean[-max_chars:] if max_chars > 0 else clean
 
 
+def sanitize_success(text: str, secrets: Iterable[str], *, json_required: bool) -> tuple[str, str | None]:
+    """Preserve fields and complete page content. Diagnostics have a separate, stricter format."""
+    values = sorted({key for key in secrets if isinstance(key, str) and len(key) >= 4}, key=len, reverse=True)
+
+    def protect(value: Any) -> Any:
+        if isinstance(value, str):
+            for secret in values:
+                value = value.replace(secret, "[REDACTED]")
+            return re.sub(r"\b(?:tvly|fc)-[A-Za-z0-9_-]{16,}\b", "[REDACTED]", value)
+        if isinstance(value, list):
+            return [protect(item) for item in value]
+        if isinstance(value, dict):
+            return {protect(k): "[REDACTED]" if re.fullmatch(
+                    r"(?:firecrawl_|tavily_)?api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|client[_-]?secret", k, re.I)
+                    else protect(v) for k, v in value.items()}
+        return value
+
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        if json_required:
+            return "", "Firecrawl CLI returned invalid or incomplete JSON. Check the result before retrying."
+        return protect(text), None
+    clean = protect(doc)
+    if isinstance(clean, dict) and (clean.get("success") is False or clean.get("ok") is False):
+        return "", sanitize(str(clean.get("error") or clean.get("message") or "Firecrawl reported failure"))
+    return json.dumps(clean, ensure_ascii=False, separators=(",", ":")), None
+
+
 def classify_error(output: str, exit_code: int) -> str:
     if exit_code == 0:
         return "ok"
-    text = output.lower()
-    if re.search(r"(?:http(?: status)?\s*)?429|rate[ -]?limit|too many requests", text):
-        return "rate_limit"
-    if re.search(r"(?:http(?: status)?\s*)?402|payment required|billing.*(?:failed|required)|past due", text):
-        return "payment"
-    if re.search(r"(?:http(?: status)?\s*)?(?:401|403)|unauthori[sz]ed|invalid api key|not authenticated|forbidden", text):
-        return "auth"
+    text = output.lower().strip()
+    # A webpage status, query string or document body is not a Firecrawl credential error.
+    if re.search(r"\b(?:target|upstream|origin|website|webpage|page|scrape failed|robots\.txt)\b|https?://", text):
+        return "request"
     if re.search(r"insufficient (?:team )?credits?|credits? (?:exhausted|depleted)|quota (?:exceeded|exhausted)|out of credits?", text):
         return "credits_exhausted"
-    if re.search(r"(?:http(?: status)?\s*)?5\d\d|timed? out|timeout|econnreset|econnrefused|temporary|network error|socket hang up", text):
+    if re.search(r"\b(?:invalid|missing|expired|revoked) (?:firecrawl )?api[ _-]?key\b|\b(?:firecrawl|api)\s+(?:unauthori[sz]ed|authentication failed)\b", text):
+        return "auth"
+    if re.search(r"^(?:(?:error|firecrawl|api)[ :]+)*(?:http(?: status)?\s*)?429\b|^rate[ -]?limit|^too many requests", text):
+        return "rate_limit"
+    if re.search(r"^(?:http(?: status)?\s*)?402\b|^payment required|^billing.*(?:failed|required)|^past due", text):
+        return "payment"
+    if re.search(r"^(?:http(?: status)?\s*)?5\d\d\b|timed? out|timeout|econnreset|econnrefused|temporary|network error|socket hang up", text):
         return "transient"
-    return "transient"
+    return "request"
 
 
 def policy_seconds(name: str, default: int) -> int:
@@ -203,6 +239,12 @@ def find_value(data: Any, names: set[str]) -> Any:
     return None
 
 
+def _direct_cli(executable: str | None) -> bool:
+    # A Windows batch shim re-parses arguments through the command shell,
+    # even for subprocess.run([...], shell=False). Only launch a real binary.
+    return bool(executable and (sys.platform != "win32" or Path(executable).suffix.lower() not in {".cmd", ".bat"}))
+
+
 def firecrawl_command() -> list[str] | None:
     script = os.environ.get("FIRECRAWL_CLI_SCRIPT", "").strip()
     if script:
@@ -210,11 +252,35 @@ def firecrawl_command() -> list[str] | None:
         if not script_path.is_file():
             return None
         node = os.environ.get("FIRECRAWL_NODE_PATH", "").strip() or shutil.which("node")
-        if not node:
+        if not _direct_cli(node):
             return None
         return [node, str(script_path)]
     executable = shutil.which("firecrawl")
-    return [executable] if executable else None
+    if _direct_cli(executable):
+        return [executable]
+    if not executable:
+        return None
+    # Resolve a standard npm installation without reading/executing a shell shim.
+    modules = Path(executable).resolve().parent / "node_modules"
+    node = os.environ.get("FIRECRAWL_NODE_PATH", "").strip() or shutil.which("node")
+    if not _direct_cli(node):
+        return None
+    for package in ("firecrawl-cli", "@mendable/firecrawl-cli", "@firecrawl/cli"):
+        folder = (modules / package).resolve()
+        try:
+            manifest = json.loads((folder / "package.json").read_text(encoding="utf-8-sig"))
+            if manifest.get("name") != package:
+                continue
+            value = manifest.get("bin")
+            entry = value.get("firecrawl") if isinstance(value, dict) else value
+            if not isinstance(entry, str) or not entry:
+                continue
+            script = (folder / entry).resolve()
+            if script.is_relative_to(folder) and script.suffix.lower() in {".js", ".mjs", ".cjs"} and script.is_file():
+                return [node, str(script)]
+        except (OSError, UnicodeError, ValueError, AttributeError):
+            continue
+    return None
 
 
 def query_credit_usage(record: dict[str, Any], timeout: int = 20) -> dict[str, Any]:
@@ -288,7 +354,7 @@ def run_firecrawl(args: list[str], timeout: int = 120) -> dict[str, Any]:
 def _run_firecrawl_locked(args: list[str], timeout: int = 120) -> dict[str, Any]:
     cmd = firecrawl_command()
     if not cmd:
-        raise RuntimeError("firecrawl CLI not found. Install with: npm install -g firecrawl-cli")
+        raise RuntimeError("No direct Firecrawl CLI entry. Set FIRECRAWL_CLI_SCRIPT to the installed JavaScript entry and FIRECRAWL_NODE_PATH to the Node executable.")
     records = key_records()
     def reserve_order(state: dict[str, Any]) -> tuple[list[dict[str, Any]], float | None]:
         keys, next_retry_at = eligible_keys(state)
@@ -305,21 +371,26 @@ def _run_firecrawl_locked(args: list[str], timeout: int = 120) -> dict[str, Any]
     if not ordered:
         return {"ok": False, "used_key_alias": "", "attempts": [], "stdout": "", "stderr": "All keys are cooling down", "next_retry_at": next_retry_at}
     attempts: list[dict[str, Any]] = []
-    for offset, record in enumerate(ordered):
+    secrets = all_pool_secrets()
+    for record in ordered:
         run_env = {**os.environ, "FIRECRAWL_API_KEY": record["api_key"]}
         try:
             completed = subprocess.run(
                 [*cmd, *args], env=run_env, text=True, encoding="utf-8",
                 errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
             )
-            stdout = sanitize(
-                completed.stdout or "",
-                extra_secrets=(record["api_key"],),
-                max_chars=0 if completed.returncode == 0 else 1200,
-            )
             stderr = sanitize(completed.stderr or "", extra_secrets=(record["api_key"],))
             exit_code = completed.returncode
-            category = classify_error(stderr + "\n" + stdout, exit_code)
+            if exit_code == 0:
+                stdout, invalid = sanitize_success(completed.stdout or "", [*secrets, record["api_key"]], json_required="--json" in args)
+                if invalid:
+                    exit_code, category, stderr = -1, "unconfirmed", invalid
+                else:
+                    category = "ok"
+            else:
+                stdout = sanitize(completed.stdout or "", extra_secrets=(record["api_key"],))
+                category = classify_error(stderr or stdout, exit_code)
+                stderr = stderr or stdout
         except subprocess.TimeoutExpired as exc:
             stdout = sanitize(exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""), extra_secrets=(record["api_key"],))
             stderr = sanitize(exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""), extra_secrets=(record["api_key"],))
@@ -329,6 +400,9 @@ def _run_firecrawl_locked(args: list[str], timeout: int = 120) -> dict[str, Any]
             stdout, stderr, exit_code, category = "", sanitize(str(exc), extra_secrets=(record["api_key"],)), -1, "transient"
         attempt = {"alias": record["alias"], "exitCode": exit_code, "reason": category, "stderrTail": sanitize(stderr, extra_secrets=(record["api_key"],))}
         attempts.append(attempt)
+        if category in {"request", "unconfirmed"}:
+            return {"ok": False, "used_key_alias": record["alias"], "attempts": attempts,
+                    "stdout": "", "stderr": stderr, "next_retry_at": None}
         usage = query_credit_usage(record) if exit_code != 0 and category == "credits_exhausted" else None
         def record_attempt(state: dict[str, Any]) -> None:
             key_state = state.setdefault("keys", {}).setdefault(record["alias"], {})
@@ -341,7 +415,13 @@ def _run_firecrawl_locked(args: list[str], timeout: int = 120) -> dict[str, Any]
             key_state["cooldown_until"], stored_usage = cooldown_until(category, record, stderr + "\n" + stdout, prefetched_usage=usage)
             if stored_usage is not None:
                 key_state["credit_status"] = stored_usage
-        mutate_state(record_attempt)
+        try:
+            mutate_state(record_attempt)
+        except (OSError, RuntimeError, ValueError):
+            attempts[-1]["state_warning"] = "Local state update failed. No request was replayed."
+            if exit_code != 0:
+                return {"ok": False, "used_key_alias": record["alias"], "attempts": attempts,
+                        "stdout": "", "stderr": stderr, "next_retry_at": None}
         if exit_code == 0:
             return {"ok": True, "used_key_alias": record["alias"], "attempts": attempts, "stdout": stdout, "stderr": sanitize(stderr, extra_secrets=(record["api_key"],)), "next_retry_at": None}
     final_state = state_snapshot()

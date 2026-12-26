@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { mayClipAntigravityInput } from "../antigravity/prompt-size.mjs";
 
 const sideHelp = {
   codex: "Codex 插问从当前记录开临时对话。点最新回答的「继续插问」可沿用原会话，只加新附件。新发 /btw 另起一次。",
@@ -104,9 +103,18 @@ export function recentText(session) {
     .map(item => item.role + ": " + item.content).join("\n");
 }
 
+// A previously advanced card can lack a native cursor at the selected turn.
+// Keep the latest input and the visible exchanges in separate data blocks.
+// In particular do not serialize the linked list, which repeats its ancestors.
+export function sideHistoryText(turns) {
+  if (!turns?.length) return "";
+  // ACP 1.6.4 concatenates adjacent text blocks without a separator.
+  return "\n\n" + JSON.stringify({ previousSideExchanges: turns.map(({ question, answer }) => ({ question, answer })) });
+}
+
 // Explicit shortcut labels are also displayed in Feishu. A preview is an
 // operation on supplied data, never an opportunity to define an agent role.
-export function sidePrompt(kind, input, session, { inherited = false, engine = session?.engine, previous = [] } = {}) {
+export function sidePrompt(kind, input, session, { inherited = false } = {}) {
   if (kind === "review" || kind === "explain") {
     const title = kind === "review" ? "代码审查" : "通俗解释";
     if (typeof input === "string") return [title, input].join("\n");
@@ -114,17 +122,10 @@ export function sidePrompt(kind, input, session, { inherited = false, engine = s
     if (kind === "review" && input.instructions) parts.push("本次用户审查要求", input.instructions);
     return parts.join("\n");
   }
-  if (!["btw", "recap"].includes(kind)) throw new Error("未知独立请求");
-  const history = kind === "recap" && !inherited ? recentText(session) : "";
-  const context = history ? ["近期对话", history] : [];
-  if (kind === "recap") return ["回顾进度", ...context].join("\n");
-  for (const turn of previous) context.push("此前插问", turn.question, "此前回复", turn.answer);
-  const text = String(input ?? "");
-  if (!context.length) return text;
-  const current = ["本次用户输入", text];
-  const combined = [...context, ...current].join("\n");
-  return engine === "antigravity" && context.length && mayClipAntigravityInput(combined)
-    ? [...current, ...context].join("\n") : combined;
+  if (kind === "btw") return String(input ?? "");
+  if (kind !== "recap") throw new Error("未知独立请求");
+  const history = !inherited ? recentText(session) : "";
+  return history ? ["回顾进度", "近期对话", history].join("\n") : "回顾进度";
 }
 
 export async function forkBinding(runtime, event, session, summary) {

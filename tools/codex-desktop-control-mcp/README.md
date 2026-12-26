@@ -1,5 +1,11 @@
 # Codex Desktop Control MCP
 
+## Action outcomes in 0.10.97
+
+Check the current window and element identity before acting on a previous snapshot. A failed observation leaves visibility unknown. An out-of-range selection fails explicitly. After a timeout, inspect the returned cancellation status before sending another action. A blocked native call can leave a side effect unconfirmed.
+
+`python scripts/desktop_action_test.py` uses simulated controls. Live mouse, keyboard, application and cross-platform checks require a separate device exercise.
+
 这是一个 Windows、macOS 与 Linux 桌面控制 MCP server，面向 Codex 的真实桌面自动化。它优先提供可诊断、可降级的操作路径，而不是只依赖单一截图或坐标方法。
 
 ## 能力

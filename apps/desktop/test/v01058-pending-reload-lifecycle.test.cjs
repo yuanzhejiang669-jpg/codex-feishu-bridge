@@ -150,6 +150,8 @@ test("background changes refresh once, unchanged queues stay quiet", async () =>
     const bots = { one: {} };
     const calls = [];
     const apply = mainFunction("applyPendingProviderConfiguration", {
+      currentState: null,
+      pendingConfigurationCounts: () => ({ codex: Object.keys(bots).length, claude: 0, antigravity: 0 }),
       managedDataRoot: () => "", readClaudePending: () => ({ bots: {} }), readPendingCodexReload: () => ({ bots }),
       applyPendingClaudeConfiguration: () => ({ restarted: reason === "restarted" ? ["one"] : [], failed: [] }),
       applyPendingCodexConfiguration: () => { if (reason === "pruned") delete bots.one; },

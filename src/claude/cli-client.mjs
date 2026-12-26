@@ -29,18 +29,20 @@ export const DEFAULT_CLAUDE_UPSTREAM_NOTICE_MS = 3 * 60_000;
 export function claudeEnvironment(environment, { home, provider, toolHome = home, apiTimeoutMs = DEFAULT_CLAUDE_API_TIMEOUT_MS }) {
   const env = { ...environment };
   for (const key of Object.keys(env)) {
-    if (key === 'ANTHROPIC_MODEL') continue; // CLI preference, never a credential or a routing key.
+    const name = process.platform === 'win32' ? key.toUpperCase() : key;
+    if (name === 'ANTHROPIC_MODEL') continue; // CLI preference, never a credential or a routing key.
     if (/^(ANTHROPIC_|CLAUDE_PROVIDER_|CLAUDE_ACCOUNT_)/i.test(key)
         || ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
-          'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CONFIG_DIR'].includes(key)) delete env[key];
+          'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CONFIG_DIR'].includes(name)) delete env[key];
   }
   const resolvedApiTimeoutMs = Number(apiTimeoutMs);
   if (Number.isFinite(resolvedApiTimeoutMs) && resolvedApiTimeoutMs > 0) {
     env.API_TIMEOUT_MS ??= String(Math.round(resolvedApiTimeoutMs));
   }
   if (provider?.authMode === 'official') {
-    const oauthToken = String(provider.oauthToken || '').trim();
     const authHome = String(provider.authHome || '').trim();
+    const nativeLogin = provider.credentialSource === 'browser' && authHome && !path.relative(home, authHome);
+    const oauthToken = nativeLogin ? '' : String(provider.oauthToken || '').trim();
     if (!oauthToken && !authHome) throw new Error('Claude 官方账号凭据不可用，请重新登录');
     // Keep CLAUDE_CONFIG_DIR on the session home when oauthToken is available so shared sessions stay intact across account switches.
     env.CLAUDE_CONFIG_DIR = oauthToken ? home : authHome;
@@ -116,8 +118,18 @@ export function lookupClaudeModelCapability(modelId, modelCapabilities = {}) {
   return null;
 }
 
+export function launchArguments(command, prefix = [], args = []) {
+  const argv = [...prefix, ...args];
+  if (/^(?:cmd|cmd\.exe)$/iu.test(path.win32.basename(command)) &&
+      argv.some(value => /[%!&|<>^\r\n\0]/u.test(value))) {
+    throw new Error('当前批处理入口无法原样传递参数，请选择原生 Claude 程序。');
+  }
+  return argv;
+}
+
 export async function probeClaudeCapabilities({
   command,
+  argsPrefix = [],
   cwd,
   home,
   provider,
@@ -133,7 +145,7 @@ export async function probeClaudeCapabilities({
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   ];
   return new Promise((resolve, reject) => {
-    const child = spawnProcess(command, args, {
+    const child = spawnProcess(command, launchArguments(command, argsPrefix, args), {
       cwd: cwd || os.tmpdir(),
       env,
       windowsHide: true,
@@ -310,7 +322,7 @@ function launchWithMcpFiles(client, env) {
       return file;
     });
     const args = claudeArguments({ ...client, mcpConfigs });
-    const child = client.spawnProcess(client.command, args, { cwd: client.cwd, env,
+    const child = client.spawnProcess(client.command, launchArguments(client.command, client.argsPrefix, args), { cwd: client.cwd, env,
       ...(process.platform !== 'win32' ? { detached: true } : {}),
       windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     if (dir) {
@@ -325,7 +337,7 @@ function launchWithMcpFiles(client, env) {
 }
 
 export class ClaudeCliClient {
-  constructor({ command, cwd, home, toolHome = home, provider, sessionId = crypto.randomUUID(), resume = false, forkFrom = '',
+  constructor({ command, argsPrefix = [], cwd, home, toolHome = home, provider, sessionId = crypto.randomUUID(), resume = false, forkFrom = '',
     model = provider?.model, effort = '', permissionMode = '', mcpConfigs = [],
     disableMcp = false, allowedTools = [], tools, additionalDirectories = [], environment = process.env, spawnProcess = spawn,
     persistSession = true, dispatchCommand = false, keepAlive = false, maxLineBytes = undefined,
@@ -333,7 +345,7 @@ export class ClaudeCliClient {
     onStarted = () => {}, onClosed = () => {}, totalTimeoutMs = 0, idleTimeoutMs = 0,
     upstreamTimeoutMs = 0, upstreamNoticeMs = DEFAULT_CLAUDE_UPSTREAM_NOTICE_MS,
     compactionTimeoutMs = 0, apiTimeoutMs = DEFAULT_CLAUDE_API_TIMEOUT_MS }) {
-    Object.assign(this, { command, cwd, home, toolHome, provider, sessionId, resume, forkFrom, model, effort, permissionMode,
+    Object.assign(this, { command, argsPrefix, cwd, home, toolHome, provider, sessionId, resume, forkFrom, model, effort, permissionMode,
       mcpConfigs, disableMcp, allowedTools, tools, additionalDirectories, environment, spawnProcess, persistSession, dispatchCommand, keepAlive, onEvent, onPermission,
       onSession, onStarted, onClosed, totalTimeoutMs, idleTimeoutMs, upstreamTimeoutMs, upstreamNoticeMs, compactionTimeoutMs, apiTimeoutMs });
     this.maxLineBytes = lineLimit(maxLineBytes ?? process.env.CODEX_FEISHU_CLAUDE_MAX_LINE_BYTES);

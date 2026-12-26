@@ -1,6 +1,6 @@
 # 飞桥与原生引擎的能力对照
 
-适用范围为已验证主人的飞书私聊，0.10.94 至 0.10.96。核验于北京时间 **2026-12-23 至 25 日**。对照 Windows 上的 Codex CLI 0.179.0、Claude Code 2.1.355、Antigravity CLI 1.6.3。下述“实测”若无特别标记，指本机真实 CLI 连接本地模拟服务，身份、模型、上传和回复均为试验数据。云端未逐项验证。与旧发布说明冲突时按所用版本分别核对。
+本页以 0.10.97 为当前版本，历史版本的实测数据保留原有日期。**2026-12-26 北京时间**在 Windows 复核从 0.10.96 修订的源码，使用 Codex CLI 0.179.0、Claude Code 2.1.355、Antigravity CLI 1.6.4。2026-12-23 至 25 日的 0.10.94 至 0.10.96 记录使用 agy 1.6.3。适用范围为已验证主人私聊。下述“实测”若无特别标记，指本机真实 CLI 连接本地模拟服务，身份、模型、上传和回复均为试验数据。云端未逐项验证。与旧发布说明冲突时按所用版本分别核对。
 
 **最高原则**是保留实际原生入口的能力与限制，完整传入用户正文，尊重用户设置和原生授权。桥只做接入、核验、路由、传输、展示和可靠交付。任何额外适配必须说明来源、风险、替代方案和复验方式。批准操作、数据保护、会话归属和单写者边界始终有效。
 
@@ -27,6 +27,21 @@
 - **T1**　[传输与错误](../test/native-wire.test.mjs)、[会话写入](../test/native-submission.test.mjs)、[入口矩阵](../test/v01085-mode-matrix.test.mjs)、[计划与追问](../test/v01088-side-sessions.test.mjs)、[独立请求](../test/native-side-boundary.test.mjs)。
 - **T2**　[审批](../test/native-consent.test.mjs)、[权限继承](../test/native-policy-inheritance.test.mjs)、[事件](../test/native-events.test.mjs)、[去重](../test/native-delivery-idempotence.test.mjs)、[模型目录](../test/native-catalog.test.mjs)、[渠道边界](../test/native-defaults.test.mjs)、[原件](../test/native-file-contract.test.mjs)。
 - **P1**　[接收与去重](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md)、[发送与大小](https://open.feishu.cn/document/server-docs/im-v1/message/create.md)、[下载](https://open.feishu.cn/document/server-docs/im-v1/message/get-2.md)、[上传文件](https://open.feishu.cn/document/server-docs/im-v1/file/create.md)和[上传图片](https://open.feishu.cn/document/server-docs/im-v1/image/create.md)。
+
+### 2026-12-26 版本 0.10.97 核验
+
+| 场景 | Codex | Claude Code | Antigravity | 证据与判定 |
+|---|---|---|---|---|
+| 同一用户新建后继续三轮 | app-server 会话 | 双向 stream-json | ACP | R4。三端均收到保留空白、中文、换行和表情的原文。模拟事件重复投递及重连后各三次主请求 |
+| 三张图片、一张新图、纯文字 | 3、1、0 | 3、1、0 | 3、1、0 | R4。每端四次下载、四个原件。模拟服务看到原生历史含图 3、4、4，服务缓存未验证 |
+| 主任务期间另开五问 | 独立临时线程 | 独立无工具进程 | 受管临时分支 | R3。三端各五次输入及五份结果。所选追问只用该分支，后续主任务没有插问标记。非并发上限 |
+| 计划及补充 | 主线程协作模式 | 原会话计划权限 | 原会话 ACP 模式 | R1、R2、R3。冷热路径分开测，保持任务、确认对象和新附件归属。真实云端工具执行另验 |
+| 明确拒收、送达不明 | 交付层处理 | 同左 | 同左 | R4。拒收只补发正文，回执丢失保留结果，用 `/status result` 取回，无第二次主请求 |
+| 完成回执与错误示例 | 保留原生错误 | 保留原生错误 | 可能同时出现错误样式正文和 `end_turn` | R4。ACP 无法区分引用与实际错误时保留原文，标明不确定，不能据此断言账号失效 |
+
+- **R4**　[完整进程传输回归](../scripts/smoke-bridge-transport.mjs) 使用三种已安装 CLI、独立工作区、[模拟飞书](../scripts/bridge-transport-fixture.mjs)与本地 HTTP 模型服务。另含 ACP 诊断对照。`plain`、`files`、`path`、`failed`、`unknown` 分开启动，`diagnostic` 仅用于 Antigravity。
+- **R3**　[计划回归](../scripts/smoke-native-plans.mjs)、[权限继承](../test/native-policy-inheritance.test.mjs)、[插问会话](../test/v01088-side-sessions.test.mjs)和本次独立的实机五问、ACP 写入与 81 件附件实验。后面三项记录在本地审计报告中，仓库自动化测试覆盖其中的契约，不能替代实机复测。
+- **T3**　[消息交付](../test/native-turn-delivery.test.mjs)、[诊断与故障注入](../test/native-reliability.test.mjs)、[卡片来源](../test/card-content.test.mjs)、[身份](../test/session-access-control.test.mjs)。更多限制和复查步骤见[本地变更记录](native-reliability-update.md)。
 
 ## 怎样理解覆盖率
 
@@ -65,7 +80,7 @@
 
 1. **Codex** 终端侧聊会自行设置对话边界。飞桥使用协议分支，不自行调用 `thread/inject_items` 或写入 `baseInstructions`、`developerInstructions` 来限制主人的插问。核对来源、工作区和实际沙箱。原生只给出 `readOnly` 时沿用，不再次请求更宽权限。规划复用主运行器。被动分析使用独立入口。
 2. **Claude** 交互终端 `/btw` 明确无工具，流式入口实测回复此命令不可用。飞桥传 `--tools ""`、`--strict-mcp-config` 和空目录配置来保留该语义，不用 `--append-system-prompt` 或强制 `--permission-mode plan` 伪装插问。仅有路径的文件无法在这种插问中临时调工具读取。普通和追加不套用该限制。
-3. **Antigravity** 终端文档包含默认建议只读的模型指令，允许用户明确要求修改。1.6.3 的本机 ACP 命令清单未见 `/btw`，直接输入会作为文字进入会话。飞桥优先使用独立分支，不再附加 `systemPrompt.append` 或只读行为指令。`always-proceed` 属进程级开关。0.10.96 明确选「均完全执行」后对本人私聊插问启用该开关。旧版仅主进程授权不延伸到独立进程。
+3. **Antigravity** 终端文档包含默认建议只读的模型指令，允许用户明确要求修改。1.6.3、1.6.4 的本机 ACP 命令清单未见 `/btw`，直接输入会作为文字进入会话。飞桥优先使用独立分支，不再附加 `systemPrompt.append` 或只读行为指令。`always-proceed` 属进程级开关。0.10.96 明确选「均完全执行」后对本人私聊插问启用该开关。旧版仅主进程授权不延伸到独立进程。
 4. **实际工具范围** 由 CLI 与账号配置决定。内置读写、编辑、命令行、PowerShell、浏览器、联网搜索、MCP、技能、子 Agent、图像和文档处理分别取决于宿主、配置、工具目录、沙箱和服务。回环验证了工具目录、部分读写请求、原生控制和模拟并发事件。浏览器实际操作、全部 MCP、云端子任务与图像生成均未逐项执行。`kind=read` 也可指数据查询，具名查询可以转交单次审批。详见 [ACP 工具协议](https://agentclientprotocol.com/protocol/v1/tool-calls)。
 5. **显示与权限** 工具按会话和 ID 登记，结束一项保留其余活动项。失败、撤销和未知分别展示。只显示可公开的状态和工具字段。需要原主人的授权时，核对发送者、聊天、线程、请求码与有效期。不会把一次授权转换成永久授权。未适配的审批类型和无法验证的选项保留为差异。
 
@@ -89,7 +104,7 @@
 ### 0.10.94 插问验证
 
 - 2026-12-25 在 Windows 用上述三版真实 CLI、模拟飞书与本机回环服务，分别提交 A、B、C 三张图，再从最新卡片补 D，之后只发 22 次文字。每端在 CLI 输入边界均为 3、1、其后每轮 0 张。Claude 此前在第 22 至 24 轮每轮重新构造 4 张，合计 16 张，修正后只提交 4 张。24 轮连续纯文字的额外拼接从短样本的 11,271 字符降为 0。服务端计费与缓存未测。
-- 主任务新增进展时，继续旧回答仍沿用分支快照，新发 `/btw` 才取主会话的较新进展。Claude 新问沿用最近一条匹配分支的至多 20 组问答，不会自动拼合并行分支。选旧回答、移除旧附件或原生分支失效时，输入卡提示另开分支，结果标记附带的问答和重交件数。
+- 主任务新增进展时，继续旧回答仍沿用分支快照，新发 `/btw` 才取主会话的较新进展。Claude 在 0.10.96 新问仅参考最近一条匹配分支。0.10.97 按完成顺序取同一身份与会话内最近 20 组有效插问。点旧回答继续仍只沿该回答所在分支。选旧回答、移除旧附件或原生分支失效时，输入卡提示另开分支，结果标记附带的问答和重交件数。
 - 三端都不在主会话缺失时自动拼入近期主对话。16 条合成主记录、无可用原生 ID 的对照中，插问保留用户原文，结果提示未继承。需要额外背景时请直接补充，主动回顾和显式摘要分支仍可使用本地文字。
 - 反重力同一父记录的并发复制可出现 `TRAJ_STORAGE_V1_BUSY`。在单个 Bot 进程中，仅同一配置目录与父会话的 `session/fork` 等待前一份复制结束。原生提示仍并发提交。复测 5 轮，每轮 5 条，25 张结果卡逐条匹配，主任务后续请求未包含插问标记。外部进程仍可能占用这份记录。
 - `always-proceed` 不属于这版 ACP 报告的三个会话模式。飞桥不替独立分支强设 `default` 或打开全局免审批开关。主任务权限未变，插问有额外原生审批时在请求里说明。模型、思考与服务档位一致时默认隐藏例行回执，差异、拒绝与工具状态继续显示。
@@ -98,11 +113,19 @@
 
 首轮上传 A、B、C，最新回答继续上传 D，第三轮只发文字，第四轮要求重新分析 A。普通对话及可续接插问的桥侧新增图片为 **3、1、0、0**。三个真实 CLI 的本机主请求中观察到 **3、4、4、4**。追加对照为桥发 **3、1**，主请求 **3、4**。本机 0.10.93 五轮计划对照中，普通文字、三图计划、补一图、仅文字调整、确认的新增图片为 **0、3、1、0、0**，模拟服务主请求内观察到 **0、3、4、4、4**。反重力另有辅助请求。CLI 的上下文重放与服务端缓存分开计量。即使桥不重复构造文件，也不能保证不重传历史或不耗费额外额度。
 
+2026-12-26 再测。三端各走 24 轮纯文字、24 轮含图连续插问，以及从旧回答另开和清除后新问。点第一张已使用过的回答另开时，重新提交保留的 A、B、C 和当时的问答，未混入 D。已存在的文件复用本机原件。本次原话与历史数据分块。ACP 1.6.4 在构造上游正文时会拼接相邻文本块，桥在第二块开头保留分隔，并累计文本字节提示长文风险。
+
+Codex 0.179.0 的 `thread/fork` 提供 `lastTurnId` 和 `beforeTurnId`。对照中，持久主线程可按末回合建立临时分支。同一个 app-server 上的临时插问线程按末回合、按下回合之前以及整条分支三种调用均返回 `no rollout found`。不能按参数名推定可恢复任意旧卡。Claude 的终端浮层单次答复，与桥提供的连续卡片操作有差异。ACP 当前接入尚未验证按任意历史回合分支。
+
 页面里“沿用”表示此前选中且已向相同原生会话提交的附件，不能由此推断压缩后的模型上下文一定包含原件。切换旧卡、另开分支或取消部分文件时需核对当前清单。重用本地原件不等于省略重新提交的原生输入块。
 
 <a name="attachment-evidence"></a>
 
 ## 附件接入差异与回归样本
+
+2026-12-26 本地修订把 Codex app-server 的原话与文件定位信息分开。`turn/start`、`turn/steer`、插问和计划的原文均是独立 `text` 块。需要路径、缺件信息时使用另一个 `text` 块。已验证由 CLI 自行补路径的原生图片不重复添加地址。`codex exec` 的纯文字入口仍需在文本中附上必要位置。
+
+同批 81 件的本机协议对照中，Codex 传 11 个图片块、6 个音频块、64 个原件路径。Claude 传 15 个图片块、3 个 PDF 块、24 个原生提及、39 个原件路径。Antigravity 传 19 个图片块、8 个音频块、13 个资源块、41 个资源链接。分组按每个文件的主要传递方式，未把编辑地址重复算成文件。三端四种输入均只有一份原话块。ACP 原生包装和 Claude 原生展开引用发生在桥发送之后。
 
 ### 本次逐项实测
 
@@ -136,8 +159,8 @@
 - 飞桥只核对来源、文件身份、字节数、魔数、容器和有限的编码信息，不自动提取文档、识别图片、转录、转码、缩小、解压或拼接正文。上述编码变化出现在 CLI 内。没有通过动画帧完整性或渲染效果验收。
 - Codex 0.179.0 自行把图片原件地址置入原生图像边界，飞桥不再二次添加。未验证版本保留地址。`audio` 不等于 `localAudio`，当前按容器和模型能力发送。该版[音频实现](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/models.rs)的单段边界为 50 MiB。
 - Claude 原生内容块不携带可编辑文件地址，桥另给一次路径元数据。可展开的文本引用要放在图像之后。原生斜杠命令保留最后位置。CLI 设置关闭文件提及、引用容易歧义、编码未确认时改交原件路径。展开量由 CLI 决定。不能把 `@` 与文件正文划等号。
-- ACP 依据[实时声明](https://agentclientprotocol.com/protocol/v1/content)组装。1.6.3 回环的实测边界为单块解码后 20 MiB、合计 30 MiB。多一字节会拒绝该批。仅该版本将不能容纳的块改为原件链接并列出，其他版本须复验。`resource_link` 实测到模型请求时是文件地址。不得称为“原件已由模型读取”。
-- 同版 ACP 的主模型请求中，内嵌图片和声音没有文件地址，文档或视频的资源 URI 也未保留。飞桥在 1.6.3 上为经核验的主人直传件补一个独立的 JSON 地址清单（`attachmentPaths`），不复制正文。首段命令保持原位，原生链接不再列入。81 件对照从 41 个可观察地址增至 81 个，主体媒体仍为 40 件。辅助请求可能只包含部分资料。其他版本及非主人输入不增加清单。
+- ACP 依据[实时声明](https://agentclientprotocol.com/protocol/v1/content)组装。1.6.3、1.6.4 回环的实测边界为单块解码后 20 MiB、合计 30 MiB。多一字节会拒绝该批。仅这两个已复核版本将不能容纳的块改为原件链接并列出，其他版本须复验。`resource_link` 实测到模型请求时是文件地址。不得称为“原件已由模型读取”。
+- 同版 ACP 的主模型请求中，内嵌图片和声音没有文件地址，文档或视频的资源 URI 也未保留。飞桥在 1.6.3 和 1.6.4 上为经核验的主人直传件补一个独立的 JSON 地址清单（`attachmentPaths`），不复制正文。首段命令保持原位，原生链接不再列入。81 件对照从 41 个可观察地址增至 81 个，主体媒体仍为 40 件。辅助请求可能只包含部分资料。其他版本及非主人输入不增加清单。
 - 依次核对下载、待提交、写入、受理、明确拒绝、结果未确认、原生工具成功返回和交付。只对有匹配工具 ID、绝对路径和成功终态的结构化读事件报告成功。工具可能仅读取一页。Codex 一般 Shell 输出不作为成功读取证明。
 - 选择同一批内的重复资源仅保留一次，两个消息提交的相同字节依旧是两份。重试、回到早先卡片或改选材料时单独核对来源和现有文件。见[原件校验](../src/attachments/native-upload.mjs)、[送达说明](../src/attachments/delivery.mjs)及[三引擎核验流程](audit-and-upgrade-checklist.md#attachment-delivery)。
 
@@ -212,7 +235,7 @@ Antigravity 使用 [ACP 接入](https://antigravity.google/docs/ide/extensions/a
 - 飞桥识别 `/compact`、`/context`、`/effort`、`/model`、`/recap`、`/rename`、`/usage`
 - 原样转交 `/__remote-workflow`、`/agents`、`/auto-mode-setup`、`/autocompact`、`/batch`、`/claude-api`、`/clear`、`/code-review`、`/color`、`/config`、`/dataviz`、`/debug`、`/deep-research`、`/doctor`、`/fast`、`/fewer-permission-prompts`、`/focus`、`/goal`、`/heapdump`、`/init`、`/insights`、`/list-agents`、`/loop`、`/mcp`、`/output-style`、`/plugin-authoring`、`/reload-plugins`、`/reload-skills`、`/run`、`/run-skill-generator`、`/security-review`、`/simplify`、`/team-onboarding`、`/update-config`、`/verify`、`/workflow-authoring`、`/workflow-launch-exec`
 
-### Antigravity 1.6.3
+### Antigravity 1.6.3 与 1.6.4
 
 本次取样 12 个名称。飞桥识别其中 2 个同名入口，10 个交给引擎输入路径。
 
@@ -228,7 +251,7 @@ Antigravity 使用 [ACP 接入](https://antigravity.google/docs/ide/extensions/a
 | 飞书资源 | [消息资源下载上限 100 MB，错误码 234037](https://open.feishu.cn/document/server-docs/im-v1/message/get-2.md) | 资源未到本机时告知未取得原件。可在可信工作区提供可读路径或由用户拆分。发回飞书的附件另受发送权限和接口约束。 |
 | 原生协议 | [Codex 0.179.0 的 thread/compact/start 只有线程编号](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L1300-L1302) | 附带要求时明确提示两者均未提交，避免丢弃要求后擅自压缩。Claude 支持原生重点参数。 |
 | 原生目标 | [Codex 0.179.0 的目标字段上限为 4000 个 Unicode 标量](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/protocol.rs#L4648-L4659) | 先提交完整原文。明确拒绝后才提供普通消息单次发送入口。不会自动重送或把普通消息说成持续目标。 |
-| 原生长输入 | agy 1.6.3 本机回环长输入样本在约 192000 个 UTF-8 字节处截断 | 飞桥提交全文并提醒检查末尾。该观察不构成所有上游的通用上限。 |
+| 原生长输入 | agy 1.6.3 与 1.6.4 的回环样本含 15 字节前缀，191985 字节正文保留，191986 字节样本末标记缺失 | 飞桥提交全文并提醒检查末尾。该观察不构成所有上游的通用上限。 |
 | 转发卡片 | 经核验的主人私聊不再在第 25 张图停止收集。其他来源保留 24 张保护。解析外部卡片仍有结构深度和节点数保护 | 不执行转发按钮。仅有图片即等待输入，转发正文仅作参考。超出解析范围不能宣称完整读取。 |
 | 显示与历史适配 | 6000 字仅用于回答分段。跨渠道时的本地原文摘录默认最多选 40 条、总预算 24000 字符、每条 2400 字符 | 历史摘录和本轮输入分开。跨账号或跨渠道切换不自动转交全部历史。详见[上下文承接代码](../src/providers/context-handoff.mjs)。 |
 | 模型与渠道 | 输入窗口、模型能力、并发配额、限流、CLI 版本和服务可用性 | 由实际回执判断。发出了消息、CLI 接收、上游接收、模型成功理解分别核实，不能静默裁切或将请求失败当作成功。 |
@@ -248,7 +271,7 @@ Antigravity 使用 [ACP 接入](https://antigravity.google/docs/ide/extensions/a
 
 ### 隔离版本对照
 
-当前核验版本保持不变。仅在测试目录用本机已有二进制文件逐端替换测试进程。Codex 0.177.3、Claude Code 2.1.352 和 2.1.346、Antigravity 1.6.1 的普通四轮和追加对照均使用合成图片和本机服务。旧版 Antigravity 默认返回 `gemini-3.1-pro-low`，当前 1.6.3 在该隔离环境默认返回 `gemini-4-neon-high`。显式选择相同的 `gemini-4-neon` 与 `high` 后复测。原生默认的差异须单独报告。检查器对不同版本给出变更提示，不能将提示视为不兼容结论。
+以下为 12 月 24 日的旧版对照。仅在测试目录用本机已有二进制文件逐端替换测试进程。Codex 0.177.3、Claude Code 2.1.352 和 2.1.346、Antigravity 1.6.1 的普通四轮和追加对照均使用合成图片和本机服务。旧版 Antigravity 默认返回 `gemini-3.1-pro-low`，当时的 1.6.3 在该隔离环境默认返回 `gemini-4-neon-high`。显式选择相同的 `gemini-4-neon` 与 `high` 后复测。原生默认的差异须单独报告。检查器对不同版本给出变更提示，不能将提示视为不兼容结论。
 
 Claude 2.1.355 回环还测试了两个可选 MCP。故意让其中一个在初始化时无响应，原生状态由 `pending` 转为 `failed`，另一个正常返回。用新的隔离进程恢复后，两者均为 `connected`。本项只验证本机合成服务，超时原因按试验条件记录，不能据此把所有失败归因为超时。
 

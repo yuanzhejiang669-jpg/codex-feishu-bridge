@@ -27,7 +27,7 @@ import {
 import {
   readJsonFile,
   recordsMatchColumns,
-  writeTextFileAtomicSync,
+  mergeTextFileAtomicSync,
   writeJsonFileAtomicSync,
 } from "../utils/json.mjs";
 import { safeJson } from "../logging/errors.mjs";
@@ -350,40 +350,33 @@ export function createCodexSidebarSync(deps = {}) {
       updated_at: codexThreadUpdatedIso(record),
     });
 
-    let lines = [];
-    if (fs.existsSync(sessionIndexPath)) {
-      lines = fs.readFileSync(sessionIndexPath, "utf8")
-        .replace(/\r\n/g, "\n")
-        .split("\n");
+    return mergeTextFileAtomicSync(sessionIndexPath, previous => {
+      const lines = (previous || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
       if (lines.at(-1) === "") lines.pop();
-    }
-
-    let replaced = false;
-    const nextLines = [];
-    for (const line of lines) {
-      if (!line.trim()) {
-        nextLines.push(line);
-        continue;
-      }
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed?.id === id) {
-          if (!replaced) {
-            nextLines.push(entry);
-            replaced = true;
-          }
+      let replaced = false;
+      const nextLines = [];
+      for (const line of lines) {
+        if (!line.trim()) {
+          nextLines.push(line);
           continue;
         }
-      } catch {}
-      nextLines.push(line);
-    }
-    if (!replaced) nextLines.push(entry);
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed?.id === id) {
+            if (!replaced) {
+              nextLines.push(entry);
+              replaced = true;
+            }
+            continue;
+          }
+        } catch {}
+        nextLines.push(line);
+      }
+      if (!replaced) nextLines.push(entry);
 
-    const next = `${nextLines.join("\n")}\n`;
-    const previous = fs.existsSync(sessionIndexPath) ? fs.readFileSync(sessionIndexPath, "utf8") : "";
-    if (previous === next) return false;
-    writeTextFileAtomicSync(sessionIndexPath, next);
-    return true;
+      const next = `${nextLines.join("\n")}\n`;
+      return next;
+    });
   }
 
   function hasCodexSessionIndexEntry(threadId, sessionIndexPath = codexSessionIndexPath) {
@@ -403,77 +396,74 @@ export function createCodexSidebarSync(deps = {}) {
     const id = String(threadId || "").trim();
     if (!id || !fs.existsSync(sessionIndexPath)) return false;
 
-    const previous = fs.readFileSync(sessionIndexPath, "utf8");
-    const lines = previous.replace(/\r\n/g, "\n").split("\n");
-    const hadTrailingNewline = lines.at(-1) === "";
-    if (hadTrailingNewline) lines.pop();
+    return mergeTextFileAtomicSync(sessionIndexPath, previous => {
+      if (!previous) return false;
+      const lines = previous.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
+      const hadTrailingNewline = lines.at(-1) === "";
+      if (hadTrailingNewline) lines.pop();
 
-    let changed = false;
-    const nextLines = [];
-    for (const line of lines) {
-      if (!line.trim()) {
-        nextLines.push(line);
-        continue;
-      }
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed?.id === id) {
-          changed = true;
+      let changed = false;
+      const nextLines = [];
+      for (const line of lines) {
+        if (!line.trim()) {
+          nextLines.push(line);
           continue;
         }
-      } catch {}
-      nextLines.push(line);
-    }
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed?.id === id) {
+            changed = true;
+            continue;
+          }
+        } catch {}
+        nextLines.push(line);
+      }
 
-    if (!changed) return false;
-    const next = `${nextLines.join("\n")}${hadTrailingNewline || nextLines.length ? "\n" : ""}`;
-    writeTextFileAtomicSync(sessionIndexPath, next);
-    return true;
+      if (!changed) return false;
+      const next = `${nextLines.join("\n")}${hadTrailingNewline || nextLines.length ? "\n" : ""}`;
+      return next;
+    });
   }
 
   function syncCodexGlobalState(record, globalStatePath = codexGlobalStatePath) {
     const id = String(record?.id || "").trim();
     if (!id) return false;
 
-    let state = {};
-    if (fs.existsSync(globalStatePath)) {
-      const raw = fs.readFileSync(globalStatePath, "utf8").trim();
-      if (raw) state = JSON.parse(raw);
-    }
+    return mergeTextFileAtomicSync(globalStatePath, raw => {
+      const state = raw?.trim() ? JSON.parse(raw.trim()) : {};
+      if (!state || Array.isArray(state) || typeof state !== "object") throw new Error("全局状态格式异常，未覆盖原件。");
+      let changed = false;
+      if (!Array.isArray(state["projectless-thread-ids"])) {
+        state["projectless-thread-ids"] = [];
+        changed = true;
+      }
+      if (!state["projectless-thread-ids"].includes(id)) {
+        state["projectless-thread-ids"].push(id);
+        changed = true;
+      }
 
-    let changed = false;
-    if (!Array.isArray(state["projectless-thread-ids"])) {
-      state["projectless-thread-ids"] = [];
-      changed = true;
-    }
-    if (!state["projectless-thread-ids"].includes(id)) {
-      state["projectless-thread-ids"].push(id);
-      changed = true;
-    }
+      const rootHint = codexWorkspaceRootHint();
+      if (!state["thread-workspace-root-hints"] || typeof state["thread-workspace-root-hints"] !== "object") {
+        state["thread-workspace-root-hints"] = {};
+        changed = true;
+      }
+      if (state["thread-workspace-root-hints"][id] !== rootHint) {
+        state["thread-workspace-root-hints"][id] = rootHint;
+        changed = true;
+      }
 
-    const rootHint = codexWorkspaceRootHint();
-    if (!state["thread-workspace-root-hints"] || typeof state["thread-workspace-root-hints"] !== "object") {
-      state["thread-workspace-root-hints"] = {};
-      changed = true;
-    }
-    if (state["thread-workspace-root-hints"][id] !== rootHint) {
-      state["thread-workspace-root-hints"][id] = rootHint;
-      changed = true;
-    }
+      const outputPath = path.join(stripWindowsLongPathPrefix(CONFIG.workspace), "outputs");
+      if (!state["thread-projectless-output-directories"] || typeof state["thread-projectless-output-directories"] !== "object") {
+        state["thread-projectless-output-directories"] = {};
+        changed = true;
+      }
+      if (state["thread-projectless-output-directories"][id] !== outputPath) {
+        state["thread-projectless-output-directories"][id] = outputPath;
+        changed = true;
+      }
 
-    const outputPath = path.join(stripWindowsLongPathPrefix(CONFIG.workspace), "outputs");
-    if (!state["thread-projectless-output-directories"] || typeof state["thread-projectless-output-directories"] !== "object") {
-      state["thread-projectless-output-directories"] = {};
-      changed = true;
-    }
-    if (state["thread-projectless-output-directories"][id] !== outputPath) {
-      state["thread-projectless-output-directories"][id] = outputPath;
-      changed = true;
-    }
-
-    if (!changed) return false;
-    writeJsonFileAtomicSync(globalStatePath, state, { space: 0 });
-    return true;
+      return changed ? JSON.stringify(state) : false;
+    });
   }
 
   function threadKeys(state, names) {
@@ -493,31 +483,30 @@ export function createCodexSidebarSync(deps = {}) {
     const id = String(threadId || "").trim();
     if (!id || !fs.existsSync(globalStatePath)) return false;
 
-    const raw = fs.readFileSync(globalStatePath, "utf8").trim();
-    if (!raw) return false;
-    const state = JSON.parse(raw);
-    let changed = false;
+    return mergeTextFileAtomicSync(globalStatePath, raw => {
+      const state = raw?.trim() ? JSON.parse(raw.trim()) : {};
+      if (!state || Array.isArray(state) || typeof state !== "object") throw new Error("全局状态格式异常，未覆盖原件。");
+      let changed = false;
 
-    for (const key of threadKeys(state, ["projectless-thread-ids", "pinned-thread-ids"])) {
-      if (!Array.isArray(state[key])) continue;
-      const next = state[key].filter((value) => value !== id);
-      if (next.length !== state[key].length) {
-        state[key] = next;
-        changed = true;
+      for (const key of threadKeys(state, ["projectless-thread-ids", "pinned-thread-ids"])) {
+        if (!Array.isArray(state[key])) continue;
+        const next = state[key].filter((value) => value !== id);
+        if (next.length !== state[key].length) {
+          state[key] = next;
+          changed = true;
+        }
       }
-    }
 
-    for (const key of threadKeys(state, ["thread-workspace-root-hints", "thread-projectless-output-directories"])) {
-      if (!state[key] || typeof state[key] !== "object" || Array.isArray(state[key])) continue;
-      if (Object.prototype.hasOwnProperty.call(state[key], id)) {
-        delete state[key][id];
-        changed = true;
+      for (const key of threadKeys(state, ["thread-workspace-root-hints", "thread-projectless-output-directories"])) {
+        if (!state[key] || typeof state[key] !== "object" || Array.isArray(state[key])) continue;
+        if (Object.prototype.hasOwnProperty.call(state[key], id)) {
+          delete state[key][id];
+          changed = true;
+        }
       }
-    }
 
-    if (!changed) return false;
-    writeJsonFileAtomicSync(globalStatePath, state, { space: 0 });
-    return true;
+      return changed ? JSON.stringify(state) : false;
+    });
   }
 
   async function mirrorCodexThreadRecordToDesktopHome(record) {
@@ -1157,10 +1146,15 @@ export function createCodexSidebarSync(deps = {}) {
     return approved ? withCodexSidebarLock(collect) : collect();
   }
 
-  function clearProjections(entry) {
-    if (entry.history) threadRelatedRows(path.join(entry.home, 'thread_history_1.sqlite'), entry.id, { history: true, remove: true });
+  function clearProjections(entry, remaining) {
+    if (entry.history) {
+      threadRelatedRows(path.join(entry.home, 'thread_history_1.sqlite'), entry.id, { history: true, remove: true });
+      if (remaining) remaining.history = 0;
+    }
     for (const [index, name] of auxiliaryStores.entries()) {
-      if (entry.auxiliary[index]) threadRelatedRows(path.join(entry.home, name), entry.id, { remove: true });
+      if (!entry.auxiliary[index]) continue;
+      threadRelatedRows(path.join(entry.home, name), entry.id, { remove: true });
+      if (remaining) remaining.auxiliary[index] = 0;
     }
   }
 
@@ -1168,10 +1162,10 @@ export function createCodexSidebarSync(deps = {}) {
     deleteCodexThreadRows(dbPath, threadId);
   }
 
-  async function deleteCodexThreadFromHome(threadId, codexHome, approved) {
+  async function deleteCodexThreadFromHome(threadId, codexHome, progress) {
     const id = String(threadId || "").trim();
     const paths = codexHomeResourcePaths(codexHome);
-    const result = {
+    const result = progress.result ??= {
       codexHome: paths.codexHome,
       title: "",
       dbChanged: false,
@@ -1183,17 +1177,31 @@ export function createCodexSidebarSync(deps = {}) {
 
     await withCodexSidebarLock(async () => {
       const snapshot = await threadFilesInHome(id, paths.codexHome);
-      if (approved) requireSamePlan(approved, snapshot);
-      result.desktopCatalogChanged = removeDesktopEntry(paths.codexHome, id, snapshot.desktop);
+      // A retry may remove only the exact remainder of the approved set.
+      // Never replace it with a fresh snapshot after partial failure.
+      const remaining = progress.remaining;
+      requireSamePlan(remaining, snapshot);
+      const catalogRemoved = removeDesktopEntry(paths.codexHome, id, snapshot.desktop);
+      if (catalogRemoved) result.desktopCatalogChanged = true;
+      remaining.desktop = null;
       if (snapshot.desktopHints) desktopHints(paths.codexHome, id, snapshot.desktopHints);
-      clearProjections(snapshot);
-      if (!snapshot.row && snapshot.related) threadRelatedRows(paths.stateDbPath, id, { remove: true });
+      remaining.desktopHints = null;
+      clearProjections(snapshot, remaining);
+      if (!snapshot.row && snapshot.related) {
+        threadRelatedRows(paths.stateDbPath, id, { remove: true });
+        remaining.related = 0;
+      }
       let record = null;
       if (fs.existsSync(paths.stateDbPath)) {
         record = sqliteQueryAll(paths.stateDbPath, "select * from threads where id = ? limit 1", [id])[0];
         if (record) {
+          requireSamePlan(remaining.revision, createHash("sha256").update(JSON.stringify(record)).digest("hex"));
           result.title = record.title || "";
           await deleteCodexThreadRowsFromDb(id, paths.stateDbPath);
+          remaining.row = false;
+          remaining.related = 0;
+          remaining.revision = null;
+          remaining.files = remaining.files.filter(([, identity]) => identity !== null);
           const afterDelete = sqliteQueryAll(paths.stateDbPath, "select id from threads where id = ? limit 1", [id])[0];
           if (afterDelete) throw new Error(`Thread delete did not remove local row from ${paths.stateDbPath}: ${id}`);
           result.dbChanged = true;
@@ -1206,23 +1214,27 @@ export function createCodexSidebarSync(deps = {}) {
         if (!st) continue;
         if (identity !== `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`) throw new Error('会话原件已改变，请重新预览。');
         fs.rmSync(safePath, { force: true });
+        remaining.files = remaining.files.filter(([file]) => file !== candidate);
         if (fs.existsSync(safePath)) throw new Error(`Rollout still exists after delete: ${safePath}`);
         result.rolloutDeleted = true;
         result.rolloutPaths.push(safePath);
       }
 
-      result.sessionIndexChanged = removeCodexSessionIndexEntry(id, paths.sessionIndexPath);
-      result.globalStateChanged = removeCodexGlobalStateThread(id, paths.globalStatePath);
+      result.sessionIndexChanged = removeCodexSessionIndexEntry(id, paths.sessionIndexPath) || result.sessionIndexChanged;
+      remaining.indexed = false;
+      result.globalStateChanged = removeCodexGlobalStateThread(id, paths.globalStatePath) || result.globalStateChanged;
+      remaining.hints = false;
     }, paths.codexHome, paths.sidebarLockPath);
 
     return result;
   }
 
   async function deleteCodexThreadFromHomeWithRetry(threadId, codexHome, approved) {
+    const progress = { remaining: structuredClone(approved) };
     let lastError = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        return await deleteCodexThreadFromHome(threadId, codexHome, approved);
+        return await deleteCodexThreadFromHome(threadId, codexHome, progress);
       } catch (error) {
         if (error?.code === "CODEX_FORK_PROTECTED" || error?.code === "DELETE_PLAN_CHANGED") throw error;
         lastError = error;

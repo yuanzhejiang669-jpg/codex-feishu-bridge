@@ -1,5 +1,11 @@
 # Codex Browser Control MCP
 
+## Local transport and recovery checks
+
+Run `npm run smoke` for transport, protocol and policy fixtures. Run `npm run e2e` with an installed browser and an isolated test profile. The local fixtures exercise navigation after a delayed redirect, capture of sensitive form values, fragmented messages and partial batch failure.
+
+Each batch step keeps its outcome. Tab creation waits for the requested navigation. The extension bridge verifies frame boundaries and connection ownership. CDP and Playwright launches share argument checks. Diagnostic traces suppress private field values. Follow the existing profile rules when interacting with an authenticated browser.
+
 Independent MCP server for controlling local Chrome or Edge through Chrome DevTools Protocol and an optional Chrome/Edge extension bridge.
 
 ## What It Provides

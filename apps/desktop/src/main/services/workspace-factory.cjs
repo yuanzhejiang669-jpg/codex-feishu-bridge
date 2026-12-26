@@ -1,7 +1,7 @@
 const { writeAtomicFile: atomicWrite } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 const { readManagedBots } = require("./bot-setup.cjs");
 const { normalizeReasoningEffort, resolveReasoningSelection } = require("./reasoning-effort.cjs");
 const { normalizeEngine } = require('./agent-engines.cjs');

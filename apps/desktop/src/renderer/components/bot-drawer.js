@@ -5,13 +5,19 @@ import { openConfirmModal } from "./confirm-modal.js";
 import { showToast } from "./toast.js";
 
 let previousFocus = null;
+// One open drawer owns the draft. Never capture passwords, account bindings
+// or auto-start, which have their own immediate save operations.
+const draftFields = ["cfg-label", "cfg-model", "cfg-reasoning", "cfg-provider", "cfg-perm-mode",
+  "cfg-feature-cron", "cfg-feature-card-buttons", "cfg-feature-doc-comments", "cfg-feature-bot-menu"];
+let draft = new Map();
+let drawerIdentity = "";
 let refreshCallback = null;
 let larkAuthBotName = "";
 let logRefreshTimer = null;
 const readinessCache = new Map();
 
 const logState = {
-  stream: "stdout",
+  stream: "main",
   lines: 200,
   loading: false,
   data: null,
@@ -111,6 +117,8 @@ export function isBotDrawerOpen() {
 
 export function openBotDrawer(botName, tab = "config", focusField = "") {
   if (!botName) return;
+  draft = new Map();
+  drawerIdentity = "";
   invalidateDrawerRead();
   readinessCache.clear();
   stopLogRefresh();
@@ -118,7 +126,7 @@ export function openBotDrawer(botName, tab = "config", focusField = "") {
   previousFocus = document.activeElement;
   logState.data = null;
   logState.error = "";
-  logState.stream = "stdout";
+  logState.stream = "main";
   logState.filterText = "";
   setState({
     activeDrawerBotName: botName,
@@ -133,6 +141,8 @@ export function openBotDrawer(botName, tab = "config", focusField = "") {
 }
 
 export function closeBotDrawer() {
+  draft = new Map();
+  drawerIdentity = "";
   invalidateDrawerRead();
   readinessCache.clear();
   logState.data = null;
@@ -193,7 +203,7 @@ async function loadLogs(botName) {
   const current = beginDrawerRead(botName, "logs");
   logState.loading = true;
   logState.error = "";
-  renderBotDrawer();
+  if (!refreshLogPane()) renderBotDrawer();
   try {
     const result = await api.readBotLogs({
       name: botName,
@@ -207,7 +217,35 @@ async function loadLogs(botName) {
     logState.error = formatIpcError(error);
   }
   logState.loading = false;
-  renderBotDrawer();
+  if (!refreshLogPane()) renderBotDrawer();
+}
+
+function refreshLogPane() {
+  const root = globalThis.document?.getElementById("drawer-panel-logs");
+  const box = root?.querySelector("#log-viewer-box");
+  if (!box) return false;
+  const refresh = root.querySelector("#btn-log-refresh");
+  refresh.disabled = logState.loading;
+  refresh.textContent = logState.loading ? "读取中..." : "刷新日志";
+  const warning = root.querySelector("#log-read-error");
+  warning.textContent = logState.error || "";
+  warning.classList.toggle("hidden", !logState.error);
+  const { data, filterText } = logState;
+  root.querySelector("#btn-log-copy").disabled = !data?.text;
+  root.querySelector("#log-read-meta").textContent = logDescription(data);
+  const atEnd = box.scrollHeight - box.clientHeight - box.scrollTop <= 2;
+  const offset = box.scrollTop;
+  const text = data ? formatFilteredLogText(data, filterText) : logState.loading ? "正在加载并脱敏日志..." : "";
+  if (box.textContent !== text) {
+    box.textContent = text;
+    box.scrollTop = atEnd ? box.scrollHeight : offset;
+  }
+  return true;
+}
+
+function logDescription(data) {
+  return data ? [data.filePath, data.updatedAt && "更新于 " + data.updatedAt, data.truncated && "已截断至末尾 256 KiB"]
+    .filter(Boolean).join(" · ") : "";
 }
 
 function renderPathRow(label, filePath, extraHint = "") {
@@ -549,6 +587,7 @@ function renderReadinessTab(bot) {
 function renderLogsTab(bot) {
   const engine = normalizeEngine(bot.engine);
   const streams = [
+    ["main", "桥接运行日志"],
     ["stdout", "标准输出 (stdout)"],
     ["stderr", "错误输出 (stderr)"],
     ...(engine === "antigravity" ? [["acp", "Antigravity ACP 日志"]] : []),
@@ -569,13 +608,9 @@ function renderLogsTab(bot) {
       <input class="input" id="log-filter-input" aria-label="筛选日志" value="${escapeHtml(logState.filterText || "")}" placeholder="筛选关键词或级别" />
       <label class="checkbox-row"><input type="checkbox" id="log-auto-refresh" ${logState.autoRefresh ? "checked" : ""} /><span>自动刷新 (3s)</span></label>
     </div>
-    ${logState.error ? `<div class="alert-row danger"><div class="alert-text">${escapeHtml(logState.error)}</div></div>` : ""}
-    ${data ? `
-      <div class="field-hint mono">
-        ${escapeHtml(data.filePath || "")} ${data.updatedAt ? `· 更新于 ${escapeHtml(data.updatedAt)}` : ""} ${data.truncated ? "· 已截断至末尾 256 KiB" : ""}
-      </div>
-        <pre class="log-box" id="log-viewer-box">${escapeHtml(formatFilteredLogText(data, logState.filterText))}</pre>
-    ` : `<pre class="log-box" id="log-viewer-box">${logState.loading ? "正在加载并脱敏日志..." : "点击“刷新日志”读取最近运行日志（自动脱敏密钥）。"}</pre>`}
+    <div id="log-read-error" class="alert-row danger ${logState.error ? "" : "hidden"}">${escapeHtml(logState.error || "")}</div>
+    <div class="field-hint mono" id="log-read-meta">${escapeHtml(logDescription(data))}</div>
+    <pre class="log-box" id="log-viewer-box">${data ? escapeHtml(formatFilteredLogText(data, logState.filterText)) : logState.loading ? "正在加载并脱敏日志..." : "点击“刷新日志”读取最近运行日志（自动脱敏密钥）。"}</pre>
   `;
 }
 
@@ -604,6 +639,20 @@ export function renderBotDrawer() {
     ? (runs > 0 ? `<span class="pill pill-busy"><span class="dot"></span>运行中 (${runs})</span>` : `<span class="pill pill-ok"><span class="dot"></span>在线 · 空闲</span>`)
     : `<span class="pill pill-neutral">离线</span>`;
   const tab = store.drawerTab || "config";
+  const identity = JSON.stringify([botName, engine, bot.profile, bot.workspace]);
+  if (identity !== drawerIdentity) {
+    draft = new Map();
+    drawerIdentity = identity;
+  }
+  const ownedDraft = draft;
+  const field = document.activeElement;
+  const focus = tab === "config" && draftFields.includes(field?.id) && backdrop.contains(field)
+    ? { id: field.id, start: field.selectionStart, end: field.selectionEnd } : null;
+  const previousTab = backdrop.querySelector("[data-dtab].active")?.dataset.dtab;
+  const scroll = previousTab === tab ? backdrop.querySelector(".drawer-body")?.scrollTop : 0;
+  const oldLog = tab === "logs" && backdrop.querySelector("#log-viewer-box");
+  const logScroll = oldLog && oldLog.scrollHeight - oldLog.clientHeight - oldLog.scrollTop > 2
+    ? oldLog.scrollTop : null;
   const filterHadFocus = document.activeElement?.id === "log-filter-input";
   const filterSelStart = filterHadFocus ? document.activeElement.selectionStart : null;
   const filterSelEnd = filterHadFocus ? document.activeElement.selectionEnd : null;
@@ -686,6 +735,28 @@ export function renderBotDrawer() {
   });
 
   // Config tab interactions
+  for (const id of draftFields) {
+    const control = backdrop.querySelector("#" + id);
+    if (!control || control.readOnly || control.type === "password") continue;
+    const checkbox = control.type === "checkbox";
+    const read = () => checkbox ? control.checked : control.value;
+    const initial = read();
+    const pending = ownedDraft.get(id);
+    if (pending) {
+      if (checkbox) control.checked = pending.value;
+      else if (!control.options || Array.from(control.options).some(o => !o.disabled && o.value === pending.value)) {
+        control.value = pending.value;
+      } else if (id === "cfg-reasoning") {
+        control.add(new Option(pending.value, pending.value, false, true));
+      }
+    }
+    const remember = () => {
+      if (read() === initial) ownedDraft.delete(id);
+      else ownedDraft.set(id, { value: read() });
+    };
+    control.addEventListener("input", remember);
+    control.addEventListener("change", remember);
+  }
   const autostartInput = backdrop.querySelector("#cfg-autostart");
   autostartInput?.addEventListener("change", async () => {
     autostartInput.disabled = true;
@@ -878,10 +949,12 @@ export function renderBotDrawer() {
   });
 
   const saveBtn = backdrop.querySelector("#btn-drawer-save");
+  if (ownedDraft.size) updateFeatureSummaryUi();
   backdrop.querySelector("#btn-lark-secret-save")?.addEventListener("click", async (event) => {
     const secretInput = backdrop.querySelector("#cfg-lark-secret");
     if (!secretInput?.value) return showToast("请输入飞书 App Secret。", "error");
-    event.currentTarget.disabled = true;
+    const button = event.currentTarget;
+    button.disabled = true;
     try {
       const res = await api.saveLarkSecret({ name: bot.name, appSecret: secretInput.value });
       secretInput.value = "";
@@ -893,7 +966,7 @@ export function renderBotDrawer() {
       showToast(msg, "ok");
       await refreshCallback?.({ force: false });
     } catch (error) { showToast(formatIpcError(error), "error"); }
-    finally { event.currentTarget.disabled = false; }
+    finally { button.disabled = false; }
   });
   backdrop.querySelector("#btn-lark-secret-clear")?.addEventListener("click", async () => {
     try {
@@ -950,7 +1023,9 @@ export function renderBotDrawer() {
     saveBtn.disabled = true;
     saveBtn.textContent = "处理中...";
     try {
+      const pending = new Map(ownedDraft);
       const res = await api.updateBotConfig(payload);
+      for (const [key, item] of pending) if (ownedDraft.get(key) === item) ownedDraft.delete(key);
       const statusMsg = res.applied === "restarted"
         ? "配置已保存并自动平滑重启 Bot。"
         : res.applied === "queued-idle-reload"
@@ -1172,6 +1247,15 @@ export function renderBotDrawer() {
     }
   });
 
+  if (focus && !store.drawerFocusField) {
+    const input = backdrop.querySelector("#" + focus.id);
+    input?.focus({ preventScroll: true });
+    if (input && focus.start != null) input.setSelectionRange(focus.start, focus.end);
+  }
+  const body = backdrop.querySelector(".drawer-body");
+  if (body && scroll) body.scrollTop = scroll;
+  const box = backdrop.querySelector("#log-viewer-box");
+  if (box) box.scrollTop = logScroll ?? box.scrollHeight;
   if (filterHadFocus && tab === "logs") {
     const filterEl = backdrop.querySelector("#log-filter-input");
     if (filterEl) {

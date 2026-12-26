@@ -518,8 +518,8 @@ export function splitCardMarkdownSegments(normalizedText, { maxTablesPerElement 
   let inFence = null;
 
   const flush = () => {
-    const joined = buffer.join("\n").trim();
-    if (joined) segments.push(joined);
+    const joined = buffer.join("\n");
+    if (joined.trim()) segments.push(joined);
     buffer = [];
     tableCount = 0;
   };
@@ -607,6 +607,16 @@ export function truncateCardText(text, max) {
   return `${sliced}${closer}\n\n...(已截断)`;
 }
 
+// Keep normal code blocks balanced, but never copy an unfinished fence
+// header into every chunk. Continuation markup must leave room for new text.
+function continuationFence(head, openFence, consumed, reserve) {
+  if (!openFence || !head.includes("\n") || openFence.markerLen + 1 > reserve) return null;
+  const marker = openFence.markerChar.repeat(openFence.markerLen);
+  const header = marker + openFence.info;
+  if (header.length + 1 > consumed / 2) return null;
+  return { closer: "\n" + marker, reopen: header + "\n" };
+}
+
 export function truncateWithOverflowByBytes(text, maxBytes, suffix = "\n\n...(当前卡片已达体积上限，剩余内容续发在下方)") {
   const value = String(text ?? "");
   const limit = Math.max(96, Number(maxBytes || 0));
@@ -614,6 +624,8 @@ export function truncateWithOverflowByBytes(text, maxBytes, suffix = "\n\n...(�
     return { text: value, overflow: "", truncated: false };
   }
 
+  // A very small card can fit the data or the continuation note, not both.
+  if (Buffer.byteLength(suffix, "utf8") > limit - 56) suffix = "";
   const suffixBytes = Buffer.byteLength(suffix, "utf8");
   const budget = Math.max(32, limit - suffixBytes - 24);
 
@@ -629,27 +641,25 @@ export function truncateWithOverflowByBytes(text, maxBytes, suffix = "\n\n...(�
     }
   }
 
-  let rawHead = sliceSafeUtf16(value, low);
+  const rawHead = sliceSafeUtf16(value, low);
   let cutIndex = rawHead.length;
   const lastNewline = rawHead.lastIndexOf("\n");
   if (lastNewline > rawHead.length * 0.6) {
-    cutIndex = lastNewline;
-    rawHead = value.slice(0, cutIndex);
+    cutIndex = lastNewline - Number(rawHead[lastNewline - 1] === "\r");
   }
 
   const buildSplit = (splitAt) => {
     const headSlice = sliceSafeUtf16(value, splitAt);
     const safeSplitAt = headSlice.length;
-    const headTrimmed = headSlice.trimEnd();
-    const openFence = fenceStateUpTo(headTrimmed.split(/\r?\n/));
+    const openFence = fenceStateUpTo(headSlice.split(/\r?\n/));
     const tailSlice = value.slice(safeSplitAt);
-    const rawTail = openFence
-      ? tailSlice.replace(/^(?:\r?\n)+/, "")
-      : tailSlice.trimStart();
-    const fenceLine = openFence ? openFence.markerChar.repeat(openFence.markerLen) : "";
-    const closer = openFence ? `\n${fenceLine}` : "";
-    const reopen = openFence && rawTail ? `${fenceLine}${openFence.info}\n` : "";
-    const head = `${headTrimmed}${closer}${suffix}`;
+    const fence = continuationFence(headSlice, openFence, safeSplitAt, 24);
+    const reopen = fence && Buffer.byteLength(fence.reopen) < Buffer.byteLength(headSlice)
+      ? fence.reopen : "";
+    // A reopened fence supplies exactly one newline. Keep additional blank
+    // lines and indentation, and leave an unformatted split byte-exact.
+    const rawTail = reopen ? tailSlice.replace(/^\r?\n/, "") : tailSlice;
+    const head = headSlice + (reopen ? fence.closer : "") + suffix;
     return { head, overflow: rawTail ? `${reopen}${rawTail}` : "", safeSplitAt };
   };
 
@@ -688,36 +698,33 @@ export function noteMd(content, options = {}) {
 }
 
 export function splitText(text, maxChars) {
-  const normalized = String(text || "").trim() || "(Codex 没有返回内容)";
-  const limit = Math.max(32, Number(maxChars || 6000));
-  if (normalized.length <= limit) return [normalized];
-
+  const raw = String(text ?? "");
+  const source = raw.trim() ? raw : "(Codex 没有返回内容)";
+  const limit = Math.max(32, Math.floor(Number(maxChars) || 6000));
+  const reserve = Math.min(16, Math.floor(limit * 0.25));
+  const budget = limit - reserve;
   const chunks = [];
-  let rest = normalized;
-  while (rest.length > limit) {
-    const reserve = Math.min(16, Math.floor(limit * 0.25));
-    const searchLimit = Math.max(16, limit - reserve);
-    let cut = rest.lastIndexOf("\n", searchLimit);
-    if (cut < searchLimit * 0.5) cut = searchLimit;
-
-    const headSlice = sliceSafeUtf16(rest, cut);
-    const safeCut = headSlice.length || Math.min(rest.length, cut);
-    let head = headSlice.trimEnd();
-    const openFence = fenceStateUpTo(head.split(/\r?\n/));
-    const tailRaw = rest.slice(safeCut);
-    let tail = openFence ? tailRaw.replace(/^(?:\r?\n)+/, "") : tailRaw.trimStart();
-
-    if (openFence && tail) {
-      const fenceLine = openFence.markerChar.repeat(openFence.markerLen);
-      const reopenLine = `${fenceLine}${openFence.info}`;
-      head = `${head}\n${fenceLine}`;
-      tail = `${reopenLine}\n${tail}`;
+  let offset = 0, prefix = "";
+  while (prefix.length + source.length - offset > limit) {
+    // Inspect one bounded window. Never rebuild the entire remaining
+    // response or feed continuation text back into the source cursor.
+    const window = prefix + source.slice(offset, offset + budget - prefix.length + 1);
+    const newline = window.lastIndexOf("\n", budget);
+    let cut = newline > prefix.length + 1 && newline >= budget / 2 ? newline : budget;
+    if (window[cut] === "\n" && window[cut - 1] === "\r") cut--;
+    const head = sliceSafeUtf16(window, cut);
+    const consumed = head.length - prefix.length;
+    // continuationFence only admits prefixes of at most half a window.
+    offset += consumed;
+    const fence = continuationFence(head, fenceStateUpTo(head.split(/\r?\n/)), head.length, reserve);
+    prefix = fence?.reopen || "";
+    if (prefix) {
+      if (source.startsWith("\r\n", offset)) offset += 2;
+      else if (source[offset] === "\n") offset++;
     }
-
-    chunks.push(head);
-    rest = tail;
+    chunks.push(head + (fence?.closer || ""));
   }
-  if (rest) chunks.push(rest);
+  if (offset < source.length) chunks.push(prefix + source.slice(offset));
   return chunks;
 }
 

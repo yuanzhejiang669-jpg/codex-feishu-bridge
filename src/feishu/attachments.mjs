@@ -2,9 +2,9 @@ import fs from "node:fs";
 import { createDownloadLimiter } from "../attachments/download-limiter.mjs";
 import path from "node:path";
 import { parseCommand as parseCommandInput } from "../commands/parser.mjs";
-import { decodeXmlAttribute, isStructuredPost, messageParts, parseMessageContentJson, xmlAttribute } from "./message-content.mjs";
+import { cliMessageContent, decodeXmlAttribute, isStructuredPost, messageParts, parseMessageContentJson, xmlAttribute } from "./message-content.mjs";
 import { messageIdOf, messageTypeOf } from "./events.mjs";
-import { extractCardContent } from "./card-content.mjs";
+import { extractCardContent, ownerCardLimits } from "./card-content.mjs";
 import { formatRecentHistory } from "../codex/prompt.mjs";
 import { parseJsonLoose } from "../utils/json.mjs";
 import { attachmentName, reserveDownloadPath, checkedDownload, addDetectedSuffix, recordDownload } from "../attachments/download-path.mjs";
@@ -133,7 +133,9 @@ export function createAttachmentManager(deps = {}) {
       return {
         ...event,
         chat_id: msg.chat_id || event.chat_id,
-        content: retain ? event.content : msg.body?.content ?? msg.content ?? event.content,
+        content: retain ? event.content : msg.body?.content ??
+          (typeof msg.content === "string" && /^\s*[\[{]/.test(msg.content) ? cliMessageContent(msg.content, type) : msg.content) ?? event.content,
+        mentions: retain ? event.mentions : msg.mentions ?? (edited ? [] : event.mentions),
         message_type: type,
         sender_id: msg.sender?.id || event.sender_id,
         sender_union_id: msg.sender?.union_id || event.sender_union_id || event.event?.sender?.sender_id?.union_id || "",
@@ -616,7 +618,7 @@ export function createAttachmentManager(deps = {}) {
     // revalidates and supplies the original local files immediately before use.
     if (event.synthetic && event.retryRunMessageId) return [];
     if (messageTypeOf(event) === "interactive") {
-      const keys = event.cardImageKeys || extractCardContent(event.content, ownerUpload(event) ? { maxImages: Infinity } : undefined).imageKeys || [];
+      const keys = event.cardImageKeys || extractCardContent(event.content, ownerUpload(event) ? ownerCardLimits : undefined).imageKeys || [];
       return downloadImageAttachments(event, { keys });
     }
     const sharedLimiter = createEventLimiter();
@@ -769,6 +771,7 @@ export function createAttachmentManager(deps = {}) {
   const parseCommand = (content, event) => parseCommandInput(content, {
     extractText: value => userTextFromContent(value, event?.message_type || event?.msg_type),
     engine: CONFIG.engine, group: event?.chat_type === "group",
+    mentions: event?.mentions, botOpenId: event?.bot_open_id || CONFIG.botOpenId,
   });
 
   function attachmentPromptBlock(attachments, modes, nativePaths) {

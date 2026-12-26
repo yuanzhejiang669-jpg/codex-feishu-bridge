@@ -1,4 +1,5 @@
-import { idempotencyKey, markdownElements, noteMd, sliceSafeUtf16, truncateCardTextByBytes } from "./primitives.mjs";
+import { randomBytes } from "node:crypto";
+import { escapeInlineMarkdown, idempotencyKey, markdownElements, noteMd, sliceSafeUtf16, truncateCardTextByBytes } from "./primitives.mjs";
 import { ambiguousWrite } from "../write-outcome.mjs";
 import { RUN_BUTTON_MARKER } from "./run-card-buttons.mjs";
 
@@ -7,7 +8,35 @@ const MAX_SELECT_OPTIONS = 100;
 const VALID_CHAT_TYPES = new Set(["p2p", "group"]);
 export const DELETE_CONFIRM_ARG_PATTERN = /^[0-9,\-\s]{1,64}$/;
 export const SWITCH_SESSION_ARG_PATTERN = /^[1-9]\d*$/;
-export const MODEL_ID_ARG_PATTERN = /^[A-Za-z0-9._:@\/-]{1,128}$/;
+export const MODEL_ID_ARG_PATTERN = /^(?!-)[A-Za-z0-9._:@\/+\[\]-]{1,128}$/;
+export const MODEL_CHOICE_TOKEN = /^~m\.[a-f0-9]{24}$/;
+// Keep form values short. The opaque choices belong to one bridge process,
+// chat and session, and cannot be used as model IDs after they expire.
+export function createModelChoices(context, now = Date.now) {
+  const choices = new Map();
+  function prune() {
+    const cutoff = now() - 30 * 60_000;
+    for (const [token, entry] of choices) {
+      if (entry.at > cutoff) break;
+      choices.delete(token);
+    }
+  }
+  return {
+    encode(chat, id) {
+      if (/^(?!-)[A-Za-z0-9._:@\/-]{1,128}$/.test(id)) return id;
+      prune();
+      const token = "~m." + randomBytes(12).toString("hex");
+      choices.set(token, { chat, context: context(chat), id, at: now() });
+      return token;
+    },
+    resolve(chat, token) {
+      prune();
+      const entry = choices.get(token);
+      return entry?.chat === chat && context(chat) === entry.context ? entry.id : "";
+    },
+    clear: () => choices.clear(),
+  };
+}
 export const PROVIDER_ID_ARG_PATTERN = /^[A-Za-z0-9._:@\/+-]{1,160}$/;
 export const EFFORT_ARG_VALUES = Object.freeze([
   "none",
@@ -340,41 +369,24 @@ function normalizeEffortList(values = []) {
   return [...new Set([...EFFORT_ARG_VALUES, ...present])].filter(effort => present.has(effort));
 }
 
-function normalizeModelOptions(models = [], currentModel = "") {
+function normalizeModelOptions(models = [], active = "", encode) {
   const seen = new Set();
   const options = [];
-  const active = String(currentModel || "").trim();
-
-  const pushEntry = (raw) => {
-    const id = String(typeof raw === "string" ? raw : (raw?.id || raw?.model || "")).trim();
-    if (!id || !MODEL_ID_ARG_PATTERN.test(id) || seen.has(id)) return;
+  for (const raw of Array.isArray(models) ? models : []) {
+    const id = String(typeof raw === "string" ? raw : (raw?.id || raw?.model || ""));
+    if (!id || /^-|[\s\x00-\x1f\x7f]/u.test(id) || seen.has(id)) continue;
+    if (!encode && !MODEL_ID_ARG_PATTERN.test(id)) continue;
     seen.add(id);
-    const isCurrent = Boolean(raw?.current || (active && id === active));
-    const efforts = Array.isArray(raw?.efforts) ? normalizeEffortList(raw.efforts) : [];
+    const current = Boolean(active ? id === active : raw?.current);
+    if (options.length >= MAX_SELECT_OPTIONS && !current) continue;
     const name = typeof raw === "object" && raw?.label && raw.label !== id ? String(raw.label).trim() : "";
-    const parts = [id];
-    if (isCurrent) parts.push("(当前)");
-    if (name && name.toLowerCase() !== id.toLowerCase()) parts.push(`· ${name}`);
-    options.push({
-      id,
-      current: isCurrent,
-      efforts,
-      label: clipOptionText(parts.join(" "), 48),
-    });
-  };
-
-  for (const item of Array.isArray(models) ? models : []) {
-    pushEntry(item);
-    if (options.length >= MAX_SELECT_OPTIONS) break;
-  }
-  if (active && MODEL_ID_ARG_PATTERN.test(active) && !seen.has(active)) {
-    options.unshift({
-      id: active,
-      current: true,
-      efforts: [],
-      label: clipOptionText(`${active} (当前)`, 48),
-    });
-    if (options.length > MAX_SELECT_OPTIONS) options.length = MAX_SELECT_OPTIONS;
+    const label = [id, current && "(当前)", name && name.toLowerCase() !== id.toLowerCase() && "· " + name];
+    const choice = { id, value: encode ? encode(id) : id, current, efforts: normalizeEffortList(raw?.efforts),
+      label: clipOptionText(label.filter(Boolean).join(" "), 48) };
+    if (current && options.length >= MAX_SELECT_OPTIONS) {
+      options.pop();
+      options.unshift(choice);
+    } else options.push(choice);
   }
   return options;
 }
@@ -453,6 +465,7 @@ function collapsiblePanelElement(title, markdown, { expanded = false } = {}) {
 
 // Interactive Card JSON 2.0 for /model, /model list, /model refresh, /effort across all 3 engines.
 export function buildModelControlCard({
+  encodeModel,
   markdownText,
   models = [],
   currentModel = "",
@@ -474,17 +487,20 @@ export function buildModelControlCard({
 
   const activeModel = String(currentModel || "").trim();
   const activeEffort = String(currentEffort || "").trim().toLowerCase();
-  const allModels = normalizeModelOptions(models, activeModel);
+  const allModels = normalizeModelOptions(models, activeModel, encodeModel);
+  const missing = activeModel && !allModels.some(item => item.id === activeModel);
   const quickEfforts = normalizeEffortList(efforts);
   const formEfforts = normalizeEffortList([
     ...quickEfforts,
-    activeEffort,
+    missing ? "" : activeEffort,
     ...allModels.flatMap((m) => m.efforts || []),
   ]);
-  if (!allModels.length && !formEfforts.length) return null;
+  if (!allModels.length && !formEfforts.length && !missing) return null;
 
   const base = baseValue({ chatId: safeChatId, chatType: safeChatType, runMessageId: sourceMessageId || `model_${Date.now()}` });
   const mdElements = markdownElements(text);
+  if (missing) mdElements.push(noteMd("已配置 " + escapeInlineMarkdown(activeModel) +
+    (allModels.length ? "，本次目录未列出" : "，本次未获得可选型号") + "，可用性未确认。未更改选择。"));
   const panelEl = collapsiblePanelElement(collapsibleTitle, collapsibleMarkdown, { expanded: collapsibleExpanded });
   const cleanUsage = String(usageNote || "").trim();
   const submitName = safeChatType === "group" ? FORM_SUBMIT_NAMES.model_group : FORM_SUBMIT_NAMES.model_p2p;
@@ -508,11 +524,11 @@ export function buildModelControlCard({
         placeholder: { tag: "plain_text", content: `选择模型（共 ${modelOpts.length} 个）` },
         options: modelOpts.map((item) => ({
           text: { tag: "plain_text", content: item.label },
-          value: item.id,
+          value: item.value,
         })),
       };
       if (activeModel && modelOpts.some((item) => item.id === activeModel)) {
-        modelSelect.initial_option = activeModel;
+        modelSelect.initial_option = modelOpts.find(item => item.id === activeModel).value;
       }
       formElements.push(modelSelect);
     }
@@ -557,7 +573,7 @@ export function buildModelControlCard({
       form_action_type: "submit",
     });
 
-    elements.push({
+    if (modelOpts.length || formEfforts.length) elements.push({
       tag: "form",
       name: "cfb_model_form",
       direction: "vertical",

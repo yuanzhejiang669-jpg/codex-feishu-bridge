@@ -22,6 +22,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'scripts\bridge-health.ps1')
 $watchOptions = $PSBoundParameters
 
 function Get-SafeInstanceName([string]$RawName) {
@@ -94,7 +95,8 @@ function Rotate-WatchdogLog {
 function Test-WatchdogCommandMatchesInstance {
   param([string]$CommandLine)
   if (-not $CommandLine) { return $false }
-  if ($CommandLine -notlike "*watch-codex-feishu-bridge.ps1*") { return $false }
+  $entry = [regex]::Escape((Join-Path $PSScriptRoot 'watch-codex-feishu-bridge.ps1'))
+  if ($CommandLine -notmatch ('(?i)\s-File\s+(?:"' + $entry + '"|' + $entry + ')(?:\s|$)')) { return $false }
   if (-not $safeName) {
     return $CommandLine -notmatch "(?i)\s-Name\s+"
   }
@@ -136,8 +138,11 @@ function Stop-StaleWatchdogProcesses {
     if ($ageSeconds -lt $WatchdogTimeoutSeconds) { continue }
 
     try {
-      & taskkill.exe /PID $processId /T /F | Out-Null
-      Write-WatchdogLog "stopped stale watchdog tree pid=$processId age=$([int]$ageSeconds)s"
+      # Stop only the verified, stale watchdog. Its descendants may include a live Bot.
+      $watcher = Get-Process -Id $processId -ErrorAction Stop
+      if ([Math]::Abs(($watcher.StartTime - $startedAt).TotalMilliseconds) -gt 1) { continue }
+      $watcher.Kill()
+      Write-WatchdogLog "stopped stale watchdog pid=$processId age=$([int]$ageSeconds)s"
     } catch {
       Write-WatchdogLog "failed to stop stale watchdog pid=${processId}: $($_.Exception.Message)"
     }
@@ -145,46 +150,17 @@ function Stop-StaleWatchdogProcesses {
 }
 
 function Get-BridgeProcess {
-  if (-not (Test-Path -LiteralPath $pidFile)) { return $null }
-  $pidText = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue).Trim()
-  if ($pidText -notmatch '^\d+$') { return $null }
-  $process = Get-Process -Id ([int]$pidText) -ErrorAction SilentlyContinue
-  if (-not $process) { return $null }
-  $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$pidText" -ErrorAction SilentlyContinue).CommandLine
-  if ($cmd) {
-    if ($cmd -notlike "*codex-feishu-bridge*") { return $null }
-  } elseif ($process.ProcessName -notlike "node*") {
-    return $null
-  } else {
-    Write-WatchdogLog "bridge command line unavailable; trusting live node pid=$pidText"
-  }
-  return $process
-}
-
-function Get-ActiveRunCount {
-  if (-not (Test-Path -LiteralPath $activeRunsFile)) { return 0 }
-
-  try {
-    $state = Get-Content -LiteralPath $activeRunsFile -Raw -ErrorAction Stop | ConvertFrom-Json
-  } catch {
-    Write-WatchdogLog "active run check failed: $($_.Exception.Message)"
-    return 0
-  }
-
-  if (-not $state) { return 0 }
-  $runs = $state.runs
-  if (-not $runs) { return 0 }
-
-  if ($runs -is [System.Collections.IDictionary]) {
-    return @($runs.Keys).Count
-  }
-
-  return @($runs.PSObject.Properties | Where-Object { $null -ne $_.Value }).Count
+  $identity = Get-BridgeHealthIdentity -StateDir $stateDir -Root $PSScriptRoot
+  if ($identity.status -eq "unknown") { throw "Bridge identity is unknown. No restart attempted." }
+  if ($identity.status -ne "alive") { return $null }
+  return [pscustomobject]@{ Id = $identity.pid }
 }
 
 function Get-LarkCliCommand {
   $npmLarkExe = Join-Path $env:APPDATA "npm\node_modules\@larksuite\cli\bin\lark-cli.exe"
   if (Test-Path -LiteralPath $npmLarkExe) { return $npmLarkExe }
+  $native = Get-Command "lark-cli.exe" -ErrorAction SilentlyContinue
+  if ($native) { return $native.Source }
   $cmd = Get-Command "lark-cli.cmd" -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
   $npmLark = Join-Path $env:APPDATA "npm\lark-cli.cmd"
@@ -192,51 +168,68 @@ function Get-LarkCliCommand {
   return $null
 }
 
-function ConvertTo-CmdArgument {
-  param([string]$Value)
-  return '"' + ($Value -replace '"', '""') + '"'
-}
-
 function ConvertTo-ProcessArgument {
-  param([string]$Value)
-  if ($Value -notmatch '[\s"]') { return $Value }
-  return '"' + ($Value -replace '\\', '\\' -replace '"', '\"') + '"'
+  param([AllowEmptyString()][string]$Value)
+  if ($Value -and $Value -notmatch '[\s"]') { return $Value }
+  # Windows argv quotes escape backslashes only before quotes or the closing delimiter.
+  return '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
 }
 
 function Invoke-ProcessWithTimeout {
   param(
     [string]$FilePath,
     [string[]]$Arguments,
-    [int]$TimeoutMs = 15000
+    [int]$TimeoutMs = 15000,
+    [switch]$ExitOnly
   )
-
   $psi = New-Object System.Diagnostics.ProcessStartInfo
+  if ($FilePath -match '\.(cmd|bat)$') {
+    # Keep PowerShell source constant. Pass script path and each argument separately.
+    if (@($Arguments | Where-Object { $_ -match '[&|<>()^%!"\r\n]' }).Count -gt 0) {
+      throw 'Cannot represent this argument in a Windows batch wrapper. Use lark-cli.exe.'
+    }
+    $psi.EnvironmentVariables['CFB_STATUS_FILE'] = $FilePath
+    $psi.EnvironmentVariables['CFB_STATUS_ARGS'] = ConvertTo-Json -InputObject @($Arguments) -Compress
+    $payload = '$ErrorActionPreference="Stop"; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $a=@($env:CFB_STATUS_ARGS|ConvertFrom-Json); & $env:CFB_STATUS_FILE @a; exit $LASTEXITCODE'
+    $FilePath = Join-Path $PSHOME 'powershell.exe'
+    if (-not (Test-Path -LiteralPath $FilePath)) { $FilePath = Join-Path $PSHOME 'pwsh.exe' }
+    $Arguments = @('-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload)))
+  }
   $psi.FileName = $FilePath
   $psi.Arguments = (($Arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join " ")
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
-
+  $psi.RedirectStandardOutput = -not $ExitOnly
+  $psi.RedirectStandardError = -not $ExitOnly
+  if (-not $ExitOnly) {
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+  }
   $process = New-Object System.Diagnostics.Process
   $process.StartInfo = $psi
-  [void]$process.Start()
-  if (-not $process.WaitForExit($TimeoutMs)) {
-    try { $process.Kill() } catch {}
-    try { [void]$process.WaitForExit(5000) } catch {}
-    return @{
-      ExitCode = -1
-      Stdout = ""
-      Stderr = ""
-      TimedOut = $true
+  $result = @{ ExitCode = -1; Stdout = ""; Stderr = ""; TimedOut = $true }
+  try {
+    [void]$process.Start()
+    if (-not $ExitOnly) {
+      $stdout = $process.StandardOutput.ReadToEndAsync()
+      $stderr = $process.StandardError.ReadToEndAsync()
     }
-  }
-  return @{
-    ExitCode = $process.ExitCode
-    Stdout = $process.StandardOutput.ReadToEnd()
-    Stderr = $process.StandardError.ReadToEnd()
-    TimedOut = $false
-  }
+    if (-not $process.WaitForExit($TimeoutMs)) {
+      if (-not $ExitOnly) {
+        try { $process.Kill() } catch {}
+        try { [void]$process.WaitForExit(1000) } catch {}
+      }
+      return $result
+    }
+    if (-not $ExitOnly) {
+      if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 1000)) { return $result }
+      $result.Stdout = $stdout.Result
+      $result.Stderr = $stderr.Result
+    }
+    $result.TimedOut = $false
+    $result.ExitCode = $process.ExitCode
+    return $result
+  } finally { $process.Dispose() }
 }
 
 function Get-ExpectedEventKeys {
@@ -256,7 +249,7 @@ function Get-ExpectedEventKeys {
 function Test-LarkConsumer {
   $larkCli = Get-LarkCliCommand
   if (-not $larkCli) {
-    return @{ Ok = $false; Reason = "lark-cli not found" }
+    return @{ Ok = $false; Unknown = $true; Reason = "lark-cli not found" }
   }
 
   $statusArgs = @()
@@ -266,34 +259,24 @@ function Test-LarkConsumer {
   $statusArgs += @("event", "status")
   $statusArgs += @("--current", "--json")
 
-  $processFile = $larkCli
-  $processArgs = $statusArgs
-  if ($larkCli -match '\.(cmd|bat)$') {
-    $cmdLine = (ConvertTo-CmdArgument $larkCli) + " " + (($statusArgs | ForEach-Object { ConvertTo-CmdArgument $_ }) -join " ")
-    $processFile = "cmd.exe"
-    $processArgs = @("/d", "/s", "/c", $cmdLine)
-  }
-  $result = Invoke-ProcessWithTimeout -FilePath $processFile -Arguments ([string[]]$processArgs) -TimeoutMs 15000
-  if ($result.TimedOut) {
-    return @{ Ok = $false; Reason = "lark-cli status timed out" }
-  }
-  $stdout = [string]$result.Stdout
-  $stderr = [string]$result.Stderr
-  $outputText = $stdout
-
   try {
-    $status = $outputText | ConvertFrom-Json
+    $result = Invoke-ProcessWithTimeout -FilePath $larkCli -Arguments $statusArgs -TimeoutMs 15000
+    if ($result.TimedOut) { return @{ Ok = $false; Unknown = $true; Reason = "lark-cli status timed out" } }
+    if ($result.ExitCode -ne 0) { return @{ Ok = $false; Unknown = $true; Reason = "lark-cli status exited $($result.ExitCode)" } }
+    $status = $result.Stdout | ConvertFrom-Json -ErrorAction Stop
+    if ($status.apps -isnot [array]) { throw "unexpected status" }
   } catch {
-    if ($result.ExitCode -ne 0) {
-      return @{ Ok = $false; Reason = "lark-cli status failed: $($stdout.Trim()) $($stderr.Trim())".Trim() }
-    }
-    return @{ Ok = $false; Reason = "lark-cli status returned invalid json" }
+    return @{ Ok = $false; Unknown = $true; Reason = "lark-cli status unavailable or invalid" }
   }
 
   $runningKeys = @{}
   foreach ($app in @($status.apps)) {
+    if ($app.running -isnot [bool] -or ($app.running -and $app.consumers -isnot [array])) {
+      return @{ Ok = $false; Unknown = $true; Reason = "unknown app status" }
+    }
     if (-not $app.running) { continue }
     foreach ($consumer in @($app.consumers)) {
+      if (-not $consumer.event_key) { return @{ Ok = $false; Unknown = $true; Reason = "unknown consumer status" } }
       if ($consumer.event_key) {
         $runningKeys[[string]$consumer.event_key] = $consumer.pid
       }
@@ -353,6 +336,16 @@ function Restart-Bridge {
     return
   }
 
+  $current = Get-BridgeProcess
+  if ($null -ne $current -and ($null -eq $bridge -or $current.Id -ne $bridge.Id)) {
+    Write-WatchdogLog "restart deferred; bridge changed during probe"
+    return
+  }
+  $count = Get-ActiveRunCount -Path $activeRunsFile -AllowMissing:($null -eq $current)
+  if ($count -lt 0 -or ($current -and $count -gt 0)) {
+    Write-WatchdogLog "restart deferred; activity unknown or busy ($count)"
+    return
+  }
   Write-WatchdogLog "restart begin; reason=$Reason"
   Set-Content -LiteralPath $lastRestartFile -Value (Get-Date).ToString("o") -Encoding UTF8
 
@@ -365,11 +358,13 @@ function Restart-Bridge {
       $StopScript
     )
     if ($safeName) { $stopArgs += @("-Name", $safeName) }
-    & powershell.exe @stopArgs | ForEach-Object {
-      Write-WatchdogLog "stop: $_"
+    if ($current) {
+      $stop = Invoke-ProcessWithTimeout -FilePath "powershell.exe" -Arguments $stopArgs -TimeoutMs 60000 -ExitOnly
+      if ($stop.TimedOut -or $stop.ExitCode -ne 0) { throw "stop not confirmed" }
     }
   } catch {
     Write-WatchdogLog "stop failed: $($_.Exception.Message)"
+    throw
   }
 
   Start-Sleep -Seconds 2
@@ -394,9 +389,9 @@ function Restart-Bridge {
     if ($DesktopCodexHome.Trim()) { $startArgs += @("-DesktopCodexHome", $DesktopCodexHome.Trim()) }
     if ($DisableMcp) { $startArgs += "-DisableMcp" }
     elseif ($EnableMcp) { $startArgs += "-EnableMcp" }
-    & powershell.exe @startArgs | ForEach-Object {
-      Write-WatchdogLog "start: $_"
-    }
+    $start = Invoke-ProcessWithTimeout -FilePath "powershell.exe" -Arguments $startArgs -TimeoutMs 60000 -ExitOnly
+    if ($start.TimedOut) { Write-WatchdogLog "launcher has not exited; checking actual health" }
+    elseif ($start.ExitCode -ne 0) { throw "launcher exited $($start.ExitCode)" }
   } catch {
     Write-WatchdogLog "start failed: $($_.Exception.Message)"
     throw
@@ -431,8 +426,8 @@ try {
   }
 
   if (-not $consumer.Ok) {
-    $activeRunCount = Get-ActiveRunCount
-    if ($activeRunCount -gt 0) {
+    $activeRunCount = Get-ActiveRunCount -Path $activeRunsFile
+    if ($consumer.Unknown -or $activeRunCount -ne 0) {
       Write-WatchdogLog "restart deferred; activeRuns=$activeRunCount; reason=lark consumer unhealthy: $($consumer.Reason)"
       exit 0
     }

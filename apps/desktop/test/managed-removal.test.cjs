@@ -121,3 +121,24 @@ test("T-015: protects shared antigravityHome and deletes it only when explicitly
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("P1-11 rejects directory overlap, case aliases and changes after preview before deleting files", async (t) => {
+  for (const mode of ["child", "parent", "late", ...(process.platform === "win32" ? ["case"] : [])]) {
+    const value = fixture();
+    t.after(() => fs.rmSync(value.root, { force: true, recursive: true }));
+    const first = path.join(value.workspaceRoot, "one");
+    const file = path.join(value.dataRoot, "managed-bots", "two", "bot.json");
+    function move() {
+      const bot = JSON.parse(fs.readFileSync(file, "utf8"));
+      bot.workspace = mode === "case" ? first.toUpperCase() :
+        mode === "parent" ? value.workspaceRoot : path.join(first, "sub");
+      fs.writeFileSync(file, JSON.stringify(bot));
+    }
+    if (mode !== "late") move();
+    let called = 0;
+    await assert.rejects(applyManagedRemoval({ kind: "bot", id: "one", deleteWorkspaces: true },
+      { ...value, removeProfile: async () => { called++; move(); } }), /重叠|共用/);
+    assert.equal(called, Number(mode === "late"));
+    assert.equal(fs.readFileSync(path.join(first, "user.txt"), "utf8"), "keep");
+  }
+});

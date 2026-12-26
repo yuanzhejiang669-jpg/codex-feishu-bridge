@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -254,12 +255,32 @@ export function formatAdbError(error, context = "") {
   return context ? `${context}: ${raw}` : raw;
 }
 
-function escapeAdbInputAscii(text) {
-  // adb shell input text expects %s for spaces and shell-escaped specials
-  return String(text)
-    .replace(/\\/g, "\\\\")
-    .replace(/ /g, "%s")
-    .replace(/(["'`$&|;<>()\[\]{}*?#!~])/g, "\\$1");
+// execFile protects host argv. Android's adb shell joins the remote argv with spaces.
+// Keep the device-side command structure by separately quoting nontrivial words.
+export function encodeRemoteWord(value) {
+  const word = String(value);
+  if (word.includes("\0")) throw new Error("ADB 参数含 NUL，无法无损传递。");
+  return /^[A-Za-z0-9_+.,:/@%=-]+$/.test(word) ? word : "'" + word.replaceAll("'", "'\\''") + "'";
+}
+
+function adbArgv(args) {
+  if (args[0] !== "-s" || !["shell", "exec-out"].includes(args[2])) return args;
+  return [...args.slice(0, 3), ...args.slice(3).map(encodeRemoteWord)];
+}
+
+function errorForCommand(args, error) {
+  if (args[0] === "pair" || args.includes("text") || args.includes("ADB_INPUT_B64") || args.includes("-d")) {
+    return new Error("ADB 未确认接收输入，已隐藏包含私密参数的错误详情。");
+  }
+  return new Error(formatAdbError(error));
+}
+
+export function validatedLink(url) {
+  const value = String(url).trim();
+  if (!/^(?:mailto:|tel:|[a-z][a-z0-9+.-]*:\/\/)/i.test(value) || /[\0\r\n]/.test(value)) {
+    throw new Error("无效的 URL / DeepLink");
+  }
+  return value;
 }
 
 export function isPurePrintableAscii(text) {
@@ -362,18 +383,18 @@ export function createAdbClient(options = {}) {
   async function runAdb(args, opts = {}) {
     const adbPath = requireAdbPath();
     try {
-      return await execText(adbPath, args, opts);
+      return await execText(adbPath, adbArgv(args), opts);
     } catch (error) {
-      throw new Error(formatAdbError(error));
+      throw errorForCommand(args, error);
     }
   }
 
   async function runAdbBuffer(args, opts = {}) {
     const adbPath = requireAdbPath();
     try {
-      return await execBuffer(adbPath, args, opts);
+      return await execBuffer(adbPath, adbArgv(args), opts);
     } catch (error) {
-      throw new Error(formatAdbError(error));
+      throw errorForCommand(args, error);
     }
   }
 
@@ -705,10 +726,14 @@ export function createAdbClient(options = {}) {
     } catch {
       // Fallback below
     }
-    const remotePath = "/sdcard/codex_android_ui_dump.xml";
-    await runAdb(["-s", serial, "shell", "uiautomator", "dump", remotePath], { timeout: 15_000 });
-    const { stdout } = await runAdb(["-s", serial, "exec-out", "cat", remotePath], { timeout: 10_000 });
-    await runAdb(["-s", serial, "shell", "rm", "-f", remotePath], { timeout: 5_000 }).catch(() => {});
+    const remotePath = `/data/local/tmp/codex_android_ui_${randomUUID()}.xml`;
+    let stdout;
+    try {
+      await runAdb(["-s", serial, "shell", "uiautomator", "dump", remotePath], { timeout: 15_000 });
+      ({ stdout } = await runAdb(["-s", serial, "exec-out", "cat", remotePath], { timeout: 10_000 }));
+    } finally {
+      await runAdb(["-s", serial, "shell", "rm", "-f", remotePath], { timeout: 5_000 }).catch(() => {});
+    }
     const idx = stdout.indexOf("<hierarchy");
     if (idx < 0) {
       throw new Error("uiautomator 无法获取当前界面的控件树（可能正处于锁屏、视频播放或 FLAG_SECURE 安全页面）。");
@@ -770,28 +795,35 @@ export function createAdbClient(options = {}) {
 
   async function inputText(serial, text, { clearFirst = false, pressEnter = false } = {}) {
     const value = String(text ?? "");
+    if (value.includes("\0") || (value.isWellFormed && !value.isWellFormed())) {
+      throw new Error("文本无法无损传递，未清除原输入。");
+    }
     if (clearFirst) {
       await clearFocusedInput(serial, 32);
     }
     let method = "adb_input_text";
     if (value.length > 0) {
       if (isPurePrintableAscii(value)) {
-        await runAdb(["-s", serial, "shell", "input", "text", escapeAdbInputAscii(value)], { timeout: 12_000 });
+        // The native input command translates %s into a space. A literal %s must span two inputs.
+        for (const part of value.split(/(?<=%)(?=s)/)) {
+          await runAdb(["-s", serial, "shell", "input", "text", part.replaceAll(" ", "%s")], { timeout: 12_000 });
+        }
       } else {
         // Unicode / Chinese input path: prefer ADBKeyboard broadcast if installed
         const imeList = await runAdb(["-s", serial, "shell", "ime", "list", "-s"], { timeout: 6_000 }).catch(() => ({ stdout: "" }));
         const hasAdbKeyboard = /com\.android\.adbkeyboard\/\.AdbIME/i.test(imeList.stdout);
         if (hasAdbKeyboard) {
           const prevIme = (await runAdb(["-s", serial, "shell", "settings", "get", "secure", "default_input_method"], { timeout: 5_000 }).catch(() => ({ stdout: "" }))).stdout.trim();
-          const needSwitch = prevIme && !/adbkeyboard/i.test(prevIme);
+          if (!prevIme || prevIme === "null") throw new Error("无法确认原输入法，未切换。");
+          const needSwitch = !/^com\.android\.adbkeyboard\//i.test(prevIme);
           if (needSwitch) {
-            await runAdb(["-s", serial, "shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"], { timeout: 5_000 }).catch(() => {});
+            await runAdb(["-s", serial, "shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"], { timeout: 5_000 });
           }
           const b64 = Buffer.from(value, "utf8").toString("base64");
           try {
-            await runAdb(["-s", serial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64], { timeout: 10_000 });
+            await runAdb(["-s", serial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "-p", "com.android.adbkeyboard", "--es", "msg", b64], { timeout: 10_000 });
           } finally {
-            if (needSwitch) await runAdb(["-s", serial, "shell", "ime", "set", prevIme], { timeout: 5_000 }).catch(() => {});
+            if (needSwitch) await runAdb(["-s", serial, "shell", "ime", "set", prevIme], { timeout: 5_000 }).catch(() => { throw new Error("输入法恢复未确认，请检查手机输入法。"); });
           }
           method = "adb_keyboard_b64";
         } else {
@@ -818,13 +850,18 @@ export function createAdbClient(options = {}) {
     return { method, length: value.length, pressed_enter: Boolean(pressEnter) };
   }
 
-  async function openApp(serial, { app = "", activity = "", url = "" }) {
+  async function resolveLink(serial, url) {
+    const { stdout } = await runAdb(["-s", serial, "shell", "cmd", "package", "resolve-activity", "--brief",
+      "-a", "android.intent.action.VIEW", "-d", validatedLink(url)], { timeout: 8_000 });
+    const match = /^([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\/([A-Za-z0-9_.$-]+)$/m.exec(stdout.trim());
+    return match ? { package_name: match[1], activity: match[2] } : null;
+  }
+
+  async function openApp(serial, { app = "", activity = "", url = "", resolvedTarget = null }) {
     if (url) {
-      const cleanUrl = String(url).trim();
-      if (!/^https?:\/\/|^mailto:|^tel:|^[a-z][a-z0-9+.-]*:\/\//i.test(cleanUrl)) {
-        throw new Error(`无效的 URL / DeepLink：${cleanUrl}`);
-      }
-      await runAdb(["-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", cleanUrl], { timeout: 12_000 });
+      const cleanUrl = validatedLink(url);
+      await runAdb(["-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", cleanUrl,
+        ...(resolvedTarget ? ["-p", resolvedTarget.package_name] : [])], { timeout: 12_000 });
       return { launched: cleanUrl, mode: "url" };
     }
     const pkg = resolveAppAlias(app);
@@ -877,6 +914,7 @@ export function createAdbClient(options = {}) {
     keyEvent,
     clearFocusedInput,
     inputText,
+    resolveLink,
     openApp,
     listPackages,
   };

@@ -97,3 +97,21 @@ test("rolls back stopped Bots when launching an installer fails", async () => {
     service.stop();
   }
 });
+
+test("P2-15 retain the acknowledged artifact after a failed check and revalidate active tasks", async t => {
+  const updater = fakeUpdater();
+  updater.checkForUpdates = async () => {
+    updater.emit("checking-for-update");
+    updater.emit("error", Error("offline"));
+    throw Error("offline");
+  };
+  const service = createUpdaterService({ supported: true, updater, currentVersion: "0.2.0", checkDelayMs: 60000,
+    inspectBots: async () => [{ name: "active", online: true, activeRunCount: 1 }], prepareInstall: assert.fail });
+  service.start(); t.after(() => service.stop());
+  updater.emit("update-downloaded", { version: "0.3.0" });
+  const state = await service.check();
+  assert.equal(state.status, "downloaded");
+  assert.equal(state.latestVersion, "0.3.0");
+  assert.match(state.lastCheckError, /offline/);
+  assert.equal((await service.install()).status, "blocked");
+});

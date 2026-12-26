@@ -35,10 +35,11 @@ $launcher = Join-Path $PSScriptRoot 'launch-installed-client.ps1'
 $runtimeRoot = Join-Path $DataRoot 'runtime-localappdata\CodexFeishuBridge\instances'
 
 function Get-UpgradeSnapshot {
-    $json = & $node $inspector $DataRoot
+    $json = if ($CheckOnly) { & $node $inspector $DataRoot --coverage-only } else { & $node $inspector $DataRoot }
     if ($LASTEXITCODE -ne 0 -or -not $json) { throw 'Cannot verify runtime state. Upgrade blocked.' }
     $snapshot = $json | ConvertFrom-Json
-    if (-not $snapshot.bots -or $null -eq $snapshot.active) { throw 'Incomplete runtime snapshot' }
+    if ($snapshot.bots -isnot [array] -or $null -eq $snapshot.active) { throw 'Incomplete runtime snapshot' }
+    if (-not $CheckOnly -and -not $snapshot.bots.Count) { throw 'Cannot verify restart without online Bots' }
     return $snapshot
 }
 
@@ -325,5 +326,6 @@ if ($desktopProcessHandle.HasExited -or $confirmed.pid -ne $desktopMain.pid -or 
     desktopLaunch = 'explorer'
     recoveryMode = 'restart-after-client-upgrade'
     stableSeconds = [int]((Get-Date) - $stableSince).TotalSeconds
+    onlineVerification = 'verified-restart'
     managedBots = $botRows
 } | ConvertTo-Json -Depth 4

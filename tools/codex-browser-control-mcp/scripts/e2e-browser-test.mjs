@@ -1,4 +1,7 @@
 import { createServer } from "node:net";
+import { createServer as serve } from "node:http";
+import { readFile } from "node:fs/promises";
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
@@ -77,6 +80,27 @@ const browserPort = await freePort();
 const extensionPort = await freePort();
 const rpc = startRpc(extensionPort);
 let stopped = false;
+let started = false;
+let visits = 0;
+const newTargetAttempts = [];
+const slow = serve((req, res) => {
+  if (req.url.startsWith("/json/new?")) {
+    newTargetAttempts.push(req.method);
+    return res.destroy();
+  }
+  if (req.url === "/start") {
+    visits++;
+    res.writeHead(302, { location: "/target" }); res.end(); return;
+  }
+  if (req.url !== "/target") { res.writeHead(204); res.end(); return; }
+  setTimeout(() => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end("<title>Delayed target</title><body><p>ready-document</p>" +
+      "<input id='plain' value='visible-fact'><input type='password' id='pass' value='synthetic-pwd-41'>" +
+      "<textarea name='apiKey'>synthetic-key-23</textarea></body>");
+  }, 350);
+});
+await new Promise(resolve => slow.listen(0, "127.0.0.1", resolve));
 
 try {
   await rpc.request("initialize", {
@@ -85,13 +109,60 @@ try {
     clientInfo: { name: "browser-e2e-test", version: "0.1.0" },
   });
 
-  await rpc.tool("browser_start", {
+  const launch = await rpc.tool("browser_start", {
     port: browserPort,
     headless: true,
     url: "about:blank",
     timeoutMs: 20000,
   });
 
+  started = launch.started === true;
+  if (!started) throw Error("Test requires its own browser process");
+  const delayedURL = `http://127.0.0.1:${slow.address().port}/start`;
+  const delayed = await rpc.tool("browser_open", { port: browserPort, url: delayedURL, timeoutMs: 9000 });
+  assert.equal(delayed.title, "Delayed target");
+  assert.equal(new URL(delayed.url).pathname, "/target");
+  assert.equal(visits, 1);
+  const params = { port: browserPort, tabId: delayed.tabId };
+  // A missing target receipt is ambiguous. Retrying with another verb might create a duplicate tab.
+  await assert.rejects(rpc.tool("browser_open", { port: slow.address().port, url: delayedURL }));
+  assert.deepEqual(newTargetAttempts, ["PUT"]);
+
+  // Keep successes in order even when a CDP evaluation fails in the middle.
+  const commands = ["20 + 1", "throw Error('deliberate fixture failure')", "20 + 3"].map(expression => ({
+    method: "Runtime.evaluate", params: { expression, returnByValue: true },
+  }));
+  for (const stopOnError of [true, false]) {
+    const result = await rpc.request("tools/call", { name: "browser_generic_command",
+      arguments: { ...params, command: { cmd: "batch", commands, stopOnError } } });
+    assert.equal(result.isError, true);
+    const steps = JSON.parse(result.content[0].text).result;
+    assert.deepEqual(steps.map(step => step.ok), stopOnError ? [true, false] : [true, false, true]);
+    assert.equal(steps[0].result.result.value, 21);
+    assert.match(steps[1].error, /deliberate fixture failure/);
+    if (!stopOnError) assert.equal(steps[2].result.result.value, 23);
+  }
+  const nav2 = await rpc.tool("browser_open", { ...params, newTab: false, url: delayedURL });
+  assert.equal(nav2.title, "Delayed target");
+  assert.equal(visits, 2);
+  const blank = await rpc.tool("browser_open", { port: browserPort, url: "about:blank" });
+  assert.equal(blank.url, "about:blank");
+  for (const [tool, extra] of [
+    ["browser_snapshot", {}], ["browser_scan", { engine: "simple" }], ["browser_scan", {}],
+    ["browser_locator_find", { selector: "#pass" }],
+  ]) {
+    const data = JSON.stringify(await rpc.tool(tool, { ...params, ...extra }));
+    assert.ok(!data.includes("synthetic-pwd-41") && !data.includes("synthetic-key-23"), tool + " exposed a private value");
+    if (tool !== "browser_locator_find") assert.ok(data.includes("ready-document"), tool + " lost the page");
+  }
+  await rpc.tool("browser_trace_start", {});
+  await rpc.tool("browser_type", { ...params, selector: "#pass", value: "synthetic-typed-443", clear: true });
+  const live = await rpc.tool("browser_eval", { ...params, script: "({ custom: document.querySelector('#pass').value })" });
+  assert.ok(JSON.stringify(live).includes("synthetic-typed-443"));
+  const trace = await rpc.tool("browser_trace_stop", { export: true });
+  const recording = await readFile(trace.exported, "utf8");
+  assert.ok(!recording.includes("synthetic-typed-443"));
+  assert.ok(!recording.includes("document.querySelector"));
   const html = [
     "<!doctype html>",
     "<title>Codex Browser E2E</title>",
@@ -166,7 +237,9 @@ try {
   stopped = true;
   console.log(`OK: browser e2e passed on port ${browserPort}; screenshot=${screenshot.path}`);
 } finally {
-  if (!stopped) {
+  slow.close();
+  slow.closeAllConnections();
+  if (started && !stopped) {
     await rpc.tool("browser_stop", { port: browserPort, timeoutMs: 3000 }).catch(() => {});
   }
   rpc.child.kill();

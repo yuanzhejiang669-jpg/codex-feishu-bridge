@@ -3,8 +3,43 @@ from __future__ import annotations
 import math
 import re
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Callable
+
+
+class WorkflowCancelled(TimeoutError):
+    """The workflow deadline passed. Never begin another side effect."""
+
+
+_context = threading.local()
+
+
+def workflow_checkpoint() -> None:
+    state = getattr(_context, 'state', None)
+    if state is not None and (state[0].is_set() or time.monotonic() >= state[1]):
+        raise WorkflowCancelled('workflow step was cancelled')
+
+
+def workflow_sleep(seconds: float) -> None:
+    state = getattr(_context, 'state', None)
+    if state is None:
+        time.sleep(seconds)
+        return
+    workflow_checkpoint()
+    state[0].wait(max(0.0, min(seconds, state[1] - time.monotonic())))
+    workflow_checkpoint()
+
+
+def _dispatch_step(dispatch, action, arguments, cancelled, deadline):
+    _context.state = (cancelled, deadline)
+    try:
+        workflow_checkpoint()
+        result = dispatch(action, arguments)
+        workflow_checkpoint()
+        return result
+    finally:
+        del _context.state
 
 
 MAX_WORKFLOW_STEPS = 50
@@ -127,14 +162,27 @@ def execute_workflow(
         step_started = time.monotonic()
         end = min(deadline, step_started + step_limit)
         executor = ThreadPoolExecutor(max_workers=1)
+        cancelled = threading.Event()
+        future = None
         try:
-            future = executor.submit(dispatch, action, arguments) if time.monotonic() < end else None
+            future = executor.submit(_dispatch_step, dispatch, action, arguments, cancelled, end) if time.monotonic() < end else None
             if future is None or not wait([future], timeout=max(0, end - time.monotonic())).done:
-                timed_out = True
-                scope = 'workflow' if end == deadline else 'step'
-                result = {'ok': False, 'code': 'TIMEOUT', 'error': f'{scope} timeout at step {index} ({action})'}
-            else:
-                result = future.result()
+                raise WorkflowCancelled()
+            result = future.result()
+        except WorkflowCancelled:
+            cancelled.set()
+            timed_out = True
+            scope = 'workflow' if end == deadline else 'step'
+            if future is not None:
+                future.cancel()
+                wait([future], timeout=0.1)
+            stopped = future is None or future.done()
+            result = {
+                'ok': False, 'code': 'TIMEOUT', 'error': f'{scope} timeout at step {index} ({action})',
+                'stop_confirmed': stopped,
+                'outcome': 'not_started' if future is None or future.cancelled() else 'unconfirmed',
+                'retry_safe': future is None or future.cancelled(),
+            }
         except Exception as exc:
             result = {'ok': False, 'code': 'TOOL_ERROR', 'error': str(exc)}
         finally:

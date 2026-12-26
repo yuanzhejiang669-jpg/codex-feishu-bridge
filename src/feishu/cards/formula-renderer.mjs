@@ -881,6 +881,8 @@ function formulaOpenerAt(text, index) {
 
 function templateDollarAt(text, index) {
   if (text[index] !== "$") return false;
+  const tail = text.slice(index + 1);
+  if (/^env:\w+/i.test(tail) || /^[A-Z]{2,}[A-Z0-9_]*(?=[\\/:;])/u.test(tail)) return true;
   const match = text.slice(index).match(/^\$\{([A-Za-z_][A-Za-z0-9_.:-]*)\}/);
   if (!match) return false;
   const name = match[1];
@@ -901,6 +903,7 @@ function stripLatexTextCommands(latex) {
 
 function currencyDollarAt(text, index) {
   const tail = text.slice(index + 1);
+  if (/^\d[\d.,]*(?:\s*[\/:+~至–—-]\s*)\$\d/u.test(tail)) return true;
   if (/^\d+(?:[.,]\d+)?\s*[-–—]\s*\$\d+(?:[.,]\d+)?/.test(tail)) return true;
   const amount = tail.match(/^\d+(?:[.,]\d+)?/);
   if (!amount) return false;
@@ -1003,6 +1006,7 @@ function validFormulaCandidate(text, start, end, latex, display) {
   }
   const previous = text[start - 1] || "";
   const next = text[end] || "";
+  if (!display && text[start] === "$" && /[\w{]/.test(next) && /[/:;,\\+–—-]$/.test(body)) return false;
   if (!display && /\d/.test(previous) && /\d/.test(body[0] || "")) return false;
   if (!display && /\d/.test(body.at(-1) || "") && /\d/.test(next)) return false;
   return true;

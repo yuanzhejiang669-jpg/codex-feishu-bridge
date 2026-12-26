@@ -83,7 +83,9 @@ test("a large owner upload survives unchanged; empty and partial downloads never
   const { manager, protocol } = fixture(t);
   const files = await manager.downloadAllAttachments(event("om_large", "large.bin"));
   assert.equal(files[0].sizeBytes, 55 * 1024 * 1024);
-  assert.ok(protocol.inputItems({ attachments: files }, raw)[0].text.includes(files[0].path));
+  const sent = protocol.inputItems({ attachments: files }, raw);
+  assert.equal(sent[0].text, raw);
+  assert.ok(sent[1].text.includes(files[0].path));
   for (const name of ["bad", "empty"]) {
     const e = event("om_" + name, name);
     assert.deepEqual(await manager.downloadAllAttachments(e), []);
@@ -99,18 +101,21 @@ test("0.179 localImage supplies the path once and preserves original positions o
     const opts = await codexAudioOptions(client, "example", files);
     for (const items of [protocol.inputItems({ attachments: files }, raw, opts),
       protocol.steerParams("t", "r", { attachments: files }, raw, opts).input]) {
-      assert.deepEqual(items[1], { type: "localImage", path: first.path });
-      assert.ok(!items[0].text.includes(first.path));
-      if (files.length === 1) assert.equal(items[0].text, raw);
-      else {
-        assert.ok(items[0].text.includes(other.path));
-        assert.match(items[0].text, /2\. second\.pdf/);
+      assert.deepEqual(items.at(-1), { type: "localImage", path: first.path });
+      assert.equal(items[0].text, raw);
+      assert.equal(items.length, files.length + 1);
+      assert.ok(items.filter(b => b.type === "text").every(b => !b.text.includes(first.path)));
+      if (files.length > 1) {
+        assert.ok(items[1].text.includes(other.path));
+        assert.match(items[1].text, /2\. second\.pdf/);
       }
     }
   }
   assert.deepEqual(protocol.inputItems({ attachments: [first] }, "", { version: "0.179.0" }),
     [{ type: "localImage", path: first.path }]);
-  assert.ok(protocol.inputItems({ attachments: [first] }, raw, {})[0].text.includes(first.path));
+  const unknown = protocol.inputItems({ attachments: [first] }, raw, {});
+  assert.equal(unknown[0].text, raw);
+  assert.ok(unknown[1].text.includes(first.path));
 });
 
 test("Claude inline content carries a single editable path without repeating names or bytes", t => {
@@ -202,7 +207,7 @@ test("Claude expands a verified UTF-16LE BOM reference without injecting the bod
   assert.deepEqual(fs.readFileSync(f.path), buf);
 });
 
-test("agy 1.6.3 inline bounds cover all media, preserve order and leave other versions to the CLI", t => {
+for (const version of ["1.6.3", "1.6.4"]) test(`agy ${version} inline bounds cover all media, preserve order and leave other versions to the CLI`, t => {
   const { add } = fixture(t);
   const build = (size, name, header) => {
     const file = add(name, header, "om_bound_" + size);
@@ -213,7 +218,7 @@ test("agy 1.6.3 inline bounds cover all media, preserve order and leave other ve
   const wav = build((10 << 20) + 1, "录音.wav", "RIFF....WAVE");
   const photo = build((20 << 20) + 1, "图.png", image);
   const movie = build(10 << 20, "短片.mp4", Buffer.from("\0\0\0\x18ftypisom"));
-  const options = acpAttachmentOptions({ runtime: { agentInfo: { version: "1.6.3" }, agentCapabilities: { promptCapabilities: caps } } });
+  const options = acpAttachmentOptions({ runtime: { agentInfo: { version }, agentCapabilities: { promptCapabilities: caps } } });
   let notice;
   const body = antigravityContent(raw, [paper, wav, photo, movie], { ...options, onAttachments: s => { notice = s; } });
   assert.deepEqual(body.map(x => x.type), ["text", "resource", "resource_link", "resource_link", "resource", "text"]);
@@ -226,13 +231,13 @@ test("agy 1.6.3 inline bounds cover all media, preserve order and leave other ve
   assert.equal(antigravityContent(raw, [photo], { ...options, version: "future" })[1].type, "image");
 });
 
-test("H84-13 agy 1.6.3 preserves editable addresses for inline uploads once without changing slash input", t => {
+for (const version of ["1.6.3", "1.6.4"]) test(`H84-13 agy ${version} preserves editable addresses for inline uploads once without changing slash input`, t => {
   const { add } = fixture(t);
   const photo = add("图片 #1.png", image, "om_acp_photo", "image");
   const paper = add("论文.pdf", pdf("", "PRIVATE_ACP_SENTINEL"), "om_acp_pdf");
   const other = add("日程.xlsx", workbook("PRIVATE_ACP_CELL"), "om_acp_link");
   const command = "/goal " + raw;
-  const options = acpAttachmentOptions({ runtime: { agentInfo: { version: "1.6.3" }, agentCapabilities: { promptCapabilities: caps } } });
+  const options = acpAttachmentOptions({ runtime: { agentInfo: { version }, agentCapabilities: { promptCapabilities: caps } } });
   const result = antigravityContent(command, [photo, other, { ...photo }, paper], options);
   assert.deepEqual(result.map(x => x.type), ["text", "image", "resource_link", "resource", "text"]);
   assert.equal(result[0].text, command);

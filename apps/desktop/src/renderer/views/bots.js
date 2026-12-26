@@ -61,6 +61,18 @@ async function restartSelected(names, force, actions) {
   }
 }
 
+function restartLabel(value) {
+  if (!value) return "";
+  return "正在执行 Bot 重启：" + (value.message || (value.completed || 0) + "/" + (value.total || 0));
+}
+
+export function renderRestartProgress(value) {
+  const band = document.getElementById("bot-restart-progress");
+  if (!band) return;
+  band.classList.toggle("hidden", !value);
+  band.textContent = restartLabel(value);
+}
+
 export function renderBotsView(container, actions = {}) {
   if (!container) return;
   const state = store.desktopState;
@@ -133,9 +145,7 @@ export function renderBotsView(container, actions = {}) {
         </div>
       ` : ""}
 
-      ${store.restartProgress ? `
-        <div class="loading-band">正在执行 Bot 重启：${escapeHtml(store.restartProgress.message || `${store.restartProgress.completed || 0}/${store.restartProgress.total || 0}`)}</div>
-      ` : ""}
+      <div id="bot-restart-progress" role="status" class="loading-band ${store.restartProgress ? "" : "hidden"}">${escapeHtml(restartLabel(store.restartProgress))}</div>
 
       ${allBots.length === 0 ? `
         <div class="empty-state" id="bots-table">

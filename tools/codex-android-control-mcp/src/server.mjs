@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import { APP_ALIASES, createAdbClient, resolveAppAlias } from "./adb-client.mjs";
 import { evaluateActionGuard, inspectSensitiveContext, normalizeGuardMode } from "./guard.mjs";
 import { AndroidSnapshotCache, extractCompactElements } from "./ui-parser.mjs";
+import { createActionCheck } from "./action-context.mjs";
 import { runAndroidWorkflow } from "./workflow.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -140,7 +141,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         ref: { type: "string", description: "Element ref from android_snapshot, e.g. e12." },
-        snapshot_id: { type: "string", description: "Snapshot id (defaults to latest snapshot for the device)." },
+        snapshot_id: { type: "string", description: "Snapshot id. Required when the ref has changed meaning on this device." },
         device_id: { type: "string" },
         action: {
           type: "string",
@@ -215,6 +216,8 @@ export const TOOLS = [
       type: "object",
       properties: {
         key: { type: "string" },
+        confirm_sensitive: { type: "boolean" },
+        confirm_reason: { type: "string" },
         device_id: { type: "string" },
       },
       required: ["key"],
@@ -315,6 +318,7 @@ export function createAndroidMcpRuntime(options = {}) {
   const adb = options.adbClient || createAdbClient(options.adbOptions || {});
   const cache = options.snapshotCache || new AndroidSnapshotCache(30);
   const guardMode = normalizeGuardMode(options.guardMode);
+  const checkAction = createActionCheck(adb, guardMode);
 
   async function dispatch(name, args = {}) {
     switch (name) {
@@ -492,28 +496,21 @@ export function createAndroidMcpRuntime(options = {}) {
       }
 
       case "android_act": {
-        const snap = cache.get(args.snapshot_id, args.device_id);
+        const requested = args.snapshot_id && !args.device_id ? "" : await adb.resolveSerial(args.device_id);
+        const snap = cache.get(args.snapshot_id, requested);
         if (!snap) {
           if (args.snapshot_id) throw new Error("快照已过期或不属于当前设备，请重新调用 android_snapshot。");
           throw new Error("未找到可用的手机快照，请先调用 android_snapshot 获取界面元素 [e1..eN]。");
         }
-        const element = snap.by_ref.get(String(args.ref || "").trim());
+        const ref = String(args.ref || "").trim();
+        if (!args.snapshot_id && snap.reused?.has(ref)) throw new Error("控件编号已改变，请指定最新 snapshot_id。");
+        const element = snap.by_ref.get(ref);
         if (!element) {
           throw new Error(`快照 ${snap.snapshot_id} 中不存在元素 ${args.ref}，请重新调用 android_snapshot。`);
         }
-        const serial = args.device_id ? await adb.resolveSerial(args.device_id) : snap.device_id;
-        const fg = await adb.getForegroundInfo(serial).catch(() => ({ package_name: snap.package_name, activity: snap.activity }));
+        const serial = requested || await adb.resolveSerial(snap.device_id);
         const action = String(args.action || "tap").toLowerCase();
-        const guard = evaluateActionGuard({
-          action,
-          packageName: fg.package_name || snap.package_name,
-          activity: fg.activity || snap.activity,
-          targetElement: element,
-          inputText: args.text || "",
-          confirmSensitive: args.confirm_sensitive === true,
-          confirmReason: args.confirm_reason || "",
-          guardMode,
-        });
+        const guard = await checkAction(serial, action, args, { snapshot: snap, element });
         if (!guard.allowed) {
           return { ok: false, ...guard, device_id: serial, ref: element.ref, element_name: element.name };
         }
@@ -530,6 +527,8 @@ export function createAndroidMcpRuntime(options = {}) {
         } else if (action === "input" || action === "clear_and_input") {
           await adb.tap(serial, cx, cy);
           await sleep(220);
+          const focused = await checkAction(serial, "type", args, { snapshot: snap, expected: element, focus: true });
+          if (!focused.allowed) return { ok: false, ...focused, device_id: serial, tapped: true };
           const typeRes = await adb.inputText(serial, args.text ?? "", {
             clearFirst: action === "clear_and_input",
             pressEnter: args.press_enter === true,
@@ -561,18 +560,9 @@ export function createAndroidMcpRuntime(options = {}) {
 
       case "android_tap": {
         const serial = await adb.resolveSerial(args.device_id);
-        const fg = await adb.getForegroundInfo(serial).catch(() => ({ package_name: "", activity: "" }));
-        const hitElement = cache.findElementAtPoint(serial, Number(args.x), Number(args.y));
         const action = String(args.action || "tap").toLowerCase();
-        const guard = evaluateActionGuard({
-          action,
-          packageName: fg.package_name,
-          activity: fg.activity,
-          targetElement: hitElement,
-          confirmSensitive: args.confirm_sensitive === true,
-          confirmReason: args.confirm_reason || "",
-          guardMode,
-        });
+        if (!["tap", "long_press", "double_tap"].includes(action)) throw new Error("未知点击类型。");
+        const guard = await checkAction(serial, action, args, { point: [args.x, args.y] });
         if (!guard.allowed) {
           return { ok: false, ...guard, device_id: serial, x: args.x, y: args.y };
         }
@@ -590,17 +580,6 @@ export function createAndroidMcpRuntime(options = {}) {
 
       case "android_swipe": {
         const serial = await adb.resolveSerial(args.device_id);
-        const fg = await adb.getForegroundInfo(serial).catch(() => ({ package_name: "", activity: "" }));
-        const guard = evaluateActionGuard({
-          action: "swipe",
-          packageName: fg.package_name,
-          activity: fg.activity,
-          confirmSensitive: args.confirm_sensitive === true,
-          confirmReason: args.confirm_reason || "",
-          guardMode,
-        });
-        if (!guard.allowed) return { ok: false, ...guard, device_id: serial };
-
         let { x1, y1, x2, y2 } = args;
         if (args.direction) {
           const { width, height } = await adb.getScreenSize(serial);
@@ -616,27 +595,17 @@ export function createAndroidMcpRuntime(options = {}) {
           else if (dir === "left") { x1 = cx - dx; y1 = cy; x2 = cx + dx; y2 = cy; }
           else throw new Error(`不支持的滑动方向：${args.direction}`);
         }
-        if ([x1, y1, x2, y2].some((v) => v === undefined || v === null || Number.isNaN(Number(v)))) {
+        if ([x1, y1, x2, y2].some((v) => v === undefined || v === null || !Number.isFinite(Number(v)))) {
           throw new Error("请提供 direction 或完整坐标 (x1, y1, x2, y2)");
         }
+        const guard = await checkAction(serial, "swipe", args, { point: [Number(x1), Number(y1)] });
+        if (!guard.allowed) return { ok: false, ...guard, device_id: serial };
         return { ok: true, device_id: serial, ...(await adb.swipe(serial, x1, y1, x2, y2, args.duration_ms || 300)) };
       }
 
       case "android_type": {
         const serial = await adb.resolveSerial(args.device_id);
-        const fg = await adb.getForegroundInfo(serial).catch(() => ({ package_name: "", activity: "" }));
-        const latestSnap = cache.get("", serial);
-        const focusedEl = latestSnap?.elements?.find((el) => el.focused) || null;
-        const guard = evaluateActionGuard({
-          action: "type",
-          packageName: fg.package_name,
-          activity: fg.activity,
-          targetElement: focusedEl,
-          inputText: args.text || "",
-          confirmSensitive: args.confirm_sensitive === true,
-          confirmReason: args.confirm_reason || "",
-          guardMode,
-        });
+        const guard = await checkAction(serial, "type", args, { focus: true });
         if (!guard.allowed) return { ok: false, ...guard, device_id: serial };
         const res = await adb.inputText(serial, args.text ?? "", {
           clearFirst: args.clear_first === true,
@@ -647,22 +616,28 @@ export function createAndroidMcpRuntime(options = {}) {
 
       case "android_key": {
         const serial = await adb.resolveSerial(args.device_id);
+        const guard = await checkAction(serial, "key", args, { focus: true });
+        if (!guard.allowed) return { ok: false, ...guard, device_id: serial };
         return { ok: true, device_id: serial, ...(await adb.keyEvent(serial, args.key)) };
       }
 
       case "android_open_app": {
         const serial = await adb.resolveSerial(args.device_id);
-        const resolvedPkg = args.app ? resolveAppAlias(args.app) : "";
+        const resolution = args.url ? await adb.resolveLink(serial, args.url) : null;
+        if (args.url && !resolution?.package_name) {
+          return { ok: false, blocked: true, device_id: serial, reason: "无法核实链接将交给哪个应用。请明确目标应用。" };
+        }
+        const resolvedPkg = resolution?.package_name || (args.app ? resolveAppAlias(args.app) : "");
         const guard = evaluateActionGuard({
           action: "open_app",
           targetPackage: resolvedPkg,
-          activity: args.activity || "",
+          activity: resolution?.activity || args.activity || "",
           confirmSensitive: args.confirm_sensitive === true,
           confirmReason: args.confirm_reason || "",
           guardMode,
         });
         if (!guard.allowed) return { ok: false, ...guard, device_id: serial, target_package: resolvedPkg };
-        return { ok: true, device_id: serial, ...(await adb.openApp(serial, { app: args.app, activity: args.activity, url: args.url })) };
+        return { ok: true, device_id: serial, ...(await adb.openApp(serial, { app: args.app, activity: args.activity, url: args.url, resolvedTarget: resolution })) };
       }
 
       case "android_wait_for": {
@@ -678,13 +653,21 @@ export function createAndroidMcpRuntime(options = {}) {
         }
         const deadline = Date.now() + timeoutMs;
         let attempts = 0;
+        let unknown = false;
         while (Date.now() <= deadline) {
           attempts += 1;
           const [fg, xml] = await Promise.all([
             adb.getForegroundInfo(serial).catch(() => ({ package_name: "", activity: "" })),
-            adb.dumpUiXml(serial).catch(() => ""),
+            textNeedle || idNeedle ? adb.dumpUiXml(serial).catch(() => "") : "",
           ]);
-          const parsed = xml ? extractCompactElements(xml, { maxElements: 160 }) : { elements: [], package_name: "" };
+          const needsTree = Boolean(textNeedle || idNeedle);
+          const valid = /<hierarchy\b[^>]*>[\s\S]*?<node\b[\s\S]*?<\/hierarchy>/.test(xml);
+          const parsed = valid ? extractCompactElements(xml, { forGuard: true }) : { elements: [], package_name: "" };
+          unknown = (needsTree && !valid) || Boolean(pkgNeedle && !fg.package_name && !parsed.package_name);
+          if (unknown) {
+            await sleep(Math.max(0, Math.min(intervalMs, deadline - Date.now())));
+            continue;
+          }
           const curPkg = (fg.package_name || parsed.package_name || "").toLowerCase();
           let matchedElement = null;
           let matched = true;
@@ -710,15 +693,16 @@ export function createAndroidMcpRuntime(options = {}) {
               element: matchedElement,
             };
           }
-          await sleep(intervalMs);
+          await sleep(Math.max(0, Math.min(intervalMs, deadline - Date.now())));
         }
         return {
           ok: false,
           device_id: serial,
+          observation: unknown ? "unknown" : "not_matched",
           matched: false,
           state: wantState,
           attempts,
-          error: `等待超时（${timeoutMs}ms）：未满足 ${wantState} 条件`,
+          error: unknown ? "读取当前界面失败，无法确认目标可见性。" : `等待超时（${timeoutMs}ms）：未满足 ${wantState} 条件`,
         };
       }
 

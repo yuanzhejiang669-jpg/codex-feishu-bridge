@@ -2,7 +2,8 @@ param(
   [string]$HostName = "127.0.0.1",
   [int]$DefaultPort = 8788,
   [int]$ApiDeepSeekPort = 8789,
-  [int]$StartupWaitSeconds = 20
+  [int]$StartupWaitSeconds = 20,
+  [switch]$ApplyLegacyReasoningPatch
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,16 +79,41 @@ function Update-Mimo2CodexFileIfNeeded {
     return
   }
 
-  $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
-  $original = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
-  $normalized = $original -replace "`r`n", "`n"
-  $updated = & $Patch $normalized
-  if ($updated -eq $normalized) {
+  $raw = [IO.File]::ReadAllBytes($Path)
+  $bom = $raw.Length -ge 3 -and $raw[0] -eq 239 -and $raw[1] -eq 187 -and $raw[2] -eq 191
+  $encoding = [Text.UTF8Encoding]::new($bom, $true)
+  $original = $encoding.GetString($raw).TrimStart([char]0xFEFF)
+  $eol = if ($original.Contains("`r`n")) { "`r`n" } else { "`n" }
+  $normalized = $original.Replace("`r`n", "`n")
+  if ($eol.Length -eq 2 -and $original -cne $normalized.Replace("`n", $eol)) {
+    Write-ProxyLog "mimo2codex patch skipped mixed line endings: $Path"
     return
   }
-
-  [System.IO.File]::WriteAllText($Path, $updated, $utf8NoBom)
+  $updated = & $Patch $normalized
+  if ($updated -ceq $normalized) {
+    Write-ProxyLog "mimo2codex unchanged (already patched or unknown layout): $Path"
+    return
+  }
+  $tmp = $Path + "." + [guid]::NewGuid().ToString("N") + ".tmp"
+  try {
+    [IO.File]::WriteAllText($tmp, $updated.Replace("`n", $eol), $encoding)
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -cne [Convert]::ToBase64String($raw)) {
+      throw "mimo2codex provider changed during patch"
+    }
+    [IO.File]::Replace($tmp, $Path, [NullString]::Value)
+  } finally {
+    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+  }
   Write-ProxyLog "mimo2codex patched: $Path"
+}
+
+function Set-SingleReasoningBlock {
+  param([string]$Text, [string]$From, [string]$To)
+  $from = $From.Replace("`r`n", "`n")
+  $to = $To.Replace("`r`n", "`n")
+  $count = [regex]::Matches($Text, [regex]::Escape($from)).Count
+  if ($count -gt 1) { throw "mimo2codex provider layout ambiguous, skipped" }
+  return $Text.Replace($from, $to)
 }
 
 function Ensure-Mimo2CodexReasoningPolicy {
@@ -97,12 +123,12 @@ function Ensure-Mimo2CodexReasoningPolicy {
 
   Update-Mimo2CodexFileIfNeeded -Path $deepseekProvider -Patch {
     param([string]$text)
-    $text = $text.Replace(@'
+    $text = Set-SingleReasoningBlock -Text $text -From @'
     if (chat.reasoning_effort === "xhigh") {
         chat.reasoning_effort = "max";
     }
-'@, "")
-    $text = $text.Replace(@'
+'@ -To ""
+    $text = Set-SingleReasoningBlock -Text $text -From @'
     if (chat.thinking?.type === "disabled") {
         if (chat.reasoning_effort === "none") {
             delete chat.reasoning_effort;
@@ -111,39 +137,39 @@ function Ensure-Mimo2CodexReasoningPolicy {
     else if (chat.reasoning_effort === undefined) {
         chat.reasoning_effort = "high";
     }
-'@, @'
+'@ -To @'
     if (chat.thinking?.type === "disabled") {
         delete chat.reasoning_effort;
     }
     else if (chat.reasoning_effort === undefined) {
         chat.reasoning_effort = "medium";
     }
-'@)
-    $text = $text.Replace(@'
+'@
+    $text = Set-SingleReasoningBlock -Text $text -From @'
     if (chat.thinking?.type === "disabled") {
         delete chat.reasoning_effort;
     }
     else {
         chat.reasoning_effort = "max";
     }
-'@, @'
+'@ -To @'
     if (chat.thinking?.type === "disabled") {
         delete chat.reasoning_effort;
     }
     else if (chat.reasoning_effort === undefined) {
         chat.reasoning_effort = "medium";
     }
-'@)
+'@
     return $text
   }
 
   Update-Mimo2CodexFileIfNeeded -Path $genericProvider -Patch {
     param([string]$text)
-    $text = $text.Replace(@'
+    $text = Set-SingleReasoningBlock -Text $text -From @'
     if (chat.reasoning_effort === "xhigh") {
         chat.reasoning_effort = "max";
     }
-'@, @'
+'@ -To @'
     if (chat.thinking?.type === "disabled") {
         delete chat.reasoning_effort;
         return chat;
@@ -151,14 +177,14 @@ function Ensure-Mimo2CodexReasoningPolicy {
     if (chat.reasoning_effort === undefined) {
         chat.reasoning_effort = "medium";
     }
-'@)
-    $text = $text.Replace(@'
+'@
+    $text = Set-SingleReasoningBlock -Text $text -From @'
     if (chat.thinking?.type === "disabled") {
         delete chat.reasoning_effort;
         return chat;
     }
     chat.reasoning_effort = "max";
-'@, @'
+'@ -To @'
     if (chat.thinking?.type === "disabled") {
         delete chat.reasoning_effort;
         return chat;
@@ -166,7 +192,7 @@ function Ensure-Mimo2CodexReasoningPolicy {
     if (chat.reasoning_effort === undefined) {
         chat.reasoning_effort = "medium";
     }
-'@)
+'@
     return $text
   }
 }
@@ -293,7 +319,7 @@ Import-UserEnvIfMissing @(
   "XAI_API_KEY"
 )
 
-Ensure-Mimo2CodexReasoningPolicy
+if ($ApplyLegacyReasoningPatch) { Ensure-Mimo2CodexReasoningPolicy }
 
 Start-Mimo2CodexProxy `
   -Name "mimo2codex-8788" `

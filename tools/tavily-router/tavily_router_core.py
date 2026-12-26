@@ -90,9 +90,6 @@ class TavilyRouter:
             key = pool[alias]
             try:
                 body = self._perform_request(key.api_key, payload=payload, timeout=timeout)
-                self._mutate_state(pool, lambda state: self._mark_success(state, alias))
-                return {"results": body.get("results", body), "raw_response": body,
-                        "used_key_alias": alias, "attempts": tried + [{"alias": alias, "status": "success"}]}
             except urllib.error.HTTPError as exc:
                 error_body = exc.read().decode("utf-8", errors="replace")
                 category = self._categorize_http_error(exc.code, error_body)
@@ -100,17 +97,34 @@ class TavilyRouter:
                 safe_detail = self.sanitize(error_body, pool, extra_secrets=(key.api_key,))
                 tried.append({"alias": alias, "status": category, "http_status": exc.code,
                               "retry_after_seconds": retry_after, "detail": safe_detail})
+                if category in {"gateway_denied", "http_error"}:
+                    raise TavilyRouterError(json.dumps({"error": "Request rejected. Key availability not changed.",
+                                                       "attempts": tried}, ensure_ascii=False)) from None
                 self._mutate_state(pool, lambda state: self._mark_failure(
                     state, alias, category=category, detail=safe_detail,
                     retry_after_seconds=retry_after))
                 if category in {"quota_exhausted", "rate_limited", "auth_error", "transient_error"}:
                     continue
                 raise TavilyRouterError(f"Tavily request failed for {alias}: HTTP {exc.code}: {safe_detail}") from exc
+            except (ValueError, UnicodeError) as exc:
+                raise TavilyRouterError("Invalid upstream response. Request may have completed. Not replayed.") from None
             except Exception as exc:
                 detail = self.sanitize(str(exc), pool, extra_secrets=(key.api_key,))
                 tried.append({"alias": alias, "status": "transient_error", "detail": detail})
                 self._mutate_state(pool, lambda state: self._mark_failure(
                     state, alias, category="transient_error", detail=detail))
+            else:
+                # The upstream request has returned. A failure in local accounting
+                # must not run it again or change the credential's availability.
+                if not isinstance(body, dict):
+                    raise TavilyRouterError("Unexpected upstream response shape. Request was not replayed.")
+                receipt = {"alias": alias, "status": "success"}
+                try:
+                    self._mutate_state(pool, lambda state: self._mark_success(state, alias))
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    receipt["state_warning"] = "Response received. State update failed. Request was not replayed."
+                return {"results": body.get("results", body), "raw_response": body,
+                        "used_key_alias": alias, "attempts": tried + [receipt]}
         if not tried:
             raise TavilyNoAvailableKeyError("No enabled Tavily keys are currently available in the pool.")
         raise TavilyNoAvailableKeyError(json.dumps({"error": "All Tavily keys failed", "attempts": tried}, ensure_ascii=False))
@@ -141,9 +155,12 @@ class TavilyRouter:
                     completed = list(executor.map(refresh_usage, to_refresh))
             for alias, usage, error in completed:
                 if error is None:
-                    self._mutate_state(pool, lambda current, alias=alias, usage=usage:
-                                       self._record_usage(current, alias, usage))
-                    refresh_attempts.append({"alias": alias, "status": "success"})
+                    try:
+                        self._mutate_state(pool, lambda current, alias=alias, usage=usage:
+                                           self._record_usage(current, alias, usage))
+                        refresh_attempts.append({"alias": alias, "status": "success"})
+                    except (OSError, ValueError, RuntimeError, KeyError):
+                        refresh_attempts.append({"alias": alias, "status": "state_update_failed"})
                 elif isinstance(error, urllib.error.HTTPError):
                     body = error.read().decode("utf-8", errors="replace")
                     category = self._categorize_http_error(error.code, body)
@@ -185,14 +202,23 @@ class TavilyRouter:
         return sanitize_text(text, secrets, max_chars=max_chars)
 
     def _load_pool(self) -> dict[str, KeyEntry]:
-        data = json.loads(self.pool_path.read_text(encoding="utf-8"))
+        data = json.loads(self.pool_path.read_text(encoding="utf-8-sig"))
         return {str(item["alias"]): KeyEntry(alias=str(item["alias"]), api_key=str(item["api_key"]).strip(),
                                                enabled=bool(item.get("enabled", True)), notes=str(item.get("notes", "")))
                 for item in data.get("keys", [])}
 
     def _load_state(self, pool: dict[str, KeyEntry]) -> dict[str, Any]:
-        state = json.loads(self.state_path.read_text(encoding="utf-8")) if self.state_path.exists() else {
-            "version": 1, "quota_period": self._current_period(), "order": [], "key_status": {}}
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8-sig"))
+            if (not isinstance(state, dict) or not isinstance(state.get("order", []), list)
+                    or not all(isinstance(name, str) for name in state.get("order", []))
+                    or not isinstance(state.get("key_status", {}), dict)
+                    or not all(isinstance(row, dict) for row in state.get("key_status", {}).values())):
+                raise ValueError()
+        except FileNotFoundError:
+            state = {"version": 1, "quota_period": self._current_period(), "order": [], "key_status": {}}
+        except (OSError, ValueError) as exc:
+            raise TavilyRouterError(f"Cannot read router state ({type(exc).__name__}). Original preserved. Check {self.state_path.name} before retrying.") from None
         order = [alias for alias in state.get("order", []) if alias in pool]
         order.extend(alias for alias in pool if alias not in order)
         state["order"] = order
@@ -232,15 +258,17 @@ class TavilyRouter:
 
     def _perform_request(self, api_key: str, *, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         req = urllib.request.Request(TAVILY_URL, data=json.dumps(payload).encode("utf-8"),
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}",
+                                     headers={"Content-Type": "application/json",
                                               "Accept": "application/json"}, method="POST")
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _perform_usage_request(self, api_key: str, *, timeout: float) -> dict[str, Any]:
         req = urllib.request.Request(TAVILY_USAGE_URL,
-                                     headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                                     headers={"Accept": "application/json"},
                                      method="GET")
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -248,12 +276,15 @@ class TavilyRouter:
         body_upper = error_body.upper()
         quota_markers = ("USAGE_LIMIT_EXCEEDED", "QUOTA EXCEEDED", "QUOTA_EXCEEDED",
                          "OUT OF CREDITS", "CREDITS EXHAUSTED")
-        if status_code in {402, 432} or any(marker in body_upper for marker in quota_markers):
+        if status_code in {402, 432, 433} or (status_code == 429 and any(marker in body_upper for marker in quota_markers)):
             return "quota_exhausted"
         if status_code == 429:
             return "rate_limited"
-        if status_code in {401, 403}:
+        if status_code == 401 or (status_code == 403 and any(marker in body_upper for marker in (
+                "INVALID API KEY", "INVALID_API_KEY", "API KEY REVOKED", "API KEY HAS BEEN REVOKED"))):
             return "auth_error"
+        if status_code == 403:
+            return "gateway_denied"
         if status_code >= 500:
             return "transient_error"
         return "http_error"
@@ -361,7 +392,7 @@ class TavilyRouter:
 
     def _policy_seconds(self, name: str, default: int) -> int:
         try:
-            data = json.loads(self.pool_path.read_text(encoding="utf-8"))
+            data = json.loads(self.pool_path.read_text(encoding="utf-8-sig"))
             value = data.get("rotation_policy", {}).get(name, default)
             return max(0, int(value))
         except (OSError, TypeError, ValueError, json.JSONDecodeError):

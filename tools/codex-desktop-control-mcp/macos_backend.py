@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 import time
+from workflow_runtime import workflow_checkpoint, workflow_sleep
 from ctypes import CDLL, Structure, c_double, c_int32, c_uint32, c_void_p
 from pathlib import Path
 from typing import Any
@@ -429,9 +430,10 @@ def move_mouse(x: int, y: int, *, duration_ms: int = 0) -> None:
         ratio = index / steps
         target_x = round(start_x + (x - start_x) * ratio)
         target_y = round(start_y + (y - start_y) * ratio)
+        workflow_checkpoint()
         _post_mouse_event(5, target_x, target_y, 0)
         if duration_ms > 0:
-            time.sleep(duration_ms / 1000.0 / steps)
+            workflow_sleep(duration_ms / 1000.0 / steps)
 
 
 def mouse_button(x: int, y: int, *, button: str = 'left', action: str = 'click', clicks: int = 1) -> None:
@@ -445,6 +447,7 @@ def mouse_button(x: int, y: int, *, button: str = 'left', action: str = 'click',
     button_number, down_type, up_type = button_map[button]
     move_mouse(x, y)
     if action == 'down':
+        workflow_checkpoint()
         _post_mouse_event(down_type, x, y, button_number)
         return
     if action == 'up':
@@ -453,9 +456,10 @@ def mouse_button(x: int, y: int, *, button: str = 'left', action: str = 'click',
     if action != 'click':
         raise ValueError(f'unsupported mouse action: {action}')
     for _ in range(max(1, int(clicks))):
+        workflow_checkpoint()
         _post_mouse_event(down_type, x, y, button_number)
         _post_mouse_event(up_type, x, y, button_number)
-        time.sleep(0.05)
+        workflow_sleep(0.05)
 
 
 def click(x: int, y: int) -> None:
@@ -475,17 +479,20 @@ def drag(start_x: int, start_y: int, end_x: int, end_y: int, *, duration_ms: int
         raise ValueError(f'unsupported mouse button: {button}')
     button_number, down_type, up_type, drag_type = button_map[button]
     move_mouse(start_x, start_y)
+    workflow_checkpoint()
+    x, y = start_x, start_y
     _post_mouse_event(down_type, start_x, start_y, button_number)
     steps = max(1, min(120, int(duration_ms) // 16))
     try:
         for index in range(1, steps + 1):
             ratio = index / steps
+            workflow_checkpoint()
             x = round(start_x + (end_x - start_x) * ratio)
             y = round(start_y + (end_y - start_y) * ratio)
             _post_mouse_event(drag_type, x, y, button_number)
-            time.sleep(max(0, duration_ms) / 1000.0 / steps)
+            workflow_sleep(max(0, duration_ms) / 1000.0 / steps)
     finally:
-        _post_mouse_event(up_type, end_x, end_y, button_number)
+        _post_mouse_event(up_type, x, y, button_number)
 
 
 def scroll(delta_y: int, delta_x: int = 0) -> None:
@@ -505,6 +512,7 @@ on run argv
     tell application "System Events" to keystroke (item 1 of argv)
 end run
 '''
+    workflow_checkpoint()
     _osascript(script, [text])
 
 
@@ -568,6 +576,7 @@ def send_hotkey(keys: list[str], delay_seconds: float = 0.02) -> None:
         action = f'key code {function_codes[int(target[1:])]}{using}'
     else:
         raise ValueError(f'unsupported key: {target}')
+    workflow_checkpoint()
     _osascript(f'tell application "System Events" to {action}')
 
 

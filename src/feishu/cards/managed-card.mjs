@@ -173,6 +173,7 @@ export function createManagedCardClass({
         if (bodyAt) this.firstBodyAttempted = true;
         const delivered = () => {
           this.lastFlushOk = true;
+          this.lastFlushUnconfirmed = false;
           this.consecutiveFailures = 0;
           this.backoffUntil = 0;
           if (bodyAt) {
@@ -207,6 +208,7 @@ export function createManagedCardClass({
             }
           }
           this.lastFlushOk = false;
+          this.lastFlushUnconfirmed = ambiguousWrite(finalError?.message || finalError) || finalError?.code === "FEISHU_DELIVERY_UNKNOWN";
           this.consecutiveFailures += 1;
           const transient = isTransientCardError(finalError);
           const backoffMs = transient

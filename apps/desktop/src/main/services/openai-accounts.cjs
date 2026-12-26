@@ -1,3 +1,4 @@
+const { replaceChecked, parseUtf8Json } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
@@ -24,7 +25,7 @@ async function settlePendingOnce(options) {
     if (!entry.isDirectory() || !/^[a-f0-9-]{36}$/.test(entry.name)) continue;
     const home = path.join(pending, entry.name);
     let request;
-    try { request = JSON.parse(fs.readFileSync(path.join(home, "request.json"), "utf8")); } catch { continue; }
+    try { request = parseUtf8Json(fs.readFileSync(path.join(home, "request.json"), "utf8")); } catch { continue; }
     const job = jobs.get(root(options));
     // A successful OAuth callback may write auth.json just before its process exits.
     if (job?.home === home && job.status === "running") continue;
@@ -34,10 +35,13 @@ async function settlePendingOnce(options) {
       continue;
     }
     try {
-      const account = await accounts.saveAccount(root(options), home, { owned: true, expectedAlias: request.alias || "" });
-      if (job?.home === home) { job.status = "completed"; job.alias = account.alias; }
+      const account = await accounts.saveAccount(root(options), home, { owned: true, expectedAlias: request.alias || "", loginStartedAt: request.loginStartedAt || 0 });
+      if (job?.home === home) { job.status = "completed"; job.alias = account.alias; job.error = ""; }
     } catch (error) {
       if (job?.home === home) { job.status = "failed"; job.error = error.message; }
+      // The staging directory is the only recoverable copy until the store
+      // has confirmed this identity. Never drop it on contention or I/O errors.
+      continue;
     }
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -60,7 +64,7 @@ function startAccountLogin(input = {}, options) {
   if (!fs.existsSync(options.codexPath)) throw new Error("Codex 运行时不可用");
   if (input.alias) accounts.accountRecord(root(options), input.alias);
   const home = accounts.loginStagingHome(root(options));
-  fs.writeFileSync(path.join(home, "request.json"), JSON.stringify({ alias: input.alias || "" }));
+  fs.writeFileSync(path.join(home, "request.json"), JSON.stringify({ alias: input.alias || "", loginStartedAt: Date.now() }));
   const child = (options.spawn || spawn)(options.codexPath, ["-c", 'cli_auth_credentials_store="file"', "login"], {
     windowsHide: true, stdio: "ignore", env: { ...process.env, CODEX_HOME: home, OPENAI_API_KEY: undefined, CODEX_API_KEY: undefined, CODEX_ACCESS_TOKEN: undefined },
   });
@@ -124,20 +128,19 @@ async function setBotAccountOnce(input, options) {
   const stop = options.stopBot || stopManagedBot;
   const start = options.startBot || startManagedBot;
   let stopped = false;
-  let written = false;
+  let written = null;
   try {
     if (state?.online) { await stop(bot.name, options.supervisorOptions); stopped = true; }
     if (fs.readFileSync(bot.configPath, "utf8") !== original) throw new Error("Bot 配置已被其他操作修改，请刷新后重试");
-    const config = JSON.parse(original);
+    const config = parseUtf8Json(original);
     config.openaiAccount = alias;
-    const temporary = `${bot.configPath}.account.tmp`;
-    fs.writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`);
-    fs.renameSync(temporary, bot.configPath);
-    written = true;
+    const next = JSON.stringify(config, null, 2) + "\n";
+    replaceChecked(bot.configPath, original, next);
+    written = next;
     if (stopped) await start(bot.name, options.supervisorOptions);
     return { name: bot.name, alias, restarted: stopped };
   } catch (error) {
-    if (written) fs.writeFileSync(bot.configPath, original);
+    if (written) replaceChecked(bot.configPath, written, original);
     if (stopped) { try { await start(bot.name, options.supervisorOptions); } catch {} }
     throw error;
   }

@@ -111,6 +111,19 @@ const execute = { sessionId: "temp-side-session",
   options: ["allow_always", "allow_once", "reject_once"].map(kind => ({ kind, optionId: kind })) };
 const question = (extra = {}) => ({ kind: "btw", ownerEvent: actor, prompt: "test", signal: new AbortController().signal, ...extra });
 
+test("an ACP rebuild separates the literal request and warns on combined text bytes", async t => {
+  const notices = [], sent = [];
+  const { run } = makeAntigravitySideFixture(t, {
+    sendMarkdown: async (_, text) => notices.push(text),
+    behavior: async ({ content }) => { sent.push(content); return { text: "ok" }; },
+  });
+  const sideInput = "  单独这一条\n" + "x".repeat(94000);
+  const sideContext = "\n\n" + JSON.stringify({ previousSideExchanges: [{ question: "past", answer: "y".repeat(98000) }] });
+  await run({ id:"s1" },question({ sideInput, sideContext }));
+  assert.deepEqual(sent,[[{ type:"text", text:sideInput },{ type:"text", text:sideContext }]]);
+  assert.ok(notices.some(text=>text.includes("191,985")));
+});
+
 test("H96-01 a fresh owner selection starts independent ACP clients with the native full grant", async t => {
   const notices = [];
   const { bridge, run, captured, botConfigPath } = makeAntigravitySideFixture(t, {
@@ -690,4 +703,18 @@ test("H83-08 expected delete residue validation logs WARN instead of ERROR stack
   assert.equal(logs.some((e) => e.level === "ERROR"), false);
   assert.ok(logs.some((e) => e.level === "WARN" && e.msg === "command validation rejected"));
   assert.match(replies[0], /仅支持主用户在私聊中手动核对历史残留/);
+});
+
+test("ACP side end_turn never erases a quoted HTTP warning or infers success from earlier tool usage", async t => {
+  const text = "⚠ UNAUTHENTICATED (code 401): example";
+  for (const usageAfterText of [true, false]) {
+    const partial = [];
+    const { bridge } = makeAntigravitySideFixture(t, { behavior: async () => ({
+      text, stopReason: "end_turn", usage: { outputTokens: 3 }, usageAfterText
+    }) });
+    const answer = await bridge.askSide({ id: "s" }, question({ onPartial: note => partial.push(note) }));
+    assert.equal(answer, text);
+    if (usageAfterText) assert.deepEqual(partial, []);
+    else assert.match(partial[0], /无法确认/);
+  }
 });

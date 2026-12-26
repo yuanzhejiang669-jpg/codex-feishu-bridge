@@ -232,11 +232,10 @@ function startClaudeAccountLogin(input = {}, options = {}) {
     existingRecord = store.accountRecord(root, expectedAlias);
   }
   // Keep CLAUDE_CONFIG_DIR path stable from creation so OS credential stores tied to configDir keep working.
-  const reusedHome = existingRecord?.authHome && existingRecord.authHome.startsWith(path.resolve(root));
-  const authHome = reusedHome
-    ? (fs.mkdirSync(existingRecord.authHome, { recursive: true, mode: 0o700 }), existingRecord.authHome)
-    : store.allocateAccountHome(root);
-
+  // A failed login, cancellation or a different account cannot overwrite
+  // the original credential directory during authentication.
+  const reusedHome = false;
+  const authHome = store.allocateAccountHome(root);
   const bridge = prepareBrowserBridge(authHome, options);
   const spawnEnv = cleanOfficialEnv(options.env || process.env, authHome);
   spawnEnv.BROWSER = bridge.bridgePath;
@@ -408,7 +407,7 @@ function startClaudeAccountLogin(input = {}, options = {}) {
           home: authHome,
           provider: {
             authMode: 'official',
-            oauthToken: token,
+            credentialSource: "browser",
             authHome,
           },
           options,
@@ -432,7 +431,8 @@ function startClaudeAccountLogin(input = {}, options = {}) {
         orgName,
         subscriptionType,
         accountUuid,
-        authKind: token ? 'oauth-token' : 'config-dir',
+        authKind: 'config-dir',
+        credentialSource: 'browser',
         authHome,
         expectedAlias,
         models,
@@ -440,9 +440,6 @@ function startClaudeAccountLogin(input = {}, options = {}) {
         defaultModel,
         defaultEffort: existingRecord?.defaultEffort || '',
       });
-      if (token && typeof options.setCredential === 'function') {
-        await options.setCredential(saved.envKey, token);
-      }
       job.alias = saved.alias;
       job.status = 'completed';
       try { await options.onAccountSaved?.(saved); } catch {}
@@ -506,6 +503,7 @@ async function saveClaudeOAuthToken(input = {}, options = {}) {
     orgName,
     subscriptionType,
     authKind: 'oauth-token',
+    credentialSource: 'setup-token',
     authHome: existingRecord?.authHome || '',
     expectedAlias,
     identitySeed: email || label || oauthToken.slice(0, 24),

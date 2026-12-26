@@ -5,7 +5,7 @@ import {
   decodeEffort,
   FORM_SUBMIT_NAMES,
   KEEP_EFFORT_SENTINEL,
-  MODEL_ID_ARG_PATTERN,
+  MODEL_ID_ARG_PATTERN, MODEL_CHOICE_TOKEN,
   PROVIDER_ID_ARG_PATTERN,
   SWITCH_SESSION_ARG_PATTERN,
 } from "./cards/action-cards.mjs";
@@ -14,8 +14,8 @@ import { parseTaskSubmit, TASK_ACTIONS, taskArg } from "./cards/task-controls.mj
 
 // Each static button behaves as if the owner had typed `text` into the chat.
 export const RUN_BUTTON_ACTIONS = Object.freeze({
-  stop: Object.freeze({ text: "/stop", anchor: "⏹ 停止当前任务（来自卡片按钮）", requireActive: true }),
-  stop_queue: Object.freeze({ text: "/stop queue", anchor: "⏹ 停止当前任务并清空本聊天队列（来自卡片按钮）", requireActive: true }),
+  stop: Object.freeze({ text: "/stop", anchor: "⏹ 停止当前任务（来自卡片按钮）", requireActive: true, shortDebounce: true }),
+  stop_queue: Object.freeze({ text: "/stop queue", anchor: "⏹ 停止当前任务并清空本聊天队列（来自卡片按钮）", requireActive: true, shortDebounce: true }),
   continue: Object.freeze({ text: "继续", anchor: "▶️ 继续（来自卡片按钮）" }),
   compact: Object.freeze({ text: "/compact", anchor: "🗜️ 压缩上下文（来自卡片按钮）", shortDebounce: true }),
   list: Object.freeze({ text: "/list", anchor: "📋 会话列表（来自卡片按钮）", shortDebounce: true }),
@@ -95,7 +95,7 @@ function parseFormSubmitAction(event) {
 
   if (spec.action === "apply_model_form") {
     const model = String(form.model ?? "").trim();
-    if (model && !MODEL_ID_ARG_PATTERN.test(model)) return null;
+    if (model && !MODEL_ID_ARG_PATTERN.test(model) && !MODEL_CHOICE_TOKEN.test(model)) return null;
     if (!model && !effort && scope !== "save") return null;
     const arg = `${scope}:${model}:${effort}`;
     return {
@@ -213,6 +213,7 @@ export function createCardActionHandler({
   getRetryInput = null,
   getRunGuard = null,
   getSwitchTarget = null,
+  modelChoices = null,
   log = () => {},
   now = () => Date.now(),
   dedupeWindowMs = 10 * 60_000,
@@ -306,6 +307,8 @@ export function createCardActionHandler({
       if (typeof sendQuickActionsPanel === "function") {
         const sent = await sendQuickActionsPanel({
           compactMenu: true,
+          sourceEvent: { chat_id: parsed.chatId, chat_type: parsed.chatType, sender_id: parsed.operatorOpenId,
+            sender_union_id: parsed.operatorUnionId || "" },
           chatId: parsed.chatId,
           chatType: parsed.chatType,
           runMessageId: parsed.runMessageId,
@@ -371,6 +374,7 @@ export function createCardActionHandler({
       await dispatchSynthetic(parsed, { text: "/reset", anchorText: "🔄 清空当前会话上下文（来自确认卡片）" });
       return;
     }
+    if (staticSpec?.requireActive && parsed.eventId && seenRecently("event:" + parsed.eventId, dedupeWindowMs)) return;
     const dedupeKey = `${parsed.runMessageId}:${parsed.action}${parsed.chatScoped ? ":chat" : ""}${parsed.arg ? `:${parsed.arg}` : ""}`;
     if (seenRecently(dedupeKey, useShortDebounce ? shortDebounceMs : dedupeWindowMs)) {
       log("INFO", "card action deduped", { eventId: parsed.eventId, action: parsed.action, runMessageId: parsed.runMessageId });
@@ -378,6 +382,7 @@ export function createCardActionHandler({
     }
 
     if (staticSpec?.requireActive && !isRunActive(parsed.runMessageId, parsed.chatScoped ? parsed.chatId : "")) {
+      recent.delete(dedupeKey);
       await notify(parsed.chatId, "这个任务已经结束，无需停止。", parsed.cardMessageId || parsed.runMessageId);
       return;
     }
@@ -424,7 +429,12 @@ export function createCardActionHandler({
     }
 
     if (parsed.action === "apply_model_form") {
-      const { model, effort, scope } = parsed.form || {};
+      const { model: value, effort, scope } = parsed.form || {};
+      const model = MODEL_CHOICE_TOKEN.test(value) ? modelChoices?.resolve(parsed.chatId, value) : value;
+      if (value && !model) {
+        await notify(parsed.chatId, "这个模型选项已失效，请刷新当前会话的模型列表。", parsed.cardMessageId);
+        return;
+      }
       const isSave = scope === "save";
       let text = "";
       if (model && effort) text = isSave ? `/model save ${model} ${effort}` : `/model ${model} ${effort}`;
@@ -456,6 +466,13 @@ export function createCardActionHandler({
       return;
     }
 
-    await dispatchSynthetic(parsed, { text: staticSpec.text, anchorText: staticSpec.anchor });
+    try {
+      await dispatchSynthetic(parsed, { text: staticSpec.text, anchorText: staticSpec.anchor });
+    } catch (error) {
+      if (!staticSpec.requireActive) throw error;
+      recent.delete(dedupeKey);
+      log("WARN", "stop dispatch unconfirmed", { eventId: parsed.eventId });
+      await notify(parsed.chatId, "停止请求未确认，请核对当前任务后重新点击停止。", parsed.cardMessageId);
+    }
   };
 }

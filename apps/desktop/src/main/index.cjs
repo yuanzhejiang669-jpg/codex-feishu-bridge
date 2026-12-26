@@ -83,6 +83,7 @@ const {
   previewManagedBotRemoval,
   previewManagedSpaceRemoval,
 } = require("./services/managed-removal.cjs");
+const { componentState, pendingByEngine } = require("./services/component-state.cjs");
 const { inspectDataSchema, migrateDesktopData } = require("./services/data-migrations.cjs");
 const { assessCompatibility } = require("./services/compatibility.cjs");
 const { inspectDesktopUpgrade, ensureStopped } = require("./services/upgrade-guard.cjs");
@@ -149,6 +150,7 @@ let legacyAdoptionTimer = null;
 let cancelRegistration = null;
 let activeLarkAuthorization = null;
 let startupError = "";
+const credentialErrors = [];
 let tray = null;
 let isQuitting = false;
 let quitMode = null;
@@ -332,6 +334,7 @@ function setupOptions() {
 
 function supervisorOptions() {
   return {
+    blockedEngines: currentState?.setup?.blockedEngines || [],
     userHome: app.getPath('home'),
     claudePath: currentState?.claude?.runtimePath || '',
     antigravityPath: currentState?.antigravity?.runtimePath || '',
@@ -514,13 +517,12 @@ async function applyLarkSecretChange(bot, action) {
   return { ok: true, applied };
 }
 
+function pendingConfigurationCounts() {
+  return pendingByEngine(managedDataRoot(), readClaudePending, readPendingCodexReload);
+}
+
 function hasPendingProviderConfiguration() {
-  const root = managedDataRoot();
-  return (
-    Object.keys(readClaudePending(root).bots || {}).length > 0
-    || Object.keys(readClaudePending(root, "antigravity").bots || {}).length > 0
-    || Object.keys(readPendingCodexReload(root).bots || {}).length > 0
-  );
+  return Object.values(pendingConfigurationCounts()).some(count => count > 0);
 }
 
 function stopProviderConfigurationTimer() {
@@ -633,28 +635,32 @@ function queueCodexProviderReload(result) {
   return result;
 }
 async function applyPendingProviderConfiguration() {
-  const root = managedDataRoot();
-  const pendingCount = () => Object.keys(readClaudePending(root).bots).length
-    + Object.keys(readPendingCodexReload(root).bots).length
-    + Object.keys(readClaudePending(root, "antigravity").bots).length;
-  const before = pendingCount();
-  const results = [];
-  try {
-    results.push(await applyPendingClaudeConfiguration());
-    results.push(await applyPendingCodexConfiguration());
-    results.push(await applyPendingAntigravityConfiguration());
-  } finally {
-    if (results.some((result) => result?.restarted.length || result?.failed.length) || pendingCount() < before) {
-      await loadState({ force: false }).catch(() => {});
+  const before = pendingConfigurationCounts();
+  const blocked = currentState?.setup?.blockedEngines || [];
+  const entries = { claude: applyPendingClaudeConfiguration, codex: applyPendingCodexConfiguration,
+    antigravity: applyPendingAntigravityConfiguration };
+  let changed = false;
+  for (const [engine, apply] of Object.entries(entries)) {
+    if (before[engine] === null || blocked.includes(engine)) continue;
+    try {
+      const result = await apply();
+      if (result?.restarted?.length || result?.failed?.length) changed = true;
+    } catch {
+      console.warn("Engine reload queue unavailable", engine);
+      changed = true;
     }
+  }
+  const after = pendingConfigurationCounts();
+  if (changed || Object.keys(before).some(engine => after[engine] !== before[engine])) {
+    await loadState({ force: false }).catch(() => {});
   }
 }
 
-function modelSourceOptions(snapshot = currentState) {
+function modelSourceOptions(snapshot = currentState, homeRoot = codexHomeRoot()) {
   return {
     dataRoot: managedDataRoot(),
     localAppData: runtimeLocalAppData(),
-    codexHomeRoot: codexHomeRoot(),
+    codexHomeRoot: homeRoot,
     defaultCodexHome: path.join(app.getPath("home"), ".codex"),
     engineRoot: snapshot?.engine?.engineRoot || "",
     codexPath: snapshot?.codex?.runtimePath || "",
@@ -831,7 +837,13 @@ function createDesktopUpdater() {
 }
 
 async function initializeDesktopRuntime(initialStatePromise) {
-  await initialStatePromise;
+  try {
+    await initialStatePromise;
+  } catch {
+    startupError ||= "初始状态读取失败，请检查本机配置后刷新。";
+    createTray();
+    return;
+  }
   const proxyCliPath = app.isPackaged
     ? path.join(process.resourcesPath, "proxy", "node_modules", "mimo2codex", "dist", "cli.js")
     : path.join(__dirname, "..", "..", "..", "proxy-runtime", "node_modules", "mimo2codex", "dist", "cli.js");
@@ -911,7 +923,15 @@ async function loadState({ force = false } = {}) {
   const desktopRoot = path.join(__dirname, "..", "..");
   const userHome = app.getPath("home");
   const defaultCodexHome = path.join(userHome, ".codex");
-  const useColdCache = !force && coldStateCache && (Date.now() - coldStateCache.at < COLD_CACHE_TTL_MS);
+  const components = componentState(credentialErrors);
+  const readPart = components.read;
+  // A redirected Documents folder can be offline. Omit only discovery under
+  // that folder. Setup, migration and removal still resolve their own paths.
+  const roots = readPart("", "系统“文档”目录", () => ({
+    workspaceRoot: workspaceRoot(), codexHomeRoot: codexHomeRoot(),
+  }), { workspaceRoot: "", codexHomeRoot: "" });
+  const useColdCache = !force && coldStateCache && coldStateCache.sourceRoot === roots.codexHomeRoot
+    && (Date.now() - coldStateCache.at < COLD_CACHE_TTL_MS);
 
   let cold = coldStateCache;
   if (!useColdCache) {
@@ -930,6 +950,7 @@ async function loadState({ force = false } = {}) {
     const antigravityCapabilities = inspectClaudeCapabilities(antigravityOptions());
     cold = {
       revision: readId,
+      sourceRoot: roots.codexHomeRoot,
       at: Date.now(),
       codex,
       bridge,
@@ -956,15 +977,19 @@ async function loadState({ force = false } = {}) {
   const secureStorage = inspectSecureStorage(safeStorage, process.platform);
   const nextState = {
     claude: cold.claude,
-    claudeProviders: inspectClaudeProviders(managedDataRoot()),
-    claudeAccounts: claudeAccountState({ dataRoot: managedDataRoot(), engineRoot: cold.engine?.engineRoot || '', env: process.env }),
+    claudeProviders: readPart("claude", "Claude 渠道", () => inspectClaudeProviders(managedDataRoot()),
+      { providers: [], allProviders: [], officialAccounts: [] }),
+    claudeAccounts: readPart("claude", "Claude 账号", () =>
+      claudeAccountState({ dataRoot: managedDataRoot(), engineRoot: cold.engine?.engineRoot || "", env: process.env }), { accounts: [] }),
     claudeCapabilities: cold.claudeCapabilities,
-    claudePendingConfiguration: readClaudePending(managedDataRoot()),
+    claudePendingConfiguration: readPart("claude", "Claude 重载队列", () => readClaudePending(managedDataRoot()), { bots: {} }),
     antigravity: cold.antigravity,
-    antigravityConfiguration: inspectAntigravity(antigravityOptions()),
+    antigravityConfiguration: readPart("antigravity", "Antigravity 渠道和账号", () => inspectAntigravity(antigravityOptions()),
+      { providers: [], accounts: [] }),
     antigravityCapabilities: cold.antigravityCapabilities,
-    antigravityPendingConfiguration: readClaudePending(managedDataRoot(), 'antigravity'),
-    codexPendingConfiguration: readPendingCodexReload(managedDataRoot()),
+    antigravityPendingConfiguration: readPart("antigravity", "Antigravity 重载队列",
+      () => readClaudePending(managedDataRoot(), "antigravity"), { bots: {} }),
+    codexPendingConfiguration: readPart("codex", "Codex 重载队列", () => readPendingCodexReload(managedDataRoot()), { bots: {} }),
     generatedAt: new Date().toISOString(),
     app: {
       version: app.getVersion(),
@@ -985,8 +1010,8 @@ async function loadState({ force = false } = {}) {
     setup: {
       mode: app.isPackaged ? "production" : "development-sandbox",
       dataRoot: managedDataRoot(),
-      workspaceRoot: workspaceRoot(),
-      codexHomeRoot: codexHomeRoot(),
+      workspaceRoot: roots.workspaceRoot,
+      codexHomeRoot: roots.codexHomeRoot,
       runtimeLocalAppData: runtimeLocalAppData(),
       managedBots,
       capabilityHomes,
@@ -997,7 +1022,9 @@ async function loadState({ force = false } = {}) {
       updateRecovery: inspectUpdateRecovery(managedDataRoot()),
       recovery: recoverySupervisor?.snapshot() || {},
       coordinator: operationCoordinator.snapshot(),
-      workspaceFactory: readWorkspaceFactoryQueue(managedDataRoot()),
+      workspaceFactory: readPart("", "工作空间队列", () => readWorkspaceFactoryQueue(managedDataRoot()), { status: "unavailable", bots: [] }),
+      componentErrors: components.errors,
+      blockedEngines: components.blocked,
       reasoningCapabilities: reasoningRegistry(),
       protocolProxy: protocolProxyService?.snapshot() || { supported: false, status: "unavailable", providerCount: 0 },
     },
@@ -1008,9 +1035,14 @@ async function loadState({ force = false } = {}) {
     },
   };
   if (!useColdCache || !cold.modelSources) {
-    cold.modelSources = await listDesktopModelSources({ ...modelSourceOptions(nextState), managedBots });
+    try {
+      cold.modelSources = await listDesktopModelSources({ ...modelSourceOptions(nextState, roots.codexHomeRoot), managedBots });
+    } catch (error) {
+      if (currentState && !components.errors.length) throw error;
+      components.unavailable("", "模型来源");
+    }
   }
-  nextState.modelSources = cold.modelSources;
+  nextState.modelSources = cold.modelSources || [];
   nextState.compatibility = assessCompatibility(nextState);
   // Publish one complete snapshot. A warm poll may finish while a fresh
   // channel catalog is loading, but cannot overwrite the newer generation.
@@ -1432,15 +1464,19 @@ if (!singleInstance) {
         migrateDesktopData(managedDataRoot(), { appVersion: app.getVersion() });
         desktopSettings = readDesktopSettings(managedDataRoot());
         if (desktopSettings.error) throw new Error(`客户端设置损坏：${desktopSettings.error}`);
-        await Promise.all([
-          initializeProtectedProviderCredentialStore(),
-          initializeClaudeCredentialStore(),
-          initializeAntigravityCredentialStore(),
-          initializeMacProviderEnvironment(),
-        ]);
+        const initializers = [
+          ["codex", initializeProtectedProviderCredentialStore],
+          ["claude", initializeClaudeCredentialStore],
+          ["antigravity", initializeAntigravityCredentialStore],
+          ["codex", initializeMacProviderEnvironment],
+        ];
+        await Promise.all(initializers.map(async ([engine, initialize]) => {
+          try { await initialize(); }
+          catch { credentialErrors.push({ engine, message: engine + " 凭据未解锁，已暂停该引擎启动。" }); }
+        }));
         if (desktopSettings.launchAtLogin && desktopStartup.supported()) desktopStartup.setEnabled(true);
       } catch (error) {
-        startupError = error.message || String(error);
+        startupError = "客户端数据初始化失败，已保留原文件。请检查桌面设置和数据版本。";
       }
     }
     if (smokeTest) {

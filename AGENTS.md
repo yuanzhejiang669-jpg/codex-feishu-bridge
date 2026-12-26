@@ -4,7 +4,7 @@
 
 P0 applies to every code path, document, test and future feature. Preserve owner intent, user settings, native capabilities, native limits and actual grants. The Bridge owns authentication, routing, exact transport, protocol adaptation, reliable delivery and evidence-based display. Leave interpretation, task planning, tool selection, content conversion and context decisions to the selected native Agent.
 
-Before edits, record the local version, binary and protocol. Separate model, vendor API, CLI, protocol, Bridge and Feishu evidence. Never add Bridge-authored role, behavior, tool or output instructions to any user entry point, including plans, revisions, answers, confirmations, recaps, reviews and comments. Use the native protocol to select a mode. Where a shortcut needs an explicit action, use the action the user can inspect. Keep transport metadata, approval controls and presentation separate. Never grant extra access or reproduce a TUI policy as a hidden instruction. Test tools, approvals, data protection and single-writer isolation independently.
+Before edits, record the local version, binary and protocol. Separate model, vendor API, CLI, protocol, Bridge and Feishu evidence. Never add Bridge-authored role, behavior, tool or output instructions to any user entry point, including plans, revisions, answers, confirmations, recaps, reviews and comments. Use the native protocol to select a mode. Where a shortcut needs an explicit action, use the action the user can inspect. Keep transport metadata, approval controls and presentation separate. For a side branch with no reusable cursor, isolate the selected visible exchanges from the new user's literal text and verify the two blocks with the installed CLI. Never grant extra access or reproduce a TUI policy as a hidden instruction. Test tools, approvals, data protection and single-writer isolation independently.
 
 Follow the [comparison procedure](docs/native-regression-guide.md). For every limit record its origin (A–H), evidence, explicit user setting, necessity, lossless alternatives and regression test. Record unknowns as unverified. Run `npm run check:native` and `npm run smoke:native-inputs` when upgrading a CLI or changing input or permissions, in addition to relevant tests. Failed delivery must never trigger another model turn.
 
@@ -27,6 +27,12 @@ Before changing attachments, compare the installed CLI version, protocol, model,
 Follow the [attachment delivery checks](docs/audit-and-upgrade-checklist.md#attachment-delivery) on every release. Test original bytes, native conversions, CLI-expanded references and paths separately. Fail if Bridge adds a second representation of the file body to prompt text. A completed answer alone cannot establish upstream delivery or understanding.
 
 Treat a model list, a saved preference, native acceptance and observed service use as separate evidence. Test stale and empty replies, including switching identities during a pending request. Follow the [evidence checks](docs/native-regression-guide.md) before claiming a successful run or upgrade.
+
+## Native transport regression
+
+Follow [the local verification guide](docs/native-regression-guide.md) when changing input routing, persistence, recovery, native permissions or Feishu delivery. Exercise the affected cases with `npm run smoke:bridge-transport` and the installed binaries. Record unavailable binaries or services as unverified. Never substitute a real Bot, production account, workspace or credentials into the fixture.
+
+Trace the original event, validated sender, files selected for this action, native request, acknowledgement, terminal event and final delivery separately. A late or ambiguous delivery must not cause native replay. Count transport calls, agent tool calls and visible card updates independently. Test pre-submission storage failures and post-acceptance observation failures separately. Treat a warning in the answer as text unless independent evidence identifies an error. Keep historical version measurements dated.
 
 ## Global Audit And Upgrade Checklist
 

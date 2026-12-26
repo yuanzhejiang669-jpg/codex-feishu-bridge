@@ -1,7 +1,7 @@
 import { api, formatIpcError, subscribeEvents } from "./ipc.js";
 import { computeOverviewMetrics, setState, store, subscribe } from "./state.js";
 import { renderOverview } from "./views/overview.js";
-import { renderBotsView } from "./views/bots.js";
+import { renderBotsView, renderRestartProgress } from "./views/bots.js";
 import { renderProvidersView } from "./views/providers.js";
 import { renderCapabilitiesView } from "./views/capabilities.js";
 import { renderSystemView } from "./views/system.js";
@@ -135,7 +135,7 @@ function renderShell(current) {
   if (loadingBand) loadingBand.classList.toggle("hidden", !current.loading);
 
   // Global error recovery band
-  const errorMessage = current.lastError || state?.setup?.startupError || "";
+  const errorMessage = current.lastError || state?.setup?.startupError || state?.setup?.componentErrors?.map(item => item.message).join(" ") || "";
   const errorBand = document.getElementById("error-band");
   const errorMsgEl = document.getElementById("error-band-message");
   if (errorBand && errorMsgEl) {
@@ -296,7 +296,8 @@ export async function initApp() {
       const total = Number(progress?.total || 0);
       const completed = Number(progress?.completed || 0);
       const done = !progress || total <= 0 || completed >= total;
-      setState({ restartProgress: done ? null : progress });
+      store.restartProgress = done ? null : progress;
+      renderRestartProgress(store.restartProgress);
     },
     onUpdateState: (updateState) => {
       if (!store.desktopState) return;

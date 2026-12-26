@@ -83,7 +83,7 @@ function normalizeBotInput(raw = {}, { workspaceRoot, codexHomeRoot, defaultCode
   };
 }
 
-function readManagedBots(dataRoot) {
+function readManagedBots(dataRoot, { strict = false } = {}) {
   const botsRoot = path.join(dataRoot, "managed-bots");
   try {
     return fs.readdirSync(botsRoot, { withFileTypes: true })
@@ -91,14 +91,20 @@ function readManagedBots(dataRoot) {
       .map((entry) => {
         try {
           const configPath = path.join(botsRoot, entry.name, "bot.json");
-          return { ...JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")), configPath };
+          const value = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, ""));
+          if (strict && (value?.name !== entry.name || !path.isAbsolute(value?.workspace || ""))) {
+            throw new Error("无法确认 Bot 配置归属");
+          }
+          return { ...value, configPath };
         } catch {
+          if (strict) throw new Error("存在无法核对的 Bot 配置，已取消删除。");
           return null;
         }
       })
       .filter(Boolean)
       .sort((left, right) => left.name.localeCompare(right.name));
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return [];
   }
 }

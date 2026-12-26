@@ -8,6 +8,8 @@ function createUpdaterService(options) {
   let timer = null;
   let interval = null;
   let installation = null;
+  let downloaded = null;
+  let checking = false;
   let state = {
     supported,
     status: supported ? "idle" : "unsupported",
@@ -25,18 +27,29 @@ function createUpdaterService(options) {
     return { ...state };
   }
 
+  function reportCheckError(error) {
+    checking = false;
+    const lastCheckError = String(error?.message || error);
+    return publish(downloaded
+      ? { ...downloaded, latestVersion: downloaded.downloadedVersion, progress: 100, lastCheckError, checking }
+      : { status: "error", error: lastCheckError, lastCheckError, checking });
+  }
+
   function snapshot() {
     return { ...state, activeBots: [...(state.activeBots || [])] };
   }
 
   async function check() {
     if (!supported) return snapshot();
-    if (installation || ["checking", "downloading", "installing"].includes(state.status)) return snapshot();
-    publish({ status: "checking", error: "", activeBots: [] });
+    if (installation || checking || ["checking", "downloading", "installing"].includes(state.status)) return snapshot();
+    checking = true;
+    publish(downloaded ? { checking, lastCheckError: "" } : { status: "checking", checking, error: "", activeBots: [] });
     try {
       await updater.checkForUpdates();
+      checking = false;
+      if (state.checking) publish({ checking });
     } catch (error) {
-      publish({ status: "error", error: String(error?.message || error) });
+      reportCheckError(error);
     }
     return snapshot();
   }
@@ -64,7 +77,12 @@ function createUpdaterService(options) {
     if (!supported) throw new Error(state.unsupportedReason);
     if (installation || state.status === "installing") return snapshot();
     if (!["downloaded", "blocked"].includes(state.status)) throw new Error("更新尚未下载完成");
-    const attempt = { version: state.latestVersion };
+    if (checking) throw new Error("正在核对更新，请待检查完成后安装。");
+    if (!downloaded || state.latestVersion !== downloaded.downloadedVersion ||
+        (updater.downloaded?.version && updater.downloaded.version !== downloaded.downloadedVersion)) {
+      throw new Error("已下载的版本与安装目标不一致，请重新检查更新。");
+    }
+    const attempt = { version: downloaded.downloadedVersion };
     installation = attempt;
     try {
       const plan = buildInstallPlan(await options.inspectBots());
@@ -94,7 +112,9 @@ function createUpdaterService(options) {
     updater.autoDownload = true;
     updater.autoInstallOnAppQuit = false;
     updater.allowPrerelease = false;
-    updater.on("checking-for-update", () => publish({ status: "checking", error: "" }));
+    updater.on("checking-for-update", () => {
+      if (!installation && !downloaded) publish({ status: "checking", error: "" });
+    });
     updater.on("update-available", (info) => publish({
       status: "available",
       latestVersion: String(info?.version || ""),
@@ -105,25 +125,28 @@ function createUpdaterService(options) {
       status: "downloading",
       progress: Math.max(0, Math.min(100, Number(progress?.percent || 0))),
     }));
-    updater.on("update-downloaded", (info) => publish({
-      status: "downloaded",
-      latestVersion: String(info?.version || state.latestVersion || ""),
-      progress: 100,
-      error: "",
-    }));
-    updater.on("update-not-available", (info) => publish({
-      status: "not-available",
-      latestVersion: String(info?.version || state.currentVersion || ""),
-      progress: 0,
-      error: "",
-    }));
+    updater.on("update-downloaded", (info) => {
+      if (installation) return;
+      const version = String(info?.version || state.latestVersion || "");
+      downloaded = { status: "downloaded", downloadedVersion: version, releaseNotes: state.releaseNotes || "", error: "" };
+      checking = false;
+      publish({ ...downloaded, latestVersion: version, progress: 100, lastCheckError: "", checking });
+    });
+    updater.on("update-not-available", (info) => {
+      if (installation) return;
+      checking = false;
+      publish(downloaded
+        ? { ...downloaded, latestVersion: downloaded.downloadedVersion, progress: 100, lastCheckError: "", checking }
+        : { status: "not-available", latestVersion: String(info?.version || state.currentVersion || ""),
+            progress: 0, error: "", checking });
+    });
     updater.on("error", (error) => {
       if (installation) {
         installation.error ||= error;
         if (installation.launching) void failInstall(installation, installation.error);
         return;
       }
-      publish({ status: "error", error: String(error?.message || error) });
+      reportCheckError(error);
     });
     timer = setTimeout(() => {
       timer = null;

@@ -177,6 +177,9 @@ export function evaluateActionGuard({
   });
 
   const triggers = [...context.findings];
+  if (targetElement?.package && targetElement.package !== effectivePackage) {
+    triggers.push(...inspectSensitiveContext({ packageName: targetElement.package }).findings);
+  }
 
   if (targetElement && isPasswordLikeNode(targetElement)) {
     const already = triggers.some((item) => item.category === "password_field_present");
@@ -210,16 +213,6 @@ export function evaluateActionGuard({
     }
   }
 
-  if (action === "open_app" && effectivePackage) {
-    const pkgCheck = inspectSensitiveContext({ packageName: effectivePackage });
-    for (const finding of pkgCheck.findings) {
-      if (!triggers.some((t) => t.category === finding.category && t.match === finding.match)) {
-        triggers.push(finding);
-      }
-    }
-  }
-
-  // Never allow automated typing of obvious payment PINs/passwords on password boxes without explicit user confirmation
   if ((action === "input" || action === "clear_and_input" || action === "type") && inputText && context.findings.some((f) => f.category === "password_field_present")) {
     if (!triggers.some((t) => t.category === "password_input")) {
       triggers.push({

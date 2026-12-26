@@ -28,7 +28,7 @@ function readJson(file) {
     return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   } catch (error) {
     if (error?.code === 'ENOENT') return null;
-    throw new Error(`Claude 官方账号存储损坏：${error.message}`);
+    throw new Error("Claude 官方账号存储不可读，请核对账号文件。");
   }
 }
 
@@ -69,15 +69,25 @@ function normalizeAliasBase({ email = '', label = '', key = '' }) {
   return `claude-account-${String(key || '').slice(0, 12)}`;
 }
 
-function readCredentialsFileToken(authHome) {
-  if (!authHome) return '';
+function readCliLogin(authHome) {
+  if (!authHome) return {};
   try {
-    const creds = readJson(path.join(authHome, '.credentials.json'));
-    const token = String(creds?.claudeAiOauth?.accessToken || creds?.oauthToken || '').trim();
-    return token;
+    const data = readJson(path.join(authHome, '.credentials.json'));
+    if (!data) return {};
+    const login = data.claudeAiOauth || data;
+    const token = String(login.accessToken || data.oauthToken || '').trim();
+    const expiry = Number(login.expiresAt);
+    const expiresAt = Number.isFinite(expiry) && expiry > 0 ? (expiry < 1e11 ? expiry * 1000 : expiry) : null;
+    const expired = expiresAt !== null && expiresAt <= Date.now();
+    return { token: expired ? '' : token, expired, renewable: Boolean(login.refreshToken || expiresAt),
+      canRefresh: typeof login.refreshToken === 'string' && Boolean(login.refreshToken.trim()), file: true };
   } catch {
-    return '';
+    return { invalid: true };
   }
+}
+
+function readCredentialsFileToken(authHome) {
+  return readCliLogin(authHome).token || '';
 }
 
 function records(root) {
@@ -100,14 +110,28 @@ function accountRecord(root, alias) {
   return matches[0];
 }
 
-function resolveAccountCredential(record, env = process.env) {
+function resolveAccountCredential(record, env = process.env, sessionHome = '') {
   if (!record) return { oauthToken: '', authHome: '', available: false };
   const fromEnv = record.envKey ? String(env?.[record.envKey] || '').trim() : '';
-  const fromFile = !fromEnv && record.authHome ? readCredentialsFileToken(record.authHome) : '';
-  const oauthToken = fromEnv || fromFile;
   const authHome = record.authHome && fs.existsSync(record.authHome) ? record.authHome : '';
-  const available = Boolean(oauthToken || (record.authKind === 'config-dir' && authHome));
-  return { oauthToken, authHome, available };
+  if (record.credentialSource === 'setup-token') {
+    return { oauthToken: fromEnv, authHome: '', available: Boolean(fromEnv), source: 'setup-token' };
+  }
+  const login = readCliLogin(authHome);
+  // Older browser records also cached an access token as an environment
+  // variable. A rotating login must never be shadowed by that snapshot.
+  const browser = record.credentialSource === 'browser' || record.authKind === 'config-dir' || login.renewable;
+  if (browser) {
+    const available = Boolean(authHome && !login.invalid && (!login.file || login.token));
+    // Only the CLI using the original account directory can refresh it.
+    // Never treat an expired token as available, or copy refresh material.
+    const nativeRefresh = Boolean(login.expired && login.canRefresh && authHome && sessionHome &&
+      !path.relative(sessionHome, authHome));
+    return { oauthToken: login.token || '', authHome, available, source: 'browser', nativeRefresh,
+      expired: Boolean(login.expired), invalid: Boolean(login.invalid) };
+  }
+  const oauthToken = fromEnv || login.token || '';
+  return { oauthToken, authHome, available: Boolean(oauthToken), source: 'legacy' };
 }
 
 function normalizeModelCatalog(models = [], modelCapabilities = {}) {
@@ -134,6 +158,7 @@ function accountToProviderEntry(record, env = process.env) {
     engine: 'claude',
     authMode: 'official',
     authKind: record.authKind || (cred.oauthToken ? 'oauth-token' : 'config-dir'),
+    credentialSource: cred.source,
     accountAlias: record.alias,
     email: record.email || '',
     orgName: record.orgName || '',
@@ -167,6 +192,7 @@ function listAccounts(root, env = process.env) {
         orgName: record.orgName || '',
         subscriptionType: record.subscriptionType || 'claudeai',
         authKind: record.authKind || (cred.oauthToken ? 'oauth-token' : 'config-dir'),
+        credentialSource: cred.source,
         envKey: record.envKey || envKeyForAccount(record.key),
         authHome: record.authHome || '',
         defaultModel: record.defaultModel || '',
@@ -174,6 +200,7 @@ function listAccounts(root, env = process.env) {
         models,
         modelCapabilities,
         state: cred.available ? 'saved' : 'reauth-required',
+        expired: Boolean(cred.expired),
         credentialAvailable: cred.available,
         savedAt: record.savedAt || '',
         updatedAt: record.updatedAt || record.savedAt || '',
@@ -248,6 +275,7 @@ function saveAccount(root, input = {}) {
     orgName: orgName || existing?.orgName || '',
     subscriptionType: subscriptionType || existing?.subscriptionType || 'claudeai',
     authKind,
+    credentialSource: input.credentialSource || existing?.credentialSource || '',
     envKey: existing?.envKey || envKeyForAccount(finalKey),
     authHome: authHome || existing?.authHome || '',
     defaultModel,

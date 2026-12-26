@@ -1,1 +1,1 @@
-mcp
+# The compatibility launcher uses the standard library and delegates to Node.js >=22.

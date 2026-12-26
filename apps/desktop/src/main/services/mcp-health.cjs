@@ -13,7 +13,7 @@ async function boundedExec(command, args, options) {
   try { return await execFileAsync(command, args, options); }
   finally { runningProbes -= 1; probeQueue.shift()?.(); }
 }
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 const { isWindowsStoreCodexCommand } = require("./windows-store-codex.cjs");
 const { discoverAdbBinary, parseAdbDevicesOutput } = require("./android-phone.cjs");
 

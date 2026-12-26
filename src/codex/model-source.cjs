@@ -1,3 +1,6 @@
+const { isDeepStrictEqual } = require("node:util");
+const { safeToml } = require("../utils/safe-toml.cjs");
+const TOML = safeToml(require("smol-toml"));
 const { writeAtomic } = require("../utils/atomic-write.cjs");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -23,35 +26,34 @@ function readUtf8(file) {
 }
 
 function topLevelString(text, name) {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = String(text || "").match(new RegExp(`^\\s*${escaped}\\s*=\\s*(["'])(.*?)\\1\\s*(?:#.*)?$`, "m"));
-  return match?.[2]?.trim() || "";
+  const config = typeof text === "string" ? TOML.parse(text) : text;
+  return typeof config?.[name] === "string" ? config[name].trim() : "";
 }
 
-function providerDefinitions(text, envValue = (name) => process.env[name] || "") {
-  const source = String(text || "");
-  const tables = [...source.matchAll(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/gm)];
-  return tables.map((table, tableIndex) => {
-    const providerMatch = table[1].trim().match(/^model_providers\.([A-Za-z0-9_.-]+)$/);
-    if (!providerMatch) return null;
-    const body = source.slice(table.index + table[0].length, tables[tableIndex + 1]?.index ?? source.length);
-    const stringValue = (name) => topLevelString(body, name);
-    const envKey = stringValue("env_key");
+function providerDefinitions(text, envValue = name => process.env[name] || "") {
+  const config = typeof text === "string" ? TOML.parse(text) : text;
+  return Object.entries(config?.model_providers || {}).filter(([, item]) =>
+    item && typeof item === "object" && !Array.isArray(item)).map(([id, item]) => {
+    const envKey = topLevelString(item, "env_key");
     return {
-      id: providerMatch[1],
-      name: stringValue("name") || providerMatch[1],
-      baseUrl: stringValue("base_url"),
-      wireApi: stringValue("wire_api"),
-      envKey,
+      id, name: topLevelString(item, "name") || id, baseUrl: topLevelString(item, "base_url"),
+      wireApi: topLevelString(item, "wire_api"), envKey,
       credentialAvailable: envKey ? Boolean(envValue(envKey)) : null,
     };
-  }).filter(Boolean).sort((left, right) => left.id.localeCompare(right.id));
+  }).sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function inspectCodexHome(codexHome, options = {}) {
   const resolved = canonicalPath(codexHome);
   const configPath = path.join(resolved, "config.toml");
-  const text = readUtf8(configPath);
+  let text;
+  try {
+    text = TOML.parse(readUtf8(configPath));
+    if (Object.hasOwn(text, "model_provider") && typeof text.model_provider !== "string") throw new Error();
+  } catch {
+    return { codexHome: resolved, configPath, exists: fs.existsSync(resolved), currentProvider: "", currentModel: "",
+      sourceKind: "unknown", providers: [], error: "无法解析 Codex config.toml，未推断默认渠道。" };
+  }
   const currentProvider = topLevelString(text, "model_provider") || "openai";
   return {
     codexHome: resolved,
@@ -91,31 +93,37 @@ function discoverCodexHomes({ globalHome, roots = [], bindings = [] } = {}) {
 }
 
 function setTopLevelString(text, name, value) {
-  const lines = String(text || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
-  const replacement = `${name} = ${JSON.stringify(String(value))}`;
-  let inTopLevel = true;
-  let replaced = false;
-  for (let index = 0; index < lines.length; index += 1) {
-    if (/^\s*\[/.test(lines[index])) inTopLevel = false;
-    if (inTopLevel && new RegExp(`^\\s*${name}\\s*=`).test(lines[index])) {
-      lines[index] = replacement;
-      replaced = true;
-      break;
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error("无效配置项");
+  const source = String(text || "");
+  const state = TOML.parse(source);
+  const next = Object.assign(Object.create(Object.getPrototypeOf(state)), state, { [name]: String(value) });
+  const replacement = name + " = " + JSON.stringify(String(value));
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const bom = source.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const lines = source.slice(bom.length).split(/\r?\n/);
+  if (!Object.hasOwn(state, name)) {
+    const candidate = bom + replacement + newline + lines.join(newline);
+    if (isDeepStrictEqual(TOML.parse(candidate), next)) return candidate;
+  } else {
+    const field = new RegExp("^\\s*(?:" + name + "|'" + name + "'|\"" + name + "\")\\s*=");
+    for (let index = 0; index < lines.length; index++) {
+      if (!field.test(lines[index])) continue;
+      const copy = lines.slice();
+      copy[index] = replacement;
+      const candidate = bom + copy.join(newline);
+      try {
+        if (isDeepStrictEqual(TOML.parse(candidate), next)) return candidate;
+      } catch { /* A lookalike line in a multiline value is not a setting. */ }
     }
   }
-  if (!replaced) {
-    let insertAt = lines.findIndex((line) => /^\s*\[/.test(line));
-    if (insertAt < 0) insertAt = lines.length;
-    while (insertAt > 0 && lines[insertAt - 1] === "") insertAt -= 1;
-    lines.splice(insertAt, 0, replacement);
-  }
-  return `${lines.join("\n").replace(/\n+$/g, "")}\n`;
+  throw new Error("无法在保留其他配置的情况下更新该项，原文件未变更。");
 }
 
 function previewModelSourceSwitch(codexHome, targetProvider, options = {}) {
   const target = String(targetProvider || "").trim();
   if (!PROVIDER_ID.test(target)) throw new Error("Provider 标识无效");
   const state = inspectCodexHome(codexHome, options);
+  if (state.error) throw new Error(state.error);
   if (target !== "openai" && !state.providers.some((item) => item.id === target)) {
     throw new Error(`Codex Home 中不存在第三方 Provider：${target}`);
   }

@@ -152,3 +152,12 @@ test("wires clean quit, cold-start bootstrap, releaseWindowInTray, and safe cach
   assert.match(systemView, /btn-sys-inspect-cache/);
   assert.match(systemView, /btn-sys-clear-cache/);
 });
+
+test("P3-30 registry expansion uses the original value type and is case insensitive", () => {
+  const env = parseWindowsRegQueryOutput([
+    "    TOOL_ROOT    REG_EXPAND_SZ    %UserProfile%\\tools\\%MISSING%",
+    "    LITERAL    REG_SZ    %UserProfile%\\tools",
+  ].join("\r\n"), { USERPROFILE: "C:\\测试 空格" });
+  assert.equal(env.TOOL_ROOT, "C:\\测试 空格\\tools\\%MISSING%");
+  assert.equal(env.LITERAL, "%UserProfile%\\tools");
+});

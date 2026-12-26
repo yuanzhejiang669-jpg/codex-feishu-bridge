@@ -28,7 +28,10 @@ export function antigravityArguments({ geminiDir, appDataDir = 'antigravity-cli'
 
 export function antigravityEnvironment(environment, provider = {}) {
   const env = { ...environment };
-  for (const name of ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'AGY_ADC_AUTH']) delete env[name];
+  for (const key of Object.keys(env)) {
+    const name = process.platform === 'win32' ? key.toUpperCase() : key;
+    if (['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'AGY_ADC_AUTH'].includes(name)) delete env[key];
+  }
   if (provider.mode === 'gemini-api') {
     if (!provider.apiKey) throw new Error('Antigravity Provider API Key 不可用');
     env.GEMINI_API_KEY = provider.apiKey;
@@ -49,16 +52,21 @@ export function acpAttachmentOptions(client) {
   };
 }
 
-// ACP does not advertise these limits. Local agy 1.6.3 rejects the entire
+// ACP does not advertise these limits. Local agy 1.6.3 and 1.6.4 reject the entire
 // prompt at 20 MiB + 1 per block or 30 MiB + 1 combined (decoded bytes).
 // Keep original order and link only the items that would not fit. Do not
 // assume that another version has the same limits, or retry model requests.
-function inlineBudget(version) {
+const mediaContracts = new Map([
+  ['1.6.3', { single: 20 << 20, total: 30 << 20, includePaths: true }],
+  ['1.6.4', { single: 20 << 20, total: 30 << 20, includePaths: true }],
+]);
+
+function inlineBudget(contract) {
   let used = 0;
   return bytes => {
-    if (version !== '1.6.3') return '';
-    if (bytes > 20 * 1024 * 1024) return '，超出单件直传上限 20 MiB';
-    if (bytes + used > 30 * 1024 * 1024) return '，超出合计直传上限 30 MiB';
+    if (!contract) return '';
+    if (bytes > contract.single) return `，超出单件直传上限 ${contract.single / (1 << 20)} MiB`;
+    if (bytes + used > contract.total) return `，超出合计直传上限 ${contract.total / (1 << 20)} MiB`;
     used += bytes;
     return '';
   };
@@ -73,7 +81,8 @@ export function antigravityContent(text, attachments = [], options = {}) {
   const content = text ? [{ type: 'text', text }] : [];
   const encode = binaryEncoder();
   const pictures = new Map(inlineImages.map(item => [item.attachment, item]));
-  const reserve = inlineBudget(options.version);
+  const contract = mediaContracts.get(options.version);
+  const reserve = inlineBudget(contract);
   const inlinePaths = [];
   for (const attachment of attachments) {
     if (!attachment?.path) continue;
@@ -101,10 +110,10 @@ export function antigravityContent(text, attachments = [], options = {}) {
       content.push({ type: 'resource_link', uri, name: filename, ...(mimeType ? { mimeType } : {}) });
       continue;
     }
-    // agy 1.6.3 omits editable paths from image/audio and strips the
+    // agy 1.6.3/1.6.4 omit editable paths from image/audio and strips the
     // embedded resource URI on the model request. Links keep their own
     // path. Keep the command first and never duplicate the file content.
-    if (options.version === '1.6.3' && isOwnerUpload(attachment)) inlinePaths.push(attachment.path);
+    if (contract?.includePaths && isOwnerUpload(attachment)) inlinePaths.push(attachment.path);
   }
   if (inlinePaths.length) content.push({ type: 'text', text: JSON.stringify({ attachmentPaths: inlinePaths }) });
   options.onAttachments?.(attachmentSummary(attachments, modes, { ...options, demotedImages }));
@@ -344,7 +353,12 @@ export class AntigravityAcpClient {
         }
       }
     }
-    if (type === 'agent_message_chunk' && update.content?.type === 'text') this.text += update.content.text;
+    if (type === 'agent_message_chunk' && update.content?.type === 'text') {
+      this.text += update.content.text;
+      if (update.content.text) this.usageAfterText = false;
+    } else if (type === 'usage_update' && this.turnActive && this.text) {
+      this.usageAfterText = true;
+    }
     this.onEvent({ type, update, sessionId });
   }
 
@@ -441,7 +455,7 @@ export class AntigravityAcpClient {
   async prompt(content) {
     if (!this.sessionId) throw new Error('Antigravity 原生会话尚未创建');
     if (this.stopped) throw Object.assign(new Error('Antigravity 已停止'), { code: 'USER_STOP' });
-    this.text = ''; this.turnActive = true; this.activity();
+    this.text = ''; this.usageAfterText = false; this.turnActive = true; this.activity();
     if (this.totalTimeoutMs > 0) {
       this.totalTimer = scheduleTimeout(() => {
         this.timeoutError = Object.assign(new Error('Antigravity 超过配置的总运行时限。'), { code: 'ANTIGRAVITY_TOTAL_TIMEOUT' });
@@ -473,7 +487,7 @@ export class AntigravityAcpClient {
       const unknownStop = !['end_turn', 'max_tokens', 'max_turn_requests', 'refusal'].includes(result.stopReason);
       const awaitingAnswer = result.stopReason === 'end_turn' && this.pendingQuestions.size > 0;
       return { ...result, ...(unknownStop && { unconfirmedStop: true }), awaitingAnswer,
-        text: this.text, sessionId: this.sessionId, runtime: this.runtime };
+        text: this.text, usageAfterText: this.usageAfterText, sessionId: this.sessionId, runtime: this.runtime };
     } finally { this.turnActive = false; this.turnPromise = null; cancelTimeout(this.idleTimer); cancelTimeout(this.totalTimer); }
   }
 

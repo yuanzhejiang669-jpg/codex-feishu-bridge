@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import { browserArguments, closeOwnBrowser, launchReceipt, launchUrl, readyDocument } from "./browser-lifecycle.mjs";
+import { protectedField, traceSensitiveKey, traceString, traceUrl } from "./browser-privacy.mjs";
+import { extensionFrames } from "./extension-frames.mjs";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -174,18 +177,12 @@ function truncateTraceString(value, maxChars = 8000) {
   return `${text.slice(0, maxChars)}... [truncated ${text.length - maxChars} chars]`;
 }
 
-function traceSensitiveKey(key = "") {
-  return /password|passwd|pwd|token|secret|cookie|authorization|api[-_]?key|credential|session/i.test(String(key));
-}
-
 function sanitizeTraceValue(value, options = {}, key = "", seen = new WeakSet()) {
-  if (options.redactSensitive !== false && traceSensitiveKey(key)) return "[redacted]";
+  if (traceSensitiveKey(key)) return "[redacted]";
   if (value == null || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value === "string") {
-    if (key === "script") {
-      return { length: value.length };
-    }
-    return truncateTraceString(value, options.maxResultChars || 8000);
+    const safe = traceString(value, key, options.redactSensitive !== false);
+    return typeof safe === "string" ? truncateTraceString(safe, options.maxResultChars || 8000) : safe;
   }
   if (Array.isArray(value)) {
     return value.slice(0, 80).map((item) => sanitizeTraceValue(item, options, key, seen));
@@ -193,7 +190,8 @@ function sanitizeTraceValue(value, options = {}, key = "", seen = new WeakSet())
   if (typeof value === "object") {
     if (seen.has(value)) return "[circular]";
     seen.add(value);
-    const result = {};
+    const result = Object.create(null);
+    if (traceSensitiveKey(value.name) && Object.hasOwn(value, "value")) return "[redacted field]";
     for (const [childKey, childValue] of Object.entries(value).slice(0, 120)) {
       result[childKey] = sanitizeTraceValue(childValue, options, childKey, seen);
     }
@@ -319,19 +317,6 @@ function beginTraceStep(toolName, args = {}) {
   return step;
 }
 
-function traceUrl(url) {
-  if (!url) return "";
-  try {
-    const parsed = new URL(String(url));
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (traceSensitiveKey(key)) parsed.searchParams.set(key, "[redacted]");
-    }
-    return truncateTraceString(parsed.toString(), 1500);
-  } catch {
-    return truncateTraceString(url, 1500);
-  }
-}
-
 function collectTraceCdpEvent(tab, message) {
   const trace = activeTrace;
   if (!trace || !message?.method) return;
@@ -393,8 +378,9 @@ function collectTraceCdpEvent(tab, message) {
     trace.droppedEvents += 1;
     return;
   }
-  trace.events.push(event);
-  writeTraceLine(trace, { type: "browser_event", event });
+  const safeEvent = sanitizeTraceValue(event, trace.options);
+  trace.events.push(safeEvent);
+  writeTraceLine(trace, { type: "browser_event", event: safeEvent });
 }
 
 function traceArtifactBase(trace, step, suffix) {
@@ -404,7 +390,7 @@ function traceArtifactBase(trace, step, suffix) {
 
 async function captureCdpTraceArtifacts(trace, step, args = {}) {
   return withTab(args, async (cdp, tab) => {
-    const artifacts = { tabId: tab.id, url: traceUrl(tab.url || ""), title: tab.title || "" };
+    const artifacts = { tabId: tab.id, url: traceUrl(tab.url || ""), title: traceString(tab.title || "", "title", trace.options.redactSensitive) };
     if (trace.options.includeSnapshots) {
       const snapshot = await evaluateValue(cdp, snapshotExpression(Math.min(trace.options.maxTextChars, 50000)), 10000);
       const snapshotPath = traceArtifactBase(trace, step, "snapshot.json");
@@ -445,7 +431,7 @@ async function captureExtensionTraceArtifacts(trace, step, toolName, args = {}) 
   const response = await extensionExecuteForTool(session, snapshotExpression(Math.min(trace.options.maxTextChars, 50000)), args);
   const snapshotPath = traceArtifactBase(trace, step, "extension-snapshot.json");
   writeFileSync(snapshotPath, JSON.stringify(sanitizeTraceValue(response.data, trace.options), null, 2), "utf8");
-  return { tabId: session.id, url: traceUrl(session.url || ""), title: session.title || "", snapshot: snapshotPath };
+  return { tabId: session.id, url: traceUrl(session.url || ""), title: traceString(session.title || "", "title", trace.options.redactSensitive), snapshot: snapshotPath };
 }
 
 function shouldCaptureTraceArtifacts(toolName) {
@@ -465,7 +451,7 @@ async function finishTraceStep(step, result, error) {
   step.endedAt = new Date().toISOString();
   step.durationMs = Math.max(0, new Date(step.endedAt).getTime() - new Date(step.startedAt).getTime());
   step.ok = !error && !result?.isError;
-  if (error) step.error = { message: error.message };
+  if (error) step.error = { message: traceString(String(error.message)) };
   if (result && trace.options.includeResults) step.result = sanitizeTraceResult(result, trace.options);
   if ((trace.options.includeSnapshots || trace.options.includeScreenshots) && shouldCaptureTraceArtifacts(step.tool)) {
     try {
@@ -473,9 +459,10 @@ async function finishTraceStep(step, result, error) {
         ? await captureExtensionTraceArtifacts(trace, step, step.tool, step.originalArgs || {})
         : await captureCdpTraceArtifacts(trace, step, step.originalArgs || {});
     } catch (artifactError) {
-      step.artifactError = artifactError.message;
+      step.artifactError = traceString(String(artifactError.message));
     }
   }
+  delete step.originalArgs;
   writeTraceLine(trace, { type: "tool_end", step: traceStepForWrite(step) });
 }
 
@@ -575,13 +562,13 @@ function pythonBridge(request, timeoutMs = 30000) {
     child.on("close", (code) => {
       clearTimeout(timer);
       if (code !== 0) {
-        reject(new Error(`generic_simphtml_bridge exited ${code}: ${stderr || stdout}`));
+        reject(new Error(`generic_simphtml_bridge exited ${code}. Page content withheld.`));
         return;
       }
       try {
         resolve(JSON.parse(stdout));
       } catch (error) {
-        reject(new Error(`generic_simphtml_bridge returned invalid JSON: ${error.message}; stdout=${stdout}; stderr=${stderr}`));
+        reject(new Error("generic_simphtml_bridge returned invalid JSON. Page content withheld."));
       }
     });
     child.stdin.end(JSON.stringify(request));
@@ -591,6 +578,7 @@ function pythonBridge(request, timeoutMs = 30000) {
 async function getGenericSimphtmlAssets() {
   if (!genericSimphtmlAssets) {
     genericSimphtmlAssets = await pythonBridge({ cmd: "assets" });
+    genericSimphtmlAssets.js_optHTML = protectedField.toString() + "\n" + genericSimphtmlAssets.js_optHTML;
   }
   return genericSimphtmlAssets;
 }
@@ -676,7 +664,7 @@ async function fetchJson(url, options = {}, timeoutMs = 5000) {
     const response = await fetch(url, { ...options, signal: controller.signal });
     if (!response.ok) {
       const body = await response.text().catch(() => "");
-      throw new Error(`HTTP ${response.status} ${response.statusText} from ${url}${body ? `: ${body}` : ""}`);
+      throw Object.assign(new Error(`HTTP ${response.status} ${response.statusText} from ${url}${body ? `: ${body}` : ""}`), { httpStatus: response.status });
     }
     return await response.json();
   } finally {
@@ -739,6 +727,7 @@ async function createTarget(args) {
   try {
     return await fetchJson(targetUrl, { method: "PUT" }, 5000);
   } catch (error) {
+    if (![405, 501].includes(error.httpStatus)) throw error;
     return await fetchJson(targetUrl, { method: "GET" }, 5000);
   }
 }
@@ -781,10 +770,11 @@ class CdpClient {
 
   handleMessage(message) {
     if (message.id !== undefined && this.pending.has(message.id)) {
-      const { resolve, reject, timer } = this.pending.get(message.id);
+      const { resolve, reject, timer, method } = this.pending.get(message.id);
       clearTimeout(timer);
       this.pending.delete(message.id);
       if (message.error) reject(new Error(`${message.error.message || "CDP error"} ${JSON.stringify(message.error.data || {})}`));
+      else if (method !== "Runtime.getExceptionDetails" && message.result?.exceptionDetails) reject(new Error(exceptionText(message.result.exceptionDetails)));
       else resolve(message.result || {});
       return;
     }
@@ -835,8 +825,9 @@ class CdpClient {
         this.pending.delete(id);
         reject(new Error(`CDP command timed out: ${method}`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(payload);
+      this.pending.set(id, { resolve, reject, timer, method });
+      try { this.ws.send(payload); }
+      catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
     });
   }
 
@@ -1076,54 +1067,6 @@ function wsClose(socket) {
   }
 }
 
-function decodeWsFrames(socket, chunk) {
-  socket._wsBuffer = socket._wsBuffer ? Buffer.concat([socket._wsBuffer, chunk]) : chunk;
-  const messages = [];
-  let offset = 0;
-  while (socket._wsBuffer.length - offset >= 2) {
-    const start = offset;
-    const first = socket._wsBuffer[offset++];
-    const second = socket._wsBuffer[offset++];
-    const opcode = first & 0x0f;
-    const masked = Boolean(second & 0x80);
-    let length = second & 0x7f;
-    if (length === 126) {
-      if (socket._wsBuffer.length - offset < 2) { offset = start; break; }
-      length = socket._wsBuffer.readUInt16BE(offset);
-      offset += 2;
-    } else if (length === 127) {
-      if (socket._wsBuffer.length - offset < 8) { offset = start; break; }
-      const bigLength = socket._wsBuffer.readBigUInt64BE(offset);
-      if (bigLength > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("WebSocket frame too large");
-      length = Number(bigLength);
-      offset += 8;
-    }
-    let mask;
-    if (masked) {
-      if (socket._wsBuffer.length - offset < 4) { offset = start; break; }
-      mask = socket._wsBuffer.subarray(offset, offset + 4);
-      offset += 4;
-    }
-    if (socket._wsBuffer.length - offset < length) { offset = start; break; }
-    const payload = Buffer.from(socket._wsBuffer.subarray(offset, offset + length));
-    offset += length;
-    if (masked) {
-      for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
-    }
-    if (opcode === 0x8) {
-      wsClose(socket);
-      continue;
-    }
-    if (opcode === 0x9) {
-      socket.write(Buffer.from([0x8a, 0x00]));
-      continue;
-    }
-    if (opcode === 0x1) messages.push(payload.toString("utf8"));
-  }
-  socket._wsBuffer = socket._wsBuffer.subarray(offset);
-  return messages;
-}
-
 function updateExtensionTabs(socket, tabs = []) {
   const nextIds = new Set(tabs.map((tab) => String(tab.id)));
   socket._extensionSessionIds ||= new Set();
@@ -1182,12 +1125,12 @@ function handleExtensionMessage(socket, text) {
   }
   if (data.type === "ack") {
     const pending = extensionPending.get(data.id);
-    if (pending) pending.acked = true;
+    if (pending?.socket === socket) pending.acked = true;
     return;
   }
   if (data.type === "result" || data.type === "error") {
     const pending = extensionPending.get(data.id);
-    if (!pending) return;
+    if (pending?.socket !== socket) return;
     extensionPending.delete(data.id);
     clearTimeout(pending.timer);
     if (data.type === "error") pending.reject(Object.assign(new Error(typeof data.error === "string" ? data.error : JSON.stringify(data.error)), { newTabs: data.newTabs || [] }));
@@ -1238,7 +1181,7 @@ function startExtensionBridge() {
         const data = await readRequestJson(req);
         if (!isBridgeRequestAuthorized(req, data)) return writeUnauthorized(res);
         const pending = extensionPending.get(data.id);
-        if (pending) {
+        if (pending && !pending.socket) {
           extensionPending.delete(data.id);
           clearTimeout(pending.timer);
           if (data.type === "error") pending.reject(Object.assign(new Error(typeof data.error === "string" ? data.error : JSON.stringify(data.error)), { newTabs: data.newTabs || [] }));
@@ -1293,7 +1236,7 @@ function startExtensionBridge() {
       res.end(JSON.stringify({ ok: false, error: error.message }));
     }
   });
-  server.on("upgrade", (req, socket) => {
+  server.on("upgrade", (req, socket, head) => {
     const key = req.headers["sec-websocket-key"];
     if (!key || !isBridgeRequestAuthorized(req)) {
       if (key) {
@@ -1311,21 +1254,29 @@ function startExtensionBridge() {
     ].join("\r\n"));
     socket._extensionSessionIds = new Set();
     extensionSockets.add(socket);
+    const decodeFrames = extensionFrames(socket, wsClose);
     socket.on("data", (chunk) => {
       try {
-        for (const message of decodeWsFrames(socket, chunk)) handleExtensionMessage(socket, message);
+        for (const message of decodeFrames(chunk)) handleExtensionMessage(socket, message);
       } catch {
         socket.destroy();
       }
     });
     socket.on("close", () => {
       extensionSockets.delete(socket);
+      for (const [id, pending] of extensionPending) {
+        if (pending.socket !== socket) continue;
+        clearTimeout(pending.timer);
+        extensionPending.delete(id);
+        pending.reject(new Error("Extension response incomplete. Verify the tab before retrying."));
+      }
       for (const sessionId of socket._extensionSessionIds || []) {
         const session = extensionSessions.get(sessionId);
         if (session && session.socket === socket) session.active = false;
       }
     });
     socket.on("error", () => {});
+    if (head?.length) socket.emit("data", head);
   });
   extensionBridgeServer = server;
   server.on("error", (error) => {
@@ -1375,7 +1326,7 @@ function extensionExecute(session, code, args = {}) {
       extensionPending.delete(id);
       reject(new Error(`Extension command timed out after ${timeoutMs}ms`));
     }, timeoutMs);
-    extensionPending.set(id, { resolve, reject, timer, acked: false });
+    extensionPending.set(id, { resolve, reject, timer, acked: false, socket: session.socket || null });
   });
 }
 
@@ -1668,16 +1619,34 @@ async function extensionExecuteForTool(session, code, args = {}) {
   const requested = Number(args.timeoutMs ?? code?.timeoutMs ?? 15000);
   const timeoutMs = Number.isFinite(requested) ? Math.min(120000, Math.max(1000, requested)) : 15000;
   if (code?.cmd === "cdp" || code?.cmd === "batch") code = { ...code, timeoutMs };
-  if (!session?.proxy) return extensionExecute(session, code, { ...args, timeoutMs });
-  const response = await postExtensionBridge({
-    cmd: "execute_js",
-    sessionId: session.id,
-    timeout: Math.ceil(timeoutMs / 1000),
-    code,
-  }, { ...args, timeoutMs: timeoutMs + 5000 });
-  const result = response.r;
-  if (result && typeof result === "object" && result.error) throw new Error(result.error);
-  return { data: result, newTabs: [] };
+  let response;
+  if (session?.proxy) {
+    const { r } = await postExtensionBridge({
+      cmd: "execute_js",
+      sessionId: session.id,
+      timeout: Math.ceil(timeoutMs / 1000),
+      code,
+    }, { ...args, timeoutMs: timeoutMs + 5000 });
+    if (r?.error) throw new Error(r.error);
+    // /link forwards one extensionExecute envelope. Older bridges may return a raw value.
+    response = Array.isArray(r?.newTabs) ? r : { data: r, newTabs: [] };
+  } else {
+    response = await extensionExecute(session, code, { ...args, timeoutMs });
+  }
+
+  // Only interpret protocol fields. Page scripts can return arbitrary objects.
+  if (code?.cmd === "cdp" && code.method !== "Runtime.getExceptionDetails" && response.data?.exceptionDetails) {
+    throw new Error(exceptionText(response.data.exceptionDetails));
+  }
+  if (code?.cmd === "batch" && Array.isArray(response.data)) {
+    for (const [index, item] of response.data.entries()) {
+      if (code.commands?.[index]?.cmd === "cdp" && code.commands[index].method !== "Runtime.getExceptionDetails" && item?.exceptionDetails) {
+        throw new Error(`Batch step ${index}: ${exceptionText(item.exceptionDetails)}`);
+      }
+      if (item?.ok === false) throw new Error(`Batch step ${index}: ${item.error || "failed"}`);
+    }
+  }
+  return response;
 }
 
 function exceptionText(exceptionDetails) {
@@ -1744,7 +1713,7 @@ function allowedPortableBrowserPaths() {
 
 function browserProcessEnv() {
   const env = Object.fromEntries(
-    Object.entries(process.env).filter(([, value]) => typeof value === "string"),
+    Object.entries(process.env).filter(([key, value]) => typeof value === "string" && key.toUpperCase() !== "BROWSER_CONTROL_EXTENSION_TOKEN"),
   );
   const configuredHome = String(process.env.BROWSER_CONTROL_BROWSER_HOME || "").trim();
   const browserHome = configuredHome || (process.platform === "darwin" ? os.userInfo().homedir : "");
@@ -1763,6 +1732,8 @@ function browserProcessEnv() {
   return { ...env, HOME: canonicalHome };
 }
 
+const fileIdentity = p => process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+
 function validateBrowserExecutable(executablePath, source = "executablePath") {
   const resolved = path.resolve(String(executablePath));
   if (!browserExecutableKind(resolved)) {
@@ -1770,13 +1741,13 @@ function validateBrowserExecutable(executablePath, source = "executablePath") {
   }
   if (!existsSync(resolved)) throw new Error(`${source} does not exist: ${resolved}`);
   const canonical = realpathSync.native(resolved);
-  if (canonical.toLowerCase() !== resolved.toLowerCase()) {
+  if (fileIdentity(canonical) !== fileIdentity(resolved)) {
     throw new Error(`${source} must be a real executable path, not a symlink or junction path: ${resolved}`);
   }
   const approved = [...standardBrowserExecutablePaths(), ...allowedPortableBrowserPaths()]
     .filter((candidate) => existsSync(candidate))
-    .map((candidate) => path.resolve(candidate).toLowerCase());
-  if (!approved.includes(canonical.toLowerCase())) {
+    .map(fileIdentity);
+  if (!approved.includes(fileIdentity(canonical))) {
     throw new Error(`${source} is not an approved Chrome/Edge installation path. Use a standard Google/Microsoft installation or list the exact portable executable in BROWSER_CONTROL_ALLOWED_BROWSER_PATHS.`);
   }
   return canonical;
@@ -1820,22 +1791,24 @@ async function toolBrowserStart(args = {}) {
     // Continue and launch a browser.
   }
 
+  const extras = browserArguments(args.extraArgs);
+  const initialUrl = launchUrl(args.url);
   const executable = findBrowserExecutable(args.browser, args.executablePath);
   const profileRoot = path.join(os.tmpdir(), "codex-browser-control");
   const userDataDir = path.resolve(args.userDataDir || path.join(profileRoot, `profile-${port}`));
-  mkdirSync(userDataDir, { recursive: true });
+  const created = mkdirSync(userDataDir, { recursive: true });
+  const freshProfile = Boolean(!args.userDataDir && created && fileIdentity(realpathSync.native(userDataDir)) === fileIdentity(userDataDir));
 
   const flags = [
     `--remote-debugging-port=${port}`,
     `--remote-debugging-address=${host}`,
-    "--remote-allow-origins=*",
     `--user-data-dir=${userDataDir}`,
     "--no-first-run",
     "--no-default-browser-check",
   ];
   if (args.headless) flags.push("--headless=new", "--disable-gpu");
-  if (Array.isArray(args.extraArgs)) flags.push(...args.extraArgs.map(String));
-  flags.push(String(args.url || "about:blank"));
+  flags.push(...extras, initialUrl);
+  validateBrowserExecutable(executable);
 
   const child = spawn(executable, flags, {
     detached: true,
@@ -1844,9 +1817,23 @@ async function toolBrowserStart(args = {}) {
     env: browserProcessEnv(),
   });
   child.unref();
-  launched.set(port, { pid: child.pid, executable, userDataDir, host });
-
-  const version = await waitForDebugger({ port, host }, Number(args.timeoutMs || 15000));
+  const entry = launchReceipt(child, { executable, userDataDir, host, freshProfile });
+  launched.set(port, entry);
+  const remove = () => { if (launched.get(port) === entry) launched.delete(port); };
+  child.once("exit", remove);
+  let version;
+  try {
+    await new Promise((resolve, reject) => { child.once("error", reject); child.once("spawn", resolve); });
+    version = await waitForDebugger({ port, host }, Number(args.timeoutMs || 15000));
+    entry.endpoint = version.webSocketDebuggerUrl;
+  } catch (error) {
+    const closed = await closeOwnBrowser(launched, port, entry, host, true);
+    if (closed || !child.pid) remove();
+    if (child.pid && !closed && launched.get(port) === entry) {
+      throw Error(`${error.message}. Unconfirmed browser startup (PID ${child.pid}). Verify before retrying.`);
+    }
+    throw error;
+  }
   snapshotCache.clearPrefix(`${host}:${port}:`);
   return toolResult({
     ok: true,
@@ -1885,7 +1872,19 @@ async function toolBrowserStatus(args = {}) {
 async function toolBrowserStop(args = {}) {
   const port = asPort(args.port);
   const host = asHost(args.host);
-  const version = await getVersion({ port, host });
+  const entry = launched.get(port);
+  let version;
+  try { version = await getVersion({ port, host }); }
+  catch (error) {
+    if (await closeOwnBrowser(launched, port, entry, host)) {
+      snapshotCache.clearPrefix(`${host}:${port}:`);
+      return toolResult({ ok: true, closed: true, host, port, via: "child-handle" });
+    }
+    throw error;
+  }
+  if (entry && (entry.host !== host || (entry.endpoint && entry.endpoint !== version.webSocketDebuggerUrl))) {
+    throw Error("Browser endpoint changed. Recheck ownership before stopping.");
+  }
   if (!version.webSocketDebuggerUrl) {
     throw new Error("Debugger version endpoint did not expose a browser websocket URL");
   }
@@ -1894,15 +1893,8 @@ async function toolBrowserStop(args = {}) {
   try {
     await cdp.send("Browser.close", {}, Number(args.timeoutMs || 5000));
   } catch (error) {
-    const info = launched.get(port);
-    if (!info?.pid) throw error;
-    try {
-      process.kill(info.pid);
-    } catch {
-      throw error;
-    }
+    if (!await closeOwnBrowser(launched, port, entry, host)) throw error;
   } finally {
-    launched.delete(port);
     snapshotCache.clearPrefix(`${host}:${port}:`);
     cdp.close();
   }
@@ -1924,37 +1916,34 @@ async function toolBrowserListTabs(args = {}) {
   });
 }
 
-async function waitForPageSettled(cdp, timeoutMs = 10000) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const state = await evaluateValue(cdp, "document.readyState", 5000).catch(() => "loading");
-    if (state === "complete" || state === "interactive") return state;
-    await sleep(200);
+async function openDocument(cdp, url, args, tabId, newTab) {
+  const base = { backend: "cdp", tabId, url, ...(newTab ? { newTab: true } : { reusedTab: true }) };
+  try {
+    const nav = newTab && url === "about:blank" ? {} : await cdp.send("Page.navigate", { url });
+    if (nav.errorText) throw Error(nav.errorText);
+    if (nav.isDownload) return toolResult({ ...base, ok: true, isDownload: true });
+    const page = await readyDocument(cdp, url, nav, Number(args.timeoutMs || 10000));
+    if (page) return toolResult({ ...base, ok: true, ...page });
+    throw Error("Target document not confirmed before timeout");
+  } catch (error) {
+    return { ...toolResult({ ...base, ok: false, readyState: "unconfirmed", error: error.message }), isError: true };
   }
-  return "timeout";
 }
 
 async function toolBrowserOpen(args = {}) {
   if (!args.url) throw new Error("browser_open requires url");
   const url = String(args.url);
   if (args.tabId && args.newTab === false) {
-    return withTab(args, async (cdp, tab) => {
-      await cdp.send("Page.navigate", { url });
-      const readyState = await waitForPageSettled(cdp, Number(args.timeoutMs || 10000));
-      return toolResult({ ok: true, reusedTab: true, tabId: tab.id, url, readyState });
-    });
+    return withTab(args, (cdp, tab) => openDocument(cdp, url, args, tab.id, false));
   }
-
-  const target = await createTarget(args);
-  const settled = await withTab({ ...args, tabId: target.id }, async (cdp) => waitForPageSettled(cdp, Number(args.timeoutMs || 10000)));
-  return toolResult({
-    ok: true,
-    newTab: true,
-    tabId: target.id,
-    title: target.title,
-    url: target.url || url,
-    readyState: settled,
-  });
+  // Create one target, then navigate it once with a trackable loader.
+  const target = await createTarget({ ...args, url: "about:blank" });
+  if (!target?.id) throw Error("New tab id unconfirmed. Check browser_list_tabs before retrying.");
+  try {
+    return await withTab({ ...args, tabId: target.id }, cdp => openDocument(cdp, url, args, target.id, true));
+  } catch (error) {
+    return { ...toolResult({ ok: false, newTab: true, tabId: target.id, error: error.message }), isError: true };
+  }
 }
 
 async function toolBrowserActivate(args = {}) {
@@ -2362,7 +2351,8 @@ async function toolBrowserPlaywrightStart(args = {}) {
   const launchOptions = { headless, env: browserProcessEnv() };
   if (args.executablePath) launchOptions.executablePath = validateBrowserExecutable(args.executablePath);
   else if (browserName === "chromium") launchOptions.executablePath = findBrowserExecutable("chrome");
-  if (Array.isArray(args.args)) launchOptions.args = args.args.map(String);
+  if (args.args !== undefined) launchOptions.args = browserArguments(args.args);
+  if (browserName === "chromium") launchOptions.chromiumSandbox = true;
   const id = randomUUID();
   let browser = null;
   let context;
@@ -2484,8 +2474,8 @@ function elementLookupExpression(args = {}) {
       return rect.width > 0 && rect.height > 0;
     };
     const label = (element) => clean([
-      element.innerText,
-      element.value,
+      (${protectedField})(element) ? "" : element.innerText,
+      (${protectedField})(element) ? "" : element.value,
       element.getAttribute("aria-label"),
       element.getAttribute("title"),
       element.getAttribute("placeholder"),
@@ -2617,8 +2607,8 @@ function locatorExpression(args = {}) {
         element.alt,
         element.getAttribute("title"),
         element.getAttribute("placeholder"),
-        element.value && ["BUTTON", "INPUT"].includes(element.tagName) ? element.value : "",
-        element.innerText,
+        !(${protectedField})(element) && element.value && ["BUTTON", "INPUT"].includes(element.tagName) ? element.value : "",
+        (${protectedField})(element) ? "" : element.innerText,
         element.name,
       ].filter(Boolean).join(" "));
     };
@@ -2659,7 +2649,7 @@ function locatorExpression(args = {}) {
       else if (params.role) return -1;
       if (params.name && matches(name, params.name)) score += 70;
       else if (params.name) return -1;
-      if (params.text && matches([name, element.innerText, element.value].join(" "), params.text)) score += 60;
+      if (params.text && matches((${protectedField})(element) ? name : [name, element.innerText, element.value].join(" "), params.text)) score += 60;
       else if (params.text) return -1;
       if (params.label && matches(label, params.label)) score += 65;
       else if (params.label) return -1;
@@ -2687,7 +2677,7 @@ function locatorExpression(args = {}) {
         tag: element.tagName,
         role: accessibleRole(element),
         name: accessibleName(element).slice(0, 300),
-        text: clean(element.innerText || element.value || "").slice(0, 300),
+        text: (${protectedField})(element) ? "" : clean(element.innerText || element.value || "").slice(0, 300),
         selector: cssPath(element),
         visible: isVisible(element),
         disabled: isDisabled(element),
@@ -2707,7 +2697,15 @@ function locatorExpression(args = {}) {
     element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     await sleep(50);
     const before = element.getBoundingClientRect();
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    // A background tab may never deliver animation frames. Compare two real
+    // geometry samples even then, without stealing focus from another tab.
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 100);
+      if (!document.hidden) requestAnimationFrame(() => requestAnimationFrame(() => {
+        clearTimeout(timer);
+        resolve();
+      }));
+    });
     const after = element.getBoundingClientRect();
     const rect = after;
     const stable = Math.abs(before.x - after.x) < 0.5 && Math.abs(before.y - after.y) < 0.5
@@ -3115,6 +3113,10 @@ function genericScanExpression(args = {}) {
       const childKeep = keep || isDropdown;
       const clone = source.cloneNode(false);
       safeAttr(clone, source);
+      if ((${protectedField})(source)) {
+        for (const attr of ["value","data-selected","data-value","aria-valuetext","aria-valuenow"]) clone.removeAttribute(attr);
+        return clone;
+      }
       if ((source.tagName === "INPUT" || source.tagName === "TEXTAREA") && source.value) clone.setAttribute("value", source.value);
       if (source.tagName === "INPUT" && ["radio", "checkbox"].includes(source.type) && source.checked) clone.setAttribute("checked", "");
       if (source.tagName === "SELECT" && source.value) clone.setAttribute("data-selected", source.value);
@@ -3334,7 +3336,7 @@ async function executeGenericCommand(cdp, tab, command, args = {}) {
     return await cdp.send(command.method, command.params || {}, Number(command.timeoutMs || args.timeoutMs || 15000));
   }
   if (cmd === "batch") {
-    return await runCdpBatch(cdp, command.commands, { ...args, ...command });
+    return runCdpBatch(cdp, command.commands, { ...args, ...command });
   }
   throw new Error(`Unknown GenericAgent command: ${cmd}`);
 }
@@ -3356,7 +3358,10 @@ async function toolBrowserGenericCommand(args = {}) {
   if (!command?.cmd) throw new Error("browser_generic_command requires command with cmd");
   return withTab(args, async (cdp, tab) => {
     const result = await executeGenericCommand(cdp, tab, command, args);
-    return toolResult({ ok: true, tabId: tab.id, command: command.cmd, result });
+    const failure = command.cmd === "batch" && result.find(item => !item.ok);
+    const response = toolResult({ ok: !failure, tabId: tab.id, command: command.cmd, result, ...(failure ? { error: failure.error } : {}) });
+    if (failure) response.isError = true;
+    return response;
   });
 }
 
@@ -3379,6 +3384,7 @@ async function toolBrowserExecuteJsRich(args = {}) {
       const genericCommand = parseGenericCommand(args.script);
       if (genericCommand) {
         jsReturn = await executeGenericCommand(cdp, tab, genericCommand, args);
+        if (genericCommand.cmd === "batch") error = jsReturn.find(item => !item.ok)?.error || null;
       } else {
         const result = await cdp.send("Runtime.evaluate", {
           expression: `(async () => { ${args.script}\n})()`,
@@ -3596,8 +3602,8 @@ function snapshotExpression(maxTextLength) {
     const describe = (element, index) => {
       const rect = element.getBoundingClientRect();
       const label = clean([
-        element.innerText,
-        element.value,
+        (${protectedField})(element) ? "" : element.innerText,
+        (${protectedField})(element) ? "" : element.value,
         element.getAttribute("aria-label"),
         element.getAttribute("title"),
         element.getAttribute("placeholder"),
@@ -3617,11 +3623,18 @@ function snapshotExpression(maxTextLength) {
     };
     const interactiveSelector = "a,button,input,textarea,select,[role=button],[contenteditable=true],summary,[onclick]";
     const interactive = [...document.querySelectorAll(interactiveSelector)].filter(isVisible).slice(0, 250).map(describe);
+    let visibleText = document.body?.innerText || "";
+    for (const element of document.querySelectorAll(interactiveSelector)) {
+      if (!(${protectedField})(element)) continue;
+      for (const text of [element.value, element.defaultValue, element.innerText]) {
+        if (text) visibleText = visibleText.replaceAll(text, "[redacted]");
+      }
+    }
     return {
       title: document.title,
       url: location.href,
       readyState: document.readyState,
-      text: clean(document.body?.innerText || "", ${limit}),
+      text: clean(visibleText, ${limit}),
       links: interactive.filter((item) => item.tag === "A").slice(0, 100),
       buttons: interactive.filter((item) => item.tag === "BUTTON" || item.role === "button").slice(0, 100),
       inputs: interactive.filter((item) => ["INPUT", "TEXTAREA", "SELECT"].includes(item.tag) || item.type).slice(0, 100),
@@ -4169,7 +4182,7 @@ const tools = [
         includeConsole: { type: "boolean", description: "Record console/log/exception events while CDP tools are connected." },
         includeNetwork: { type: "boolean", description: "Record a lightweight network request/response/failure summary while CDP tools are connected." },
         screenshotFullPage: { type: "boolean", description: "Use full-page screenshots for trace artifacts." },
-        redactSensitive: { type: "boolean", description: "Redact tokens, cookies, passwords, and typed text. Defaults to true." },
+        redactSensitive: { type: "boolean", description: "Minimize diagnostic text (default true). Known credentials and typed values are always omitted." },
         maxTextChars: { type: "number", description: "Maximum snapshot text length." },
         maxResultChars: { type: "number", description: "Maximum stored string/result length." },
         maxEvents: { type: "number", description: "Maximum browser events kept in memory/export. Defaults to 500." },

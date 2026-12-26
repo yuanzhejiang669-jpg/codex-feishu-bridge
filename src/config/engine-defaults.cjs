@@ -65,4 +65,14 @@ function activeDefaults(bot, defaults, requested, fallback = "") {
     && (!defaults[key + "Provider"] || provider === defaults[key + "Provider"]));
   return { provider, model: applies("model") ? defaults.model : "", reasoning: applies("reasoning") ? defaults.reasoning : "" };
 }
-module.exports = { configError, readSettings, readDefaults, changeDefaults, activeDefaults };
+function reportSkipped(skipped, event, log, sendText) {
+  if (!skipped.length) return;
+  const sources = skipped.map(name => /^[a-zA-Z0-9_.-]{1,160}$/.test(name) ? name : "(未识别)").join("、");
+  log?.("WARN", "managed defaults propagation incomplete", { sources });
+  const notice = "引擎默认值已保存。另有 " + skipped.length + " 项 Bot 配置未能核对或同步。" +
+    (event.chat_type === "p2p" ? "请在客户端检查 " + sources + " 的配置文件。" : "请在客户端核对。");
+  if (sendText) void Promise.resolve().then(() => sendText(event.chat_id, notice, "defaults-partial", event.message_id || event.id))
+    .catch(() => log?.("WARN", "default propagation receipt failed"));
+}
+
+module.exports = { reportSkipped, configError, readSettings, readDefaults, changeDefaults, activeDefaults };

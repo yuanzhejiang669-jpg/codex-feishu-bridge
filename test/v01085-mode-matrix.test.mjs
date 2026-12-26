@@ -30,7 +30,7 @@ const main = fs.readFileSync(new URL("../codex-feishu-bridge.mjs", import.meta.u
 // Like H69-03, run the ordinary handler itself through attachment admission;
 // stop at the first call to live session sync, before an engine can start.
 const start = main.indexOf("async function handleEvent(rawEvent");
-const end = main.indexOf("  await syncChatSessionsWithCodex(chatId", start);
+const end = main.indexOf("  async function reportPreflightFailure(", start);
 assert.ok(start >= 0 && end > start);
 const handler = new vm.Script("(" + main.slice(start,end) + "capture(userContent, event.attachments); })");
 const question = "  请核对✓\r\n    token: example\n\t末尾  ";

@@ -1,10 +1,12 @@
 const fs = require("node:fs");
+const { redactDiagnosticFields } = require("./diagnostics.cjs");
 const path = require("node:path");
 const { readManagedBots } = require("./bot-setup.cjs");
 const { managedRuntimeRoot } = require("./supervisor.cjs");
 
 const MAX_READ_BYTES = 256 * 1024;
 const STREAM_FILES = Object.freeze({
+  main: "codex-feishu-bridge.log",
   stdout: "bridge.stdout.log",
   stderr: "bridge.stderr.log",
   acp: "antigravity-acp.log",
@@ -15,11 +17,7 @@ function redactLogText(text, sensitiveValues = []) {
   for (const secret of sensitiveValues) {
     if (typeof secret === "string" && secret) out = out.split(secret).join("[REDACTED]");
   }
-  out = out.replace(/\b(?:sk|fc|tvly)-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
-  out = out.replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1[REDACTED]");
-  out = out.replace(/(\b(?:app_secret|appSecret|api[_-]?key|access_token|refresh_token|client_secret|authorization)\b["']?\s*[:=]\s*["']?)[^\s"',;}\]]+/gi, "$1[REDACTED]");
-  out = out.replace(/(--app-secret|--api-key)\s+["']?[^\s"']+/gi, "$1 [REDACTED]");
-  return out;
+  return redactDiagnosticFields(out, "[REDACTED]");
 }
 
 function assertInsideLogsDir(logsDir, candidate) {
@@ -39,9 +37,9 @@ function readBotLogs(input = {}, options = {}) {
   if (!bot) throw new Error(`找不到客户端管理的 Bot：${name}`);
 
   const stream = String(input?.stream || "stdout").trim().toLowerCase();
-  const filename = STREAM_FILES[stream];
+  const filename = Object.hasOwn(STREAM_FILES, stream) ? STREAM_FILES[stream] : null;
   if (!filename) {
-    throw new Error(`不支持的日志流类型：${stream}（仅支持 stdout、stderr、acp）`);
+    throw new Error(`不支持的日志流类型：${stream}（仅支持 main、stdout、stderr、acp）`);
   }
   const lineLimit = Math.min(500, Math.max(10, Math.floor(Number(input?.lines) || 200)));
 

@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 const { desktopFetch } = require("./proxy-fetch.cjs");
 
 const MAX_CATALOG_BYTES = 1024 * 1024;

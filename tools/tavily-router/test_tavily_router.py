@@ -36,6 +36,50 @@ class TavilyRouterTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
+    def test_gateway_denial_is_not_key_failure(self):
+        failure = urllib.error.HTTPError("https://example.invalid", 403, "Forbidden", {}, io.BytesIO(b"gateway temporarily denied"))
+        with patch.object(self.router, "_perform_request", side_effect=failure) as send:
+            with self.assertRaisesRegex(TavilyRouterError, "gateway_denied"):
+                self.router.search(query="fixture")
+            send.assert_called_once()
+        self.assertTrue(all(k["cooldown_seconds_remaining"] == 0 for k in self.router.pool_status()["keys"]))
+        self.assertEqual("auth_error", self.router._categorize_http_error(401, "Unauthorized"))
+        self.assertEqual("auth_error", self.router._categorize_http_error(403, "INVALID_API_KEY"))
+        self.assertEqual("quota_exhausted", self.router._categorize_http_error(433, "account limit"))
+
+    def test_broken_state_keeps_the_original_without_submitting(self):
+        original = '{"broken"'
+        self.state_path.write_text(original, encoding="utf-8")
+        with patch.object(self.router, "_perform_request") as send:
+            with self.assertRaisesRegex(TavilyRouterError, "Original preserved"):
+                self.router.search(query="fixture")
+            send.assert_not_called()
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), original)
+
+    def test_success_cannot_be_replayed_after_local_write_failure(self):
+        original = self.router._write_state
+        def fail_second(state):
+            if self.state_path.exists():
+                raise PermissionError("fixture sharing violation")
+            original(state)
+        with patch.object(self.router, "_write_state", side_effect=fail_second), patch.object(
+            self.router, "_perform_request", return_value={"results": ["answer"]}
+        ) as send:
+            result = self.router.search(query="fixture")
+            send.assert_called_once()
+        self.assertEqual(result["results"], ["answer"])
+        self.assertIn("state_warning", result["attempts"][-1])
+
+    def test_authorization_is_scoped_to_the_original_message(self):
+        with patch("urllib.request.urlopen") as fetch:
+            fetch.return_value.__enter__.return_value.read.return_value = b"{}"
+            self.router._perform_request("fixture", payload={}, timeout=1)
+            self.router._perform_usage_request("fixture", timeout=1)
+            for call in fetch.call_args_list:
+                req = call.args[0]
+                self.assertIn("Authorization", req.unredirected_hdrs)
+                self.assertNotIn("Authorization", req.headers)
+
     def test_rate_limit_is_not_quota_exhaustion(self) -> None:
         self.assertEqual("rate_limited", self.router._categorize_http_error(429, "too many requests"))
         self.assertEqual("quota_exhausted", self.router._categorize_http_error(429, "USAGE_LIMIT_EXCEEDED"))

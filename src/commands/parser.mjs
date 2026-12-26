@@ -40,11 +40,26 @@ export function needsEngineQueue(engine, command) {
 
 const promptCommands = new Set(["/approve", "/goal", "/steer", "/plan", "/btw", "/side", "/cron", "/compact", "/review"]);
 
-export function parseCommand(content, { extractText = null, engine = 'codex', group = false } = {}) {
+function groupCommandText(raw, mentions, botOpenId) {
+  if (!Array.isArray(mentions)) return raw.replace(/^@\S+\s+/u, "").trimStart();
+  const source = raw.trimStart();
+  const prefixes = [];
+  for (const m of mentions) {
+    const id = m?.id?.open_id || m?.open_id || m?.id;
+    if (botOpenId && id !== botOpenId) continue;
+    if (m?.name) prefixes.push("@" + m.name);
+    if (typeof m?.key === "string" && m.key.startsWith("@")) prefixes.push(m.key);
+  }
+  const match = prefixes.sort((a, b) => b.length - a.length)
+    .find(p => source.startsWith(p) && /\s/u.test(source[p.length] || ""));
+  return match ? source.slice(match.length).trimStart() : source;
+}
+
+export function parseCommand(content, { extractText = null, engine = 'codex', group = false, mentions, botOpenId } = {}) {
   const raw = typeof extractText === "function" ? extractText(content) : normalizeUserContent(content);
   // Only group routing has a leading mention. Never interpret an @ in a DM
   // or an indented code example as a Bridge command.
-  const text = group ? raw.replace(/^@\S+\s+/u, "").trimStart() : raw;
+  const text = group ? groupCommandText(raw, mentions, botOpenId) : raw;
   if (!text.startsWith("/")) return null;
   const nameRaw = text.match(/^\S+/u)[0];
   const name = nameRaw.toLowerCase();

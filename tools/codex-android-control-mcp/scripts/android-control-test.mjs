@@ -156,7 +156,7 @@ test("adb-client: parses devices, foreground activity, HyperOS INJECT_EVENTS hin
       if (args[0] === "pair") return { stdout: "Successfully paired to 192.168.1.88:37123", stderr: "" };
       if (args[0] === "connect") return { stdout: "connected to 192.168.1.88:38241", stderr: "" };
       if (args.includes("/dev/tty")) throw new Error("dump /dev/tty failed");
-      if (args.includes("cat") && args.includes("/sdcard/codex_android_ui_dump.xml")) {
+      if (args.includes("cat") && /^\/data\/local\/tmp\/codex_android_ui_[a-f0-9-]+\.xml$/.test(args.at(-1))) {
         return { stdout: SAMPLE_WECHAT_XML, stderr: "" };
       }
       if (args.includes("ime") && args.includes("-s")) {
@@ -296,4 +296,107 @@ test("adb-client: enableTcpip auto-detects Tailscale & Wi-Fi IPs, prioritizes 55
 
   // Silent Android 16 `cmd clipboard` error must NOT report false success
   await assert.rejects(() => client.inputText("100.116.142.55:5555", "中文测试"), /ADBKeyboard/);
+});
+
+test("device command words preserve punctuation, literal %s, clipboard content and URL query arguments", async () => {
+  const calls = [];
+  const adb = createAdbClient({ adbPath: "mock", execFileImpl: async (_, args) => {
+    calls.push(args);
+    if (args.includes("resolve-activity")) return { stdout: "com.test.browser/.Main\n" };
+    return { stdout: "", stderr: "" };
+  } });
+  await adb.inputText("dummy", "a %s b");
+  assert.deepEqual(calls.map(a => a.at(-1)), ["a%s%", "s%sb"]);
+  await adb.inputText("dummy", "hello '世界' & a");
+  assert.equal(calls.find(a => a.includes("clipboard")).at(-1), "'hello '\\''世界'\\'' & a'");
+  const url = "https://example.invalid/?a=1&b=two%20words";
+  const resolvedTarget = await adb.resolveLink("dummy", url);
+  assert.equal(resolvedTarget.package_name, "com.test.browser");
+  await adb.openApp("dummy", { url, resolvedTarget });
+  assert.equal(calls.at(-2).at(-1), "'" + url + "'");
+  assert.deepEqual(calls.at(-1).slice(-3), ["'" + url + "'", "-p", "com.test.browser"]);
+  const before = calls.length;
+  await assert.rejects(adb.inputText("dummy", "a\0b", { clearFirst: true }), /未清除/);
+  assert.equal(calls.length, before);
+});
+
+test("each UI entry binds the actual foreground, current ref and resolved deep link", async () => {
+  const events = [];
+  let pkg = "com.tencent.mm";
+  let xml = SAMPLE_WECHAT_XML;
+  const fake = {
+    resolveSerial: async () => "dummy",
+    getScreenSize: async () => ({ width: 1220, height: 2712 }),
+    getForegroundInfo: async () => ({ package_name: pkg, activity: "Launcher" }),
+    dumpUiXml: async () => xml,
+    resolveLink: async () => ({ package_name: "com.icbc", activity: ".Main" }),
+    keyEvent: async () => { events.push("key"); },
+    tap: async () => { events.push("tap"); },
+    swipe: async () => { events.push("swipe"); },
+    inputText: async () => { events.push("type"); },
+    openApp: async () => { events.push("open"); },
+  };
+  const { dispatch } = createAndroidMcpRuntime({ adbClient: fake });
+  const snap = await dispatch("android_snapshot");
+  for (const [tool, args] of [
+    ["android_tap", { x: 600, y: 660 }],
+    ["android_swipe", { x1: 600, y1: 660, x2: 600, y2: 800 }],
+    ["android_key", { key: "enter" }],
+    ["android_type", { text: "ignored" }],
+    ["android_act", { snapshot_id: snap.snapshot_id, ref: "e3", action: "input", text: "ignored" }],
+    ["android_open_app", { app: "com.example", url: "https://example.invalid/" }],
+  ]) {
+    const result = await dispatch(tool, args);
+    assert.equal(result.blocked, true, tool);
+    assert.equal(result.requires_user_confirmation, true, tool);
+  }
+  assert.deepEqual(events, []);
+  await dispatch("android_key", { key: "enter", confirm_sensitive: true, confirm_reason: "fixture" });
+  assert.deepEqual(events, ["key"]);
+  const old = { snapshot_id: snap.snapshot_id, ref: "e1" };
+  pkg = "other.app";
+  assert.equal((await dispatch("android_act", old)).needs_new_snapshot, true);
+  pkg = "com.tencent.mm";
+  xml = SAMPLE_WECHAT_XML.replace("搜索", "新页面");
+  assert.equal((await dispatch("android_act", old)).needs_new_snapshot, true);
+  xml = "";
+  assert.equal((await dispatch("android_tap", { x: 5, y: 3 })).blocked, true);
+  assert.deepEqual(events, ["key"]);
+});
+
+test("temporary UI dump is unique and cleaned even when the read fails", async () => {
+  const paths = [];
+  const adb = createAdbClient({ adbPath: "mock", execFileImpl: async (_, args) => {
+    if (args.includes("rm")) paths.push(args.at(-1));
+    if (args.includes("cat") || args.includes("/dev/tty")) throw Error("failed");
+    return { stdout: "", stderr: "" };
+  } });
+  await assert.rejects(adb.dumpUiXml("dummy"));
+  await assert.rejects(adb.dumpUiXml("dummy"));
+  assert.equal(new Set(paths).size, 2);
+  assert.ok(paths.every(p => p.startsWith("/data/local/tmp/codex_android_ui_")));
+});
+
+test("a recycled bare ref requires the matching snapshot, and failure is not proof of absence", async () => {
+  let xml = SAMPLE_WECHAT_XML;
+  let clicks = 0;
+  const { dispatch } = createAndroidMcpRuntime({ adbClient: {
+    resolveSerial: async () => "demo",
+    getScreenSize: async () => ({ width: 1220, height: 2712 }),
+    getForegroundInfo: async () => ({ package_name: "com.tencent.mm", activity: "Demo" }),
+    dumpUiXml: async () => { if (!xml) throw Error("not ready"); return xml; },
+    tap: async () => { clicks++; },
+  } });
+  await dispatch("android_snapshot");
+  xml = xml.replace("搜索", "更多");
+  const current = await dispatch("android_snapshot");
+  await assert.rejects(dispatch("android_act", { ref: "e1" }), /snapshot_id/);
+  assert.equal(clicks, 0);
+  assert.equal((await dispatch("android_act", { ref: "e1", snapshot_id: current.snapshot_id })).ok, true);
+  const query = { state: "hidden", text: "not in the visible tree", timeout_ms: 500 };
+  assert.equal((await dispatch("android_wait_for", query)).ok, true);
+  xml = "";
+  const reply = await dispatch("android_wait_for", query);
+  assert.equal(reply.ok, false);
+  assert.equal(reply.observation, "unknown");
 });

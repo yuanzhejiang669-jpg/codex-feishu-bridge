@@ -1,5 +1,9 @@
 # Desktop Release Process
 
+## Engine checks before packaging
+
+The desktop release workflow runs a separate Windows engine regression job. It installs the Python MCP package needed by both router suites, installs the locked root dependencies and runs `npm run check`. Keep the Python version and MCP pin aligned with the clean Windows test environment. The CLI protocol check runs when all three CLIs are present. Missing binaries leave an explicit warning. Complete [the native transport checks](../../../docs/native-regression-guide.md) on a workstation with the target binaries and record the evidence before release. Verify the staged engine and package dependencies separately. A local unpacked build proves neither installation nor publication.
+
 For maintenance work, first identify the authorized scope. A source-only check ends with isolated tests and artifact verification. Publishing, installing, restarting active instances or accessing another device requires separate authorization. Verify [CLI contracts and native input comparisons](../../../docs/native-regression-guide.md) with the exact tested versions. Report failed, skipped and unverified evidence separately. A packaging smoke test cannot establish Feishu client behavior.
 
 The current [stable release workflow](../../../.github/workflows/release-desktop.yml) targets Windows and Ubuntu. Linux revision tags have a separate prerelease job. macOS builds require independent verification. Windows artifacts are unsigned unless a certificate is configured. The macOS packaging instructions assume unsigned, unnotarized builds.

@@ -635,3 +635,41 @@ test('createLarkClient.resolveUserUnionId resolves, caches, deduplicates, and fa
   assert.equal(await client.resolveUserUnionId('ou_noPerm2'), '');
   assert.equal(calls.length, 2);
 });
+
+test("union lookup trusts one successful user, never a mismatched ID or digits in an opaque field", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1800000000000 });
+  const calls = [];
+  const client = createLarkClient({ larkCli: "fixture", runTool: async (_, args) => {
+    const id = args[2].split("/").at(-1);
+    calls.push(id);
+    const user = { open_id: id, union_id: "on_owner" };
+    const rows = {
+      ou_error: { code: 99991672, data: { user } },
+      ou_other: { code: 0, data: { user: { ...user, open_id: "ou_other2" } } },
+      ou_type: { code: 0, user: { ...user, union_id: ["on_owner"] } },
+      ou_trace: { code: 0, data: { message_id: "om_a403bc" } }
+    };
+    return { code: 0, stderr: "", stdout: JSON.stringify(rows[id] || { code: 0, data: { user } }) };
+  } });
+  for (const id of ["ou_error", "ou_other", "ou_type", "ou_trace"]) {
+    assert.equal(await client.resolveUserUnionId(id), "");
+  }
+  t.mock.timers.tick(61000);
+  await client.resolveUserUnionId("ou_error");
+  await client.resolveUserUnionId("ou_trace");
+  assert.equal(calls.filter(x => x === "ou_error").length, 1);
+  assert.equal(calls.filter(x => x === "ou_trace").length, 2);
+  assert.equal(await client.resolveUserUnionId("ou_good"), "on_owner");
+});
+
+test("failed user lookups share the bounded cache with successful queries", async () => {
+  let calls = 0;
+  const client = createLarkClient({ larkCli: "fixture", runTool: async () => {
+    calls++; return { code: 1, stderr: "unavailable", stdout: "" };
+  } });
+  for (let i = 0; i < 2001; i++) await client.resolveUserUnionId("ou_sample" + i);
+  await client.resolveUserUnionId("ou_sample2000");
+  assert.equal(calls, 2001);
+  await client.resolveUserUnionId("ou_sample0");
+  assert.equal(calls, 2002);
+});

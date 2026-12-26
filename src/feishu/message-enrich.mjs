@@ -1,5 +1,6 @@
 export function canSkipMessageEnrich(event, { wasQueued = false } = {}) {
-  if (wasQueued || event?.recalled || event?.parent_id || event?.root_id) return false;
+  if (wasQueued || event?.recalled || event?.parent_id || event?.root_id || event?.reply_to || event?.thread_id ||
+      event?.edited || event?.updated || event?.is_edited || Number(event?.update_time) > Number(event?.create_time || 0)) return false;
   const type = String(event?.message_type || "").toLowerCase();
   if (!["text", "image", "file", "media", "video", "audio", "post"].includes(type)) return false;
   if (!event?.message_id || !event?.chat_id || !event?.chat_type || !event?.sender_id) return false;

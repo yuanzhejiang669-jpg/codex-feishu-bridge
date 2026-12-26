@@ -64,7 +64,7 @@ function syncClaudeHomeSettings(claudeHome, model, reasoning) {
 function writeClaudeEngineDefaults(
   dataRoot,
   patch = {},
-  { currentBotConfig = '', propagateManagedBots = true, providerMeta = null, nowIso = new Date().toISOString() } = {},
+  { currentBotConfig = '', propagateManagedBots = true, providerMeta = null, nowIso = new Date().toISOString(), onSkipped } = {},
 ) {
   if (!dataRoot) return null;
   const prev = readClaudeEngineDefaults(dataRoot);
@@ -72,6 +72,7 @@ function writeClaudeEngineDefaults(
   if (saved.model && !validModel(saved.model)) throw new Error('Claude 模型无效');
   atomicJson(claudeDefaultsPath(dataRoot), saved);
 
+  const skipped = [];
   if (propagateManagedBots) {
     const managedRoot = path.join(dataRoot, 'managed-bots');
     if (fs.existsSync(managedRoot)) {
@@ -110,10 +111,11 @@ function writeClaudeEngineDefaults(
           if (bot.claudeHome && nextProvider.model) {
             syncClaudeHomeSettings(bot.claudeHome, nextProvider.model, nextProvider.reasoning);
           }
-        } catch {}
+        } catch { skipped.push(entry.name); }
       }
     }
   }
+  if (skipped.length) onSkipped?.(skipped);
   return saved;
 }
 

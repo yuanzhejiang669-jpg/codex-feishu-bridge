@@ -1,7 +1,7 @@
 const { writeAtomicFile } = require('./atomic-file.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
-const TOML = require('smol-toml');
+const { TOML } = require("./diagnostics.cjs");
 const { inspectCapabilities, listSkills, resolveCommandPath } = require('./capabilities.cjs');
 
 function toolRoot(dataRoot, engine = 'claude') { return path.join(dataRoot, engine === 'antigravity' ? 'antigravity-tools' : 'claude-tools'); }

@@ -40,3 +40,19 @@ test("release verification protects the packaged Codex runtime detector", () => 
   assert.match(verifier, /resolve-codex-runtime\.ps1/);
   assert.match(verifier, /Packaged runtime detector differs from source/);
 });
+
+test("both release builds depend on root engine tests and distinguish missing CLI evidence", () => {
+  const root = workflow.slice(workflow.indexOf("  engine-regression:"), workflow.indexOf("  build-windows:"));
+  assert.match(root, /cache-dependency-path: package-lock\.json/);
+  assert.match(root, /uses: actions\/setup-python@/);
+  assert.match(root, /run: python -m pip install .*"mcp==1\.26\.0"/);
+  assert.ok(root.indexOf("python -m pip install") < root.indexOf("run: npm run check"));
+  assert.match(root, /run: npm ci\b/);
+  assert.match(root, /run: npm run check\s/);
+  assert.match(root, /Real CLI probes unverified/);
+  assert.match(root, /npm run check:native/);
+  for (const job of ["build-windows", "build-linux"]) {
+    const start = workflow.indexOf("  " + job + ":");
+    assert.match(workflow.slice(start, workflow.indexOf("    steps:", start)), /needs: engine-regression/);
+  }
+});

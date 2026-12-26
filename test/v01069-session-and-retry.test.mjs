@@ -106,8 +106,8 @@ test('H69-03/05 repeated picture retry reuses one local input, never fetches via
   receiveNativeInput(session, 'orig', '看一下', attachments);
   const main = fs.readFileSync(new URL('../codex-feishu-bridge.mjs', import.meta.url), 'utf8');
   const assemble = runInNewContext('(async event => {const attachmentFailures = [], downloadedAttachments = [];\n'
-    + main.slice(main.indexOf('  const retry = event.synthetic'), main.indexOf('  if (attachmentFailures.length && userContent)')) + '})',
-    { chatId: 'c', bridgeRuntime: { interactionFeatures: ctrl } });
+    + main.slice(main.indexOf('  const retry = event.synthetic'), main.indexOf('  async function reportPreflightFailure(')) + '})',
+    { chatId: 'c', userContent: '看一下', bridgeRuntime: { interactionFeatures: ctrl } });
   let prior = 'orig';
   for (const id of ['anchor1', 'anchor2']) {
     const event = { synthetic: true, retryRunMessageId: prior, message_id: id, content };

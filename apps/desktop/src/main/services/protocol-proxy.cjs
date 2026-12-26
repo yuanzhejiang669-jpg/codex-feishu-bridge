@@ -67,7 +67,7 @@ function readRegistry(dataRoot) {
     return { schemaVersion: REGISTRY_SCHEMA_VERSION, providers };
   } catch (error) {
     if (error?.code === "ENOENT") return { schemaVersion: REGISTRY_SCHEMA_VERSION, providers: [] };
-    throw new Error(`Unable to read the managed Chat Provider registry: ${error.message}`);
+    throw new Error("Unable to read the managed Chat Provider registry");
   }
 }
 
@@ -181,7 +181,8 @@ function createProtocolProxyService(options) {
   let lifecycleGeneration = 0;
   let status = "stopped";
   let lastError = "";
-  let restartAttempts = 0;
+  const failures = new Map();
+  const restarting = new Map();
 
   function providerPaths(providerId) {
     const root = path.join(options.dataRoot, "protocol-proxy", "providers", providerId);
@@ -204,13 +205,15 @@ function createProtocolProxyService(options) {
         modelCount: provider.models.length,
         processId: runtime?.inner && isProcessAlive(runtime.inner.child.pid) ? runtime.inner.child.pid : null,
         status: runtime?.status || "stopped",
+        restartAttempts: failures.get(provider.id) || 0,
         error: runtime?.error || "",
       };
     });
     const online = details.filter((item) => item.status === "online").length;
     return {
       supported: fs.existsSync(options.proxyCliPath) && fs.existsSync(options.nodePath),
-      status: !details.length ? "unused" : online === details.length ? "online" : lastError ? "failed" : status,
+      status: !details.length ? "unused" : online === details.length ? "online" : online ? "partial" :
+        details.some(item => item.status === "failed") ? "failed" : status,
       version: PROXY_VERSION,
       host,
       port: details[0]?.port || externalPortStart,
@@ -218,8 +221,8 @@ function createProtocolProxyService(options) {
       providerCount: details.length,
       processId: details[0]?.processId || null,
       providers: details,
-      error: lastError,
-      restartAttempts,
+      error: details.find(item => item.error)?.error || lastError,
+      restartAttempts: details.reduce((n, item) => n + item.restartAttempts, 0),
       registryPath: registryPath(options.dataRoot),
       providersPath: path.join(options.dataRoot, "protocol-proxy", "providers"),
       logDir: path.join(options.dataRoot, "protocol-proxy", "providers"),
@@ -237,6 +240,7 @@ function createProtocolProxyService(options) {
     const response = await (options.fetchImpl || desktopFetch)(`${provider.upstreamBaseUrl}/models`, {
       method: "GET",
       headers: { accept: "application/json", authorization: `Bearer ${secret}` },
+      redirect: "error",
       signal: AbortSignal.timeout(Number(options.timeoutMs || 30_000)),
     });
     const body = await response.text();
@@ -299,36 +303,47 @@ function createProtocolProxyService(options) {
     }
     environment.MIMO2CODEX_PROVIDERS_FILE = runtimePaths.providers;
     environment.MIMO2CODEX_NO_UPDATE_CHECK = "1";
+    for (const other of readRegistry(options.dataRoot).providers) {
+      if (other.envKey !== provider.envKey) delete environment[other.envKey];
+    }
     environment[provider.envKey] = await readSecret(provider);
+    if (!shouldRun || generation !== lifecycleGeneration) return null;
     const stdout = fs.openSync(runtimePaths.stdout, "a");
-    const stderr = fs.openSync(runtimePaths.stderr, "a");
     const dataDir = path.join(runtimePaths.root, `runtime-${crypto.randomUUID()}`);
-    const child = spawn(options.nodePath, [
-      options.proxyCliPath,
-      "--no-load-env",
-      "--no-update-check",
-      "--no-admin",
-      "--auth", "off",
-      "--data-dir", dataDir,
-      "--model", provider.id,
-      "--host", host,
-      "--port", String(innerPort),
-    ], {
-      cwd: runtimePaths.root,
-      env: environment,
-      windowsHide: true,
-      stdio: ["ignore", stdout, stderr],
-    });
-    fs.closeSync(stdout);
-    fs.closeSync(stderr);
+    let stderr, child;
+    try {
+      stderr = fs.openSync(runtimePaths.stderr, "a");
+      child = spawn(options.nodePath, [
+        options.proxyCliPath,
+        "--no-load-env",
+        "--no-update-check",
+        "--no-admin",
+        "--auth", "off",
+        "--data-dir", dataDir,
+        "--model", provider.id,
+        "--host", host,
+        "--port", String(innerPort),
+      ], {
+        cwd: runtimePaths.root,
+        env: environment,
+        windowsHide: true,
+        stdio: ["ignore", stdout, stderr],
+      });
+    } finally {
+      fs.closeSync(stdout);
+      if (stderr !== undefined) fs.closeSync(stderr);
+    }
+    let startError;
+    child.once("error", error => { startError = error; });
     const inner = { child, port: innerPort, activeRequests: 0, models: normalizeModels(models), dataDir };
     try {
       const ready = await waitForHealth(
         `http://${host}:${innerPort}`,
         options.fetchImpl,
         20_000,
-        () => !shouldRun || generation !== lifecycleGeneration,
+        () => !shouldRun || generation !== lifecycleGeneration || startError || child.exitCode != null,
       );
+      if (startError || child.exitCode != null) throw new Error("Protocol converter exited before becoming ready");
       if (!ready || !shouldRun || generation !== lifecycleGeneration) {
         await stopChild(inner);
         return null;
@@ -340,24 +355,51 @@ function createProtocolProxyService(options) {
     }
   }
 
+  function scheduleRestart(runtime, reason) {
+    const id = runtime.provider.id;
+    if (!shouldRun || runtimes.get(id) !== runtime || runtime.restartTimer) return;
+    runtime.error = reason;
+    runtime.status = "failed";
+    const attempts = (failures.get(id) || 0) + 1;
+    failures.set(id, attempts);
+    const delay = Math.min(60_000, 2000 * (2 ** Math.min(attempts - 1, 5)));
+    runtime.restartTimer = setTimeout(() => {
+      runtime.restartTimer = null;
+      if (!shouldRun || runtimes.get(id) !== runtime) return;
+      void restartProvider(id).catch(() => scheduleRestart(runtime, "Provider recovery failed"));
+    }, delay);
+    runtime.restartTimer.unref?.();
+  }
+
   function attachInnerExit(providerId, inner) {
-    inner.child.once("exit", (code) => {
+    inner.child.once("exit", code => {
       const runtime = runtimes.get(providerId);
       if (!runtime || runtime.inner !== inner) return;
       runtime.inner = null;
-      runtime.status = "failed";
-      runtime.error = `Protocol converter exited (code ${code ?? "unknown"})`;
-      lastError = runtime.error;
-      if (shouldRun && !runtime.restartTimer) {
-        restartAttempts += 1;
-        const delay = Math.min(60_000, 2000 * (2 ** Math.min(restartAttempts - 1, 5)));
-        runtime.restartTimer = setTimeout(() => {
-          runtime.restartTimer = null;
-          void restartProvider(providerId).catch(() => {});
-        }, delay);
-        runtime.restartTimer.unref?.();
-      }
+      scheduleRestart(runtime, "Protocol converter exited (code " + (code ?? "unknown") + ")");
     });
+  }
+
+  async function launchProvider(provider, generation) {
+    try {
+      const runtime = await startProvider(provider, generation);
+      if (runtime?.status === "online") failures.delete(provider.id);
+      return runtime;
+    } catch (error) {
+      if (!shouldRun || generation !== lifecycleGeneration) return null;
+      const runtime = runtimes.get(provider.id) || { provider };
+      if (runtimes.get(provider.id)) {
+        runtimes.delete(provider.id);
+        await stopRuntime(runtime);
+      }
+      if (!shouldRun || generation !== lifecycleGeneration) return null;
+      const failed = { provider, inner: null, gateway: null };
+      runtimes.set(provider.id, failed);
+      const reason = /credential is unavailable/.test(error?.message) ? "Provider credential is unavailable"
+        : /port.*already in use/.test(error?.message) ? "Provider port is already in use" : "Protocol converter unavailable";
+      scheduleRestart(failed, reason);
+      return null;
+    }
   }
 
   async function refreshModels(providerId, models) {
@@ -491,6 +533,11 @@ function createProtocolProxyService(options) {
       gateway.once("error", reject);
       gateway.listen(provider.port, host, resolve);
     });
+    if (!shouldRun || generation !== lifecycleGeneration || runtimes.get(provider.id) !== runtime) {
+      await stopRuntime(runtime);
+      return null;
+    }
+    if (!runtime.inner) throw new Error("Protocol converter exited during startup");
     runtime.status = "online";
     return runtime;
   }
@@ -522,11 +569,14 @@ function createProtocolProxyService(options) {
     shouldRun = false;
     const current = [...runtimes.values()];
     runtimes.clear();
+    restarting.clear();
+    failures.clear();
     await Promise.all(current.map((runtime) => stopRuntime(runtime)));
     status = "stopped";
   }
 
   async function start() {
+    if (shouldRun && runtimes.size) return snapshot();
     lifecycleGeneration += 1;
     const generation = lifecycleGeneration;
     const registry = readRegistry(options.dataRoot);
@@ -549,11 +599,10 @@ function createProtocolProxyService(options) {
       atomicWriteJson(registryPath(options.dataRoot), registry);
       await Promise.all(registry.providers.map((provider) => {
         if (!shouldRun || generation !== lifecycleGeneration) return Promise.resolve();
-        return startProvider(provider, generation);
+        return launchProvider(provider, generation);
       }));
       if (shouldRun && generation === lifecycleGeneration) {
-        status = "online";
-        restartAttempts = 0;
+        status = [...runtimes.values()].some(item => item.status === "online") ? "online" : "failed";
       }
       return snapshot();
     } catch (error) {
@@ -570,17 +619,31 @@ function createProtocolProxyService(options) {
     return start();
   }
 
-  async function restartProvider(providerId) {
+  function restartProvider(providerId) {
     const id = String(providerId || "").trim();
-    const provider = readRegistry(options.dataRoot).providers.find((item) => item.id === id);
-    if (!provider) return snapshot();
-    const previous = runtimes.get(id);
-    if (previous) {
-      runtimes.delete(id);
-      await stopRuntime(previous);
+    if (restarting.has(id)) return restarting.get(id);
+    const generation = lifecycleGeneration;
+    const pending = (async () => {
+      const provider = readRegistry(options.dataRoot).providers.find(item => item.id === id);
+      const previous = runtimes.get(id);
+      if (previous) {
+        runtimes.delete(id);
+        await stopRuntime(previous);
+      }
+      if (provider && shouldRun && generation === lifecycleGeneration) await launchProvider(provider, generation);
+      return snapshot();
+    })().finally(() => {
+      if (restarting.get(id) === pending) restarting.delete(id);
+    });
+    restarting.set(id, pending);
+    return pending;
+  }
+
+  async function applyProviderChange(id, added) {
+    const next = shouldRun ? await restartProvider(id) : await start();
+    if (added && next.providers.find(item => item.id === id)?.status !== "online") {
+      throw new Error("Provider gateway not ready");
     }
-    if (shouldRun) await startProvider(provider, lifecycleGeneration);
-    return snapshot();
   }
 
   async function prepareProvider(provider, model, discoveredModels = []) {
@@ -613,16 +676,16 @@ function createProtocolProxyService(options) {
       },
       async commit() {
         atomicWriteJson(registryPath(options.dataRoot), next);
-        try { await restart(); }
+        try { await applyProviderChange(provider.id, true); }
         catch (error) {
           atomicWriteJson(registryPath(options.dataRoot), previous);
-          await restart().catch(() => {});
+          await applyProviderChange(provider.id, false).catch(() => {});
           throw error;
         }
       },
       async rollback() {
         atomicWriteJson(registryPath(options.dataRoot), previous);
-        await restart().catch(() => {});
+        await applyProviderChange(provider.id, false).catch(() => {});
       },
     };
   }
@@ -635,16 +698,16 @@ function createProtocolProxyService(options) {
     return {
       async commit() {
         atomicWriteJson(registryPath(options.dataRoot), next);
-        try { await restart(); }
+        try { await applyProviderChange(providerId, false); }
         catch (error) {
           atomicWriteJson(registryPath(options.dataRoot), previous);
-          await restart().catch(() => {});
+          await applyProviderChange(providerId, true).catch(() => {});
           throw error;
         }
       },
       async rollback() {
         atomicWriteJson(registryPath(options.dataRoot), previous);
-        await restart();
+        await applyProviderChange(providerId, true);
       },
     };
   }

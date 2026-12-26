@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from workflow_runtime import workflow_checkpoint, workflow_sleep
 from pathlib import Path
 from typing import Any
 
@@ -138,14 +139,15 @@ def _ydotool(*args: str, input_text: str | None = None) -> None:
 
 def move_mouse(x: int, y: int, duration_ms: int = 0) -> None:
     if duration_ms > 0:
-        time.sleep(min(int(duration_ms), 5000) / 1000.0)
+        workflow_sleep(min(int(duration_ms), 5000) / 1000.0)
     # ydotool's virtual device cannot observe movement from a physical mouse, so its
     # --absolute position drifts after normal user input. Clamp at the desktop origin
     # first, then move by physical pixels to obtain a repeatable screen coordinate.
+    workflow_checkpoint()
     _ydotool("mousemove", "-x", "-10000", "-y", "-10000")
-    time.sleep(0.1)
+    workflow_sleep(0.1)
     _ydotool("mousemove", "-x", str(int(x)), "-y", str(int(y)))
-    time.sleep(0.1)
+    workflow_sleep(0.1)
 
 
 def mouse_button(x: int, y: int, *, button: str = "left", action: str = "click", clicks: int = 1) -> None:
@@ -154,6 +156,7 @@ def mouse_button(x: int, y: int, *, button: str = "left", action: str = "click",
     prefix = {"down": 0x40, "up": 0x80, "click": 0xC0}[action]
     encoded = hex(prefix | base)
     for _ in range(max(1, int(clicks))):
+        workflow_checkpoint()
         _ydotool("click", encoded)
 
 
@@ -162,6 +165,7 @@ def click(x: int, y: int) -> None:
 
 
 def scroll(delta_y: int, delta_x: int = 0) -> None:
+    workflow_checkpoint()
     _ydotool("mousemove", "--wheel", "-x", str(int(delta_x)), "-y", str(int(delta_y)))
 
 
@@ -177,9 +181,10 @@ def drag(start_x: int, start_y: int, end_x: int, end_y: int, *, duration_ms: int
                 round(start_y + (end_y - start_y) * ratio),
             )
             if duration_ms > 0:
-                time.sleep(duration_ms / steps / 1000.0)
+                workflow_sleep(duration_ms / steps / 1000.0)
     finally:
-        mouse_button(end_x, end_y, button=button, action="up")
+        # Always release without moving to a new destination after cancellation.
+        _ydotool("click", hex(0x80 | {"left": 0, "right": 1, "middle": 2}[button]))
 
 
 KEY_CODES = {
@@ -205,10 +210,12 @@ def send_hotkey(keys: list[str], delay_seconds: float = 0.02) -> None:
         codes.append(KEY_CODES[normalized])
     events = [f"{code}:1" for code in codes]
     events.extend(f"{code}:0" for code in reversed(codes))
+    workflow_checkpoint()
     _ydotool("key", "--key-delay", str(max(0, round(delay_seconds * 1000))), *events)
 
 
 def type_text(text: str, interval_ms: int = 0) -> None:
+    workflow_checkpoint()
     _ydotool("type", "--key-delay", str(max(0, int(interval_ms))), "--file=-", input_text=text)
 
 

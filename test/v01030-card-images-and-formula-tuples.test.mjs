@@ -58,7 +58,7 @@ test("v0.10.30 (#1): extractCardContent & prepareCardEvent extract embedded card
 test("v0.10.30 (#1): handleEvent downloads authentic forwarded card img_keys and attaches them to event.attachments", async () => {
   const source = fs.readFileSync(new URL("../codex-feishu-bridge.mjs", import.meta.url), "utf8");
   const start = source.indexOf("async function handleEvent(");
-  const end = source.indexOf("  await syncChatSessionsWithCodex(", start);
+  const end = source.indexOf("  async function reportPreflightFailure(", start);
   const downloadedKeys = [];
   const tasks = createSideMaterials({ CONFIG: { engine: "codex" }, sendText: async () => {} }, Date.now);
   const context = {

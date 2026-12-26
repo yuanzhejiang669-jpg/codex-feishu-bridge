@@ -141,12 +141,13 @@ test("H84-16 BOM, source names and unknown binary input stay untouched at the or
   });
   const checked = await f.tasks.checkedFiles(files);
   const blocks = f.protocol.inputItems({ attachments: checked }, "check");
-  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].text, "check");
+  assert.equal(blocks.length, 2);
   for (const [i, file] of checked.entries()) {
-    assert.ok(blocks[0].text.includes(file.path));
+    assert.ok(blocks[1].text.includes(file.path));
     assert.deepEqual(fs.readFileSync(file.path), entries[i][1]);
   }
-  assert.ok(!blocks[0].text.includes("secret: example"));
+  assert.ok(blocks.every(block => !block.text?.includes("secret: example")));
 });
 
 test("H84-12 flat posts keep literal markup, fences and whitespace while claiming only genuine resource lines in order", async t => {
@@ -251,9 +252,9 @@ for (const fault of ["none", "steer", "paused", "missing", "turn", "activate"]) 
     const [method, params] = calls[1];
     assert.equal(method, fault === "steer" ? "turn/steer" : "turn/start");
     assert.equal(params.sandboxPolicy, undefined);
-    assert.ok(params.input[0].text.startsWith(raw));
+    assert.equal(params.input[0].text, raw);
     assert.ok(params.input.some(x => x.type === "localImage"));
-    for (const file of event.attachments) assert.ok(params.input[0].text.includes(file.path));
+    for (const file of event.attachments) assert.ok(params.input[1].text.includes(file.path));
     if (fault !== "turn") assert.equal(calls[2][1].status, "active");
   });
 }
@@ -318,7 +319,8 @@ test("H84-16 a read-only parser command during Codex planning is not mistaken fo
       return { thread: { id: "s" }, modelProvider: "fixture", model: "m", approvalPolicy: "on-request", sandbox: { type: "readOnly" } };
     }
     assert.equal(params.sandboxPolicy, undefined, "inherit the native thread sandbox");
-    assert.ok(params.input[0].text.includes("paper.pdf"));
+    assert.equal(params.input[0].text, raw);
+    assert.ok(params.input[1].text.includes("paper.pdf"));
     return { turn: { id: "t" } };
   } };
   const paper = path.join(f.dir, "paper.pdf");

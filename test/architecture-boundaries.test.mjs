@@ -277,7 +277,7 @@ test("app-server protocol preserves thread and turn request contracts", () => {
   });
 });
 
-test("app-server protocol keeps attachment context in user text", () => {
+test("app-server keeps the original text and attachment context in separate input blocks", () => {
   const protocol = createTestProtocol();
   const event = {
     content: "fallback",
@@ -286,7 +286,8 @@ test("app-server protocol keeps attachment context in user text", () => {
 
   assert.equal(protocol.userText(event, "review this"), "review this\n\n[1 attachment]");
   assert.deepEqual(protocol.inputItems(event, "review this"), [
-    { type: "text", text: "review this\n\n[1 attachment]", text_elements: [] },
+    { type: "text", text: "review this", text_elements: [] },
+    { type: "text", text: "[1 attachment]", text_elements: [] },
   ]);
 });
 

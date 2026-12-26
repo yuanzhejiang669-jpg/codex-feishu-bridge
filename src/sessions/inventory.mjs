@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { recordNativeProgress } from "../runtime/native-progress.mjs";
+import { suggestLocalTitle } from "./local-title.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -271,7 +273,7 @@ export function createSessionInventory(deps = {}) {
     return shorten(String(value || "").replace(/\r\n/g, "\n").replace(/\n+/g, " "), 120);
   }
 
-  function updateSessionTokenUsage(session, tokenUsage) {
+  function updateSessionTokenUsage(session, tokenUsage, state) {
     if (!session) return null;
     const usage = normalizeTokenUsage(tokenUsage);
     if (!usage) return null;
@@ -279,48 +281,48 @@ export function createSessionInventory(deps = {}) {
     session.lastContextUsage = contextUsageFromTokenUsage(usage);
     session.lastContextPeakUsage = maxContextUsage(session.lastContextPeakUsage, session.lastContextUsage);
     session.updatedAt = Date.now();
-    saveSessions();
+    recordNativeProgress(saveSessions, { engine: state?.meta?.engine || CONFIG?.engine, phase: "usage", log, state });
     return usage;
   }
 
-  function updateSessionThreadStatus(session, status) {
+  function updateSessionThreadStatus(session, status, state) {
     if (!session) return;
     session.lastThreadStatus = String(status || "");
     session.updatedAt = Date.now();
-    saveSessions();
+    recordNativeProgress(saveSessions, { engine: state?.meta?.engine || CONFIG?.engine, phase: "thread-status", log, state });
   }
 
-  function updateSessionGoal(session, goal) {
+  function updateSessionGoal(session, goal, state) {
     if (!session) return null;
     session.lastGoal = normalizeGoal(goal);
     session.updatedAt = Date.now();
-    saveSessions();
+    recordNativeProgress(saveSessions, { engine: state?.meta?.engine || CONFIG?.engine, phase: "goal", log, state });
     return session.lastGoal;
   }
 
-  function updateSessionFailure(session, failure) {
+  function updateSessionFailure(session, failure, state) {
     if (!session) return null;
     session.lastFailure = normalizeFailure(failure);
     session.updatedAt = Date.now();
-    saveSessions();
+    recordNativeProgress(saveSessions, { engine: state?.meta?.engine || CONFIG?.engine, phase: "failure", log, state });
     return session.lastFailure;
   }
 
-  function clearSessionFailure(session) {
+  function clearSessionFailure(session, state) {
     if (!session) return;
     if (!session.lastFailure) return;
     session.lastFailure = null;
     session.updatedAt = Date.now();
-    saveSessions();
+    recordNativeProgress(saveSessions, { engine: state?.meta?.engine || CONFIG?.engine, phase: "clear-failure", log, state });
   }
 
-  function markSessionCompacted(session) {
+  function markSessionCompacted(session, state) {
     if (!session) return;
     session.lastCompactedAt = Date.now();
     session.lastContextUsage = null;
     session.lastContextPeakUsage = null;
     session.updatedAt = Date.now();
-    saveSessions();
+    recordNativeProgress(saveSessions, { engine: state?.meta?.engine || CONFIG?.engine, phase: "compaction", log, state });
   }
 
   function dedupeSessions(items) {
@@ -922,6 +924,7 @@ export function createSessionInventory(deps = {}) {
     return match ? match[0] : "";
   }
 
+  const summaryCache = new Map();
   function readRolloutSummary(rolloutPath) {
     const result = {
       threadId: codexRolloutId(rolloutPath || "") || threadIdFromPath(rolloutPath),
@@ -929,20 +932,24 @@ export function createSessionInventory(deps = {}) {
       createdAt: 0,
       updatedAt: 0,
     };
-    if (!rolloutPath || !fs.existsSync(rolloutPath)) return result;
+    if (!rolloutPath) return result;
+    let stamp;
     try {
-      const stat = fs.statSync(rolloutPath);
-      result.updatedAt = stat.mtimeMs || 0;
-      result.createdAt = stat.birthtimeMs || result.updatedAt;
-    } catch {}
-    // Read only the filename and stat of compressed transcripts. The native
-    // runtime owns their content and any future decompression.
+      const stat = fs.lstatSync(rolloutPath, { bigint: true });
+      if (!stat.isFile()) return result;
+      stamp = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+      const cached = summaryCache.get(rolloutPath);
+      if (cached?.stamp === stamp) return { ...cached.result };
+      result.updatedAt = Number(stat.mtimeMs) || 0;
+      result.createdAt = Number(stat.birthtimeMs) || result.updatedAt;
+    } catch { summaryCache.delete(rolloutPath); return result; }
     if (/\.zst$/i.test(rolloutPath)) return result;
     try {
+      const buffer = Buffer.allocUnsafe(128 * 1024);
       const fd = fs.openSync(rolloutPath, "r");
-      const buffer = Buffer.alloc(128 * 1024);
-      const bytes = fs.readSync(fd, buffer, 0, buffer.length, 0);
-      fs.closeSync(fd);
+      let bytes;
+      try { bytes = fs.readSync(fd, buffer, 0, buffer.length, 0); }
+      finally { fs.closeSync(fd); }
       const lines = buffer.toString("utf8", 0, bytes).split(/\r?\n/).filter(Boolean).slice(0, 60);
       for (const line of lines) {
         try {
@@ -955,7 +962,8 @@ export function createSessionInventory(deps = {}) {
         } catch {}
         if (result.threadId && result.title) break;
       }
-    } catch {}
+      summaryCache.set(rolloutPath, { stamp, result: { ...result } });
+    } catch { summaryCache.delete(rolloutPath); }
     return result;
   }
 
@@ -981,6 +989,10 @@ export function createSessionInventory(deps = {}) {
           files.push(fullPath);
         }
       }
+    }
+    const listed = new Set(files);
+    for (const file of summaryCache.keys()) {
+      if (file.startsWith(root + path.sep) && !listed.has(file)) summaryCache.delete(file);
     }
     return files;
   }
@@ -1507,18 +1519,30 @@ export function createSessionInventory(deps = {}) {
     };
   }
 
-  function appendHistory(session, role, content, { awaitAcceptance = false } = {}) {
+  function appendHistory(session, role, content, { awaitAcceptance = false, titleHint = "" } = {}) {
     const text = role === "user" ? String(content ?? "") : String(content || "").slice(0, 4000);
     const entry = { role, content: text, at: Date.now(), ...(awaitAcceptance && { awaitingAcceptance: true }) };
     const accept = () => {
       delete entry.awaitingAcceptance;
       if (role === "user" && !session.initialGoal && text.trim()) session.initialGoal = text.trim().slice(0, 1000);
     };
+    // Until the dispatch journal is durable this input must not displace
+    // accepted history or rename an empty session. No asynchronous gap here.
+    const previous = awaitAcceptance && { messages: session.messages, updatedAt: session.updatedAt,
+      title: session.title, localTitleSeed: session.localTitleSeed };
     if (!awaitAcceptance) accept();
-    session.messages.push(entry);
-    session.messages = session.messages.slice(-40);
-    session.updatedAt = Date.now();
-    saveSessions();
+    try {
+      if (titleHint) suggestLocalTitle(session, titleHint);
+      session.messages = session.messages.slice(-39).concat(entry);
+      session.updatedAt = Date.now();
+      saveSessions();
+    } catch (error) {
+      if (previous) {
+        Object.assign(session, previous);
+        if (previous.localTitleSeed === undefined) delete session.localTitleSeed;
+      }
+      throw error;
+    }
     // Keep the current input out of any handoff constructed during startup,
     // even across a crash. Identical prior messages remain legitimate history.
     if (awaitAcceptance) return accept;

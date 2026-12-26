@@ -45,6 +45,26 @@ test("source login replacement, missing credentials and removed selections fail 
   assert.throws(() => accounts.readAccountAuth(root, a.alias), /已移除/);
   assert.ok(fs.existsSync(path.join(original, "auth.json")), "removing a reference must not log out the original CLI");
 });
+test("a native refresh timeout preserves the identity and recognizes an already completed renewal", async (t) => {
+  const { root, home } = fixture(t);
+  const original = auth("timeout@example.test", "same-workspace", 1);
+  const account = await accounts.saveAccount(root, home("refresh", original), { owned: true });
+  const failure = Object.assign(new Error("synthetic timeout"), { code: "APP_SERVER_REQUEST_TIMEOUT" });
+  await assert.rejects(accounts.accountTokens(root, account.alias, {
+    refresh: async () => { throw failure; },
+  }), { code: "OPENAI_ACCOUNT_REFRESH_TIMEOUT" });
+  const renewed = auth("timeout@example.test", "same-workspace");
+  const received = await accounts.accountTokens(root, account.alias, {
+    refresh: async (_, directory) => {
+      fs.writeFileSync(path.join(directory, "auth.json"), JSON.stringify(renewed));
+      throw failure;
+    },
+  });
+  assert.equal(received.accessToken, renewed.tokens.access_token);
+  assert.equal(received.chatgptAccountId, "same-workspace");
+  assert.equal(accounts.listAccounts(root).length, 1);
+});
+
 test("concurrent processes' refresh requests share a lock and re-read rotated credentials", async (t) => {
   const { root, home } = fixture(t);
   const initial = auth("a@example.com", "workspace", 1);

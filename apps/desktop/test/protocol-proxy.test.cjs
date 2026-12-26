@@ -289,3 +289,33 @@ test("refreshes a managed Provider model catalog live and preserves the requeste
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("P2-16 one damaged provider does not stop its sibling, and recovery survives a failed attempt", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-recovery-"));
+  const file = path.join(root, "fixture.cjs");
+  fs.writeFileSync(file, "require('http').createServer((q,r)=>r.end('{}')).listen(Number(process.argv[process.argv.indexOf('--port')+1]),'127.0.0.1');");
+  const a = net.createServer(), b = net.createServer();
+  const ports = await Promise.all([listen(a), listen(b)]);
+  await Promise.all([close(a), close(b)]);
+  fs.mkdirSync(path.join(root, "protocol-proxy"));
+  fs.writeFileSync(path.join(root, "protocol-proxy", "registry.json"), JSON.stringify({ providers: ports.map((port, i) => ({
+    id: "test" + i, name: "test" + i, port, envKey: "TEST_KEY_" + i, upstreamBaseUrl: "https://fixture.invalid/v1", defaultModel: "model",
+  })) }));
+  let ready = false;
+  const service = createProtocolProxyService({ dataRoot: root, nodePath: process.execPath, proxyCliPath: file,
+    fetchImpl: (url, opts) => url.startsWith("http://127.0.0.1:") ? fetch(url, opts) : Promise.reject(new Error("fixture")),
+    readUserEnvironmentVariable: async key => key === "TEST_KEY_1" && !ready ? "" : "fixture" });
+  t.after(async () => { await service.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  const first = await service.start();
+  assert.equal(first.status, "partial");
+  const pid = first.providers[0].processId;
+  assert.ok(pid);
+  assert.equal(first.providers[1].status, "failed");
+  const failedAgain = await service.restartProvider("test1");
+  assert.equal(failedAgain.providers[1].restartAttempts, 2);
+  ready = true;
+  const recovered = await service.restartProvider("test1");
+  assert.equal(recovered.status, "online");
+  assert.equal(recovered.providers[0].processId, pid);
+  assert.equal(recovered.providers[1].restartAttempts, 0);
+});

@@ -16,6 +16,10 @@ function createEnhancedDOMCopy() {
     }  
     if (sourceNode.nodeType === 3) return sourceNode.cloneNode(false);  
     const clone = sourceNode.cloneNode(false);
+    if (typeof protectedField === 'function' ? protectedField(sourceNode) : sourceNode.type === 'password') {
+      for (const attr of ['value', 'data-selected', 'data-value', 'aria-valuetext', 'aria-valuenow']) clone.removeAttribute(attr);
+      return clone;
+    }
     if ((sourceNode.tagName === 'INPUT' || sourceNode.tagName === 'TEXTAREA') && sourceNode.value) clone.setAttribute('value', sourceNode.value);
     if (sourceNode.tagName === 'INPUT' && (sourceNode.type === 'radio' || sourceNode.type === 'checkbox') && sourceNode.checked) clone.setAttribute('checked', '');
     else if (sourceNode.tagName === 'SELECT' && sourceNode.value) clone.setAttribute('data-selected', sourceNode.value);  

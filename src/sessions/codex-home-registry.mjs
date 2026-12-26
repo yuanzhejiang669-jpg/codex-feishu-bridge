@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { writeJsonFileAtomicSync } from "../utils/json.mjs";
+import { mergeTextFileAtomicSync } from "../utils/json.mjs";
+import { lockDirectory } from "./native-lock.cjs";
 
 function readJson(filePath) {
   try {
@@ -198,31 +199,47 @@ export function removeThreadFromRegisteredBridgeSessions(stateDirs, threadId, { 
   if (!id) return { removed: 0, filesChanged: [] };
   const excluded = new Set(excludeStateDirs.map(pathKey).filter(Boolean));
   const filesChanged = [];
-  let removed = 0;
+  let removed = 0, deferred = 0;
 
   for (const stateDir of stateDirs || []) {
     const resolvedStateDir = normalizedPath(stateDir);
     if (!resolvedStateDir || excluded.has(pathKey(resolvedStateDir))) continue;
     const sessionsPath = path.join(resolvedStateDir, "sessions.json");
-    const persisted = readJson(sessionsPath);
-    if (!persisted?.chats || typeof persisted.chats !== "object") continue;
-    let fileRemoved = 0;
-    for (const chatState of Object.values(persisted.chats)) {
-      if (!Array.isArray(chatState?.sessions)) continue;
-      const before = chatState.sessions.length;
-      chatState.sessions = chatState.sessions.filter((session) => (
-        String(session?.codexThreadId || "").trim() !== id
-      ));
-      fileRemoved += before - chatState.sessions.length;
-      if (!chatState.sessions.some((session) => session?.id === chatState.currentSessionId)) {
-        chatState.currentSessionId = chatState.sessions[0]?.id || "";
+    if (!fs.existsSync(sessionsPath)) continue;
+    const online = () => fs.existsSync(path.join(resolvedStateDir, "bridge.lock.json")) ||
+      fs.existsSync(path.join(resolvedStateDir, "bridge.pid"));
+    // A live bridge owns its own state. It will converge from the home
+    // tombstone in syncChatSessionsWithCodex. Never replace its active index.
+    let release;
+    try {
+      if (online()) {
+        // A read-only snapshot avoids reporting every other active Bot as affected.
+        const current = JSON.parse(fs.readFileSync(sessionsPath, "utf8").replace(/^\uFEFF/, ""));
+        if (!current?.chats || Object.values(current.chats).some(chat => Array.isArray(chat?.sessions)
+            && chat.sessions.some(item => String(item?.codexThreadId || "").trim() === id))) deferred++;
+        continue;
       }
-    }
-    if (!fileRemoved) continue;
-    writeJsonFileAtomicSync(sessionsPath, persisted);
-    removed += fileRemoved;
-    filesChanged.push(sessionsPath);
+      release = lockDirectory(sessionsPath + ".writer", { purpose: "offline-index" });
+      let fileRemoved = 0;
+      const saved = mergeTextFileAtomicSync(sessionsPath, raw => {
+        if (!raw) return false;
+        const persisted = JSON.parse(raw.replace(/^\uFEFF/, ""));
+        if (!persisted?.chats || typeof persisted.chats !== "object") return false;
+        for (const chat of Object.values(persisted.chats)) {
+          if (!Array.isArray(chat?.sessions)) continue;
+          const before = chat.sessions.length;
+          chat.sessions = chat.sessions.filter(item => String(item?.codexThreadId || "").trim() !== id);
+          if (before === chat.sessions.length) continue;
+          fileRemoved += before - chat.sessions.length;
+          if (!chat.sessions.some(item => item?.id === chat.currentSessionId)) chat.currentSessionId = chat.sessions[0]?.id || "";
+        }
+        return fileRemoved ? JSON.stringify(persisted, null, 2) : false;
+      }, { attempts: 1, beforeReplace() { if (online()) throw new Error("目标实例已接管"); } });
+      if (saved) { removed += fileRemoved; filesChanged.push(sessionsPath); }
+    } catch {
+      deferred++;
+    } finally { release?.(); }
   }
 
-  return { removed, filesChanged };
+  return { removed, filesChanged, deferred };
 }

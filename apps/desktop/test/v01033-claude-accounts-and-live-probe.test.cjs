@@ -228,7 +228,11 @@ test('v0.10.33: startClaudeAccountLogin settles credentials from CLAUDE_CONFIG_D
   assert.equal(state.accountLoginJob.status, 'completed');
   assert.equal(savedCallbackAlias, 'claude-bob@example.com');
   assert.equal(state.accounts.length, 1);
-  assert.equal(fx.credentials.get(state.accounts[0].envKey), 'sk-ant-oat01-browser-flow-token-999999');
+  assert.equal(state.accounts[0].credentialSource, 'browser');
+  assert.equal(state.accounts[0].credentialAvailable, true);
+  assert.equal(fx.credentials.has(state.accounts[0].envKey), false, "no frozen copy of a rotating browser credential");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(state.accounts[0].authHome, '.credentials.json'), 'utf8'))
+    .claudeAiOauth.accessToken, 'sk-ant-oat01-browser-flow-token-999999');
 
   // probeClaudeLiveCapabilities refreshes official account catalog
   const live = await probeClaudeLiveCapabilities(

@@ -473,7 +473,7 @@ async function sendTabsUpdate() {
     ensureBridgeConnection();
     return;
   }
-  const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url) && !/streamlit/i.test(t.title));
+  const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
   ws.send(JSON.stringify({
     type: 'tabs_update',
     tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))

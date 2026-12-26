@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from workflow_runtime import workflow_checkpoint
 import time
 from collections import OrderedDict
 from typing import Any
@@ -308,10 +309,11 @@ def perform_uia_action(
 
     if act == 'focus':
         try:
+            workflow_checkpoint()
             control.SetFocus()
             return {'ok': True, 'method': 'uia_set_focus', 'control': payload}
         except Exception as exc:
-            return {'ok': False, 'fallback_needed': True, 'reason': f'SetFocus failed: {exc}', 'control': payload}
+            return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'SetFocus failed: {exc}', 'control': payload}
 
     if act in {'invoke', 'click'}:
         if not prefer_semantic:
@@ -323,47 +325,53 @@ def perform_uia_action(
             if tp is not None:
                 try:
                     before = _TOGGLE_STATE_NAMES.get(int(tp.ToggleState))
+                    workflow_checkpoint()
                     tp.Toggle()
                     after = _TOGGLE_STATE_NAMES.get(int(tp.ToggleState))
                     return {'ok': True, 'method': 'uia_toggle_pattern', 'before': before, 'after': after, 'control': payload}
                 except Exception as exc:
-                    return {'ok': False, 'fallback_needed': True, 'reason': f'TogglePattern failed: {exc}', 'control': payload}
+                    return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'TogglePattern failed: {exc}', 'control': payload}
         # 2. InvokePattern (Buttons, Hyperlinks, MenuItems)
         ip = _try_pattern(control, 'GetInvokePattern')
         if ip is not None:
             try:
+                workflow_checkpoint()
                 ip.Invoke()
                 return {'ok': True, 'method': 'uia_invoke_pattern', 'control': payload}
             except Exception as exc:
-                return {'ok': False, 'fallback_needed': True, 'reason': f'InvokePattern failed: {exc}', 'control': payload}
+                return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'InvokePattern failed: {exc}', 'control': payload}
         # 3. SelectionItemPattern (TabItem, RadioButton, ListItem)
         sp = _try_pattern(control, 'GetSelectionItemPattern')
         if sp is not None:
             try:
+                workflow_checkpoint()
                 sp.Select()
                 return {'ok': True, 'method': 'uia_selection_item_pattern', 'control': payload}
             except Exception as exc:
-                return {'ok': False, 'fallback_needed': True, 'reason': f'SelectionItemPattern failed: {exc}', 'control': payload}
+                return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'SelectionItemPattern failed: {exc}', 'control': payload}
         # 4. TogglePattern fallback for toggle buttons
         tp = _try_pattern(control, 'GetTogglePattern')
         if tp is not None:
             try:
+                workflow_checkpoint()
                 tp.Toggle()
                 return {'ok': True, 'method': 'uia_toggle_pattern', 'control': payload}
             except Exception as exc:
-                return {'ok': False, 'fallback_needed': True, 'reason': f'TogglePattern failed: {exc}', 'control': payload}
+                return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'TogglePattern failed: {exc}', 'control': payload}
         # 5. ExpandCollapsePattern for ComboBox / TreeItem
         ep = _try_pattern(control, 'GetExpandCollapsePattern')
         if ep is not None:
             try:
                 state = int(ep.ExpandCollapseState)
                 if state == 0:
+                    workflow_checkpoint()
                     ep.Expand()
                     return {'ok': True, 'method': 'uia_expand_pattern', 'control': payload}
+                workflow_checkpoint()
                 ep.Collapse()
                 return {'ok': True, 'method': 'uia_collapse_pattern', 'control': payload}
             except Exception as exc:
-                return {'ok': False, 'fallback_needed': True, 'reason': f'ExpandCollapsePattern failed: {exc}', 'control': payload}
+                return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'ExpandCollapsePattern failed: {exc}', 'control': payload}
         return {'ok': False, 'fallback_needed': True, 'reason': 'no_silent_invoke_pattern', 'control': payload}
 
     if act == 'set_value':
@@ -376,16 +384,20 @@ def perform_uia_action(
                     is_ro = bool(getattr(vp, 'IsReadOnly', False))
                 except Exception:
                     is_ro = False
-                if not is_ro:
+                if is_ro:
+                    return {"ok": False, "fallback_needed": False, "reason": "read-only control", "code": "VALIDATION_ERROR"}
+                else:
                     try:
                         try:
+                            workflow_checkpoint()
                             control.SetFocus()
                         except Exception:
                             pass
+                        workflow_checkpoint()
                         vp.SetValue(str(value))
                         return {'ok': True, 'method': 'uia_value_pattern', 'length': len(str(value)), 'control': payload}
                     except Exception as exc:
-                        return {'ok': False, 'fallback_needed': True, 'reason': f'ValuePattern.SetValue failed: {exc}', 'control': payload}
+                        return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'ValuePattern.SetValue failed: {exc}', 'control': payload}
         return {'ok': False, 'fallback_needed': True, 'reason': 'value_pattern_unavailable', 'control': payload}
 
     if act == 'toggle':
@@ -393,21 +405,23 @@ def perform_uia_action(
         if tp is not None:
             try:
                 before = _TOGGLE_STATE_NAMES.get(int(tp.ToggleState))
+                workflow_checkpoint()
                 tp.Toggle()
                 after = _TOGGLE_STATE_NAMES.get(int(tp.ToggleState))
                 return {'ok': True, 'method': 'uia_toggle_pattern', 'before': before, 'after': after, 'control': payload}
             except Exception as exc:
-                return {'ok': False, 'fallback_needed': True, 'reason': f'TogglePattern failed: {exc}', 'control': payload}
+                return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'TogglePattern failed: {exc}', 'control': payload}
         return {'ok': False, 'fallback_needed': True, 'reason': 'toggle_pattern_unavailable', 'control': payload}
 
     if act == 'select':
         sp = _try_pattern(control, 'GetSelectionItemPattern')
         if sp is not None:
             try:
+                workflow_checkpoint()
                 sp.Select()
                 return {'ok': True, 'method': 'uia_selection_item_pattern', 'control': payload}
             except Exception as exc:
-                return {'ok': False, 'fallback_needed': True, 'reason': f'SelectionItemPattern failed: {exc}', 'control': payload}
+                return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'SelectionItemPattern failed: {exc}', 'control': payload}
         return {'ok': False, 'fallback_needed': True, 'reason': 'selection_item_pattern_unavailable', 'control': payload}
 
     if act in {'expand', 'collapse'}:
@@ -415,13 +429,15 @@ def perform_uia_action(
         if ep is not None:
             try:
                 if act == 'expand':
+                    workflow_checkpoint()
                     ep.Expand()
                 else:
+                    workflow_checkpoint()
                     ep.Collapse()
                 after = _EXPAND_STATE_NAMES.get(int(ep.ExpandCollapseState))
                 return {'ok': True, 'method': f'uia_{act}_pattern', 'expand_state': after, 'control': payload}
             except Exception as exc:
-                return {'ok': False, 'fallback_needed': True, 'reason': f'ExpandCollapsePattern failed: {exc}', 'control': payload}
+                return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'ExpandCollapsePattern failed: {exc}', 'control': payload}
         return {'ok': False, 'fallback_needed': True, 'reason': 'expand_collapse_pattern_unavailable', 'control': payload}
 
     if act == 'scroll':
@@ -439,13 +455,32 @@ def perform_uia_action(
             elif direction == 'right':
                 h_amt = 3
             try:
+                workflow_checkpoint()
                 scr.Scroll(h_amt, v_amt)
                 return {'ok': True, 'method': 'uia_scroll_pattern', 'direction': direction, 'control': payload}
             except Exception as exc:
-                return {'ok': False, 'fallback_needed': True, 'reason': f'ScrollPattern failed: {exc}', 'control': payload}
+                return {'ok': False, 'fallback_needed': False, 'code': 'ACTION_UNCONFIRMED', 'reason': f'ScrollPattern failed: {exc}', 'control': payload}
         return {'ok': False, 'fallback_needed': True, 'reason': 'scroll_pattern_unavailable', 'control': payload}
 
     return {'ok': False, 'fallback_needed': True, 'reason': f'requires_physical_input:{act}', 'control': payload}
+
+
+def matches_snapshot_control(control: Any, element: dict[str, Any]) -> bool:
+    if control is None:
+        return False
+    rid = element.get('runtime_id')
+    if rid and _runtime_id_of(control) != rid:
+        return False
+    for prop, attr in (('control_type', 'ControlTypeName'), ('automation_id', 'AutomationId')):
+        if element.get(prop) and safe_uia_attr(control, attr, '') != element[prop]:
+            return False
+    if rid:
+        return True
+    bounds = parse_uia_rect(safe_uia_attr(control, 'BoundingRectangle'))
+    expected = element.get('screen_rect') or element.get('rect')
+    return bool(bounds and expected and list(bounds) == list(expected) and (
+        element.get('automation_id') or (element.get('name') and safe_uia_attr(control, 'Name', '') == element['name'])
+    ))
 
 
 def relink_control_by_locator(
@@ -456,19 +491,14 @@ def relink_control_by_locator(
     max_visited: int = 1200,
     timeout_ms: int = 1500,
 ) -> Any | None:
-    """Re-find a live UIA control using RuntimeId first, then AutomationId + ControlType + Name/Rect proximity."""
+    # Do not route an input to a neighbouring control when the original disappeared.
     target_rid = locator.get('runtime_id')
-    target_aid = str(locator.get('automation_id') or '')
-    target_name = str(locator.get('name') or '')
-    target_type = str(locator.get('control_type') or '')
-    target_center = locator.get('screen_center') or locator.get('center')
-
     deadline = time.monotonic() + max(0.1, float(timeout_ms) / 1000.0)
     queue: list[tuple[Any, int]] = [(root_control, 0)]
     q_index = 0
     visited = 0
     best_match = None
-    best_score = -1.0
+    ambiguous = False
 
     while q_index < len(queue) and visited < max_visited and time.monotonic() < deadline:
         control, depth = queue[q_index]
@@ -476,35 +506,12 @@ def relink_control_by_locator(
         visited += 1
 
         if depth > 0:
-            if target_rid:
-                rid = _runtime_id_of(control)
-                if rid == target_rid:
+            if matches_snapshot_control(control, locator):
+                if target_rid:
                     return control
-
-            ctype = str(safe_uia_attr(control, 'ControlTypeName', '') or '')
-            if not target_type or ctype == target_type:
-                aid = str(safe_uia_attr(control, 'AutomationId', '') or '')
-                name = str(safe_uia_attr(control, 'Name', '') or '')
-                score = 0.0
-                if target_aid and aid == target_aid:
-                    score += 5.0
-                if target_name and name == target_name:
-                    score += 4.0
-                elif target_name and target_name.lower() in name.lower():
-                    score += 1.5
-                rect = parse_uia_rect(safe_uia_attr(control, 'BoundingRectangle'))
-                if rect and target_center:
-                    cx = (rect[0] + rect[2]) / 2.0
-                    cy = (rect[1] + rect[3]) / 2.0
-                    dist = abs(cx - float(target_center[0])) + abs(cy - float(target_center[1]))
-                    if dist <= 12.0:
-                        score += 3.0
-                    elif dist <= 40.0:
-                        score += 1.5
-                if score >= 5.0 and score > best_score:
-                    best_score = score
-                    best_match = control
-
+                if best_match is not None:
+                    ambiguous = True
+                best_match = control
         if depth < max_depth:
             try:
                 children = control.GetChildren()
@@ -513,7 +520,7 @@ def relink_control_by_locator(
             for child in children:
                 queue.append((child, depth + 1))
 
-    return best_match
+    return None if ambiguous or q_index < len(queue) else best_match
 
 
 class SnapshotRefRegistry:
@@ -524,6 +531,7 @@ class SnapshotRefRegistry:
         self._max_snapshots = max(1, int(max_snapshots))
         self._snapshots: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._counter = 0
+        self._reused: set[str] = set()
 
     def register(
         self,
@@ -531,12 +539,22 @@ class SnapshotRefRegistry:
         hwnd: int | None,
         elements: list[dict[str, Any]],
         live_controls: dict[str, Any] | None = None,
+        owners: dict[str, tuple[int, int]] | None = None,
+        static: bool = False,
     ) -> str:
         with self._lock:
             self._counter += 1
             snapshot_id = f'snap_{self._counter}_{time.time_ns() % 1_000_000}'
             by_ref = {str(el['ref']): el for el in elements if el.get('ref')}
+            if self._snapshots:
+                prev = next(reversed(self._snapshots.values()))
+                for ref, old in prev['by_ref'].items():
+                    if (hwnd != prev['hwnd'] or prev['owners'].get(ref) != (owners or {}).get(ref)
+                            or old != by_ref.get(ref) or static != prev['static']):
+                        self._reused.add(ref)
             self._snapshots[snapshot_id] = {
+                'owners': dict(owners or {}),
+                'static': static,
                 'snapshot_id': snapshot_id,
                 'hwnd': hwnd,
                 'created_at': time.time(),
@@ -560,9 +578,8 @@ class SnapshotRefRegistry:
                 if not entry:
                     return None, None, snap
                 return entry, snap['live_controls'].get(normalized), snap
-            # Default: search most recent snapshot first
-            for snap in reversed(self._snapshots.values()):
-                entry = snap['by_ref'].get(normalized)
-                if entry is not None:
-                    return entry, snap['live_controls'].get(normalized), snap
-            return None, None, None
+            if not self._snapshots or normalized in self._reused:
+                return None, None, None
+            snap = next(reversed(self._snapshots.values()))
+            entry = snap['by_ref'].get(normalized)
+            return entry, snap['live_controls'].get(normalized) if entry else None, snap

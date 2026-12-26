@@ -8,6 +8,7 @@ import { attachmentFingerprint } from "../commands/side-materials.mjs";
 import {
   buildDeleteConfirmCard,
   buildModelControlCard,
+  createModelChoices,
   buildProviderControlCard,
   buildQuickActionsCard,
   buildResetConfirmCard,
@@ -52,6 +53,12 @@ export function createInteractionFeatures(runtime) {
 
   // Only the latest task card in a chat may resubmit. Do not retain prior
   // prompts or let traffic in another chat evict a live retry.
+  const modelChoices = createModelChoices(chat => {
+    const session = runtime.sessions?.chats?.[chat];
+    const id = session?.currentSessionId || "";
+    const item = session?.sessions?.[id];
+    return JSON.stringify([id, item?.providerOverride, item?.accountOverride]);
+  });
   const runPrompts = new Map();
   function rememberRunPrompt(messageId, chatId, text, attachments = [], failed = false, originalMessageId = messageId) {
     const id = String(messageId || "").trim();
@@ -89,9 +96,17 @@ export function createInteractionFeatures(runtime) {
     return { text, originalMessageId: entry.originalMessageId, attachments: entry.attachments.map(item => ({ ...item })) };
   }
 
-  async function sendQuickActionsPanel({ chatId, chatType, runMessageId = "", eventId = "", compactMenu = false } = {}) {
+  async function sendQuickActionsPanel({ sourceEvent, chatId, chatType, runMessageId = "", eventId = "", compactMenu = false } = {}) {
     if (!features.cardButtons) return false;
-    const session = chatType === "p2p" ? runtime.getSession?.(chatId) : null;
+    let session = null;
+    if (chatType === "p2p") {
+      try {
+        session = runtime.getSession?.(chatId, runtime.eventAccessContext?.(sourceEvent, chatId));
+      } catch {
+        log("WARN", "quick actions session unavailable", { eventId });
+        return false;
+      }
+    }
     const card = buildQuickActionsCard({ chatId, chatType, runMessageId, engine: session && CONFIG.engine,
       sessionId: session?.id, compactMenu, hasChanges: Boolean(session && tasks.hasChanges(chatId, session)) });
     if (!card) return false;
@@ -177,6 +192,7 @@ export function createInteractionFeatures(runtime) {
   } = {}) {
     if (!features.cardButtons) return false;
     const card = buildModelControlCard({
+      encodeModel: id => modelChoices.encode(chatId, id),
       markdownText,
       models,
       currentModel,
@@ -275,6 +291,7 @@ export function createInteractionFeatures(runtime) {
 
   const tasks = createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, sendQuickActionsPanel });
   const handleCardAction = createCardActionHandler({
+    modelChoices,
     handleTaskAction: tasks.handleCard,
     canRepeatTaskAction: tasks.canRepeatTaskAction,
     getRunGuard: tasks.getRunGuard,
@@ -283,6 +300,9 @@ export function createInteractionFeatures(runtime) {
     isRunActive: (runMessageId, chatId = "") => {
       const runs = runtime.activeRuns?.runs || {};
       if (runs[runMessageId]) return true;
+      for (const [chat, run] of runtime.startingRuns || []) {
+        if (run.state.terminal === "running" && (chatId ? chat === chatId : run.messageId === runMessageId)) return true;
+      }
       if (chatId) {
         return Object.values(runs).some((entry) => entry && entry.chatId === chatId);
       }
@@ -352,6 +372,7 @@ export function createInteractionFeatures(runtime) {
   function dispose() {
     sessionCards.clear();
     runPrompts.clear();
+    modelChoices.clear();
     tasks.dispose();
     scheduler?.stop();
     scheduler = null;

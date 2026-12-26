@@ -277,7 +277,7 @@ async function openAntigravityLogin(options) {
       pid = Number(String(stdout || '').trim());
     }
     if (!Number.isInteger(pid) || pid <= 0) throw new Error('无法打开官方 CLI 登录窗口');
-    atomicJson(path.join(options.dataRoot, 'antigravity-login-session.json'), { pid, openedAt: Date.now() });
+    atomicJson(path.join(options.dataRoot, 'antigravity-login-session.json'), { pid, openedAt: Date.now(), ...accountLock.processIdentity(pid) });
     return { opened: true, pid, instruction: '在原生 CLI 中按提示登录；更换账号使用 /logout。完成后关闭此窗口，再保存账号别名。' };
   });
 }

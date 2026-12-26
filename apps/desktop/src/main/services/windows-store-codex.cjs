@@ -1,7 +1,7 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const TOML = require("smol-toml");
+const { TOML } = require("./diagnostics.cjs");
 
 const STORE_PACKAGES_REG_KEY = "HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
 const STORE_CODEX_PACKAGE_RE = /\b(OpenAI\.Codex_(\d+(?:\.\d+)*)_[A-Za-z0-9]+__[A-Za-z0-9]+)\b/gi;

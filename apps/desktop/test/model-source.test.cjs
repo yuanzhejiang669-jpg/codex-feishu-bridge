@@ -22,6 +22,10 @@ function fixture() {
   const sharedTarget = path.join(engineRoot, "src", "codex", "model-source.cjs");
   fs.mkdirSync(path.dirname(sharedTarget), { recursive: true });
   fs.mkdirSync(path.join(engineRoot, "src", "utils"), { recursive: true });
+  fs.copyFileSync(path.resolve(__dirname, "../../../src/utils/safe-toml.cjs"), path.join(engineRoot, "src", "utils", "safe-toml.cjs"));
+  const modules = path.join(engineRoot, "node_modules", "smol-toml");
+  fs.mkdirSync(modules, { recursive: true });
+  fs.writeFileSync(path.join(modules, "index.js"), "module.exports = require(" + JSON.stringify(require.resolve("smol-toml")) + ");");
   fs.copyFileSync(path.resolve(__dirname, "../../../src/utils/atomic-write.cjs"), path.join(engineRoot, "src", "utils", "atomic-write.cjs"));
   fs.copyFileSync(path.resolve(__dirname, "..", "..", "..", "src", "codex", "model-source.cjs"), sharedTarget);
   fs.copyFileSync(path.resolve(__dirname, "..", "..", "..", "src", "codex", "openai-accounts.cjs"), path.join(path.dirname(sharedTarget), "openai-accounts.cjs"));

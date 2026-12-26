@@ -367,6 +367,13 @@ export function createLarkClient({
   const UNION_ID_NEGATIVE_TTL_MS = 60_000;
   const UNION_ID_CACHE_MAX = 2000;
 
+  function cacheUnionId(id, unionId, ttl) {
+    unionIdCache.delete(id);
+    if (unionIdCache.size >= UNION_ID_CACHE_MAX) unionIdCache.delete(unionIdCache.keys().next().value);
+    unionIdCache.set(id, { unionId, expiresAt: Date.now() + ttl });
+    return unionId;
+  }
+
   async function resolveUserUnionId(openId, options = {}) {
     const id = String(openId || "").trim();
     if (!/^ou_[A-Za-z0-9]+$/.test(id)) return "";
@@ -392,32 +399,25 @@ export function createLarkClient({
           timeoutMs: options.timeoutMs || 10_000,
           attempts: options.attempts ?? 1,
         });
-        if (result.code === 0) {
-          const parsed = parseJsonLoose(result.stdout) || {};
-          const candidate = String(
-            parsed?.data?.user?.union_id
-            || parsed?.user?.union_id
-            || "",
-          ).trim();
-          if (/^on_[A-Za-z0-9]+$/.test(candidate)) {
-            if (unionIdCache.size >= UNION_ID_CACHE_MAX) {
-              const oldestKey = unionIdCache.keys().next().value;
-              if (oldestKey) unionIdCache.delete(oldestKey);
-            }
-            unionIdCache.set(id, { unionId: candidate, expiresAt: Date.now() + UNION_ID_POSITIVE_TTL_MS });
-            return candidate;
+        const parsed = parseJsonLoose(result.stdout || "") || {};
+        if (result.code === 0 && (parsed.code === undefined || parsed.code === 0 || parsed.code === "0") && parsed.ok !== false) {
+          const user = parsed.data?.user || parsed.user;
+          const candidate = typeof user?.union_id === "string" ? user.union_id.trim() : "";
+          if ((user?.open_id === undefined || user.open_id === id) && /^on_[A-Za-z0-9]+$/.test(candidate)) {
+            return cacheUnionId(id, candidate, UNION_ID_POSITIVE_TTL_MS);
           }
         }
-        const denied = /403|99991672|99991679|permission|forbidden|权限/i.test(`${result.stderr} ${result.stdout}`);
-        unionIdCache.set(id, { unionId: "", expiresAt: Date.now() + (denied ? 600_000 : UNION_ID_NEGATIVE_TTL_MS) });
-        return "";
+        // Do not interpret a substring of a message ID or trace ID as a permission denial.
+        const denied = ["403", "99991672", "99991679"].includes(String(parsed.code)) ||
+          /\bHTTP\s+403\b|\b(?:code|status)\s*[:=]?\s*(?:403|99991672|99991679)\b|permission denied|forbidden|权限不足/i.test(
+            [result.stderr, parsed.msg, parsed.error?.message].join(" "));
+        return cacheUnionId(id, "", denied ? 600_000 : UNION_ID_NEGATIVE_TTL_MS);
       } catch (error) {
         log("WARN", "failed to resolve Feishu user union_id", {
           openId: id,
           error: String(error?.message || error).slice(0, 500),
         });
-        unionIdCache.set(id, { unionId: "", expiresAt: Date.now() + UNION_ID_NEGATIVE_TTL_MS });
-        return "";
+        return cacheUnionId(id, "", UNION_ID_NEGATIVE_TTL_MS);
       } finally {
         unionIdInFlight.delete(id);
       }

@@ -24,9 +24,12 @@ test('formula service exposes synchronous hasPlannedFormulas and bridge uses non
   assert.equal(disabled.hasPlannedFormulas([{ kind: 'text', content: '$$\\frac{a}{b}$$' }]), false);
 
   const bridgeSrc = fs.readFileSync(new URL('../codex-feishu-bridge.mjs', import.meta.url), 'utf8');
+  const deliverySrc = fs.readFileSync(new URL('../src/feishu/cards/terminal-delivery.mjs', import.meta.url), 'utf8');
+  assert.match(bridgeSrc, /deliverTerminalCard\(/);
+  assert.doesNotMatch(deliverySrc, /await state\.formulaRenderPromise;/);
   assert.doesNotMatch(bridgeSrc, /await state\.formulaRenderPromise;/);
-  assert.match(bridgeSrc, /formulaImageService\.hasPlannedFormulas/);
-  assert.match(bridgeSrc, /formula card upgraded asynchronously/);
+  assert.match(deliverySrc, /formulaImageService\.hasPlannedFormulas/);
+  assert.match(deliverySrc, /formula card upgraded asynchronously/);
   assert.match(bridgeSrc, /cardHeartbeatMs:\s*parseDurationMs/);
   assert.match(bridgeSrc, /clearInterval\(heartbeatTimer\)/);
 
@@ -365,4 +368,24 @@ test('Claude /model refresh aliases live /model list and update-recovery parses 
   const parsed = updateRecovery.readRecoveryMarker(root);
   assert.deepEqual(parsed?.botNames, ['codex-1', 'antigravity-2']);
   assert.equal(parsed?.targetVersion, '0.10.17');
+});
+
+test("ACP end_turn preserves an exact diagnostic quote without losing the preceding response", async t => {
+  const text = "正常正文\n⚠ agent executor error: generating and executing: Error 401, Message: test, Status: UNAUTHENTICATED, Details: []\n";
+  for (const usageAfterText of [true, false]) {
+    const { bridge, session, createdClients, errorCalls } = createStubAntigravityBridge(t, [async client => {
+      client.onEvent({ type: "agent_message_chunk", update: { content: { type: "text", text } } });
+      return { text, stopReason: "end_turn", usageAfterText,
+        usage: usageAfterText ? { inputTokens: 8, outputTokens: 4, totalTokens: 12 } : undefined };
+    }]);
+    const state = { blocks: [], meta: {}, phases: [], terminal: "running" };
+    const event = { chat_id: "chat-1", sender_id: "ou_1", chat_type: "p2p", message_id: "m1", content: "错误示例" };
+    const result = await bridge.run(event, session, state, async () => {});
+    assert.equal(result.text, text);
+    assert.equal(result.tokens, usageAfterText ? "8↑ 4↓" : "");
+    assert.equal(errorCalls.length, 0);
+    assert.equal(createdClients[0].prompts.length, 1);
+    if (usageAfterText) assert.ok(!state.meta.stopNotice);
+    else assert.match(state.meta.stopNotice, /无法确认.*未自动重试/);
+  }
 });

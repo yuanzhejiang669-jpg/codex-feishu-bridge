@@ -6,9 +6,9 @@ The explicit setting pairs `permissionMode: "always-proceed"` with `fullAccessSc
 
 ## Current protocol verification (2026-12-24)
 
-The working tree targets ACP v1 as observed in agy 1.6.3. Recheck the [current matrix](native-capability-matrix.md) after a CLI upgrade. Body and session evidence come from separate experiments. The 1.5.14 notes below describe an earlier deployment and cannot verify the current installed account, quota, command set or tools.
+Version 0.10.97 targets ACP v1 as observed in agy 1.6.4 on 2026-12-26. Recheck the [current matrix](native-capability-matrix.md) after a CLI upgrade. Body and session evidence come from separate experiments. The 1.5.14 notes below describe an earlier deployment and cannot verify the current installed account, quota, command set or tools.
 
-The 1.6.3 ACP main request retained 41 linked paths out of 81 selected uploads. A separate `attachmentPaths` block for the 40 verified inline originals preserved all 81 locations in the main request. No second blob is sent. Recheck with the same files after a CLI upgrade. Auxiliary requests may be incomplete.
+The 1.6.3 and 1.6.4 ACP main requests retained 41 linked paths out of 81 selected uploads. A separate `attachmentPaths` block for the 40 verified inline originals preserved all 81 locations in the main request. No second blob is sent. Recheck with the same files after a CLI upgrade. Auxiliary requests may be incomplete.
 
 ## Historical plan
 

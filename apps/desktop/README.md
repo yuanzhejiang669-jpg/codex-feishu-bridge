@@ -1,5 +1,11 @@
 # 飞桥 FeiBridge Desktop
 
+## [0.10.97](docs/release-0.10.97.md) · Delivery and recovery
+
+This version includes [recovery and transport changes](../../docs/native-reliability-update.md). The UI reports unavailable components separately. A damaged account file or pending queue blocks the affected operations. Other engines can still show their state. Provider synchronization compares nested values. Drafts and log scroll position survive background progress updates. A failed update check retains the previously downloaded artifact for the usual installation checks.
+
+After changes to the renderer, run `node scripts/smoke-desktop-drafts.mjs` from the repository root using an installed Chromium browser. This exercises the renderer with synthetic IPC. Test installed-client recovery separately.
+
 MCP diagnostics report each engine separately. A configured URL has not been tested remotely. The migration assistant skips disabled entries and settings that lack an equivalent in the target. See [MCP configuration and access](../../docs/configuration-and-security.md#跨引擎-mcp-与项目权限).
 
 **Prefer the engine’s native behavior.** The desktop client manages local Bots and credentials. Bridge routes each request to the selected session and shows progress and results in Feishu. The [integration guide](../../docs/architecture.md#native-integration) explains which actions use a native interface, which need an adapter, and which run locally in Bridge.

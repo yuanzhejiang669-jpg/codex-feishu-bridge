@@ -8,9 +8,10 @@ const pause = new Int32Array(new SharedArrayBuffer(4));
 
 // Retry only replacement of a flushed, same-directory temporary file.
 // Never unlink the destination or resubmit an operation to the CLI.
-function renameWithRetrySync(source, destination) {
+function renameWithRetrySync(source, destination, beforeReplace) {
   for (let index = 0; ; index++) {
     try {
+      beforeReplace?.();
       fs.renameSync(source, destination);
       return;
     } catch (error) {
@@ -20,7 +21,7 @@ function renameWithRetrySync(source, destination) {
   }
 }
 
-function writeAtomic(file, text, mode = 0o600) {
+function writeAtomic(file, text, mode = 0o600, beforeReplace) {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, "." + path.basename(file) + "." + process.pid + "." + randomUUID() + ".tmp");
@@ -32,7 +33,7 @@ function writeAtomic(file, text, mode = 0o600) {
       if (fs.fstatSync(fd).size !== Buffer.byteLength(text)) throw new Error("Incomplete file write");
       fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
-    renameWithRetrySync(tmp, file);
+    renameWithRetrySync(tmp, file, beforeReplace);
     installed = true;
   } finally {
     if (!installed) {

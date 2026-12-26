@@ -345,3 +345,53 @@ test("H83-02 real goal renderer keeps stages, progress, tools and elapsed time u
   t.mock.timers.tick(30000);
   assert.equal(frames.length, finished);
 });
+
+test("P1-10 goal history storage and progress card failures cannot interrupt a confirmed goal or steer", async () => {
+  const f = fixture({ card: true });
+  const output = [], requests = [];
+  const runner = createCodexRunner({ ...f.deps,
+    appendHistory() { throw new Error("disk busy"); },
+    renderRunCard() { throw new Error("card failed"); },
+    appServerSteerParams: () => ({ input: [] }),
+    sendMarkdown: async (_, text, key) => { if (key === "goal-done") output.push(text); } });
+  const client = { async request(method) { requests.push(method); return { turnId: "turn" }; } };
+  const steer = { event: { message_id: "msg" }, userContent: "extra" };
+  const target = { chatId: "chat", session: {}, state: { goalSteerCount: 0, meta: {} }, threadId: "t",
+    currentTurnId: "turn", turnActive: true, client };
+  await runner.submitGoalSteer(target, steer);
+  assert.equal(steer.outcome, "accepted");
+  assert.deepEqual(requests, ["turn/steer"]);
+  assert.match(target.state.meta.persistenceWarning, /未能保存/);
+  f.add("item/completed", { item: { text: "verified" } });
+  f.add("thread/goal/updated", { goal: { status: "complete", objective: "check" } }, true);
+  f.release.resolve();
+  const { run } = await runner.startGoalRun("chat", { message_id: "msg" }, { id: "one" }, { status: "active", objective: "check" });
+  await run.promise;
+  assert.equal(run.state.terminal, "done");
+  assert.match(run.state.meta.persistenceWarning, /未能保存/);
+  assert.equal(output.length, 1);
+  assert.match(output[0], /verified/);
+  assert.equal(f.deps.stats.answered, 1);
+  assert.equal(f.registered.size, 0);
+});
+
+test("P1-12 unknown goal delivery preserves one retrievable result without another answer", async () => {
+  const f = fixture({ card: true });
+  const sent = [], kept = [];
+  const runner = createCodexRunner({ ...f.deps,
+    ManagedCard: { open: async () => ({ cardId: "card", update() {}, async flush() { return false; },
+      lastFlushUnconfirmed: true, close() {} }) },
+    interactionFeatures: { tasks: { prepareRun() {}, finishRun() {}, keepResult: (_event, _session, text) => { kept.push(text); return "ticket"; } } },
+    sendMarkdown: async (_, text) => sent.push(text),
+    sendText: async (_, text) => sent.push(text) });
+  f.add("item/completed", { item: { text: "verified" } });
+  f.add("thread/goal/updated", { goal: { status: "complete", objective: "check" } }, true);
+  f.release.resolve();
+  const { run } = await runner.startGoalRun("chat", { message_id: "msg", chat_id: "chat" }, { id: "one" }, { status: "active", objective: "check" });
+  await run.promise;
+  assert.deepEqual(kept, ["verified"]);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /status result ticket/);
+  assert.equal(run.state.terminal, "done");
+  assert.equal(f.registered.size, 0);
+});

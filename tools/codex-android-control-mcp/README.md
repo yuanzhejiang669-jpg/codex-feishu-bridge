@@ -1,5 +1,11 @@
 # Codex Android Control MCP (MIT)
 
+## 当前源码的动作与兼容入口
+
+使用 `node src/server.mjs`。旧的 `server.py` 仅作为兼容启动器，委托给同一 Node.js 服务。设备标识、前台目标、控件引用和动作参数在执行前统一复核。ADB 字符串按远端参数边界传递，包括空格及字面量 `%s`。输入法和设备实际支持的字符仍需真机验证。读取失败保留未知状态。
+
+用 `node scripts/android-control-test.mjs` 在模拟环境检查动作与守卫。正式设备的配对、输入和敏感动作需要单独核验。
+
 独立、零外部 npm 依赖的 Android 11+ 手机控制 MCP 服务（MIT 协议，纯 Node.js >=22），提供与 `codex-desktop-control-mcp` / `codex-browser-control-mcp` 一致的 T0 交互范式：
 
 - **紧凑无障碍树 + Set-of-Marks (`[e1..eN]`) + 增量 Diff**：`android_snapshot` 剪枝去重控件树、向上归并子文案、自动脱敏密码框（`••••`），并支持可选 SoM 编号标注截图。

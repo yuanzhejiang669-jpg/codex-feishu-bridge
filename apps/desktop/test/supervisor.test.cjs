@@ -689,3 +689,32 @@ test("starts and stops directly on Windows without requiring PowerShell wrapper 
     fs.rmSync(value.root, { recursive: true, force: true });
   }
 });
+
+test("P2-09 forced stop retains repairable cards without marking them as live tasks", t => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  const file = path.join(managedRuntimeRoot(f.localAppData, "assistant-1"), "state", "active-runs.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const record = { messageId: "om_1", cardId: "card", sessionId: "local" };
+  fs.writeFileSync(file, JSON.stringify({ runs: { om_1: record } }));
+  assert.equal(clearManagedBotActiveRuns("assistant-1", f), 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { runs: {}, pendingCardRepairs: { om_1: record } });
+  fs.writeFileSync(file, "{");
+  assert.throws(() => clearManagedBotActiveRuns("assistant-1", f));
+  assert.equal(fs.readFileSync(file, "utf8"), "{");
+});
+
+test("P2-10 launcher reports an early process exit without waiting for the readiness deadline", async t => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.root, { force: true, recursive: true }));
+  const bridgeEntry = path.join(f.root, "exit-fixture.cjs");
+  fs.writeFileSync(bridgeEntry, "process.stderr.write('fixture startup error'); process.exitCode=7");
+  const options = { ...f, defaultCodexHome: path.join(f.root, "home"), engineRoot: f.root,
+    nodePath: process.execPath, bridgeEntry, codexPath: process.execPath, larkCliPath: process.execPath,
+    readWindowsUserEnvironment: () => ({}), codexAvailable: true };
+  const start = Date.now();
+  await assert.rejects(startManagedBot("assistant-1", options), { code: "BRIDGE_START_EXIT", exitCode: 7 });
+  assert.ok(Date.now() - start < 20_000);
+  const file = path.join(managedRuntimeRoot(f.localAppData, "assistant-1"), "logs", "bridge.stderr.log");
+  assert.match(fs.readFileSync(file, "utf8"), /fixture startup error/);
+});

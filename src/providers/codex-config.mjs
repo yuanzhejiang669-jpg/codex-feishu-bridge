@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { parse as parseToml } from "smol-toml";
+import * as toml from "smol-toml";
+import { safeToml } from "../utils/safe-toml.cjs";
 import { writeTextFileAtomicSync } from "../utils/json.mjs";
 import { registerSecret } from "../logging/secret-values.mjs";
+
+const { parse: parseToml } = safeToml(toml);
 
 export function createCodexProviderConfig({
   codexHome,

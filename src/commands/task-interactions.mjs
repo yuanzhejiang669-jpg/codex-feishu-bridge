@@ -21,7 +21,7 @@ import { sliceSafeUtf16, wrapCodeBlock } from "../feishu/cards/primitives.mjs";
 import { createChangeCollector, parseChanges, gitChanges, changeText, omittedChanges } from "./changes.mjs";
 import { redactSecrets } from "../logging/secret-values.mjs";
 import { inputReceipt } from "../logging/errors.mjs";
-import { forkBinding, hasParentContext, liveSessionCheck, recentText, sessionStamp, sidePrompt, usageText } from "./task-context.mjs";
+import { forkBinding, hasParentContext, liveSessionCheck, recentText, sessionStamp, sideHistoryText, sidePrompt, usageText } from "./task-context.mjs";
 import { INTERACTIVE_COMMANDS } from "./parser.mjs";
 
 const id = () => randomBytes(8).toString("hex");
@@ -92,11 +92,11 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (client) void Promise.resolve().then(() => client.close()).catch(() => log("WARN", "side session cleanup failed", { engine }));
   }
   const sideAnswers = timedMap(30 * MIN, now, releaseSide);
-  function rememberExchange(previous, question, answer) {
+  function rememberExchange(previous, question, answer, origin) {
     // Claude's 20-exchange overlay applies to a new question or a branch
     // rebuilt from a card. A live "continue" has its own native history.
-    if (engine === "claude") return [...(previous || []), { question, answer }].slice(-20);
-    return { question, answer, previous };
+    if (engine === "claude") return [...(previous || []), { question, answer, origin }].slice(-20);
+    return { question, answer, origin, previous };
   }
   function sideHistory(tail) {
     if (engine === "claude") return tail || [];
@@ -549,7 +549,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         attachments,
         onProgress: job.progress.update, onTool: job.onTool,
         onAttachments: label => { job.attachmentDelivery = label; },
-        onRestriction: label => { job.restriction = [job.restriction, label].filter(Boolean).join("\n"); },
+        onRestriction: label => {
+          if (!label) return;
+          const counts = job.restrictionCounts ??= new Map();
+          counts.set(label, (counts.get(label) || 0) + 1);
+          job.restriction = Array.from(counts, ([text, n]) => n > 1 ? text + "（" + n + " 次）" : text).join("\n");
+        },
         onInputStage: stage => {
           job.inputStage = stage;
           if (job.primary && stage !== "local") job.stopPreflightWatch?.();
@@ -574,13 +579,14 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         job.proposed = result.proposed !== false && runtime.effectiveSessionSettings(session).permissionMode !== "plan";
         return result.text;
       }
-      const previous = job.resumed ? [] : sideHistory(job.previous);
+      const previous = job.resumed ? [] : sideHistory(job.previous)
+        .filter(turn => !turn.origin || !runtime.isMessageRecalled?.(turn.origin));
       const question = job.kind === "btw";
-      const prompt = sidePrompt(job.kind, data, session, { engine, previous });
+      const prompt = sidePrompt(job.kind, data, session);
       // Only an explicit recap distinguishes local from inherited main text.
       // Never construct the transcript or replay files for an active leaf.
       const inheritedPrompt = job.kind === "recap"
-        ? sidePrompt(job.kind, data, session, { engine, inherited: true }) : prompt;
+        ? sidePrompt(job.kind, data, session, { inherited: true }) : prompt;
       if (question) job.replayed = previous.length;
       // Only a validated final result may race teardown, never a text delta.
       const { promise: ready, resolve: publish } = Promise.withResolvers();
@@ -589,7 +595,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         prompt, inheritedPrompt,
         ...(question && {
           ownerEvent: event, continuation: job.continuation,
-          ...(!previous.length && { sideInput: data }),
+          sideInput: data, sideContext: sideHistoryText(previous),
           needsParentHistory: !job.resumed && hasParentContext(session),
           onContinuation(client) {
             if (job.abort.signal.aborted || job.finishing || !callbacks.isCurrent()) return false;
@@ -779,8 +785,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         job.output = display;
         let resultView = resultViewFor(resultCard(name, display, follow ? event : null, job.id, job.searched));
         if (follow) {
-          sideAnswers.set(job.id, { id: job.id, guard: stamp(current(event), false), chat, sender: event.sender_id, sessionId: session.id, files: job.files,
-            continuation: job.renewed ? job.continuation : null, tail: rememberExchange(previous, input, text) });
+          sideAnswers.set(job.id, { id: job.id, guard: stamp(current(event), false), chat, sender: event.sender_id, sessionId: session.id, origin: event.message_id, files: job.files,
+            continuation: job.renewed ? job.continuation : null, tail: rememberExchange(previous, input, text, event.message_id) });
           job.continuation = null;
         }
         job.publishing = Promise.withResolvers();
@@ -1301,11 +1307,17 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   }
 
   function askBtw(event, session, text, form) {
-    const matches = item => item?.chat === event.chat_id && item.sender === event.sender_id && item.guard === stamp(session, false);
-    const entry = form?.answerId ? sideAnswers.get(form.answerId)
-      : engine === "claude" ? sideAnswers.values().find(matches) : null;
+    const guard = stamp(session, false);
+    const matches = item => item?.chat === event.chat_id && item.sender === event.sender_id &&
+      item.sessionId === session.id && item.guard === guard && !runtime.isMessageRecalled?.(item.origin);
+    const entry = form?.answerId ? sideAnswers.get(form.answerId) : null;
     if (form?.answerId && !matches(entry)) return reply(event, EXPIRED);
-    return side(event, session, "btw", text, { form, previous: entry?.tail, files: form?.answerId ? entry.files : [],
+    // A selected leaf uses its own chain. A fresh Claude /btw uses the terminal's
+    // last 20 exchanges, in completion order, not the tree of the last finisher.
+    const previous = !entry && engine === "claude"
+      ? sideAnswers.values().filter(matches).slice(0, 20).reverse().map(item => item.tail.at(-1))
+      : entry?.tail;
+    return side(event, session, "btw", text, { form, previous, files: entry?.files || [],
       follow: form?.answerId ? entry : null });
   }
 
@@ -1359,7 +1371,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const job = owns(active, event, session) && !active.finishing && !active.abort.signal.aborted ? active : undefined;
     switch (cmd.name) {
       case "/actions":
-        if (!await sendQuickActionsPanel({ chatId: chat, chatType: event.chat_type, runMessageId: event.message_id, eventId: event.event_id })) {
+        if (!await sendQuickActionsPanel({ sourceEvent: event, chatId: chat, chatType: event.chat_type, runMessageId: event.message_id, eventId: event.event_id })) {
           await reply(event, "快捷卡片不可用，请直接发送 /help。");
         }
         break;

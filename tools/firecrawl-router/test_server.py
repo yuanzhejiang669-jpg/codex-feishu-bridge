@@ -55,6 +55,55 @@ class FirecrawlRouterTests(unittest.TestCase):
         self.assertFalse(router.STATE_PATH.exists())
         self.assertEqual(list(router.STATE_PATH.parent.glob("*.tmp")), [])
 
+    def test_target_error_does_not_rotate_or_disable_the_pool(self):
+        for detail in ('HTTP 403 Forbidden', 'Target website returned 429', 'Page 4021 unavailable',
+                       'Scrape failed: HTTP 401', 'Invalid URL', '{"statusCode":403,"error":"Forbidden"}'):
+            with self.subTest(detail=detail):
+                failure = SimpleNamespace(returncode=1, stdout="", stderr=detail)
+                with patch.object(router, "firecrawl_command", return_value=["fixture"]), patch.object(router.subprocess, "run", return_value=failure) as send:
+                    result = router.run_firecrawl(["scrape", "https://example.invalid", "--json"])
+                self.assertFalse(result["ok"])
+                self.assertEqual(1, send.call_count)
+                self.assertEqual("request", result["attempts"][0]["reason"])
+                self.assertEqual(2, len(router.eligible_keys(router.load_state())[0]))
+
+    def test_success_json_preserves_prose_and_redacts_known_fields(self):
+        payload = {"markdown": "The bearer of this API key: notation is an example." * 500,
+                   "child": {"apiKey": "sensitive", "url": "https://example.invalid/normal"},
+                   "count": 40312345}
+        completed = SimpleNamespace(returncode=0, stdout=json.dumps(payload, separators=(",", ":")), stderr="")
+        with patch.object(router, "firecrawl_command", return_value=["fixture"]), patch.object(router.subprocess, "run", return_value=completed):
+            actual = router.tool_result(router.run_firecrawl(["scrape", "https://example.invalid", "--json"]))
+        self.assertTrue(actual["ok"])
+        self.assertEqual(actual["data"], {**payload, "child": {**payload["child"], "apiKey": "[REDACTED]"}})
+
+    def test_incomplete_output_is_not_success_and_is_not_retried(self):
+        for raw in ('{"page":', '{"success":false,"error":"origin denied"}'):
+            completed = SimpleNamespace(returncode=0, stdout=raw, stderr="")
+            with patch.object(router, "firecrawl_command", return_value=["fixture"]), patch.object(router.subprocess, "run", return_value=completed) as send:
+                result = router.run_firecrawl(["search", "fixture", "--json"])
+            self.assertFalse(result["ok"])
+            self.assertEqual(1, send.call_count)
+
+    def test_broken_state_preserved_before_submission_and_after_success(self):
+        bad = '{"cursor": invalid'
+        router.STATE_PATH.write_text(bad, encoding='utf-8')
+        with patch.object(router, "firecrawl_command", return_value=["fixture"]), patch.object(router.subprocess, "run") as send:
+            with self.assertRaisesRegex(RuntimeError, "preserved"):
+                router.run_firecrawl(["search", "fixture"])
+            send.assert_not_called()
+        self.assertEqual(router.STATE_PATH.read_text(encoding='utf-8'), bad)
+        router.STATE_PATH.write_text("{}", encoding='utf-8')
+        def finish(*args, **kwargs):
+            router.STATE_PATH.write_text(bad, encoding='utf-8')
+            return SimpleNamespace(returncode=0, stdout='{"ok":true}', stderr="")
+        with patch.object(router, "firecrawl_command", return_value=["fixture"]), patch.object(router.subprocess, "run", side_effect=finish) as send:
+            result = router.run_firecrawl(["search", "fixture", "--json"])
+        self.assertEqual(send.call_count, 1)
+        self.assertTrue(result["ok"])
+        self.assertIn("state_warning", result["attempts"][0])
+        self.assertEqual(router.STATE_PATH.read_text(encoding='utf-8'), bad)
+
     def test_error_classification(self):
         cases = [("HTTP 429 rate limit", "rate_limit"), ("insufficient credits", "credits_exhausted"), ("401 invalid api key", "auth"), ("402 payment required", "payment"), ("HTTP 503", "transient")]
         for output, expected in cases:
@@ -108,6 +157,25 @@ class FirecrawlRouterTests(unittest.TestCase):
         serialized = json.dumps(result) + router.STATE_PATH.read_text()
         self.assertNotIn("fc-secret-value", serialized)
         self.assertNotIn("token-value", serialized)
+
+    def test_windows_batch_entry_resolves_only_verified_javascript(self):
+        directory = Path(self.temp.name)
+        shim = directory / "firecrawl.cmd"
+        shim.touch()
+        with patch.object(router.sys, "platform", "win32"), patch.dict(os.environ, {
+            "FIRECRAWL_CLI_SCRIPT": "", "FIRECRAWL_NODE_PATH": "node.exe",
+        }), patch.object(router.shutil, "which", return_value=str(shim)):
+            self.assertIsNone(router.firecrawl_command())
+            package = directory / "node_modules" / "firecrawl-cli"
+            package.mkdir(parents=True)
+            (package / "package.json").write_text(json.dumps({
+                "name": "firecrawl-cli", "bin": {"firecrawl": "cli.js"}
+            }), encoding="utf-8")
+            script = package / "cli.js"
+            script.touch()
+            self.assertEqual(["node.exe", str(script.resolve())], router.firecrawl_command())
+            with patch.dict(os.environ, {"FIRECRAWL_NODE_PATH": "node.cmd"}):
+                self.assertIsNone(router.firecrawl_command())
 
     def test_command_resolution_prefers_script_and_explicit_node(self):
         script = Path(self.temp.name) / "firecrawl.mjs"

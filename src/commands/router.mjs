@@ -972,7 +972,7 @@ export function createCommandRouter(deps = {}) {
 
     const successes = [];
     const failures = [];
-    let bridgeRemovedTotal = 0;
+    let bridgeRemovedTotal = 0, deferredBindings = 0;
     for (const item of items) {
       try {
         if ((item.threadId && threadIsActiveAnywhere(item.threadId)) || (item.sessionId && activeJobUsesSession(item.sessionId))) {
@@ -1009,6 +1009,7 @@ export function createCommandRouter(deps = {}) {
           item.threadId,
           { excludeStateDirs: [CONFIG.stateDir] },
         );
+        deferredBindings += externalBindings.deferred || 0;
         const bridgeRemoved = removeThreadFromBridgeSessions(item.threadId) + externalBindings.removed;
         bridgeRemovedTotal += bridgeRemoved;
         forgetDeleteConfirmationsForThread(item.threadId);
@@ -1040,6 +1041,7 @@ export function createCommandRouter(deps = {}) {
       return;
     }
 
+    const deferredNote = deferredBindings ? "部分实例索引由各自的桥接进程在会话同步时核对，未覆盖其他实例的状态。" : "";
     const single = successes.length === 1 && failures.length === 0;
     const singleLocalOnly = single && Boolean(successes[0].result.localOnly);
     const status = singleLocalOnly
@@ -1062,6 +1064,7 @@ export function createCommandRouter(deps = {}) {
             `标题：${successes[0].item.title || "未命名会话"}`,
             `本地会话：${successes[0].item.sessionId || ""}`,
             `飞书绑定清理：${successes[0].bridgeRemoved} 条`,
+            deferredNote,
             successes[0].item.isCurrent ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
             successes[0].item.plan.history.length ? `已核对历史线程 ${successes[0].item.plan.history.length} 条。` : "说明：该会话尚未创建 Codex 原生 thread，未涉及本地原生文件。",
             desktopScope([successes[0].item], true),
@@ -1076,6 +1079,7 @@ export function createCommandRouter(deps = {}) {
             desktopScope([successes[0].item], true),
             successes[0].item.status ? `删除前状态：${successes[0].item.status}` : "",
             `飞书绑定清理：${successes[0].bridgeRemoved} 条`,
+            deferredNote,
             successes[0].item.isCurrent ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
             `Rollout：${successes[0].result.rolloutDeleted ? "已删除" : successes[0].result.rolloutMissing ? "原本不存在" : successes[0].result.rolloutError ? "删除失败" : "未记录"}`,
             `侧边栏索引：session_index ${successes[0].result.sidebarIndexChanged ? "已清理" : "无对应项"}；global-state ${successes[0].result.globalStateChanged ? "已清理" : "无对应项"}`,
@@ -1094,6 +1098,7 @@ export function createCommandRouter(deps = {}) {
             desktopScope(successes.map(({ item }) => item), true),
             `失败：${failures.length} 条`,
             `飞书绑定清理：${bridgeRemovedTotal} 条`,
+            deferredNote,
             successes.some(({ item }) => item.isCurrent) ? "当前会话绑定：已清理；下一条普通消息会创建新会话。" : "",
             `侧边栏索引清理：session_index ${successes.filter(({ result }) => result.sidebarIndexChanged).length} 条；global-state ${successes.filter(({ result }) => result.globalStateChanged).length} 条`,
             `桌面端镜像清理：DB ${successes.filter(({ result }) => result.desktopMirror?.dbChanged).length} 条；session_index ${successes.filter(({ result }) => result.desktopMirror?.sessionIndexChanged).length} 条；global-state ${successes.filter(({ result }) => result.desktopMirror?.globalStateChanged).length} 条；rollout ${successes.filter(({ result }) => result.desktopMirror?.rolloutDeleted).length} 条`,
@@ -2494,6 +2499,17 @@ export function createCommandRouter(deps = {}) {
 
   async function stopCurrentJob(chatId, messageId, { clearMode = "", target = "" } = {}) {
     const current = activeCodexJobs.get(chatId);
+    const starting = deps.startingRuns?.get(chatId);
+    const beforeSubmit = starting && (!target || target === starting.messageId) &&
+      starting.state.terminal === "running" && starting.state.inputStage === "local";
+    if (!current && beforeSubmit) {
+      starting.state.stopRequested = true;
+      stoppedJobs.add(starting.messageId);
+      const cleared = clearMode ? clearQueuedWorkForChat(chatId, { all: clearMode === "all" }) : null;
+      await sendText(chatId, "已登记停止，提交前会取消本条任务。" +
+        (cleared ? `已移除等待队列 ${cleared.removedQueued} 条。` : ""), "stop-pending", messageId);
+      return;
+    }
     if (target && target !== current?.messageId && target !== current?.rootMessageId) {
       await sendText(chatId, "原任务已经结束，未停止其他任务。", "stop-stale", messageId);
       return;
@@ -2553,7 +2569,12 @@ export function createCommandRouter(deps = {}) {
       await sendText(chatId, `当前没有运行中的 ${ENGINE_LABEL} 任务。${clearMode ? `已清理${clearedText}。` : ""}`, "stop-none", messageId);
       return;
     }
-    await sendText(chatId, "Stopping", "stop-start", messageId);
+    if (beforeSubmit && (starting.messageId === job.messageId || starting.messageId === job.rootMessageId)) {
+      starting.state.stopRequested = true;
+    }
+    // A failed progress message must never suppress cancellation.
+    await Promise.resolve().then(() => sendText(chatId, "Stopping", "stop-start", messageId))
+      .catch(() => log("WARN", "stop notification failed", { messageId }));
     if (activeCodexJobs.get(chatId) !== job) {
       await sendText(chatId, "原任务已经结束，未停止其他任务。", "stop-stale", messageId);
       return;

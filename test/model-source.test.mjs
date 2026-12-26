@@ -209,3 +209,21 @@ test("restarting official login terminates the stale process and starts a fresh 
     fs.rmSync(value.root, { recursive: true, force: true });
   }
 });
+
+test("P3-26 quoted provider tables and keys retain TOML meaning and invalid input cannot masquerade as official", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-source-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, "config.toml");
+  fs.writeFileSync(file, '"model_provider" = "test.v2"\n[model_providers."test.v2"]\nname = "Quoted"\n[other]\nmodel = "nested"\n');
+  const state = inspectCodexHome(home);
+  assert.equal(state.currentProvider, "test.v2");
+  assert.equal(state.currentModel, "");
+  assert.equal(state.providers[0].name, "Quoted");
+  applyModelSourceSwitch(home, "openai");
+  assert.equal(inspectCodexHome(home).currentProvider, "openai");
+  assert.match(fs.readFileSync(file, "utf8"), /model = "nested"/);
+  fs.writeFileSync(file, "[broken");
+  assert.equal(inspectCodexHome(home).sourceKind, "unknown");
+  assert.throws(() => applyModelSourceSwitch(home, "openai"), /无法解析/);
+  assert.equal(fs.readFileSync(file, "utf8"), "[broken");
+});

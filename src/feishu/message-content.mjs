@@ -1,6 +1,19 @@
 // Feishu returns structured paragraphs over OpenAPI. lark-cli renders the same
 // message as a string before event delivery and on +messages-mget fallback.
 // The order, routing decision and prompt must all see the same resources.
+// lark-cli renders flat text fields. Mark the API envelope HERE, before
+// routing, queueing or enriching. Never guess the source from a JSON value.
+export function cliMessageContent(content, type) {
+  return String(type || "").toLowerCase() === "text" && typeof content === "string"
+    ? JSON.stringify({ text: content }) : content;
+}
+
+export function fromCliMessage(event) {
+  if (typeof event?.content !== "string") return event;
+  const content = cliMessageContent(event.content, event.message_type || event.msg_type);
+  return content === event.content ? event : { ...event, content };
+}
+
 export function parseMessageContentJson(content) {
   if (content && typeof content === "object") return content;
   if (typeof content !== "string" || !/^\s*(?:\{|\[)/.test(content)) return null;

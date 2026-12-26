@@ -84,7 +84,7 @@ async function probe(root, cwd, engine, direct, planning = false) {
     } else if (agy) {
       items = antigravityContent(text, attachments, { promptCapabilities: client.runtime.agentCapabilities.promptCapabilities,
         version: client.runtime.agentInfo?.version });
-      if (client.runtime.agentInfo?.version === "1.6.3") {
+      if (["1.6.3", "1.6.4"].includes(client.runtime.agentInfo?.version)) {
         assert.equal(items[0].text, text);
         assert.deepEqual(JSON.parse(items.at(-1).text).attachmentPaths, attachments.map(a => a.path));
       }
