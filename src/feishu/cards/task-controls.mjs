@@ -1,4 +1,5 @@
 import { buttonRow, RUN_BUTTON_MARKER } from "./run-card-buttons.mjs";
+import { answerElement } from "../card-body.mjs";
 import { markdown, noteMd, sliceSafeUtf16, wrapCodeBlock } from "./primitives.mjs";
 import { omittedChanges } from "../../commands/changes.mjs";
 import { acceptsMaterials } from "../../commands/side-materials.mjs";
@@ -71,7 +72,7 @@ export function taskForm(kind, id, description = "", event = null, engine = "cod
     noteMd(question ? note + scope : note),
     ...(chatInput ? [noteMd((kind === "answer"
       ? "可先发图片或文件并核对清单，再直接回答本次提问。\n"
-      : (materials ? "有附件？先在飞书底部聊天框单独发图片或文件，在附件清单里核对、移除。图文一起发会直接提交。下方小框只填文字。\n" : "") +
+      : (materials ? "先在底部聊天框转发卡片或单独发图片、文件，核对清单后再发要求。普通图文一起发会直接提交。下方小框只填文字。\n" : "") +
         "10 分钟内有效，只接收一次文字。\n") +
         "飞书表单最多 1000 字。长文本可直接发到底部聊天框（不限字数）。飞桥不额外限字，实际以飞书和引擎为准。")] : []),
     { tag: "form", name: "cfb_task_form", direction: "vertical", elements: [
@@ -115,11 +116,13 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
   if (page > 0) nav.push(btn("上一页", "file_page", token + "." + (page - 1)));
   if (page + 1 < pages) nav.push(btn("下一页", "file_page", token + "." + (page + 1)));
   const ready = rows.filter(row => row.state === "ready").length;
+  const cards = rows.filter(row => row.reference && row.state === "ready").length;
   const failed = rows.some(row => ["failed", "recalled", "expired"].includes(row.state));
   const prior = rows.filter(row => row.inherited && row.state === "ready").length;
   // This card knows which files were selected. Only the actual submission
   // can confirm whether the client continued or forked the conversation.
   const title = ordinary ? `普通聊天 · 已暂存 ${ready} 份附件`
+    : cards ? `${INPUTS[kind][0]} · ${cards} 份卡片正文 · ${ready - cards} 份附件`
     : ["follow", "adjust"].includes(kind) && prior > 0 && ready === rows.length
       ? `${kind === "adjust" ? "调整方案" : "继续插问"} · 上次 ${prior} 份 · 新增 ${ready - prior} 份`
       : INPUTS[kind][0] + " · " + (rows.length ? `已接收 ${ready} 份附件` : "未选附件");
@@ -128,13 +131,13 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
     : rows.length ? "可继续发文件。移除只影响本次输入，原文件保留。" : "可以重新发文件，也可以直接提交文字。";
   return card(title, [
     ...(pages > 1 ? [noteMd(`第 ${page + 1} / ${pages} 页`)] : []),
-    ...rows.slice(offset, offset + ATTACHMENTS_PER_PAGE).map(({ id, file, state, inherited, messageCount }, position) => {
+    ...rows.slice(offset, offset + ATTACHMENTS_PER_PAGE).map(({ id, file, state, inherited, messageCount, reference, page }, position) => {
       const i = offset + position;
       const batch = messageCount > 1;
       const receiving = batch ? `接收中（前 ${messageCount} 条消息，完成后可逐份移除）` : "接收中（整条消息）";
       const label = state === "pending" ? receiving : state === "failed" ? "接收失败" + (file?.fileName ? " · " + attachmentName(file, i) : "")
         : state === "recalled" ? "已撤回" : state === "expired" ? "已过期"
-        : attachmentName(file, i) + (inherited ? "（沿用）" : "");
+        : (reference ? "转发卡片正文" + (page ? " · 第 " + page + " 段" : "") : attachmentName(file, i)) + (inherited ? "（沿用）" : "");
       return { tag: "column_set", flex_mode: "none", horizontal_spacing: "small", columns: [
         { tag: "column", width: "weighted", weight: 3, elements: [{ tag: "div", text: plain(`${i + 1}. ${label}`) }] },
         ...buttonRow([btn(batch ? "移除整批" : "移除", "file_drop", token + "." + id)]).columns,
@@ -145,7 +148,7 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
       noteMd("还没提交。发普通文字会带上暂存附件。移除只取消选用，原消息和文件保留。发 /queue files 可重看。"),
       buttonRow([btn(`移除全部（${ready} 份）`, "file_clear", token + "." + revision)]),
     ] : [
-      noteMd(note + "\n" + (kind === "adjust" ? "只提交新增内容。移除不清除原会话历史，需要排除旧资料请新建会话。"
+      noteMd(note + "\n" + (cards ? "正文和图片可单独移除，提交时作为参考资料。" : "") + (kind === "adjust" ? "只提交新增内容。移除不清除原会话历史，需要排除旧资料请新建会话。"
       : kind === "follow" && prior
       ? "续接时只提交新增附件。另开分支会重新提交保留的附件。"
       : "接收表示已下载。提交后可查看附件方式，是否读到内容以实际结果为准。") +
@@ -156,11 +159,12 @@ export function attachmentCard(event, token, kind, rows, page = 0, revision = ""
   ]);
 }
 
-export function confirmGoalCard(event, token, text, files = []) {
+export function confirmGoalCard(event, token, text, files = [], cards = 0) {
   const btn = buttons(event);
   const preview = sliceSafeUtf16(text, 1800);
   return card("持续执行 · 待确认", [
     { tag: "div", text: plain(preview) },
+    ...(cards ? [noteMd("另含 " + cards + " 份转发卡片正文。")] : []),
     ...(preview !== text ? [noteMd("这里只显示开头预览。确认后将向当前引擎提交完整原文。")] : []),
     ...(text.trim() !== text ? [noteMd("原生目标命令可能调整首尾空白。若这些字符有意义，请用普通消息或文件。")] : []),
     ...(files.length ? [noteMd("含 " + files.length + " 份附件。请核对清单，确认时将再次检查文件。"),
@@ -221,8 +225,9 @@ export function waitingCard(event, id, label, progress) {
   return card(label, rows);
 }
 
-export function resultCard(label, text, event = null, id = "", searched = false) {
-  return card(label, [markdown(text), ...(searched ? [noteMd("引擎已调用网页搜索，请核对回答中的来源。")] : []), ...(event && id
+export function resultCard(label, text, event = null, id = "", searched = false, notice = "") {
+  return card(label, [...(notice ? [noteMd(notice)] : []), answerElement(markdown(text)),
+    ...(searched ? [noteMd("引擎已调用网页搜索，请核对回答中的来源。")] : []), ...(event && id
     ? [buttonRow([buttons(event)("继续插问", "follow_btw", id)])] : [])]);
 }
 
@@ -236,7 +241,7 @@ export function planCard(event, plan) {
   const btn = buttons(event);
   const ready = plan.proposed !== false;
   const view = card(ready ? "计划待确认" : "规划回复", [
-    markdown(plan.text),
+    answerElement(markdown(plan.text)),
     ...(plan.fileNotice ? [noteMd(plan.fileNotice.length > 900 ? sliceSafeUtf16(plan.fileNotice, 900) +
       "…（发送 /plan full 查看完整附件说明）" : plan.fileNotice)] : []),
     ...(plan.files?.length ? [{ tag: "hr" }, noteMd(`本次计划含 ${plan.files.length} 份附件，确认时核对原件，不再附加。`),
@@ -248,8 +253,8 @@ export function planCard(event, plan) {
       btn("调整方案", "plan_edit", plan.id), btn("取消计划", "plan_cancel", plan.id)]),
   ]);
   if (Buffer.byteLength(JSON.stringify(view), "utf8") > 28000) {
-    view.body.elements[0] = { tag: "div", text: plain(sliceSafeUtf16(plan.text, 1800) +
-      "…\n（发送 /plan full 查看全文。）") };
+    view.body.elements[0] = answerElement({ tag: "div", text: plain(sliceSafeUtf16(plan.text, 1800) +
+      "…\n（发送 /plan full 查看全文。）") });
   }
   return view;
 }

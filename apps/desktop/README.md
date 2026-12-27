@@ -1,5 +1,9 @@
 # 飞桥 FeiBridge Desktop
 
+## [0.10.100](docs/release-0.10.100.md) · Forwarded replies
+
+Open a task input, forward one or more replies from this Bot or another Bot, review the selected text and images, then submit your instruction. The receiver keeps its own model, permissions and session. The bundled engine handles delivery. No additional model, permission or tool setting is required.
+
 ## [0.10.99](docs/release-0.10.99.md) · Delivery and recovery
 
 This version includes [recovery and transport changes](../../docs/native-reliability-update.md). The UI reports unavailable components separately. A damaged account file or pending queue blocks the affected operations. Other engines can still show their state. Provider synchronization compares nested values. Drafts and log scroll position survive background progress updates. A failed update check retains the previously downloaded artifact for the usual installation checks.

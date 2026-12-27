@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
+## 2026-12-27 · 0.10.100
+
+Keep forwarded answers and the new instruction together on the selected input. Preserve the original image sequence and visible chart values. Check all nine sender and receiver combinations in the staged engine. Verify Windows and Ubuntu packages against the tagged commit and confirm idle recovery on the authorized Windows device.
+
 ## 2026-12-26 · 0.10.99
 
 Exercise the staged configuration writer in a fresh desktop checkout without root dependencies. Verify the last download gates attachment consumption. Keep a separate test of the acknowledgement window and queue isolation.

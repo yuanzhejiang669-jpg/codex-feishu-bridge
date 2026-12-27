@@ -84,6 +84,13 @@ export function createLarkClient({
   log = () => {},
 } = {}) {
   async function runLark(args, options = {}) {
+    // Use the same visible, structured card lookup over HTTP and the CLI.
+    // +messages-mget alone can flatten a chart or omit a whole image group.
+    if (options.visibleCard && args[0] === "im" && args[1] === "+messages-mget" &&
+        args.includes("--message-ids") && args.includes("--as") && args[args.indexOf("--as") + 1] === "bot") {
+      const params = { message_ids: args[args.indexOf("--message-ids") + 1], card_msg_content_type: "user_card_content" };
+      args = ["api", "GET", "/open-apis/im/v1/messages/mget", "--as", "bot", "--params", JSON.stringify(params), "--format", "json"];
+    }
     if (directApi) {
       const result = await directRequest(directApi, args, options, workspace);
       if (result) return result;
@@ -140,6 +147,22 @@ export function createLarkClient({
         "-",
       ], { stdin: JSON.stringify(body) });
       if (result.code !== 0) throw new Error(`lark-cli send failed (${result.code}): ${result.stderr || result.stdout}`);
+    }
+  }
+
+  async function sendReplyPages(chatId, pages, baseId) {
+    for (const [i, page] of pages.entries()) {
+      const response = await larkJsonWithData(["api", "POST", "/open-apis/im/v1/messages", "--as", "bot",
+        "--params", JSON.stringify({ receive_id_type: "chat_id" })], {
+        receive_id: chatId, msg_type: "interactive", content: JSON.stringify(page),
+        uuid: idempotencyKey(baseId, "answer-page-" + (i + 2)),
+      });
+      if (response?.ok === false || (response?.code != null && response.code !== 0)) {
+        throw new Error("飞书拒绝第 " + (i + 2) + " 段回复，未继续发送。");
+      }
+      if (!response?.data?.message_id && !response?.message_id) {
+        throw Object.assign(new Error("Feishu write outcome unknown"), { code: "FEISHU_DELIVERY_UNKNOWN" });
+      }
     }
   }
 
@@ -434,6 +457,7 @@ export function createLarkClient({
     replyFallback,
     resolveUserUnionId,
     runLark,
+    sendReplyPages,
     sendMarkdown,
     sendText,
     uploadImage,

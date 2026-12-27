@@ -1,6 +1,7 @@
 // One prompt per private chat. A form and a chat reply share the same single-use
 // capability. Nothing is written to sessions, command history or callback values.
 import { isBtwControl } from "./side-materials.mjs";
+import { isCardEvent } from "../feishu/card-content.mjs";
 
 export function createChatInput({ runtime, pending, forms, allowed, current, validForm, input, reply, replace, receipt, materials }) {
   const expiryTimers = new Map();
@@ -47,17 +48,17 @@ export function createChatInput({ runtime, pending, forms, allowed, current, val
     const chat = event.chat_id;
     const slot = pending.get(chat);
     const active = slot && forms.get(slot.token);
-    // Forwarded prose cannot answer a form or invoke a command. Only actual
-    // embedded images can join an open selection, pending the owner's words.
-    if (active && slot.sender === event.sender_id && (event.message_type || event.msg_type) === "interactive") {
-      if (!materials?.hasFile(event)) return;
-      event = { ...event, cardReference: true, cardHasBody: false };
+    // Reserve a forward as material synchronously, even for a text-only
+    // card. It must not answer the form or race the ordinary chat queue.
+    const forwarded = isCardEvent(event);
+    if (active && slot.sender === event.sender_id && forwarded) {
+      if (!materials?.accepts(active.kind)) return () => reply(event, "当前输入只接收文字，转发卡片没有提交。");
       command = null;
     } else if (event.cardReference) return;
     if (!slot && confirmations.has(chat) && !event.synthetic) {
       const proposal = forms.get(confirmations.get(chat));
       if (!proposal) confirmations.delete(chat);
-      else if (proposal.sender === event.sender_id && (materials.hasFile(event) ||
+      else if (proposal.sender === event.sender_id && (forwarded || materials.hasFile(event) ||
           runtime.attachmentIntake?.isAttachmentOnlyEvent(event) || ["file", "image", "audio", "media", "video"].includes(event.message_type || event.msg_type))) {
         return () => reply(event, "目标正在等待确认。本条附件没有加入目标，也没有转入普通暂存。请取消目标，重新选好附件再确认。");
       }
@@ -81,7 +82,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, val
     // follow-up or a revision. A matching slash command is another submit.
     // /goal is a native slash command on Claude and Antigravity. It still
     // belongs to an open goal form, including its existing file selection.
-    if (!event.synthetic && !command && active?.kind === "goal") {
+    if (!event.synthetic && !forwarded && !command && active?.kind === "goal") {
       const raw = runtime.userTextFromContent?.(event.content, event.message_type || event.msg_type);
       const match = /^\/goal(?:\r\n|\s)([\s\S]+)$/i.exec(raw);
       if (match) command = { name: "/goal", rest: match[1] };
@@ -109,7 +110,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, val
       return;
     }
     if (slot.claimed || active?.submitting) {
-      if (submit || materials?.hasFile(event) || runtime.attachmentIntake?.isAttachmentOnlyEvent(event) ||
+      if (submit || forwarded || materials?.hasFile(event) || runtime.attachmentIntake?.isAttachmentOnlyEvent(event) ||
           ["file", "image", "audio", "media", "video"].includes(event.message_type || event.msg_type)) {
         return () => reply(event, "正在核对上一条输入。本条没有追加，请等结果后再发。");
       }
@@ -126,6 +127,7 @@ export function createChatInput({ runtime, pending, forms, allowed, current, val
       return source;
     }, note => forms.get(slot.token) && reply(event, note));
     if (staged) return staged;
+    if (forwarded) return () => reply(event, "本条卡片没有加入当前输入。请核对输入卡后重发。");
     const type = event.message_type || event.msg_type || "text";
     const content = event.content;
     const text = String(submit || runtime.userTextFromContent?.(content, type) || "");

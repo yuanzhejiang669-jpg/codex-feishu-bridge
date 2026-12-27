@@ -62,7 +62,9 @@ function resource(node, fallback = "") {
 // Limit recognition to actual Feishu keys. Quoted XML attributes may contain
 // spaces, slashes and >. Never parse a second tag out of a filename.
 const MARKER = /(\x60+)|!\[(?:\\.|[^\[\]\\])*\]\([ \t]*(img_[\w:-]+)[ \t]*\)|\[(Image|File|Video|Audio|Media):[ \t]*((?:img|file)_[\w:-]+)\]|<(file|video|media|audio|img|image)\b(?:[^'"<>]|"[^"]*"|'[^']*')*\/?>/gi;
-function readLine(line, nodes, state) {
+// The marker's first capture is always a backtick run. Use the same escape,
+// inline-code and fence rules for card Markdown and rich message resources.
+export function replaceVisibleMarkers(line, state, pattern, replace) {
   const fence = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);
   if (fence) {
     if (!state.fence) state.fence = fence[1];
@@ -70,8 +72,9 @@ function readLine(line, nodes, state) {
     return line;
   }
   if (state.fence) return line;
-  let span = 0, prefixEnd = 0, gaps = 0;
-  const text = line.replace(MARKER, (match, ticks, markdown, bracket, id, xml, at) => {
+  let span = 0;
+  return line.replace(pattern, (match, ticks, ...values) => {
+    const at = values.at(-2);
     let i = at;
     while (i && line[i - 1] === "\\") i--;
     if ((at - i) % 2) return match;
@@ -81,6 +84,13 @@ function readLine(line, nodes, state) {
       return match;
     }
     if (span) return match;
+    return replace(match, ...values);
+  });
+}
+
+function readLine(line, nodes, state) {
+  let prefixEnd = 0, gaps = 0;
+  const text = replaceVisibleMarkers(line, state, MARKER, (match, markdown, bracket, id, xml, at) => {
     const tag = (bracket || xml || "img").toLowerCase();
     const attrs = xml ? attributes(match) : {};
     const image = tag === "img" || tag === "image";

@@ -1012,7 +1012,7 @@ export function createCodexRunner(deps = {}) {
 
   async function submitGoal(run, patch, event) {
     if (run.settingGoal) throw new Error("正在提交上一份目标及附件，本次未提交。");
-    if (!patch.objective || !event?.attachments?.length) {
+    if (!patch.objective || (!event?.attachments?.length && !event?.cardReferences?.length)) {
       return run.client.request("thread/goal/set", { threadId: run.threadId, ...patch }, 60_000);
     }
     run.settingGoal = setGoalWithFiles(run, patch, event, {

@@ -3,12 +3,12 @@ import { createDownloadLimiter } from "../attachments/download-limiter.mjs";
 import path from "node:path";
 import { parseCommand as parseCommandInput } from "../commands/parser.mjs";
 import { cliMessageContent, decodeXmlAttribute, isStructuredPost, messageParts, parseMessageContentJson, xmlAttribute } from "./message-content.mjs";
-import { messageIdOf, messageTypeOf } from "./events.mjs";
+import { messageContentOf, messageIdOf, messageTypeOf } from "./events.mjs";
 import { extractCardContent, ownerCardLimits } from "./card-content.mjs";
 import { formatRecentHistory } from "../codex/prompt.mjs";
 import { parseJsonLoose } from "../utils/json.mjs";
 import { attachmentName, reserveDownloadPath, checkedDownload, addDetectedSuffix, recordDownload } from "../attachments/download-path.mjs";
-import { bindOwnerUpload } from "../attachments/native-upload.mjs";
+import { bindOwnerUpload, cardReferenceTexts } from "../attachments/native-upload.mjs";
 import {
   detectAttachmentFormatFromFile,
   detectImageFormatFromFile,
@@ -85,7 +85,7 @@ export function createAttachmentManager(deps = {}) {
       "bot",
       "--message-ids",
       messageId,
-    ], { timeoutMs: 45_000, attempts: 2 });
+    ], { timeoutMs: 45_000, attempts: 2, visibleCard: messageTypeOf(event) === "interactive" });
 
     if (result.code !== 0) {
       const detail = `${result.stderr || ""}\n${result.stdout || ""}`;
@@ -124,17 +124,37 @@ export function createAttachmentManager(deps = {}) {
       // +messages-mget flattens formatting. Still check recalls, edits and
       // identity, but do not replace a complete original with a display copy.
       const type = msg.msg_type || msg.message_type || messageTypeOf(event);
+      if (messageTypeOf(event) === "interactive" && type !== "interactive") {
+        return { ...event, sourceMismatch: true };
+      }
       const original = parseMessageContentJson(event.content);
       const complete = (type === "text" && typeof original?.text === "string") ||
         (type === "post" && isStructuredPost(original));
       const edited = msg.updated === true || msg.edited === true || msg.is_edited === true ||
         Number(msg.update_time) > Number(msg.create_time || event.create_time || 0);
+      const latest = msg.body?.content ??
+        (typeof msg.content === "string" && /^\s*[\[{]/.test(msg.content) ? cliMessageContent(msg.content, type) : msg.content);
       const retain = complete && !edited && type === messageTypeOf(event);
+      let content = retain ? event.content : latest ?? event.content;
+      if (type === "interactive") {
+        // Never combine revisions. A fresh structured body wins over the
+        // display envelope. A flattened lookup must not erase a structured
+        // event or turn a known edit with no readable body into the old card.
+        const initial = messageContentOf(event);
+        const flat = value => typeof value === "string" && /^\s*<card\b/i.test(value);
+        content = latest ?? (edited ? "" : initial);
+        if (!edited && initial && initial !== latest && (!flat(initial) || !flat(latest))) {
+          const preview = extractCardContent(latest);
+          if ((!preview.text && !preview.imageKeys.length && !preview.truncated) || (flat(latest) && !flat(initial))) {
+            const earlier = extractCardContent(initial);
+            if (earlier.text || earlier.imageKeys.length) content = initial;
+          }
+        }
+      }
       return {
         ...event,
         chat_id: msg.chat_id || event.chat_id,
-        content: retain ? event.content : msg.body?.content ??
-          (typeof msg.content === "string" && /^\s*[\[{]/.test(msg.content) ? cliMessageContent(msg.content, type) : msg.content) ?? event.content,
+        content,
         mentions: retain ? event.mentions : msg.mentions ?? (edited ? [] : event.mentions),
         message_type: type,
         sender_id: msg.sender?.id || event.sender_id,
@@ -816,6 +836,7 @@ export function createAttachmentManager(deps = {}) {
     if (history) parts.push(`最近上下文：\n${history}`);
     else if (session?.pendingProviderHandoff?.text) parts.push(session.pendingProviderHandoff.text);
     parts.push(content || (attachments.length ? "(attachment only)" : "(empty message)"));
+    for (const text of cardReferenceTexts(event.cardReferences, attachments)) parts.push(text);
     if (attachments.length) parts.push(attachmentPromptBlock(attachments));
     if (failures.length) parts.push(formatAttachmentFailurePromptNote(failures, CONFIG.maxFileAttachmentBytes));
     return parts.join("\n\n");

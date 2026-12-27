@@ -213,19 +213,22 @@ test("H75-01 cancel, slash commands, stale input and failed delivery", async t =
   f.send("跳过群聊", { chat_type: "group" });
   f.send("跳过非主人", { sender_id: "ou_other" });
   f.send("跳过合成消息", { synthetic: true });
-  f.send("跳过卡片", { message_type: "interactive" });
+  f.send("这是一份参考资料", { message_type: "interactive" });
   f.send("/custom-skill");
   await tick();
-  assert.equal(f.normal.length, 6);
+  assert.equal(f.normal.length, 5);
+  assert.equal(f.prompts.length, 0);
   f.send("文字计划");
   await tick();
   assert.equal(f.prompts.length, 1);
+  assert.equal(f.prompts[0].prompt, "文字计划");
+  assert.equal(JSON.parse(f.prompts[0].cardReferences[0].text).text, "这是一份参考资料");
   f.sendFails = true;
   await f.open("ask_btw");
   assert.match(f.answers.at(-1), /\/btw/);
   f.send("卡片没送到时正常聊天");
   await tick();
-  assert.equal(f.normal.length, 7);
+  assert.equal(f.normal.length, 6);
 });
 
 test("H75-02 queue length, paging and targeted removal survive reordering, without replay or crossing chats", async t => {

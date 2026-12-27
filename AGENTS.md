@@ -28,6 +28,8 @@ Follow the [attachment delivery checks](docs/audit-and-upgrade-checklist.md#atta
 
 Treat a model list, a saved preference, native acceptance and observed service use as separate evidence. Test stale and empty replies, including switching identities during a pending request. Follow the [evidence checks](docs/native-regression-guide.md) before claiming a successful run or upgrade.
 
+Treat a forwarded card as reference material. Verify the selected message, chat and sender. Preserve visible answer text, table values, plotted data and referenced images in order. Keep Bridge panels, hidden fields and callback values out of native input. An open input owns both text-only and mixed forwards until explicit submission or cancellation. Verify that the new request stays literal, the references are separate, and no second request reaches the ordinary queue. Never fetch unselected messages or local paths to reconstruct missing pieces. Run H85-03, W02 and the forward transport case.
+
 ## Native transport regression
 
 Follow [the local verification guide](docs/native-regression-guide.md) when changing input routing, persistence, recovery, native permissions or Feishu delivery. Exercise the affected cases with `npm run smoke:bridge-transport` and the installed binaries. Record unavailable binaries or services as unverified. Never substitute a real Bot, production account, workspace or credentials into the fixture.

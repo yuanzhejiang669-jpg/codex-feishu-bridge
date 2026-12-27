@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { codexAudioEncoder } from "./audio-input.mjs";
-import { checkOwnerUpload, uniqueUploads } from "../attachments/native-upload.mjs";
+import { cardReferenceTexts, checkOwnerUpload, uniqueUploads } from "../attachments/native-upload.mjs";
 import { attachmentSummary } from "../attachments/delivery.mjs";
 import {
   formatAttachmentFailurePromptNote,
@@ -71,6 +71,7 @@ export function createAppServerProtocol({
     // All app-server modes support multiple text inputs. Keep the original
     // text block byte-for-byte intact even when a path or failure is needed.
     const parts = textParts({ ...event, attachments: files }, userContent, modes, nativePaths);
+    for (const text of cardReferenceTexts(event.cardReferences, files)) parts.push(text);
     input.unshift(...parts.map(text => ({ type: "text", text, text_elements: [] })));
     options.onAttachments?.(attachmentSummary(files, modes, { ...options, demotedImages }));
     if (!input.length) input.push({ type: "text", text: "(attachment only)", text_elements: [] });

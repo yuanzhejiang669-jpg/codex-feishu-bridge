@@ -13,7 +13,7 @@ import { claudeStopNotice, claudeRerouteNotice } from '../runtime/native-outcome
 import { sessionPage } from '../sessions/list-page.mjs';
 import { processBinding } from '../runtime/native-identity.mjs';
 import { createNativePrompts, withPendingPrompt } from '../runtime/native-prompts.mjs';
-import { binaryEncoder, isOwnerUpload, uniqueUploads } from '../attachments/native-upload.mjs';
+import { binaryEncoder, cardReferenceTexts, isOwnerUpload, uniqueUploads } from '../attachments/native-upload.mjs';
 import { appendFileMentions } from './file-mentions.mjs';
 import { attachmentSummary, observeFileReads } from '../attachments/delivery.mjs';
 import {
@@ -131,6 +131,7 @@ export function claudeContent(text, attachments = [], options = {}) {
   const content = [];
   if (options.nativeCommand && options.context) content.push({ type: 'text', text: options.context });
   if (text && !options.nativeCommand) content.push({ type: 'text', text });
+  for (const body of cardReferenceTexts(options.cardReferences, attachments)) content.push({ type: 'text', text: body });
   const metadataIndex = content.length;
   const encode = binaryEncoder();
   const modes = new Map();
@@ -965,7 +966,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
 
   async function askSide(session, { signal, prompt, kind, inheritedPrompt, attachments = [], onFallback, onResult, onProgress, onSearch, onTool, onRecap, hasRecentText, onInputStage, onAttachments,
     ownerEvent, continuation, onContinuation, selectedFiles = attachments,
-    onRestriction, onPartial, onRead, onSelection, sideInput, sideContext, needsParentHistory = false }) {
+    onRestriction, onPartial, onRead, onSelection, sideInput, sideContext, cardReferences, needsParentHistory = false }) {
     rejectSidePlan(kind);
     const selected = settings(session);
     const home = sharedSessions ? sharedSessions.sessionHome(session) : config.claudeHome;
@@ -1021,7 +1022,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       signal.throwIfAborted();
       const input = separate ? sideInput : (continuation || source) && inheritedPrompt ? inheritedPrompt : prompt;
       const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
-        : claudeContent(input, attachments, { toolFree: kind === 'btw', onAttachments });
+        : claudeContent(input, attachments, { toolFree: kind === 'btw', onAttachments, cardReferences });
       if (kind === 'btw' && sideContext) content.push({ type: 'text', text: sideContext });
       onProgress?.(continuation || source ? 'restoring' : 'connecting');
       onInputStage?.('sending');
@@ -1391,8 +1392,8 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const fullText = prependProviderHandoff(baseText, pendingHandoff);
       const onAttachments = label => { if (state) state.attachmentDelivery = label; };
       const payload = dispatchCommand
-        ? claudeContent(text, event.attachments, { nativeCommand: true, context: prependProviderHandoff(failurePromptNote, pendingHandoff), onAttachments })
-        : claudeContent(fullText, event.attachments, { onAttachments });
+        ? claudeContent(text, event.attachments, { nativeCommand: true, context: prependProviderHandoff(failurePromptNote, pendingHandoff), onAttachments, cardReferences: event.cardReferences })
+        : claudeContent(fullText, event.attachments, { onAttachments, cardReferences: event.cardReferences });
       checkCursor();
       if (captureMode) {
         const reported = await client.enterPlanMode(planning.signal);
@@ -1685,7 +1686,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
           ...directAttachments,
         ]);
         await getInteractionFeatures()?.tasks?.beforeSteer?.(event, takenAttachments);
-        const payload = claudeContent(command.rest, takenAttachments, { onAttachments: label => { delivery = label; } });
+        const payload = claudeContent(command.rest, takenAttachments, { cardReferences: event.cardReferences, onAttachments: label => { delivery = label; } });
         // Re-check right before point of no return
         if (entry && isSteerEntryCancelled(liveJob, entry)) {
           outcome = 'cancelled';

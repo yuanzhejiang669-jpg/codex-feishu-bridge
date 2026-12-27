@@ -92,11 +92,12 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (client) void Promise.resolve().then(() => client.close()).catch(() => log("WARN", "side session cleanup failed", { engine }));
   }
   const sideAnswers = timedMap(30 * MIN, now, releaseSide);
-  function rememberExchange(previous, question, answer, origin) {
+  function rememberExchange(previous, question, answer, origin, references) {
     // Claude's 20-exchange overlay applies to a new question or a branch
     // rebuilt from a card. A live "continue" has its own native history.
-    if (engine === "claude") return [...(previous || []), { question, answer, origin }].slice(-20);
-    return { question, answer, origin, previous };
+    const turn = { question, answer, origin, cardOrigins: references.map(ref => ref.messageId) };
+    if (engine === "claude") return [...(previous || []), turn].slice(-20);
+    return { ...turn, previous };
   }
   function sideHistory(tail) {
     if (engine === "claude") return tail || [];
@@ -371,11 +372,10 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const token = rememberForm(event, session, kind, { ...extra, guard: stamp(session, !live),
       matches: live ? liveSessionCheck(runtime, event.chat_id, session, stamp) : null });
     const form = forms.get(token);
-    const prior = kind === "adjust" ? drafts.get(form.chat)?.files
-      : kind === "follow" ? sideAnswers.get(form.answerId)?.files : undefined;
-    materials.reserve(event, form, prior);
+    const follow = kind === "follow" ? sideAnswers.get(form.answerId) : undefined;
+    const prior = kind === "adjust" ? drafts.get(form.chat)?.files : follow?.files;
+    materials.reserve(event, form, prior, follow?.references);
     inbox.start(event.chat_id, token, form);
-    const follow = kind === "follow" && sideAnswers.get(form.answerId);
     form.reuseSide = Boolean(follow?.continuation && !follow.continuation.closed);
     const description = kind === "adjust" ? "只提交新增内容。移除只影响本次清单，原会话仍保留此前的附件。需要排除旧资料请新建会话。" : !follow ? "" : form.reuseSide
       ? "沿用这条插问的上下文，只提交新内容。主任务有新进展时，可另发 /btw。移除历史附件会另开分支并重新提交保留的附件。"
@@ -477,11 +477,13 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         materials.bindInline(event, primary);
         if (primary.verifyingEdits && !(await Promise.all([...primary.verifyingEdits])).every(Boolean)) throw new Error("stale");
         const files = await materials.collect(event, primary, job.files, session.id, primary.guard);
+        const added = materials.references(primary);
         if (job.question !== question || job.abort.signal.aborted || !validForm(primary, current(event)) ||
             forms.get(question.ids[0]) !== primary || !allowed(event)) return reply(event, EXPIRED);
         // The native question protocol takes string answers only. Keep the
         // literal answer, then refresh the draft with a full multimodal turn.
-        if (files.length > job.files.length) job.refreshPlan = event.message_id || event.event_id || randomUUID();
+        if (files.length > job.files.length || added.length) job.refreshPlan = event.message_id || event.event_id || randomUUID();
+        job.references.push(...added);
         job.files = files;
       } catch {
         primary.retryable = true;
@@ -492,7 +494,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     question.resolve(input);
     clearQuestion(job);
     if (job.kind === "btw") return reply(event, "已收到答复，正在继续本次插问。", "choice-" + token);
-    return reply(event, job.refreshPlan ? "已收到选择。原生追问只接收文字，随后只把新增附件提交到原会话。"
+    return reply(event, job.refreshPlan ? "已收到选择。原生追问只接收文字，随后只把新增附件和卡片正文提交到原会话。"
       : "已收到选择，正在继续规划。", "choice-" + token);
   }
 
@@ -541,6 +543,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       }
       const callbacks = {
         selectedFiles,
+        cardReferences: materials.checkReferences(job.references.slice(job.carriedReferences)),
         isCurrent: () => running.get(job.id) === job && allowed(event) && job.matches(current(event)),
         onApproval: waiting => {
           job.approvals = Math.max(0, (job.approvals || 0) + (waiting ? 1 : -1));
@@ -567,6 +570,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         ...(job.kind === "recap" && { hasRecentText: Boolean(recentText(session)), onRecap: route => { job.recap = route; } }),
         signal: job.abort.signal, onQuestion: (questions, signal) => askQuestions(event, session, job, questions, signal) };
       if (job.primary) {
+        job.carriedReferences = job.references.length;
         // The CLI already owns the full conversation. Add only this input,
         // including an empty string for a media-only follow-up.
         const source = messageId ? { ...event, message_id: messageId } : event;
@@ -580,7 +584,8 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         return result.text;
       }
       const previous = job.resumed ? [] : sideHistory(job.previous)
-        .filter(turn => !turn.origin || !runtime.isMessageRecalled?.(turn.origin));
+        .filter(turn => (!turn.origin || !runtime.isMessageRecalled?.(turn.origin)) &&
+          !turn.cardOrigins?.some(mid => runtime.isMessageRecalled?.(mid)));
       const question = job.kind === "btw";
       const prompt = sidePrompt(job.kind, data, session);
       // Only an explicit recap distinguishes local from inherited main text.
@@ -633,7 +638,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       return reply(event, "当前未连接原生主会话，规划没有提交。");
     }
     const job = { primary, cursor: draft?.cursor, id: id(), chat, sender: event.sender_id, sessionId: session.id, kind, carried: 0,
-      inputStage: "local", abort: new AbortController(), previous, files: [], clients: [],
+      inputStage: "local", abort: new AbortController(), previous, files: [], clients: [], references: [], carriedReferences: 0,
       matches: primary ? primary.matches : kind === "btw" || kind === "recap" ? liveSessionCheck(runtime, chat, session, stamp) : s => guard === stamp(s, kind === "plan") };
     running.set(job.id, job);
     if (kind === "plan") {
@@ -719,15 +724,18 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       if (kind === "btw" || kind === "plan") {
         progress.update("attachments");
         job.files = await materials.collect(event, form, files, session.id, form?.guard || guard);
+        job.references = materials.references(form);
         // Consume a native leaf once. An earlier card, a concurrent sibling
         // or a changed selection must never see the later/removed material.
         if (follow) {
           if (sideAnswers.get(form.answerId) !== follow) throw new Error("expired");
-          const unchanged = retainedPrefix(files, job.files);
+          const previousCards = follow.references || [];
+          const unchanged = retainedPrefix(files, job.files) && previousCards.every((ref, i) => ref === job.references[i]);
           if (form.reuseSide && unchanged && (!follow.continuation || follow.continuation.closed)) throw new Error("expired");
           if (unchanged && follow.continuation && !follow.continuation.closed) {
             job.resumed = true;
             job.carried = files.length;
+            job.carriedReferences = previousCards.length;
             job.continuation = follow.continuation;
             follow.continuation = null;
           } else if (files.length) {
@@ -783,10 +791,10 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         const follow = kind === "btw";
         const display = fileNotice ? fileNotice + "\n\n" + text : text;
         job.output = display;
-        let resultView = resultViewFor(resultCard(name, display, follow ? event : null, job.id, job.searched));
+        let resultView = resultViewFor(resultCard(name, text, follow ? event : null, job.id, job.searched, fileNotice));
         if (follow) {
-          sideAnswers.set(job.id, { id: job.id, guard: stamp(current(event), false), chat, sender: event.sender_id, sessionId: session.id, origin: event.message_id, files: job.files,
-            continuation: job.renewed ? job.continuation : null, tail: rememberExchange(previous, input, text, event.message_id) });
+          sideAnswers.set(job.id, { id: job.id, guard: stamp(current(event), false), chat, sender: event.sender_id, sessionId: session.id, origin: event.message_id, files: job.files, references: job.references,
+            continuation: job.renewed ? job.continuation : null, tail: rememberExchange(previous, input, text, event.message_id, job.references) });
           job.continuation = null;
         }
         job.publishing = Promise.withResolvers();
@@ -808,6 +816,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         return;
       }
       const plan = { id: id(), guard: stamp(current(event)), cursor: job.cursor, proposed: job.proposed, text,
+        references: [...(draft?.references || []), ...job.references],
         fileNotice, request: draft?.request ?? input, sender: event.sender_id, files: job.files };
       drafts.set(chat, plan);
       const view = resultViewFor(planCard(event, plan));
@@ -832,7 +841,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
           // only the cached answer, without re-opening the native task.
           settled = true;
           if (allowed(event) && job.matches(current(event))) {
-            if (!keepResult(event, session, job.output, "side", job.id, job.files)) return;
+            if (!keepResult(event, session, job.output, "side", job.id, [...job.files, ...job.references])) return;
             const notice = inputReceipt("delivery", error) + " 请先核对消息。若未收到，可在 30 分钟内发送 /btw result " +
               job.id + " 取回已有回复，不会重新执行。";
             const uncertain = error?.code === "FEISHU_DELIVERY_UNKNOWN" || ambiguousWrite(error);
@@ -884,13 +893,13 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     }
   }
 
-  async function enqueueChecked(event, session, text, label, guard, titleHint = "", files = [], literal = false, cursor) {
+  async function enqueueChecked(event, session, text, label, guard, { titleHint = "", files = [], literal = false, cursor, references = [] } = {}) {
     if (guard !== stamp(session) || busy(event.chat_id)) return reply(event, EXPIRED);
     const anchor = await sendAnchor({ receiveIdType: "chat_id", receiveId: event.chat_id,
       text: label, dedupeKey: "task:" + (event.event_id || event.message_id) });
     if (anchor?.chatId !== event.chat_id || guard !== stamp(current(event)) || busy(event.chat_id)) return reply(event, EXPIRED);
-    const planInputId = files.length || cursor ? id() : "";
-    if (planInputId) approvedFiles.set(planInputId, { chat: event.chat_id, sender: event.sender_id, guard, files, cursor });
+    const planInputId = files.length || cursor || references.length ? id() : "";
+    if (planInputId) approvedFiles.set(planInputId, { chat: event.chat_id, sender: event.sender_id, guard, files, cursor, references });
     enqueueSynthetic({ source: "card", senderOpenId: event.sender_id, senderUnionId: event.sender_union_id,
       chatType: "p2p", anchor, text, sessionGuard: guard, titleHint, planInputId, literal });
   }
@@ -913,6 +922,10 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     approvedFiles.delete(event.planInputId);
     try {
       const checked = await materials.checked(entry.files);
+      if (entry.references?.length) {
+        materials.checkReferences(entry.references);
+        if (!entry.cursor) event.cardReferences = entry.references;
+      }
       if (!entry.cursor) return checked;
       if (!allowed(event) || entry.guard !== stamp(current(event))) return null;
       const target = stamp(current(event), false);
@@ -923,11 +936,14 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
 
   async function enqueueGoal(event, session, form, once) {
     let files;
-    try { files = await materials.checked(form.files || []); }
+    try {
+      files = await materials.checked(form.files || []);
+      materials.checkReferences(form.references);
+    }
     catch { return reply(event, "目标附件已撤回、改变或过期，目标未提交。请重新核对附件。"); }
     const label = once ? "按普通消息单次发送全文，不启动持续目标" : "已确认持续目标";
     return enqueueChecked(event, session, once ? form.text : "/goal " + form.text,
-      label + (files.length ? "，含 " + files.length + " 份附件" : ""), form.guard, "", files, once);
+      label + (files.length ? "，含 " + files.length + " 份附件" : ""), form.guard, { files, literal: once, references: form.references });
   }
 
   // Codex /goal is routed before ordinary message intake. A confirmed card
@@ -965,14 +981,17 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     }
     drafts.delete(chat);
     let files;
-    try { files = plan.files?.length ? await materials.checked(plan.files) : []; }
+    try {
+      files = plan.files?.length ? await materials.checked(plan.files) : [];
+      materials.checkReferences(plan.references);
+    }
     catch {
       closePlanCard(plan, "计划附件失效 · 未提交确认");
       return reply(event, "计划附件已撤回、改变或不可用，未提交执行。请带上最新附件重新规划。");
     }
     closePlanCard(plan, "计划已确认 · 请查看执行结果");
     await enqueueChecked(event, session, executePlanAction, "已确认计划，准备执行",
-      plan.guard, plan.request, files, true, plan.cursor);
+      plan.guard, { titleHint: plan.request, files, literal: true, cursor: plan.cursor, references: plan.references });
   }
 
   async function fork(event, session, title, ctx) {
@@ -1124,22 +1143,28 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     if (form.kind !== "goal") inbox.finish(event.chat_id, token,
       `已收到${inputName || "本次"}输入，处理结果请看后续消息。下一条为普通消息。`);
     if (form.kind === "steer") {
-      let steerAttachments;
-      try { steerAttachments = await withNotice(event, "materials", () => materials.collect(event, form, [], session.id, form.guard)); }
+      let steerAttachments, cardReferences;
+      try {
+        steerAttachments = await withNotice(event, "materials", () => materials.collect(event, form, [], session.id, form.guard));
+        cardReferences = materials.references(form);
+      }
       catch { return reply(event, "补充资料不可用，未追加要求。请重新发送。"); }
       if (!form.matches(current(event)) || runtime.activeCodexJobs?.get(event.chat_id)?.messageId !== form.runId) {
         return reply(event, expired);
       }
       return enqueueSynthetic({ source: "card", senderOpenId: event.sender_id, senderUnionId: event.sender_union_id,
         chatType: "p2p", anchor: { chatId: event.chat_id, messageId: event.message_id },
-        replyToMessageId: fromChat ? event.message_id : event.reply_to_message_id, targetRunMessageId: form.runId, steerAttachments, text: "/steer " + text });
+        replyToMessageId: fromChat ? event.message_id : event.reply_to_message_id, targetRunMessageId: form.runId, steerAttachments, cardReferences, text: "/steer " + text });
     }
     if (form.kind === "goal") {
       // Hold the input slot across a mixed post's download. A second file
       // must never fall through to ordinary intake in the confirmation gap.
       form.submitting = true;
-      let files;
-      try { files = await withNotice(event, "materials", () => materials.collect(event, form, [], session.id, form.guard)); }
+      let files, references;
+      try {
+        files = await withNotice(event, "materials", () => materials.collect(event, form, [], session.id, form.guard));
+        references = materials.references(form);
+      }
       catch (error) {
         if (forms.get(token) !== form) return;
         form.submitting = false;
@@ -1154,10 +1179,10 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
         return reply(event, EXPIRED);
       }
       inbox.finish(event.chat_id, token, "已收到目标，请核对下一张确认卡。");
-      const key = rememberForm(event, session, "confirm_goal", { guard: form.guard, text, files });
+      const key = rememberForm(event, session, "confirm_goal", { guard: form.guard, text, files, references });
       const proposal = forms.get(key);
       inbox.confirm(event.chat_id, key);
-      if (!await show(event, confirmGoalCard(event, key, text, files), "goal-" + key, msg => { proposal.messageId = msg; })) {
+      if (!await show(event, confirmGoalCard(event, key, text, files, references.length), "goal-" + key, msg => { proposal.messageId = msg; })) {
         inbox.finish(event.chat_id, key, "确认卡未送达。");
         await reply(event, "未能发送确认卡，目标没有执行。请重新打开「持续执行」。");
       }
@@ -1331,6 +1356,7 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
   function keepResult(event, session, text, kind = "main", key = id(), files = []) {
     if (!allowed(event) || !text || !session?.id) return "";
     const origins = [event.message_id, event.retryOriginalMessageId, ...(event.attachments || []).map(f => f.messageId),
+      ...(event.cardReferences || []).map(ref => ref.messageId),
       ...files.map(f => f.messageId)].filter(Boolean);
     if (origins.some(mid => runtime.isMessageRecalled?.(mid))) return "";
     pendingResults.set(key, { kind, id: key, chat: event.chat_id, sender: event.sender_id, sessionId: session.id,
@@ -1439,12 +1465,14 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
       if (entry.chat === chatId && entry.origins.includes(messageId)) pendingResults.delete(entry.id);
     }
     const draft = drafts.get(chatId);
-    if (draft?.files.some(file => file.messageId === messageId)) retirePlan(chatId, "计划附件已撤回 · 未提交执行");
+    const includesMessage = item => item.files.some(file => file.messageId === messageId) ||
+      item.references?.some(reference => reference.messageId === messageId);
+    if (draft && includesMessage(draft)) retirePlan(chatId, "计划附件已撤回 · 未提交执行");
     for (const entry of sideAnswers.values()) {
-      if (entry.chat === chatId && entry.files.some(file => file.messageId === messageId)) releaseSide(entry);
+      if (entry.chat === chatId && includesMessage(entry)) releaseSide(entry);
     }
     const form = forms.get(pending.get(chatId)?.token);
-    if (form?.receipt && materials.rows(form).some(row => row.file?.messageId === messageId)) {
+    if (form?.receipt && materials.rows(form).some(row => row.messageId === messageId)) {
       form.receipt.refresh();
     }
   }

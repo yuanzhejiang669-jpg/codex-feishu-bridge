@@ -1,3 +1,6 @@
+import { chartContent, visibleCard } from "./card-body.mjs";
+import { replaceVisibleMarkers } from "./message-content.mjs";
+
 // Incoming cards are reference material, never Bridge control commands.
 export function isCardEvent(event) {
   const message = event?.event?.message || event?.message || event;
@@ -21,30 +24,14 @@ function decodeEntities(value) {
 }
 
 const VALID_CARD_IMAGE_KEY = /^img_[A-Za-z0-9_:-]+$/;
-// Accept only the card converter's explicit image syntax. Markdown in an
-// ordinary card paragraph can be a quoted example, never an upload request.
-const CARD_IMAGE = /\(\s*img_key\s*:\s*(img_[\w:-]+)\s*\)|<img\b[^>]*\b(?:key|img_key|image_key)\s*=\s*["'](img_[\w:-]+)["'][^>]*>/gi;
-
-function extractEnvelopeImageKeys(body, limit) {
-  const keys = [];
-  const seen = new Set();
-  let truncated = false;
-  const addKey = (candidate) => {
-    const key = String(candidate || "").trim();
-    if (!key || seen.has(key) || !VALID_CARD_IMAGE_KEY.test(key)) return;
-    if (keys.length >= limit) { truncated = true; return; }
-    seen.add(key);
-    keys.push(key);
-  };
-  for (const match of String(body || "").matchAll(CARD_IMAGE)) {
-    addKey(match[1] || match[2]);
-  }
-  return { keys, truncated };
-}
+// Only a structured Markdown component declares Markdown images. The
+// flattened CLI envelope has a different syntax and may quote examples.
+const ENVELOPE_IMAGE = /(\x60+)|🖼️?[^🖼<>\r\n]*?\(\s*img_key\s*:\s*(img_[\w:-]+)\s*\)|<img\b[^<>]*?\s(?:key|img_key|image_key)\s*=\s*["'](img_[\w:-]+)["'][^<>]*>/giu;
+const MARKDOWN_IMAGE = /(\x60+)|!\[((?:\\.|[^\[\]\\])*)\]\([ \t]*(img_[\w:-]+)[ \t]*\)/g;
 
 export const ownerCardLimits = Object.freeze({ maxImages: Infinity, maxNodes: Infinity, maxDepth: Infinity });
 
-export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10000, maxDepth = 32, maxImages = 24 } = {}) {
+export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10000, maxDepth = 32, maxImages = 24, numberImages = false } = {}) {
   let nodes = 0;
   let size = 0;
   let truncated = false;
@@ -52,15 +39,16 @@ export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10
   let pictureParts = 0;
   const parts = [];
   const imageKeys = [];
-  const seenImageKeys = new Set();
+  const seenImageKeys = new Map();
   const imageLimit = Math.max(0, Number(maxImages));
   const addImageKey = (candidate) => {
-    const key = String(candidate || "").trim();
-    if (!key || seenImageKeys.has(key) || !VALID_CARD_IMAGE_KEY.test(key)) return false;
+    const key = typeof candidate === "string" ? candidate.trim() : "";
+    if (seenImageKeys.has(key)) return seenImageKeys.get(key);
+    if (!key || !VALID_CARD_IMAGE_KEY.test(key)) return false;
     if (imageKeys.length >= imageLimit) { truncated = true; return false; }
-    seenImageKeys.add(key);
     imageKeys.push(key);
-    return true;
+    seenImageKeys.set(key, imageKeys.length);
+    return imageKeys.length;
   };
   const add = (value, heading = false) => {
     const text = String(value ?? "");
@@ -73,6 +61,27 @@ export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10
       if (!heading) bodyParts++;
     }
   };
+  function inlineImages(raw, envelope = false) {
+    const state = {};
+    let found = false, prose = false;
+    const text = raw.replace(/[^\r\n]+/g, line => {
+      let end = 0;
+      const result = replaceVisibleMarkers(line, state, envelope ? ENVELOPE_IMAGE : MARKDOWN_IMAGE, (match, a, b, at) => {
+        if (line.slice(end, at).trim()) prose = true;
+        end = at + match.length;
+        found = true;
+        if (++nodes > maxNodes) { truncated = true; return "[卡片图片未读取]"; }
+        const index = addImageKey(envelope ? a || b : b);
+        if (!index) return "[卡片图片未读取]";
+        if (!numberImages) return match;
+        const label = envelope ? (a ? match.slice(0, match.lastIndexOf("(")).trim() : "") : a;
+        return `[卡片图片 ${index}${label ? "：" + label : ""}]`;
+      });
+      if (line.slice(end).trim()) prose = true;
+      return result;
+    });
+    return { text, onlyImages: found && !prose };
+  }
   function* children(value, depth = 0, heading = false) {
     if (value == null) return;
     if (++nodes > maxNodes || depth > maxDepth) { truncated = true; return; }
@@ -85,28 +94,57 @@ export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10
       return;
     }
     if (typeof value !== "object") return;
+    if (value.visible === false || value.hidden === true) return;
     // Do not read callback values, template IDs, configuration, or arbitrary metadata.
     if (value.tag === "hr") { add("---"); return; }
+    if (["markdown","lark_md"].includes(value.tag) && typeof value.content === "string") {
+      const { text, onlyImages } = inlineImages(value.content);
+      if (onlyImages && !heading) pictureParts++;
+      add(text, heading);
+      return;
+    }
+    if (value.tag === "img_combination") {
+      if (!Array.isArray(value.img_list) || !value.img_list.length) { truncated = true; return; }
+      for (const item of value.img_list) {
+        if (nodes > maxNodes || size >= maxChars) { truncated = true; break; }
+        if (item?.visible === false || item?.hidden === true) continue;
+        yield [{ tag: "img", img_key: item?.img_key, alt: item?.alt }, depth + 1];
+      }
+      return;
+    }
+    if (value.tag === "chart") {
+      const chart = chartContent(value, () => ++nodes <= maxNodes);
+      if (!chart || chart.partial) truncated = true;
+      if (chart) add(chart.text);
+      return;
+    }
     if (["img", "image"].includes(value.tag)) {
-      const key = String(value.img_key || value.image_key || "").trim();
-      const label = String(value.title?.content || value.alt?.content || "").trim();
-      if (key && VALID_CARD_IMAGE_KEY.test(key)) {
-        addImageKey(key);
+      const resource = value.img_key || value.image_key;
+      const key = typeof resource === "string" ? resource.trim() : "";
+      const description = value.title?.content || value.alt?.content;
+      const label = typeof description === "string" ? description.trim() : "";
+      const index = addImageKey(key);
+      if (index) {
         pictureParts++;
-        add(label ? `[卡片图片：${label}](img_key:${key})` : `[卡片图片](img_key:${key})`);
+        const caption = label ? "：" + label : "";
+        add(numberImages ? `[卡片图片 ${index}${caption}]` : `[卡片图片${caption}](img_key:${key})`);
       } else {
+        truncated = true;
         add("[卡片图片未读取]");
       }
       return;
     }
-    if (["button", "action", "select_static", "input", "select_person", "overflow"].includes(value.tag)) return;
+    if (["button", "action", "select_static", "input", "select_person", "overflow", "form", "select_img",
+      "multi_select_static", "multi_select_person", "picker_time", "picker_datetime", "date_picker", "checker"].includes(value.tag)) return;
     if (value.tag === "a") {
       add(value.href ? `[${value.text || value.content || value.href}](${value.href})` : value.text);
       return;
     }
     if (value.tag === "table") {
-      const columns = Array.isArray(value.columns) ? value.columns.filter((column) => column && typeof column === "object").slice(0, maxNodes) : [];
-      if (value.columns?.length > columns.length) truncated = true;
+      const columns = Array.isArray(value.columns) ? value.columns.slice(0, maxNodes).filter(column =>
+        column && typeof column === "object" && column.visible !== false && column.hidden !== true) : [];
+      if (value.columns?.length > maxNodes) truncated = true;
+      if (value.columns?.length && !columns.length) return;
       const rows = Array.isArray(value.rows) ? value.rows : [];
       const cell = (entry) => {
         const data = entry && typeof entry === "object" ? entry.text ?? entry.content : entry;
@@ -153,13 +191,22 @@ export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10
       if (!envelope[2].trim()) return { text: "", truncated: false, imageKeys: [] };
       if (title) add(decodeEntities(title[1] ?? title[2]));
       const body = decodeEntities(envelope[2].replace(/^\r?\n|\r?\n$/g, ""));
-      add(body);
-      const { keys, truncated: missingImages } = extractEnvelopeImageKeys(body, imageLimit);
-      const onlyImages = keys.length && !body.replace(/🖼️?[^()\r\n]*\(img_key:img_[\w:-]+\)|<img\b[^>]*>/gu, "").trim();
-      return { text: parts.join("\n"), truncated: truncated || missingImages, imageKeys: keys, ...(onlyImages ? { imageOnly: true } : {}) };
+      const { text, onlyImages } = inlineImages(body, true);
+      add(text);
+      return { text: parts.join("\n"), truncated, imageKeys, ...(onlyImages ? { imageOnly: true } : {}) };
     }
     try { parsed = JSON.parse(raw); } catch { return { text: "", truncated: false, imageKeys: [] }; }
   }
+  // Legacy raw_card_content sometimes includes a full card. Do not walk
+  // json_attachment, template variables or message IDs outside this body.
+  if (parsed && typeof parsed === "object" && Object.hasOwn(parsed, "json_card")) {
+    try { parsed = typeof parsed.json_card === "string" ? JSON.parse(parsed.json_card) : parsed.json_card; }
+    catch { return { text: "", truncated: false, imageKeys: [] }; }
+    if (!parsed || typeof parsed !== "object") return { text: "", truncated: false, imageKeys: [] };
+  }
+  const original = parsed;
+  parsed = visibleCard(parsed);
+  const page = parsed !== original ? parsed?.page : undefined;
   // An ID-only/template-only card cannot be reconstructed locally.
   // Keep traversal off the JS call stack. Track only the current ancestry
   // so repeated siblings retain their order and equal text.
@@ -179,7 +226,7 @@ export function extractCardContent(content, { maxChars = Infinity, maxNodes = 10
     active.add(value);
     stack.push({ value, entries: children(...next.value) });
   }
-  return { text: bodyParts ? parts.join("\n") : "", truncated, imageKeys,
+  return { text: bodyParts ? parts.join("\n") : "", truncated, imageKeys, ...(page && { page }),
     ...(imageKeys.length && pictureParts === bodyParts ? { imageOnly: true } : {}) };
 }
 
@@ -188,17 +235,15 @@ export function prepareCardEvent(event, isOwnerDm) {
   const message = event?.event?.message || event?.message || event;
   const options = (event.chat_type || message.chat_type) === "p2p" && isOwnerDm?.(event.chat_id || message.chat_id, event) === true
     ? ownerCardLimits : undefined;
-  let extracted = extractCardContent(event.content ?? message.content, options);
-  if (!extracted.text && message !== event) extracted = extractCardContent(message.content, options);
+  const extracted = extractCardContent(event.content ?? message.content, { ...options, numberImages: true });
   const cardImageKeys = Array.isArray(extracted.imageKeys) ? extracted.imageKeys : [];
-  const included = new Set(cardImageKeys);
-  const reference = cardImageKeys.length ? extracted.text.replace(CARD_IMAGE, (label, key, xmlKey) =>
-    included.has(key || xmlKey) ? (xmlKey ? "[卡片图片]" : "") : label) : extracted.text;
+  const reference = extracted.text;
   // Context marker only. Do not prescribe an answer, tool policy or action.
   // JSON quoting preserves the boundary even when the card contains code.
   const text = reference && !extracted.imageOnly ? JSON.stringify({
     source: "飞书卡片参考内容",
     text: reference,
+    ...(extracted.page && { page: extracted.page }),
     ...(extracted.truncated && { partial: true }),
     ...(cardImageKeys.length && { images: "实际附带的卡片图片以本轮附件清单为准" }),
   }) : "";
@@ -209,6 +254,7 @@ export function prepareCardEvent(event, isOwnerDm) {
     chat_type: event.chat_type || message.chat_type,
     message_type: "interactive",
     cardReference: true,
+    ...(extracted.page && { cardPage: extracted.page }),
     ...(extracted.truncated && { cardPartial: true }),
     cardReadable: Boolean(text || cardImageKeys.length),
     cardHasBody: Boolean(text),

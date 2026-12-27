@@ -9,7 +9,7 @@ import { applyModelSelection } from './model-selection.mjs';
 import { terminateProcessTree } from '../runtime/process-runner.mjs';
 import { redactDiagnostics } from '../logging/secret-values.mjs';
 import { mediaMimeType, partitionVisionAttachments, verifiedBinaryFormat } from '../attachments/vision-guard.mjs';
-import { binaryEncoder, isOwnerUpload, uniqueUploads } from '../attachments/native-upload.mjs';
+import { binaryEncoder, cardReferenceTexts, isOwnerUpload, uniqueUploads } from '../attachments/native-upload.mjs';
 import { attachmentSummary } from '../attachments/delivery.mjs';
 
 import { createNativeJsonl, lineLimit } from "../runtime/native-jsonl.mjs";
@@ -79,6 +79,7 @@ export function antigravityContent(text, attachments = [], options = {}) {
     { ...options, engine: 'antigravity', imagesSupported: capabilities.image === true });
   const modes = new Map();
   const content = text ? [{ type: 'text', text }] : [];
+  for (const body of cardReferenceTexts(options.cardReferences, attachments)) content.push({ type: 'text', text: body });
   const encode = binaryEncoder();
   const pictures = new Map(inlineImages.map(item => [item.attachment, item]));
   const contract = mediaContracts.get(options.version);

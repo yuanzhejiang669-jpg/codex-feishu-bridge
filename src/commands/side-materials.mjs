@@ -3,6 +3,7 @@ import { deliveryKey } from "../feishu/events.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { canSkipMessageEnrich } from "../feishu/message-enrich.mjs";
+import { isCardEvent, prepareCardEvent } from "../feishu/card-content.mjs";
 import { hasMessageAttachments, isAttachmentOnlyEvent } from "../attachments/intake.mjs";
 import { downloadLimitNotice, feishuDownloadLimit, partitionVisionAttachments } from "../attachments/vision-guard.mjs";
 import { attachmentFingerprint } from "../attachments/native-upload.mjs";
@@ -38,6 +39,7 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
     }));
   };
   async function beforeSteer(event, files) {
+    checkReferences(event.cardReferences);
     if (event.pendingSteerIncomplete || (!event.synthetic && runtime.attachmentIntake?.failuresForSelection?.(files)?.length)) {
       throw fileError();
     }
@@ -102,7 +104,37 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
   }
   function complete(rows) {
     if (rows.some(row => row.failed)) throw fileError(rows.some(row => feishuDownloadLimit(row.failed)));
-    return rows.map(row => row.file);
+    return rows.filter(row => !row.reference).map(row => row.file);
+  }
+  const current = item => !runtime.isMessageRecalled?.(item.messageId) && now() - item.receivedAt <= maxAge;
+  function checkReferences(items = []) {
+    if (items.some(item => !current(item))) throw fileError();
+    return items;
+  }
+  function references(form) {
+    return checkReferences((form?.uploads || []).flatMap(part => (part.files || [])
+      .filter(entry => entry.reference).map(entry => entry.reference)));
+  }
+  async function cardRows(source) {
+    const card = prepareCardEvent(source, runtime.isOwnerDm);
+    if (!card.cardReadable) return [{ failed: { fileName: "卡片无可读正文或图片" } }];
+    const entries = [];
+    if (card.cardHasBody) {
+      const reference = { messageId: source.message_id, receivedAt: now(), page: card.cardPage,
+        text: JSON.parse(card.content).text, imageKeys: card.cardImageKeys };
+      reference.isCurrent = () => current(reference);
+      entries.push({ reference });
+    }
+    if (card.cardPartial) entries.push({ failed: { fileName: "卡片有内容无法读取" } });
+    if (!card.cardImageKeys.length) return entries;
+    let files;
+    try { files = await runtime.downloadAllAttachments(card); }
+    catch { files = []; }
+    const keys = new Set(card.cardImageKeys);
+    if (!Array.isArray(files) || files.some(file => file?.messageId !== source.message_id || !keys.delete(file.fileKey))) throw fileError();
+    const failures = [...(card.attachmentFailures || [])];
+    while (failures.length < keys.size) failures.push({});
+    return [...entries, ...await batch(files, failures)];
   }
   async function download(event) {
     if (runtime.isMessageRecalled?.(event.message_id)) throw fileError();
@@ -118,6 +150,10 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
       const source = !runtime.enrichEvent || canSkipMessageEnrich(event, { wasQueued: false }) ? event : await runtime.enrichEvent(event);
       if (source.recalled || source.sourceMismatch || source.chat_id !== event.chat_id || source.sender_id !== event.sender_id ||
           source.message_id !== event.message_id) throw fileError();
+      if (isCardEvent(event)) {
+        if (!isCardEvent(source)) throw fileError();
+        return await cardRows(source);
+      }
       const files = await runtime.downloadAllAttachments(source);
       if (!Array.isArray(files) || files.some(file => file?.messageId !== event.message_id)) throw fileError();
       return await batch(files, source.attachmentFailures);
@@ -197,9 +233,12 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
   }
   function rows(form) {
     return (form.uploads || []).flatMap(part => part.files
-      ? part.files.map(({ id, file, failed }) => ({ id, file: file || failed, inherited: part.inherited,
-        state: failed ? "failed" : runtime.isMessageRecalled?.(file.messageId) ? "recalled"
-          : file.receivedAt && now() - file.receivedAt > maxAge ? "expired" : "ready" }))
+      ? part.files.map(({ id, file, failed, reference }) => {
+        const item = reference || file;
+        return { id, file: file || failed, reference: Boolean(reference), page: reference?.page, messageId: item?.messageId, inherited: part.inherited,
+          state: failed ? "failed" : runtime.isMessageRecalled?.(item.messageId) ? "recalled"
+            : item.receivedAt && now() - item.receivedAt > maxAge ? "expired" : "ready" };
+      })
       : [{ id: part.id, state: part.state, messageCount: part.messageCount }]);
   }
   function problem(form) {
@@ -232,8 +271,9 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
     }
     return false;
   }
-  function reserve(event, form, prior = []) {
+  function reserve(event, form, prior = [], priorReferences = []) {
     if (!accepts(form.kind)) return;
+    for (const reference of priorReferences) track(form, Promise.resolve([{ reference }]), true);
     if (prior.length) {
       form.prior = prior;
       for (const file of prior) track(form, batch([file]), true);
@@ -297,8 +337,8 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
     }
   }
   function stage(event, form, verify, notify) {
-    if (!accepts(form?.kind) || !runtime.downloadAllAttachments) return;
-    if (!onlyFiles(event)) return;
+    if (!accepts(form?.kind)) return;
+    if (!isCardEvent(event) && (!runtime.downloadAllAttachments || !onlyFiles(event))) return;
     if (!event._alreadyRemembered && runtime.rememberEvent?.(deliveryKey(event), event.message_id)) return async () => {};
     // Reserve a position synchronously, even if downloads finish out of order.
     const part = track(form, Promise.resolve().then(async () => {
@@ -313,7 +353,7 @@ export function createSideMaterials(runtime, now, hasDraft = () => false) {
     };
   }
   return { accepts, acceptsCommand, observe, forget, reserve, hasFile, stage, bindInline, collect, checked, beforeSteer, beforeMessage, warnDemotion,
-    rows, problem, drop, dropAll, revision,
+    rows, problem, drop, dropAll, revision, references, checkReferences,
     selected: event => Boolean(event[reservation] || hasFile(event) || runtime.preparedGoalAttachments?.(event)),
     clear: () => candidates.clear() };
 }

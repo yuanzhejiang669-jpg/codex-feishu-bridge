@@ -232,6 +232,24 @@ test("H85-03 forwarded image tags preserve their display order without passing r
   assert.match(JSON.parse(prepared.content).text,/示例/);
 });
 
+test("H85-03 a picture preview with a richer lookup returns to its original queue position exactly once",async t=>{
+  const {runtime,calls}=setup(t);
+  const seen=new Set(), received=[];
+  const original={body:{elements:[{tag:"img",img_key:"img_a"}]}};
+  const fresh={text:"",body:{elements:[{tag:"markdown",content:"实际正文"},{tag:"img",img_key:"img_a"}]}};
+  const intake=createAttachmentIntake({...runtime,
+    rememberEvent:key=>{if(seen.has(key))return true;seen.add(key);return false;},
+    enrichEvent:async e=>({...e,content:JSON.stringify(fresh)}),
+    onTextFallback:e=>{assert.equal(e._alreadyRemembered,true);received.push(JSON.parse(e.content));}});
+  t.after(()=>intake.dispose());
+  const e=asEvent(JSON.stringify(original),"interactive");
+  assert.equal(intake.isAttachmentOnlyEvent(e),true);
+  await intake.ingestAttachmentEvent(e);
+  await intake.ingestAttachmentEvent(e);
+  assert.deepEqual(received,[fresh]);
+  assert.equal(calls.length,0);
+});
+
 test("H85-02 a conflicting lookup cannot change the sender, chat or message of an upload",async t=>{
   const {runtime,calls,messages}=setup(t);
   for (const mismatch of [{message_id:"om_wrong"},{chat_id:"oc_wrong"},{sender:{id:"ou_wrong"}}]) {

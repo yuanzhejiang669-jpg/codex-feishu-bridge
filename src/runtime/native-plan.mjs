@@ -78,7 +78,8 @@ export function planBinding(runtime, session, stamp, onFirstBind) {
 // Do not serialize this callback object, the draft or the cursor into chat.
 export async function runPlanTurn(runtime, event, session, request, cursor, bind) {
   const text = request.prompt;
-  const input = { ...event, message_type: "text", content: JSON.stringify({ text }), attachments: request.attachments };
+  const input = { ...event, message_type: "text", content: JSON.stringify({ text }), attachments: request.attachments,
+    cardReferences: request.cardReferences };
   const state = runtime.createRunState(session, input, text);
   const nativePlan = { ...request, action: "plan", cursor, bind };
   const update = () => {

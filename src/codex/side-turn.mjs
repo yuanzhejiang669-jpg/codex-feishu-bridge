@@ -9,7 +9,7 @@ import { recapInput } from "./recap.mjs";
 // Fork the persisted transcript without ever resuming the parent's writer.
 // A direct follow-up already owns the child thread and its notification queue.
 export async function askCodexSide(client, { provider, model, reasoning, serviceTier, cwd, kind, prompt, onSelection,
-  native = false, sourceId = "", inheritedPrompt, parentScope, sideInput, sideContext, webSearch, protocol, attachments = [], signal, onFallback, onInputStage, onAttachments,
+  native = false, sourceId = "", inheritedPrompt, parentScope, sideInput, sideContext, webSearch, protocol, attachments = [], cardReferences, signal, onFallback, onInputStage, onAttachments,
   inheritTools = false, sandbox, approvalPolicy, debugCards, onThread, disableMcp = false, turnTier, threadTier, onSearch, onReview, onProgress, onTool, onRecap, onRestriction, hasRecentText }) {
   rejectSidePlan(kind);
   const review = kind === "review";
@@ -89,7 +89,8 @@ export async function askCodexSide(client, { provider, model, reasoning, service
   if (readOnlyFallback || (effectiveSandbox === "danger-full-access" && actual === "readOnly")) onRestriction?.("Codex 本次只提供只读沙箱，未启用工作区写入。");
   const textInput = side && typeof sideInput === "string"
     ? sideInput : forked && inheritedPrompt ? inheritedPrompt : prompt;
-  if (attachments.length && !protocol?.inputItems) throw new Error("附件输入不可用");
+  const hasMaterials = attachments.length || cardReferences?.length;
+  if (hasMaterials && !protocol?.inputItems) throw new Error("附件输入不可用");
   signal?.throwIfAborted();
   const inputOptions = attachments.length ? await codexAudioOptions(client, started.model, attachments, started.thread.id) : {};
   signal?.throwIfAborted();
@@ -112,7 +113,7 @@ export async function askCodexSide(client, { provider, model, reasoning, service
     onReview?.(nativeReview);
   }
   if (!nativeReview) {
-    const input = attachments.length ? protocol.inputItems({ attachments }, textInput, { ...inputOptions, onAttachments })
+    const input = hasMaterials ? protocol.inputItems({ attachments, cardReferences }, textInput, { ...inputOptions, onAttachments })
       : [{ type: "text", text: textInput, text_elements: [] }];
     if (kind === "btw" && sideContext) input.push({ type: "text", text: sideContext, text_elements: [] });
     turn = await client.request("turn/start", {

@@ -1063,6 +1063,8 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
 
   if (event.cardPartial) {
     await sendText(chatId, "这张卡片只能转交部分可见内容。如需完整内容，请提供原文和原件。", "card-partial", messageId);
+  } else if (event.cardPage) {
+    await sendText(chatId, "这张卡片是第 " + event.cardPage + " 段。飞桥只接收你转发的部分，需要其他段时请一并转发。", "card-page", messageId);
   }
   const attachmentScope = bridgeRuntime.pendingAttachmentStore?.sessionForChat?.(chatId);
   const downloadedAttachments = event.cardReference
@@ -1374,6 +1376,9 @@ async function handleEvent(rawEvent, dispatchControl = {}) {
         messageId,
       );
       if (card && !finalCardFlushOk) await recallStuckCard("answer-fallback");
+    } else if (latestCardState?.cardOverflowPages?.length) {
+      deliveringReply = true;
+      await larkClient.sendReplyPages(chatId, latestCardState.cardOverflowPages, messageId);
     } else if (latestCardState?.cardOverflowText) {
       deliveringReply = true;
       await sendMarkdown(

@@ -8,7 +8,7 @@ async function upgrade({ messageId, card, state, formulaImageService, renderRunC
     if (card.closed || !result.stats?.rendered || result.stats.failed) return;
     const candidate = { ...state, blocks: result.blocks, formulaSources: result.sources, formulaRenderComplete: true };
     const view = renderRunCard(candidate);
-    if ((candidate.cardOverflowText || "") !== overflow) {
+    if (candidate.cardOverflowPages?.length || (candidate.cardOverflowText || "") !== overflow) {
       log("INFO", "keeping original formula text to preserve continuation", { messageId });
       return;
     }

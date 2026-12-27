@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { answerElement } from "../card-body.mjs";
+import { paginateReply } from "./reply-pages.mjs";
 import { projectAnswer, rerouteNotice } from "../../codex/event-view.mjs";
 import { completionLabel } from "../../runtime/native-outcome.mjs";
 import { redactSecrets } from "../../logging/secret-values.mjs";
@@ -592,7 +594,9 @@ export function createRunCardRenderer(deps = {}) {
     const blocks = state.event?.chat_type === "group"
       ? state.blocks.map(b => b.kind === "tool" ? { ...b, tool: { ...b.tool, statusOnly: true } } : b)
       : state.blocks;
-    elements.push(...renderRunBlocks(blocks, finalized, state.goalMode ? [] : liveStatusElements));
+    const reply = renderRunBlocks(blocks, finalized, state.goalMode ? [] : liveStatusElements);
+    elements.push(...reply.map((el, i) => finalized && ["markdown", "img"].includes(el.tag)
+      ? answerElement(el, i) : el));
     if (finalized && state.formulaSources?.length) {
       elements.push(formulaSourcePanel(state.formulaSources));
     }
@@ -616,6 +620,7 @@ export function createRunCardRenderer(deps = {}) {
 
     elements.push(...runCardButtonElements(state, CONFIG));
     state.cardOverflowText = "";
+    state.cardOverflowPages = [];
     return fitCardToByteBudget({
       schema: "2.0",
       config: {
@@ -629,6 +634,7 @@ export function createRunCardRenderer(deps = {}) {
       body: { elements },
     }, Number(CONFIG?.maxCardJsonBytes || 28_000), {
       captureOverflow: state.terminal === "done",
+      onPages: pages => { state.cardOverflowPages = pages; },
       onOverflow: (overflow) => { state.cardOverflowText = overflow; },
     });
   }
@@ -653,7 +659,7 @@ export function createRunCardRenderer(deps = {}) {
     };
   }
 
-  function fitCardToByteBudget(card, maxBytes = 28_000, { captureOverflow = false, onOverflow = null } = {}) {
+  function fitCardToByteBudget(card, maxBytes = 28_000, { captureOverflow = false, onOverflow = null, onPages } = {}) {
     const budget = Math.max(4096, Number(maxBytes || 28_000));
     if (Buffer.byteLength(JSON.stringify(card), "utf8") <= budget) return card;
 
@@ -681,6 +687,11 @@ export function createRunCardRenderer(deps = {}) {
       }
     }
 
+    if (captureOverflow && onPages && elements.some(el => el?.tag === "img")) {
+      const [first, ...rest] = paginateReply(card, budget);
+      onPages(rest);
+      return first;
+    }
     // Phase 3: trim body markdown elements in document order while capturing any overflow tail for continuation
     const overflowParts = [];
     const suffix = captureOverflow

@@ -1404,6 +1404,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         const fullUserText = pendingHandoff && /^\/[\w:-]+(?:\s|$)/u.test(baseUserText)
           ? [body, pendingHandoff.text].join('\n\n') : prependProviderHandoff(body, pendingHandoff);
         const promptInput = antigravityContent(fullUserText, event.attachments, { ...acpAttachmentOptions(client),
+              cardReferences: event.cardReferences,
               onAttachments: label => { if (state) state.attachmentDelivery = label; } });
         let triggerStall = null;
         const stallPromise = new Promise((resolve) => { triggerStall = resolve; });
@@ -1686,7 +1687,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
 
   async function askSide(session, { signal, prompt, kind, attachments = [], inheritedPrompt, onFallback, ownerEvent, onResult, onSearch, onProgress, onTool, onInputStage, onAttachments,
     continuation, onContinuation, selectedFiles = attachments, sideId, isCurrent, onApproval, onRestriction, onPartial, onRead, onSelection,
-    sideInput, sideContext, needsParentHistory = false, onQuestion }) {
+    sideInput, sideContext, cardReferences, needsParentHistory = false, onQuestion }) {
     rejectSidePlan(kind);
     const selected = settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
@@ -1852,7 +1853,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         const input = literal ? sideInput
           : (continuation || forkFrom) && inheritedPrompt ? inheritedPrompt : prompt;
         const content = antigravityContent(input, attachments,
-          { ...acpAttachmentOptions(client), onAttachments });
+          { ...acpAttachmentOptions(client), onAttachments, cardReferences });
         if (kind === 'btw' && sideContext) content.push({ type: 'text', text: sideContext });
         onInputStage?.('sending');
         onSelection?.(acpSelection(selected, client.runtime, false, config.debugCards));
@@ -2125,6 +2126,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         ]);
         await getInteractionFeatures()?.tasks?.beforeSteer?.(event, takenAttachments);
         const payload = antigravityContent(userContent, takenAttachments, {
+          cardReferences: event.cardReferences,
           ...acpAttachmentOptions(liveJob.client), onAttachments: label => { delivery = label; },
         });
         if (entry && isSteerEntryCancelled(liveJob, entry)) {

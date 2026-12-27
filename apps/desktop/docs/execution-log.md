@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Execution Log
 
+## 2026-12-27 · 0.10.100
+
+Reproduced missing card text, missing grouped images, stale controls and a second ordinary dispatch on a busy chat. The [forwarded card checks](release-0.10.100.md) cover six input routes and nine engine pairings. The three installed CLIs sent the selected answers, chart value and both pictures to the simulated provider. An unrelated turn after reconnection carried none of the side question's references. Device installation and real Feishu delivery require separate evidence.
+
 ## 2026-12-26 · 0.10.99
 
 The [0.10.98 workflow](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/actions/runs/51941811952) stopped before publication. A fixed-time assertion on a six-video batch failed on the first attempt. The unchanged engine passed on rerun, then both desktop jobs failed to resolve a root-only dependency in a test. Reproduced the module failure locally in a desktop-only checkout. The revised check now loads the staged writer and verifies its source and TOML dependency. See the [0.10.99 notes](release-0.10.99.md).

@@ -10,6 +10,25 @@ export const attachmentFingerprint = stat => [stat.dev, stat.ino, stat.size, sta
 export const isOwnerUpload = file => Boolean(file?.[upload]);
 const changed = () => Object.assign(new Error("附件已变化或不可读，本次未提交。请重新发送原件。"), { code: "SIDE_INPUT" });
 
+// Native text blocks carry only the selected card body and the correspondence
+// to this turn's files. Private message IDs and resource keys stay local.
+export function cardReferenceTexts(references, files) {
+  if (!references?.length) return [];
+  const positions = new Map();
+  for (const [i, file] of files.entries()) {
+    if (!file.fileKey) continue;
+    if (!positions.has(file.messageId)) positions.set(file.messageId, new Map());
+    positions.get(file.messageId).set(file.fileKey, i + 1);
+  }
+  return references.map(reference => {
+    if (!reference.isCurrent?.()) throw changed();
+    if (!reference.imageKeys.length) return reference.text;
+    const local = positions.get(reference.messageId);
+    return JSON.stringify({ ...JSON.parse(reference.text),
+      imageAttachments: reference.imageKeys.map(key => local?.get(key) ?? null) });
+  });
+}
+
 export function bindOwnerUpload(file, root) {
   if (!file?.path || !root || !file.messageId) throw changed();
   const target = path.resolve(file.path);

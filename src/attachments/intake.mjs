@@ -285,7 +285,7 @@ export function createAttachmentIntake(deps = {}) {
         }
         const msgType = messageTypeOf(event);
         const text = userTextFromContent(event.content, msgType);
-        if (text.trim() && !isAttachmentOnlyEvent(event, deps) && typeof forwardText === "function") {
+        if ((msgType === "interactive" || text.trim()) && !isAttachmentOnlyEvent(event, deps) && typeof forwardText === "function") {
           activeHandle?.finish?.();
           activeHandle = null;
           // Intake has already claimed this ID and looked up the message.

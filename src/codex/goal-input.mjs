@@ -11,9 +11,11 @@ export function rejectedFinishedTurn(error) {
 export async function setGoalWithFiles(run, patch, event, { validate, turnParams, steerParams, ensureLive, onAttachments }) {
   const { client, threadId, session } = run;
   const set = fields => client.request("thread/goal/set", { threadId, ...fields }, 60_000);
-  const opts = { ...await codexAudioOptions(client, run.model, event.attachments, threadId), onAttachments };
-  const files = await validate(event.attachments);
-  if (!files?.length) throw Object.assign(new Error("未找到目标附件，未提交。"), { code: "SIDE_INPUT" });
+  const opts = { ...await codexAudioOptions(client, run.model, event.attachments || [], threadId), onAttachments };
+  const files = await validate(event.attachments || []);
+  if (!files || (!files.length && !event.cardReferences?.length) || event.cardReferences?.some(item => !item.isCurrent?.())) {
+    throw Object.assign(new Error("目标资料不可用，未提交。"), { code: "SIDE_INPUT" });
+  }
   ensureLive();
   const paused = await set({ ...patch, status: "paused" });
   let stage = "preparing";
