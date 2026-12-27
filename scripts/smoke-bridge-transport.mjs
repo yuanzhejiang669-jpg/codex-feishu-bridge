@@ -11,10 +11,11 @@ import * as zlib from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { environment, fixtures, png, reply } from "./native-smoke-fixtures.mjs";
+import { SIDE_FORK_ACTION } from "../src/runtime/side-question.mjs";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const lark = fileURLToPath(new URL("./bridge-transport-fixture.mjs", import.meta.url));
 
-const cases = ["plain", "files", "forward", "path", "failed", "unknown", "diagnostic"];
+const cases = ["plain", "files", "forward", "side", "path", "failed", "unknown", "diagnostic"];
 const [engineFilter, caseFilter] = process.argv.slice(2);
 if (engineFilter) assert.ok(Object.hasOwn(fixtures, engineFilter));
 if (caseFilter) assert.ok(cases.includes(caseFilter));
@@ -36,6 +37,8 @@ for (const engine of engineFilter ? [engineFilter] : Object.keys(fixtures)) {
 
 async function exercise(sandbox, engine, botVar, bin, testCase) {
   const model = fixtures[engine];
+  const question = testCase === "side" || testCase === "forward";
+  const imageCounts = { files: [3, 1, 0], forward: [0, 2, 0], side: [0, 0, 1, 0] }[testCase] ?? [0, 0, 0];
   const state = path.join(sandbox, "state"), home = path.join(sandbox, "home"), cwd = path.join(sandbox, "work");
   const env = environment(home);
   for (const p of [state, cwd]) fs.mkdirSync(p, {recursive: true});
@@ -60,7 +63,7 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
     return data.slice(0, data.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map(s => JSON.parse(s));
   };
   const wire = [], prompts = new Map();
-  let lastPhase = "", extra = 0;
+  let lastPhase = "", extra = 0, heldMain;
   const server = createServer(async (req, res) => {
     try {
       const route = req.url.split("?")[0];
@@ -80,6 +83,11 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
         const item = JSON.stringify(part);
         const originalBlock = Array.isArray(part?.content) && part.content.some(block => block.text === current);
         wire.push({ at: t, phase: lastPhase, text: item.includes(JSON.stringify(current).slice(1, -1)),
+          ...(question && {
+            actions: history.split(SIDE_FORK_ACTION).length - 1,
+            actionBeforeQuestion: item.includes(SIDE_FORK_ACTION) && item.indexOf(SIDE_FORK_ACTION) < item.indexOf("CHECK_CASE_" + lastPhase),
+            sideAnswer: history.includes("OK_CASE_FIGURE"),
+          }),
           ...(testCase === "forward" && { references: ["VISIBLE_CARD_FIRST", "VISIBLE_CARD_SECOND", "VISIBLE_P99"]
             .map(marker => item.split(marker).length - 1), hidden: history.includes("PRIVATE_CARD_VALUE"),
             chartValue: /VISIBLE_P99.{0,80}310/.test(item) }),
@@ -87,6 +95,11 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
           images: item.split(png).length - 1, totalImages: history.split(png).length - 1,
           turns: [...prompts.keys()].filter(k => history.includes("CHECK_CASE_" + k)), bytes: buf.length });
       } else extra++;
+      if (main && testCase === "side" && lastPhase === "TWO") {
+        assert.ok(!heldMain);
+        heldMain = { res, finish: () => reply(res, route, model, "OK_CASE_TWO") };
+        return;
+      }
       if (main && testCase === "diagnostic") {
         const message = "OK_CASE_" + lastPhase;
         const diagnostic = "\n⚠ agent executor error: generating and executing: Error 401, Message: " + message
@@ -125,7 +138,7 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
     [botVar]: bin, CODEX_FEISHU_SANDBOX: "read-only", CODEX_FEISHU_APPROVAL_POLICY: "on-request",
     CODEX_FEISHU_MODEL: model, CODEX_FEISHU_CARD_MODE: ["plain", "diagnostic", "path"].includes(testCase) ? "0" : "1",
     CODEX_FEISHU_LARK_DATA_FILE_THRESHOLD: "0", SIMULATE_PUT_FAILURE: testCase,
-    CODEX_FEISHU_FEATURE_CARD_BUTTONS: testCase === "forward" ? "1" : "0",
+    CODEX_FEISHU_FEATURE_CARD_BUTTONS: question ? "1" : "0",
     CLAUDE_FEISHU_PROVIDER_ID: "fixture", CLAUDE_FEISHU_PROVIDER_CATALOG: data("claude.json", { providers: [provider] }),
     CLAUDE_FEISHU_BOT_CONFIG: data("claude-bot.json", { provider, claude: { permissionMode: "manual" } }),
     ANTIGRAVITY_BRIDGE_DATA_ROOT: sandbox, ANTIGRAVITY_CONFIG_DIR: env.GEMINI_CLI_HOME,
@@ -155,7 +168,8 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
     await waitFor(() => effects().find(x => x.kind === "start"), "start");
     for (const phase of ["ONE", "TWO", "THREE"]) {
       lastPhase = phase;
-      const text = "  CHECK_CASE_" + phase + " 测试 👋\n  原样发送 \\{}  ";
+      const text = testCase === "side" && phase === "TWO" ? "CHECK_CASE_TWO 把研究计划做成 HTML 文件。"
+        : "  CHECK_CASE_" + phase + " 测试 👋\n  原样发送 \\{}  ";
       prompts.set(phase, text);
       const inbox = path.join(state, "inbox.jsonl");
       const emit = (id, type, content) => {
@@ -180,13 +194,28 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
         emit("grid", "interactive", { card_id: "mixed-snapshot" });
       }
       emit(phase, "text", text);
+      if (testCase === "side" && phase === "TWO") {
+        // Hold a real provider connection open. The child must finish before
+        // the parent can return, and the next main turn must not see it.
+        await waitFor(() => heldMain, "active HTML task");
+        lastPhase = "FIGURE";
+        prompts.set(lastPhase, "  这是啥？\nCHECK_CASE_FIGURE  ");
+        emit("ask", "text", "/btw");
+        await waitFor(() => effects().slice(before).some(row => row.form), "side form");
+        emit("fileA", "image", { image_key: "img_v3_0218_A" });
+        emit(lastPhase, "text", prompts.get(lastPhase));
+        await waitFor(() => effects().slice(before).some(row => row.answer?.includes("OK_CASE_FIGURE")), "figure answer");
+        assert.ok(!heldMain.res.destroyed && !heldMain.res.writableEnded, "main task was interrupted");
+        lastPhase = phase;
+        heldMain.finish();
+      }
       if (testCase === "unknown") {
         const notice = await waitFor(() => effects().slice(before).find(row => row.ticket), "receipt " + phase);
         assert.equal(effects().slice(before).filter(row => row.command?.[1] === "POST" && row.answer?.length).length, 0);
         emit("fetch" + phase, "text", "/status result " + notice.ticket);
       }
       const done = await waitFor(() => effects().slice(before).find(row => row.answer?.includes("OK_CASE_" + phase)
-        && (["files","forward"].includes(testCase) || row.command[1] !== "PUT")), phase);
+        && (question || testCase === "files" || row.command[1] !== "PUT")), phase);
       const event = wire.find(x => x.phase === phase);
       timings.push({ phase, untilProvider: event?.at - enqueued, untilLark: done.at - enqueued });
       await delay(300);
@@ -204,7 +233,21 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
     assert.equal(calls.filter(x => x.kind === "start").length, 2);
     assert.deepEqual(wire.map(x => x.phase), [...prompts.keys()]);
     assert.ok(wire.every(x => x.text));
-    assert.deepEqual(wire.map(x => x.images), testCase === "files" ? [3, 1, 0] : testCase === "forward" ? [0, 2, 0] : [0, 0, 0]);
+    assert.deepEqual(wire.map(x => x.images), imageCounts);
+    if (question) {
+      const side = testCase === "side" ? "FIGURE" : "TWO";
+      for (const row of wire) {
+        assert.equal(row.actions, Number(row.phase === side));
+        assert.equal(row.actionBeforeQuestion, row.phase === side);
+        if (engine === "codex") assert.ok(row.originalBlock);
+      }
+      if (testCase === "side") {
+        assert.deepEqual(wire[2].turns, ["ONE", "TWO", "FIGURE"]);
+        assert.deepEqual(wire[3].turns, ["ONE", "TWO", "THREE"]);
+        assert.equal(wire[3].sideAnswer, false);
+        assert.equal(wire[3].totalImages, 0);
+      }
+    }
     if (testCase === "forward") {
       assert.deepEqual(wire.map(x => x.references), [[0,0,0],[1,1,1],[0,0,0]]);
       assert.ok(wire[1].chartValue && wire.every(x => !x.hidden));
@@ -212,7 +255,8 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
     }
     const originals = fs.readdirSync(cwd, { recursive: true, withFileTypes: true }).filter(x =>
       x.isFile() && x.parentPath.includes(".codex-feishu-attachments") && x.name.endsWith(".png"));
-    assert.equal(originals.length, testCase === "files" ? 4 : testCase === "forward" ? 2 : 0);
+    const expectedFiles = imageCounts.reduce((sum, count) => sum + count, 0);
+    assert.equal(originals.length, expectedFiles);
     for (const f of originals) assert.equal(fs.readFileSync(path.join(f.parentPath, f.name)).toString("base64"), png);
     const keys = calls.filter(x => x.kind === "download").map(x => x.key).sort();
     if (testCase === "path") {
@@ -222,14 +266,14 @@ async function exercise(sandbox, engine, botVar, bin, testCase) {
       assert.deepEqual(fs.readFileSync(path.join(cwd, names[0])), opaque);
       assert.ok(wire[0].hasPath && wire.every(item => !item.exposed));
       if (engine === "codex") assert.ok(wire.every(item => item.originalBlock));
-    } else assert.deepEqual(keys, (testCase === "files" ? ["A", "B", "C", "D"] : testCase === "forward" ? ["A","B"] : []).map(k => "img_v3_0218_" + k));
+    } else assert.deepEqual(keys, ["A", "B", "C", "D"].slice(0, expectedFiles).map(k => "img_v3_0218_" + k));
     const sent = calls.filter(x => x.command?.[1] === "POST" && x.answer?.length);
     const tickets = calls.filter(x => x.ticket);
     if (testCase === "failed" || testCase === "unknown") {
       for (const phase of prompts.keys()) assert.ok(calls.some(x => x.command?.[1] === "PUT" && x.answer.includes("OK_CASE_" + phase)));
     }
     assert.equal(tickets.length, testCase === "unknown" ? prompts.size : 0);
-    if (testCase === "forward") {
+    if (question) {
       for (const phase of prompts.keys()) assert.ok(calls.some(x => x.answer?.includes("OK_CASE_" + phase)));
     } else if (testCase === "files") {
       assert.equal(sent.length, 0);

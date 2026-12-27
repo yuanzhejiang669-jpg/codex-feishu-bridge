@@ -1,6 +1,7 @@
 import { recordNativeProgress, flushBackgroundResult } from '../runtime/native-progress.mjs';
 import { scheduleTimeout, cancelTimeout } from "../runtime/duration-timer.mjs";
 import { checkPlan, planError, rejectSidePlan, watchPlanAbort } from "../runtime/native-plan.mjs";
+import { sideForkAction } from "../runtime/side-question.mjs";
 import { claudeSelection } from "../runtime/native-selection.mjs";
 import { sessionListDate, resetThreadUsage } from '../sessions/session-status.mjs';
 import { selectionNote } from "../sessions/local-title.mjs";
@@ -1023,6 +1024,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
       const input = separate ? sideInput : (continuation || source) && inheritedPrompt ? inheritedPrompt : prompt;
       const content = nativeRecap ? [{ type: 'text', text: '/recap' }]
         : claudeContent(input, attachments, { toolFree: kind === 'btw', onAttachments, cardReferences });
+      if (kind === 'btw' && source && !continuation) content.unshift(sideForkAction());
       if (kind === 'btw' && sideContext) content.push({ type: 'text', text: sideContext });
       onProgress?.(continuation || source ? 'restoring' : 'connecting');
       onInputStage?.('sending');

@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import { claudeArguments } from "../src/claude/cli-client.mjs";
 import { AntigravityAcpClient } from "../src/antigravity/acp-client.mjs";
 import { askCodexSide } from "../src/codex/side-turn.mjs";
+import { taskHelp } from "../src/commands/task-context.mjs";
+import { parseCommand } from "../src/commands/parser.mjs";
+import { taskForm } from "../src/feishu/cards/task-controls.mjs";
+import { SIDE_FORK_ACTION, sideForkAction } from "../src/runtime/side-question.mjs";
 import { threadPolicies, threadScope, inheritFork, respectStricterReply } from "../src/codex/thread-policy.mjs";
 
 test("Claude independent questions never append a system prompt or preset permission mode", () => {
@@ -72,7 +76,31 @@ function setup(change = {}, errorCode) {
   return { client, ask, log, scope };
 }
 
-test("Codex forks using saved scope. Only the current literal user input is sent on each side turn", async () => {
+test("H101-01 the single fork action is visible in all three forms and help, with no model instructions", () => {
+  assert.equal(SIDE_FORK_ACTION, "【临时插问｜主会话仅供参考】");
+  assert.deepEqual(sideForkAction(), { type: "text", text: SIDE_FORK_ACTION + "\n" });
+  for (const engine of ["codex", "claude", "antigravity"]) {
+    assert.ok(taskHelp(engine).includes(SIDE_FORK_ACTION));
+    for (const kind of ["btw", "follow", "steer", "plan", "adjust", "answer", "goal"]) {
+      const card = JSON.stringify(taskForm(kind, "test", "", null, engine));
+      assert.equal(card.split(SIDE_FORK_ACTION).length - 1, ["btw", "follow"].includes(kind) ? 1 : 0);
+    }
+  }
+});
+
+test("H101-02 neither pasted action labels nor slash examples become a second command", () => {
+  const example = SIDE_FORK_ACTION + "\n/steer change the main task\n  ";
+  for (const engine of ["codex", "claude", "antigravity"]) {
+    assert.equal(parseCommand(example, { engine }), null);
+    for (const command of ["/btw", "/side", "/steer"]) {
+      const result = parseCommand(command + " " + example, { engine });
+      assert.equal(result.name, command);
+      assert.equal(result.rest, example);
+    }
+  }
+});
+
+test("H101-01 Codex forks using saved scope, labels a new fork once and preserves each literal input", async () => {
   const { ask, log } = setup();
   const one = "  新问题\n不要动代码 #2 \r\n \t";
   await ask(one);
@@ -83,8 +111,9 @@ test("Codex forks using saved scope. Only the current literal user input is sent
   }
   assert.equal(log[1][1].threadId, "side");
   assert.ok(!JSON.stringify(log[0][1]).includes("新问题"));
-  assert.equal(log[1][1].input[0].text, one);
-  assert.equal(log[2][1].input[0].text, "follow");
+  assert.deepEqual(log[1][1].input, [{ ...sideForkAction(), text_elements: [] },
+    { type: "text", text: one, text_elements: [] }]);
+  assert.deepEqual(log[2][1].input, [{ type: "text", text: "follow", text_elements: [] }]);
   assert.doesNotMatch(JSON.stringify(log), /instructions|compatibility|inject_items|delegate|仅作背景/i);
 });
 

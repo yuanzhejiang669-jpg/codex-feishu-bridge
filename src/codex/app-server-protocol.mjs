@@ -65,9 +65,9 @@ export function createAppServerProtocol({
         }
       }
     }
-    // 0.179.0 includes each original path in the image boundary sent to
+    // Both verified CLIs include each original path in the image boundary sent to
     // the provider. Keep paths for audio, demotions and unverified versions.
-    const nativePaths = options.version === "0.179.0" ? pictures : undefined;
+    const nativePaths = ["0.179.0", "0.180.0"].includes(options.version) ? pictures : undefined;
     // All app-server modes support multiple text inputs. Keep the original
     // text block byte-for-byte intact even when a path or failure is needed.
     const parts = textParts({ ...event, attachments: files }, userContent, modes, nativePaths);

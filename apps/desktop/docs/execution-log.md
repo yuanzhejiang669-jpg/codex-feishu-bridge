@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Execution Log
 
+## 2026-12-27 · 0.10.101
+
+Compared the old and new fork inputs using local providers. Each CLI sustained five pending side questions while the main request remained open. The [side question checks](release-0.10.101.md) distinguish the visible action, native transcript, actual file effects and model behavior. The old image check failed with Codex 0.180.0. The updated input comparison passed for ordinary turns, steering and plans. Real account and device verification are separate.
+
 ## 2026-12-27 · 0.10.100
 
 Reproduced missing card text, missing grouped images, stale controls and a second ordinary dispatch on a busy chat. The [forwarded card checks](release-0.10.100.md) cover six input routes and nine engine pairings. The three installed CLIs sent the selected answers, chart value and both pictures to the simulated provider. An unrelated turn after reconnection carried none of the side question's references. Device installation and real Feishu delivery require separate evidence.

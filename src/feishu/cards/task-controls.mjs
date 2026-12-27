@@ -3,6 +3,7 @@ import { answerElement } from "../card-body.mjs";
 import { markdown, noteMd, sliceSafeUtf16, wrapCodeBlock } from "./primitives.mjs";
 import { omittedChanges } from "../../commands/changes.mjs";
 import { acceptsMaterials } from "../../commands/side-materials.mjs";
+import { SIDE_FORK_ACTION } from "../../runtime/side-question.mjs";
 
 export const TASK_ACTIONS = new Set([
   "ask_steer", "ask_btw", "ask_plan", "ask_goal", "plan_edit", "plan_ok", "plan_cancel",
@@ -69,7 +70,7 @@ export function taskForm(kind, id, description = "", event = null, engine = "cod
       (engine === "antigravity" ? "独立插问可能单独请求授权。要让主任务执行，请用「追加要求」。" : "");
   return card(chatInput ? title + " · 等待输入" : title, [
     ...(description ? [{ tag: "div", text: plain(sliceSafeUtf16(description, 1800) + (description.length > 1800 ? "…（预览）" : "")) }] : []),
-    noteMd(question ? note + scope : note),
+    noteMd(question ? note + "从主会话新开分支时，问题原文前另列操作名" + SIDE_FORK_ACTION + "。" + scope : note),
     ...(chatInput ? [noteMd((kind === "answer"
       ? "可先发图片或文件并核对清单，再直接回答本次提问。\n"
       : (materials ? "先在底部聊天框转发卡片或单独发图片、文件，核对清单后再发要求。普通图文一起发会直接提交。下方小框只填文字。\n" : "") +

@@ -1,4 +1,5 @@
 import { rejectSidePlan } from "../runtime/native-plan.mjs";
+import { sideForkAction } from "../runtime/side-question.mjs";
 import { selectionReceipt } from "../runtime/native-selection.mjs";
 import { inheritFork, checkForkScope, respectStricterReply } from "./thread-policy.mjs";
 import { visibleAnswer, rerouteNotice } from "./event-view.mjs";
@@ -47,7 +48,8 @@ export async function askCodexSide(client, { provider, model, reasoning, service
   } : restricted;
   const scoped = side && sourceId ? parentScope : undefined;
   let started = research ? client.sideThread : null;
-  let forked = Boolean(started);
+  const continuing = Boolean(started);
+  let forked = continuing;
   if (recap) prompt = await recapInput(client, { sourceId, signal, prompt, inheritedPrompt, hasRecentText, onProgress, onRecap });
   if (research && sourceId && !started) {
     onProgress?.("restoring");
@@ -115,6 +117,7 @@ export async function askCodexSide(client, { provider, model, reasoning, service
   if (!nativeReview) {
     const input = hasMaterials ? protocol.inputItems({ attachments, cardReferences }, textInput, { ...inputOptions, onAttachments })
       : [{ type: "text", text: textInput, text_elements: [] }];
+    if (research && forked && !continuing) input.unshift({ ...sideForkAction(), text_elements: [] });
     if (kind === "btw" && sideContext) input.push({ type: "text", text: sideContext, text_elements: [] });
     turn = await client.request("turn/start", {
       threadId: started.thread.id, model: started.model, ...(reasoning && { effort: reasoning }),

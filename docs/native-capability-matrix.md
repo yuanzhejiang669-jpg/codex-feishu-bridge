@@ -1,6 +1,6 @@
 # 飞桥与原生引擎的能力对照
 
-本页以 0.10.100 为当前版本。2026-12-27 新增[转发回答核验](../apps/desktop/docs/release-0.10.100.md)，历史版本的实测数据保留原有日期。**2026-12-26 北京时间**在 Windows 复核从 0.10.96 修订的源码，使用 Codex CLI 0.179.0、Claude Code 2.1.355、Antigravity CLI 1.6.4。2026-12-23 至 25 日的 0.10.94 至 0.10.96 记录使用 agy 1.6.3。适用范围为已验证主人私聊。下述“实测”若无特别标记，指本机真实 CLI 连接本地模拟服务，身份、模型、上传和回复均为试验数据。云端未逐项验证。与旧发布说明冲突时按所用版本分别核对。
+本页以 0.10.101 为当前版本。2026-12-27 北京时间在 Windows 核对 Codex CLI 0.180.0、Claude Code 2.1.358、Antigravity CLI 1.6.4。见[主任务运行时插问](../apps/desktop/docs/release-0.10.101.md)和[转发回答核验](../apps/desktop/docs/release-0.10.100.md)。2026-12-26 的对照使用 Codex 0.179.0、Claude Code 2.1.355 和 agy 1.6.4，12 月 23 至 25 日的历史记录使用 agy 1.6.3。适用范围为已验证主人私聊。下述“实测”若无特别标记，指本机真实 CLI 连接本地模拟服务，身份、模型、上传和回复均为试验数据。云端未逐项验证。与旧发布说明冲突时按所用版本分别核对。
 
 **最高原则**是保留实际原生入口的能力与限制，完整传入用户正文，尊重用户设置和原生授权。桥只做接入、核验、路由、传输、展示和可靠交付。任何额外适配必须说明来源、风险、替代方案和复验方式。批准操作、数据保护、会话归属和单写者边界始终有效。
 
@@ -19,7 +19,7 @@
 
 以下索引适用于本页各表。`N` 为官方接口和本机版本，`R` 为真实 CLI 回环，`T` 为仓库静态或自动化测试，`P` 为飞书平台文档。未覆盖的模型、配置、文件变体、渠道和终端一律记为**未验证**。详见[可重复验证步骤](native-regression-guide.md)。
 
-- **N1**　[Codex App Server](https://developers.openai.com/codex/app-server/)、[同版输入定义](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)、[终端侧聊实现](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/app/side.rs)及本机导出的实验 schema。主入口为 `codex app-server --listen stdio://`。`exec --json` 是单独的兼容路径，不能假定它具有交互式审批或原位追加。
+- **N1**　[Codex App Server](https://developers.openai.com/codex/app-server/)、[同版输入定义](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs)、[终端侧聊实现](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/app/side.rs)及本机导出的实验 schema。主入口为 `codex app-server --listen stdio://`。`exec --json` 是单独的兼容路径，不能假定它具有交互式审批或原位追加。
 - **N2**　[Claude CLI 参数](https://code.claude.com/docs/en/cli-reference)、[终端插问](https://code.claude.com/docs/en/interactive-mode#side-questions-with-btw)、[控制请求](https://code.claude.com/docs/en/agent-sdk/user-input)和[权限](https://code.claude.com/docs/en/agent-sdk/permissions)。主入口为 `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`。CLI 帮助给出六种权限模式，未指定时不写该参数。
 - **N3**　[Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)、[终端插问](https://antigravity.google/docs/commands/btw/)、[MCP](https://antigravity.google/docs/mcp/)和 [ACP v1](https://agentclientprotocol.com/protocol/v1/prompt-turn)。主入口为 `agy acp --process-per-session`，配合选中账号的工作目录和配置目录。`session/new` 返回的模式和档位按实际渠道读取。
 - **R1**　[三 CLI 输入对照](../scripts/smoke-native-inputs.mjs)比较手工输入与实际构造器，二者共用协议客户端。此前 0.10.92 附加对照还使用裸标准输入输出、81 份合成材料、连续分支、原生取消、重试和配置探针。该历史基线与当前版本重测分开统计。
@@ -81,6 +81,8 @@
 | 回传与取回 | 卡片、分段和结果取回 | 同左，已配置时提供当前会话文件工具 | 同左，已配置时提供当前会话文件工具 | T2、P1。回传需要真实消息回执。`/status result`、`/btw result 请求码` 仅取回保存的结果，不启动原生任务 |
 
 ### 独立分支和工具
+
+0.10.101 的三个接入协议均使用分支能力。终端里的同名命令还有各自的处理。例如 [Codex 终端在分支创建后另设边界](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/app_server_session.rs#L1713-L1715)。从主会话新开插问分支时，飞桥单独传入用户选择的操作名 **【临时插问｜主会话仅供参考】**。有效分支续问不重复发送。原问题、原图、审批与工具权限分别保留。操作名只帮助模型区分任务，不能隔离共享文件或强制模型行为。详见[输入契约](native-input-contract.md)。
 
 1. **Codex** 终端侧聊会自行设置对话边界。飞桥使用协议分支，不自行调用 `thread/inject_items` 或写入 `baseInstructions`、`developerInstructions` 来限制主人的插问。核对来源、工作区和实际沙箱。原生只给出 `readOnly` 时沿用，不再次请求更宽权限。规划复用主运行器。被动分析使用独立入口。
 2. **Claude** 交互终端 `/btw` 明确无工具，流式入口实测回复此命令不可用。飞桥传 `--tools ""`、`--strict-mcp-config` 和空目录配置来保留该语义，不用 `--append-system-prompt` 或强制 `--permission-mode plan` 伪装插问。仅有路径的文件无法在这种插问中临时调工具读取。普通和追加不套用该限制。
@@ -161,7 +163,7 @@ Codex 0.179.0 的 `thread/fork` 提供 `lastTurnId` 和 `beforeTurnId`。对照�
 | 含 `#` 的路径、ZIP、RAR、7Z、二进制、NumPy 数据、无扩展名二进制和本批未知样本 | 路径 | 路径 | resource_link |
 
 - 飞桥只核对来源、文件身份、字节数、魔数、容器和有限的编码信息，不自动提取文档、识别图片、转录、转码、缩小、解压或拼接正文。上述编码变化出现在 CLI 内。没有通过动画帧完整性或渲染效果验收。
-- Codex 0.179.0 自行把图片原件地址置入原生图像边界，飞桥不再二次添加。未验证版本保留地址。`audio` 不等于 `localAudio`，当前按容器和模型能力发送。该版[音频实现](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/models.rs)的单段边界为 50 MiB。
+- Codex 0.179.0 和 0.180.0 自行把图片原件地址置入[原生图像边界](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/models.rs#L2109-L2118)，飞桥不再二次添加。未验证版本保留地址。按容器和模型能力选择 `audio`。这两个版本的[单段边界](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/models.rs#L1946)为 50 MiB，超出后保留原件地址。
 - Claude 原生内容块不携带可编辑文件地址，桥另给一次路径元数据。可展开的文本引用要放在图像之后。原生斜杠命令保留最后位置。CLI 设置关闭文件提及、引用容易歧义、编码未确认时改交原件路径。展开量由 CLI 决定。不能把 `@` 与文件正文划等号。
 - ACP 依据[实时声明](https://agentclientprotocol.com/protocol/v1/content)组装。1.6.3、1.6.4 回环的实测边界为单块解码后 20 MiB、合计 30 MiB。多一字节会拒绝该批。仅这两个已复核版本将不能容纳的块改为原件链接并列出，其他版本须复验。`resource_link` 实测到模型请求时是文件地址。不得称为“原件已由模型读取”。
 - 同版 ACP 的主模型请求中，内嵌图片和声音没有文件地址，文档或视频的资源 URI 也未保留。飞桥在 1.6.3 和 1.6.4 上为经核验的主人直传件补一个独立的 JSON 地址清单（`attachmentPaths`），不复制正文。首段命令保持原位，原生链接不再列入。81 件对照从 41 个可观察地址增至 81 个，主体媒体仍为 40 件。辅助请求可能只包含部分资料。其他版本及非主人输入不增加清单。

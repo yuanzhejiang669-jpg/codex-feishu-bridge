@@ -100,10 +100,15 @@ test("H87-01 lookup failure, repeated cursor, no eligible file and a native size
   assert.equal(calls, 2);
   assert.equal((await codexAudioOptions({request: async () => { throw Error("offline"); }}, "voice", [file])).audio, false);
   const large = { ...file, sizeBytes: 50 * 1024 * 1024 + 1 };
-  const input = protocol.inputItems({ attachments: [large] }, objective, { audio: true, version: "0.179.0" });
-  assert.equal(input.length, 2);
-  assert.equal(input[0].text, objective);
-  assert.ok(input[1].text.includes(file.path));
+  for (const version of ["0.179.0", "0.180.0"]) {
+    const input = protocol.inputItems({ attachments: [large] }, objective, { audio: true, version });
+    assert.equal(input.length, 2);
+    assert.equal(input[0].text, objective);
+    assert.ok(input[1].text.includes(file.path));
+    const exact = protocol.inputItems({ attachments: [{ ...file, sizeBytes: 50 * 1024 * 1024 }] },
+      objective, { audio: true, version });
+    assert.equal(exact.at(-1).type, "audio");
+  }
 });
 
 test("H87-01 plan, btw and goals use the selected model before publishing, including active goals", async t => {

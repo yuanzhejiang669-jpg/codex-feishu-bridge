@@ -48,6 +48,9 @@ async function probe(root, cwd, engine, direct, planning = false) {
       if (items.includes("CHECK_MAIN") && (engine !== "antigravity" || route.includes(model))) {
         result.mainRequests++;
         result.media.push(items.split(png).length - 1);
+        if (engine === "codex") {
+          (result.imagePaths ??= []).push([..."ABCD"].map(id => items.split("01-图 " + id + ".png").length - 1));
+        }
         result.tools.push(Boolean(body.tools?.length || items.includes('"additional_tools"')));
         if (items.includes("CHECK_STEER")) result.steer = true;
         if (planning) result.planMarker = /plan.mode|planning.mode|plan_mode/i.test(JSON.stringify(body));
@@ -99,7 +102,7 @@ async function probe(root, cwd, engine, direct, planning = false) {
     else assert.deepEqual(metadata, ["[附件信息]\n" + JSON.stringify(attachments.map(({ path }) => ({ path })))]);
     assert.ok(!allText.includes(texts[1 - index]));
     assert.doesNotMatch(allText, /不要调用工具|只读模式|You are a temporary|Never use tools/);
-    if (codex && client.nativeCliVersion === "0.179.0") assert.equal(allText, text);
+    if (codex) assert.equal(allText, text);
     return items;
   }
 
@@ -150,6 +153,7 @@ async function probe(root, cwd, engine, direct, planning = false) {
       if (!codex) assert.equal(result.reportedMode, "plan");
       assert.deepEqual(result.sent, [3]);
       assert.deepEqual(result.media, [3]);
+      if (codex) assert.deepEqual(result.imagePaths, [[1, 1, 1, 0]]);
       return result;
     }
     const done = main();
@@ -168,6 +172,7 @@ async function probe(root, cwd, engine, direct, planning = false) {
     assert.deepEqual(result.sent, [3, 1]);
     assert.equal(result.steer, true);
     assert.deepEqual(result.media, [3, 4]);
+    if (codex) assert.deepEqual(result.imagePaths, [[1, 1, 1, 0], [1, 1, 1, 1]]);
     assert.deepEqual(result.tools, [true, true]);
     return result;
   }

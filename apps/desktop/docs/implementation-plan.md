@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
+## 2026-12-27 · 0.10.101
+
+Compare the three CLI transports with a main request held open. Mark the first input of a new question fork with the visible action, preserve the literal request, and check the next main turn after reconnect. Exercise explicit file creation separately from context inheritance. Recheck native image paths and audio limits before updating the CLI baseline and bundled tools.
+
 ## 2026-12-27 · 0.10.100
 
 Keep forwarded answers and the new instruction together on the selected input. Preserve the original image sequence and visible chart values. Check all nine sender and receiver combinations in the staged engine. Verify Windows and Ubuntu packages against the tagged commit and confirm idle recovery on the authorized Windows device.

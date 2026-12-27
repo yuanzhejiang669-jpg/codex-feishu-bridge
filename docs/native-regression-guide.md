@@ -2,6 +2,15 @@
 
 适用于维护飞桥的开发者。最高原则见 [AGENTS.md](../AGENTS.md)。先固定版本和证据，再修改。本文与[逐层清单](audit-and-upgrade-checklist.md)配合使用。**运行中的版本与源码工作区分开验收。**
 
+## 主任务运行时的插问（0.10.101）
+
+逐引擎运行 `node scripts/smoke-bridge-transport.mjs codex side`，将 `codex` 换成 `claude`、`antigravity` 重测。使用下方的隔离环境和 CLI 路径。代码见[传输对照](../scripts/smoke-bridge-transport.mjs)及[输入断言](../test/native-side-boundary.test.mjs)。
+
+1. **H101-01**　先完成一轮，再发“把研究计划做成 HTML 文件”。保持第二个请求未返回。打开临时插问，发一张图并问“这是啥？”。在原生请求中逐字检查操作名和问题分块，在回环端确认前两轮标记、一次操作名、一次问题和一张图，顺序正确。先收插问答案，再允许主请求返回。断线重连后主会话里没有插问操作名、问题、图片和答案。
+2. **H101-02**　沿用同一分支问“右图呢？”，核对只交增量。换旧卡重开新分支时，核对历史问答、操作名和附件次数。缺少父记录时不发送继承标记。同步复验 H94 的五条并发、定向取消和 H96 的原生审批。把相同操作名当作普通正文发送，不得触发分支。
+3. **工具效果单列**　使用临时空目录，先用只返回文字的模拟服务核对无文件变化，再以明确请求“单独做一份 figure-02.html”触发合成写入。确认 Codex 和已授权的反重力写入指定文件，Claude 插问工具为空，原任务仍有响应。另用真实模型、独立授权的测试账号复测误执行率。回环只证明传输和工具效果。
+4. **CLI 更新**　对照 `check:native` 的握手、终端文档及同版源码。检查是否已有等价的原生插问入口。核对图片路径次数、音频上限两侧和未知版本的原件路径。不要把上次测量的版本当成运行时要求。
+
 ## 转发卡片回归（0.10.100）
 
 先运行 `node --test test/card-content.test.mjs test/forwarded-cards.test.mjs test/v01075-chat-controls.test.mjs test/v01085-mode-matrix.test.mjs`。再按下方隔离配置执行 `npm run smoke:bridge-transport`。单独复现时可用 `npm run smoke:bridge-transport -- codex forward`，另两款替换为 `claude` 或 `antigravity`。
@@ -39,11 +48,12 @@ npm run smoke:native-plans
 npm run smoke:bridge-transport
 ```
 
-[真实进程检查](../scripts/smoke-bridge-transport.mjs)创建临时配置、合成工作区、模拟飞书进程与本机 HTTP 服务，分别启动三个 CLI。每组包含三次输入、重复投递、断线与历史回放。可单跑 `npm run smoke:bridge-transport -- antigravity files`。只测一个引擎时只需设置对应路径。完成后清理该次临时目录。运行记录输出 JSON 行，退出码必须同时核对。
+[真实进程检查](../scripts/smoke-bridge-transport.mjs)创建临时配置、合成工作区、模拟飞书进程与本机 HTTP 服务，分别启动三个 CLI。每组至少三次输入，覆盖重复投递、断线与历史回放。可单跑 `npm run smoke:bridge-transport -- antigravity files`。只测一个引擎时只需设置对应路径。完成后清理该次临时目录。运行记录输出 JSON 行，退出码必须同时核对。
 
 | 用例 | 验证 |
 |---|---|
 | `plain` | 保留空白、换行与非 ASCII 文本。每个消息仅一次主请求 |
+| `side` | 第二个主请求仍在等待时插问图片。保留父记录，先收独立答案，核对原连接、主任务后续与图片归属 |
 | `files` | 三张图片、一张新图、纯文字。核对四个标识、四份原件、逐轮新增图片与同一会话内的累计图片 |
 | `forward`（0.10.100 新增） | 普通请求后打开插问，连续发纯文字和图文卡，再发新要求。模拟服务须看到两份正文、两张图片和绘图值，不能收到隐藏列或旧操作。重连后新输入不带上次插问资料。 |
 | `path` | 合成二进制文件、中文及空格路径。核对单次下载、原件字节、服务可观察位置与正文不含文件内容。Codex 另核对原话独立成块 |
@@ -75,7 +85,7 @@ npm run smoke:bridge-transport
 
 ## 一次本地检查
 
-在已安装项目依赖的隔离工作目录运行。需要 Node 支持原生测试、标准流和所测压缩格式。此次使用 Node 24.22.3。若 CLI 不在 PATH，可显式指定 `CODEX_CLI_BIN`、`CLAUDE_CLI_BIN` 和 `ANTIGRAVITY_CLI_BIN` 的单个可执行文件路径。不要把账号、令牌或启动参数拼入路径。
+在已安装项目依赖的隔离工作目录运行。需要 Node 支持原生测试、标准流和所测压缩格式。0.10.101 使用 Node 24.24.0。若 CLI 不在 PATH，可显式指定 `CODEX_CLI_BIN`、`CLAUDE_CLI_BIN` 和 `ANTIGRAVITY_CLI_BIN` 的单个可执行文件路径。不要把账号、令牌或启动参数拼入路径。
 
 ```powershell
 Get-Command codex, claude, agy, lark-cli -All

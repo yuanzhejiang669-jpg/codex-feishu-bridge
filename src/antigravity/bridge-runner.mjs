@@ -1,5 +1,6 @@
 import { recordNativeProgress, flushBackgroundResult } from '../runtime/native-progress.mjs';
 import { checkPlan, planError, rejectSidePlan, watchPlanAbort } from "../runtime/native-plan.mjs";
+import { sideForkAction } from "../runtime/side-question.mjs";
 import { scheduleTimeout, cancelTimeout } from "../runtime/duration-timer.mjs";
 import { acpSelection } from "../runtime/native-selection.mjs";
 import { sessionStatusLines, sessionListDate, resetThreadUsage } from '../sessions/session-status.mjs';
@@ -1854,6 +1855,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           : (continuation || forkFrom) && inheritedPrompt ? inheritedPrompt : prompt;
         const content = antigravityContent(input, attachments,
           { ...acpAttachmentOptions(client), onAttachments, cardReferences });
+        if (kind === 'btw' && forkFrom) content.unshift(sideForkAction());
         if (kind === 'btw' && sideContext) content.push({ type: 'text', text: sideContext });
         onInputStage?.('sending');
         onSelection?.(acpSelection(selected, client.runtime, false, config.debugCards));

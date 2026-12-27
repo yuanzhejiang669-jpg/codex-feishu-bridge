@@ -845,8 +845,10 @@ test("H76-05 Codex inherits the selected channel and tools only for the authoriz
     assert.equal(turn.threadId, "temporary");
     assert.equal(turn.effort, "high");
     assert.equal(turn.serviceTier, "priority");
-    assert.equal(turn.input[0].text, "question");
-    assert.equal(turn.input[1].path, local);
+    assert.equal(turn.input.length, 3);
+    assert.equal(turn.input[0].text, "【临时插问｜主会话仅供参考】\n");
+    assert.equal(turn.input[1].text, "question");
+    assert.equal(turn.input[2].path, local);
   }
 });
 
@@ -859,6 +861,7 @@ test("H76-05 missing Codex history is explicit, no model fallback, no resume or 
   assert.equal(client.calls[1][1].config.web_search, "disabled");
   assert.equal(client.calls[1][1].sandbox, "read-only");
   assert.equal(client.calls[2][1].input[0].text, "recent");
+  assert.equal(client.calls[2][1].input.length, 1);
   for (const flags of [{ repeat: true }, { wrongModel: true }]) {
     const invalid = mockCodex(flags);
     await assert.rejects(askCodexSide(invalid, codexRequest));

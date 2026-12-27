@@ -44,9 +44,9 @@ export function codexAudioEncoder(options) {
     if (options.audio !== true) return null;
     const type = candidate(file);
     if (!type) return null;
-    // rust-v0.179.0, protocol/src/models.rs MAX_PROMPT_AUDIO_INPUT_BYTES.
+    // rust-v0.179.0 and rust-v0.180.0, protocol/src/models.rs MAX_PROMPT_AUDIO_INPUT_BYTES.
     // A larger clip would be silently replaced with text in the user turn.
-    if (options.version === "0.179.0" && Number(file.sizeBytes) > 50 * 1024 * 1024) return null;
+    if (["0.179.0", "0.180.0"].includes(options.version) && Number(file.sizeBytes) > 50 * 1024 * 1024) return null;
     // An Ogg stream named .opus is rejected by localAudio. Use the detected
     // container MIME and the verified bytes, without changing the recording.
     return { type: "audio", url: "data:" + type + ";base64," + encode(file) };

@@ -1,5 +1,11 @@
 # 飞桥 FeiBridge Desktop
 
+## [0.10.101](docs/release-0.10.101.md) · Side questions during a running task
+
+When the main task is making a report, use a side question to discuss a figure. A new fork receives the visible side action separately from the question. Continue from its answer to stay on that branch. Codex and Antigravity retain the owner's existing grants. Tools can affect shared files. Claude side questions remain tool-free.
+
+Desktop bundles Node 24.24.0 and Lark CLI 1.0.102. The local comparison used separately installed Codex 0.180.0, Claude Code 2.1.358 and Antigravity 1.6.4.
+
 ## [0.10.100](docs/release-0.10.100.md) · Forwarded replies
 
 Open a task input, forward one or more replies from this Bot or another Bot, review the selected text and images, then submit your instruction. The receiver keeps its own model, permissions and session. The bundled engine handles delivery. No additional model, permission or tool setting is required.

@@ -44,6 +44,8 @@ that first turn succeeds. Changes to files in the shared workspace affect both.
 
 ## Claude side questions
 
+From 0.10.101, the first request forked from the parent carries the visible action `【临时插问｜主会话仅供参考】` in a separate text block. A live follow-up sends only the new input and selected additions. The operation label appears in the form and `/help`. It has no effect on tool authorization.
+
 **Native behavior.** [Claude Code’s `/btw`](https://code.claude.com/docs/en/interactive-mode#side-questions-with-btw) can use context already available to the conversation, including prior tool results. It cannot call tools, even when the main task has full access. Ask “Why did the last test fail?” if the output is already in context. To run the test again, use the main conversation.
 
 **Feishu integration.** The current `stream-json` interface does not expose the interactive terminal overlay. The [Claude runner](../src/claude/bridge-runner.mjs) starts a separate request with the selected model and provider. When a compatible native record is available, the [CLI client](../src/claude/cli-client.mjs) uses [`--resume <source> --fork-session --no-session-persistence`](https://code.claude.com/docs/en/cli-reference). When parent context is unavailable, the result explains the gap. Bridge does not copy stored main-chat text into a side question. It passes `--tools ""` and an empty, strict MCP configuration to preserve the tool boundary.

@@ -8,6 +8,12 @@
 
 [三引擎原生能力与限制对照表](docs/native-capability-matrix.md)列出 42 个命令在三种引擎上的路由、同名操作差异及验证范围。主人私聊按已授权的原生能力传递。飞书送达、CLI 接受、上游收到和模型理解分别核对。
 
+### [v0.10.101](apps/desktop/docs/release-0.10.101.md) · 主任务继续，插问另答
+
+主任务在做研究路线图 HTML，你只想弄懂论文里的图。点「临时插问」，发图问“这是啥？”。从主会话新开分支时，飞桥把 **【临时插问｜主会话仅供参考】** 和你的原话分成两个输入块，随图一次提交。旧版只传问题和图片，模型有时会顺着主任务再做一份 HTML。
+
+点「继续插问」问“右图呢？”，沿用有效分支时只交新增内容。要改主任务就用「补充要求」。Codex 和 Antigravity 仍可按原授权使用工具，明确要求另做文件时请指定不同文件名。两个对话可能操作同一目录。Claude 插问沿用无工具方式。
+
 ### v0.10.100 · 把另一个 Bot 的回答交给当前任务
 
 例如，想让 Codex 核对 Antigravity 卡片里的延迟数据，先点「补充要求」或「临时插问」，再从飞书聊天框转发原卡。核对清单里的「转发卡片正文」和图片，最后发送「按 200 毫秒上限复核这张图」。同一个 Bot 的回答也可以这样转发。转发本身不会替你提交这张输入卡。
@@ -16,7 +22,7 @@
 
 ### 日常使用
 
-可从 0.10.96 或 0.10.99 升级到 [v0.10.100](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases/tag/v0.10.100)。0.10.97 和 0.10.98 在自动测试阶段停止，都未发布安装包。0.10.99 包含 Windows 短路径附件校验、共享会话锁和计划收尾的修复。
+可从 0.10.100 等旧版升级到 [v0.10.101](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases/tag/v0.10.101)。桌面端内置 Node 24.24.0 和 Lark CLI 1.0.102。Codex、Claude Code、Antigravity 仍使用本机安装的 CLI，版本与权限见[能力对照表](docs/native-capability-matrix.md)。
 
 普通对话发“比较这三张截图”，运行中点「追加要求」补图 D，飞桥只交新增的一张。想单独聊另一件事，点「临时插问」。在最新回答点「继续插问」，有效分支只接收这次的文字与新附件。Claude 的同一条有效分支聊到第 22 轮也不会因轮数重新交图。CLI 仍会按自身规则管理和重放上下文。
 
@@ -30,7 +36,7 @@
 - **论文**　同一个有效 PDF 交给这三版 CLI，Codex 拿到原件地址，Claude 收到 PDF 文档块，反重力按 ACP 声明及原件大小使用资源块或链接。没有桥侧转录、OCR、抽帧或提炼。新格式、渠道和用户配置请核对[实际能力矩阵](docs/native-capability-matrix.md)。
 - **收不到结果**　若原生已返回而飞书未确认送达，先核对聊天。按提示用 `/status result` 或 `/btw result 请求码` 取回缓存，避免重新运行。重启、撤回、换会话、超过 30 分钟或已成功领取后可能无法取回。
 
-参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.100.md)。本机是否升级以运行中客户端和 Bot 回报为准。
+参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.101.md)。本机是否升级以运行中客户端和 Bot 回报为准。
 
 > 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
 >
@@ -278,6 +284,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.101 更新说明（插问上下文、工具与 CLI 兼容）](apps/desktop/docs/release-0.10.101.md)**
 - **[v0.10.100 更新说明（跨 Bot 转发、图文与输入归属）](apps/desktop/docs/release-0.10.100.md)**
 - **[v0.10.99 更新说明（原生输入、附件和结果恢复）](apps/desktop/docs/release-0.10.99.md)**
 - **[v0.10.96 更新说明（反重力工具授权与审批回执）](apps/desktop/docs/release-0.10.96.md)**

@@ -308,6 +308,8 @@ node --test test/interrupted-upgrade.test.mjs apps/desktop/test/restart-selectio
 
 ### L2.7 外部 CLI 升级兼容矩阵
 
+- [ ] **0.10.101 验证组合**　Codex 0.180.0、Claude Code 2.1.358、Antigravity 1.6.4，桌面内置 Lark CLI 1.0.102、Node 24.24.0。核实实际可执行文件和协议。按 [H101 对照步骤](native-regression-guide.md)复验三端插问，区分终端命令与所接协议。检查 Codex 普通、追加、计划及插问的图片地址不重复，音频超过该版本的 50 MiB 单段上限时保留路径。
+
 - [ ] **附件能力随版本复核。** 结合[三引擎对照表](native-capability-matrix.md#attachment-evidence)，以同一文件测试支持与不支持的模型、切换渠道和能力声明缺失。即使客户端报告完成，也要检查主请求中对应的内容块、样本标记与占位提示。只在隔离测试用合成样本验证字节，生产日志不得记录附件原文、媒体数据或凭据。
 - [ ] 按[接入边界](architecture.md#native-integration)**核对能力来源**，逐项区分原生接口、飞桥适配、飞桥本地操作和当前入口不支持的功能。用同一输入对照引擎和飞书，核查目标会话、附件、工具权限、取消与结果。若需回退，注明触发条件、行为差异和用户可见提示。
 - [ ] 用[Claude 临时插问](claude-command-parity.md#claude-side-questions)对照原生 `/btw`。先让主会话取得一段测试失败输出，再分别插问「上次测试为什么失败」和「请重新运行测试」。前者应能引用已有输出，后者应说明无法执行。两次插问都不得调用工具或写入主对话。
@@ -959,6 +961,11 @@ npm run check:native
 if ($LASTEXITCODE -ne 0) { throw 'Review the native interfaces.' }
 npm run smoke:native-inputs
 if ($LASTEXITCODE -ne 0) { throw 'Review the input comparison.' }
+npm run smoke:native-plans
+if ($LASTEXITCODE -ne 0) { throw 'Review native plan routing.' }
+# 按 native-regression-guide.md 为三种引擎设置独立的绝对路径。
+npm run smoke:bridge-transport
+if ($LASTEXITCODE -ne 0) { throw 'Review the process-level transport comparison.' }
 
 # 2) 仓库内置 Smoke 套件与环境诊断（涉及引擎/公式/外部 CLI 升级时必跑）
 npm run smoke:app-server
@@ -1302,6 +1309,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
 | H96-03 | P1 | 两条审批、并发工具返回、消息断线、答复重放和取消 | 待处理数量与每条回执对应。注明票据最长有效期。不得自动补批或把卡片成功当作消息送达 |
 
 A 类为 CLI 进程开关与 ACP 可用决策。D 类为主人明确选择。E 类包括身份、原生单次授权与旧授权范围。用原生参数保留能力，不能用提示词或自动批准代替。见[验证方法](native-regression-guide.md)。
+
+#### H101 临时插问与主任务归属
+
+| 编号 | 级别 | 场景 | 验收标准 |
+| --- | --- | --- | --- |
+| H101-01 | P0 | 主任务制作 HTML，发图插问“这是啥？”，随后断线重连 | 三端先完成插问，主连接保持。新分支保留父记录，首轮单列一次可见操作名及原话。主任务后续没有插问图文和回答 |
+| H101-02 | P0 | 继续插问、旧卡重开、无历史、明确另做文件、取消指定分支、普通正文含同名操作 | 只在新派生时发送操作名。无隐藏指令、无自动审批。有效续问只交增量。按实际授权分别检查工具、文件、原线程与兄弟分支 |
+
+来源 A 为各 CLI 和协议的分支及工具能力，D 为用户选择的操作，E 为身份与授权，H 为各层证据不足时保留待查。操作名用于区分当前请求和历史，不增加授权、限制或模型调用。若接入协议提供完整插问模式，按[同版对照](native-regression-guide.md)复验后优先使用。
 
 #### 0.10.99 补充回归（2026-12-26）
 

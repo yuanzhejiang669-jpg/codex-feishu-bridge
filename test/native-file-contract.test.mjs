@@ -92,11 +92,11 @@ test("a large owner upload survives unchanged; empty and partial downloads never
     assert.equal(e.attachmentFailures.length, 1);
   }
 });
-test("0.179 localImage supplies the path once and preserves original positions of path-only files", async t => {
+for (const version of ["0.179.0", "0.180.0"]) test(version + " localImage supplies the path once and preserves original positions of path-only files", async t => {
   const { add, protocol } = fixture(t);
   const first = add("first.png", image, "om_origin_1", "image");
   const other = add("second.pdf", pdf("", "DO_NOT_EXTRACT"), "om_origin_2");
-  const client = { nativeCliVersion: "0.179.0", request: () => assert.fail("image-only catalog lookup") };
+  const client = { nativeCliVersion: version, request: () => assert.fail("image-only catalog lookup") };
   for (const files of [[first], [first, other]]) {
     const opts = await codexAudioOptions(client, "example", files);
     for (const items of [protocol.inputItems({ attachments: files }, raw, opts),
@@ -111,7 +111,7 @@ test("0.179 localImage supplies the path once and preserves original positions o
       }
     }
   }
-  assert.deepEqual(protocol.inputItems({ attachments: [first] }, "", { version: "0.179.0" }),
+  assert.deepEqual(protocol.inputItems({ attachments: [first] }, "", { version }),
     [{ type: "localImage", path: first.path }]);
   const unknown = protocol.inputItems({ attachments: [first] }, raw, {});
   assert.equal(unknown[0].text, raw);
