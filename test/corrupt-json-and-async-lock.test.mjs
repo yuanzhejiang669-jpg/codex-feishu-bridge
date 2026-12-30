@@ -233,3 +233,92 @@ for (const asyncLock of [false, true]) {
     assert.equal(fs.existsSync(lock), false);
   });
 }
+
+for (const asyncLock of [false, true]) {
+  test("H103-01 stale catalog recovery " + (asyncLock ? "async" : "sync") + " isolates the retired directory before retrying cleanup", async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-retire-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const lock = path.join(dir, ".catalog.lock");
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: 99999999, token: "old" }));
+    const api = asyncLock ? fs.promises : fs;
+    const rename = asyncLock ? "rename" : "renameSync";
+    const remove = asyncLock ? "rm" : "rmSync";
+    const move = api[rename].bind(api), rm = api[remove].bind(api);
+    let attempts = 0, retired, cleaned = false;
+    t.mock.method(api, rename, (src, dest) => {
+      if (src === lock) {
+        if (++attempts === 1) throw Object.assign(new Error("busy"), { code: "EPERM" });
+        retired = dest;
+      }
+      return move(src, dest);
+    });
+    t.mock.method(api, remove, (file, options) => {
+      if (file === lock && !cleaned) throw Object.assign(new Error("shared path in use"), { code: "EPERM" });
+      if (file === retired) {
+        assert.notEqual(file, lock);
+        assert.equal(path.dirname(file), dir);
+        assert.ok(options.maxRetries > 0);
+        cleaned = true;
+      }
+      return rm(file, options);
+    });
+    const acquire = asyncLock ? nativeLock.lockDirectoryAsync : nativeLock.lockDirectory;
+    const release = await acquire(lock, { bot: "new" }, 1500);
+    assert.equal(attempts, 2);
+    assert.ok(cleaned);
+    assert.deepEqual(fs.readdirSync(dir), [".catalog.lock"]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(lock, "owner.json"))).bot, "new");
+    release();
+    assert.deepEqual(fs.readdirSync(dir), []);
+  });
+
+  test("H103-02 recovery " + (asyncLock ? "async" : "sync") + " reports persistent failures and preserves the source", async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-retire-denied-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const lock = path.join(dir, ".catalog.lock");
+    const file = path.join(lock, "owner.json");
+    fs.mkdirSync(lock);
+    const original = JSON.stringify({ pid: 99999999, token: "original" });
+    fs.writeFileSync(file, original);
+    const api = asyncLock ? fs.promises : fs;
+    const name = asyncLock ? "rename" : "renameSync";
+    const move = api[name].bind(api);
+    let code = "EACCES";
+    t.mock.method(api, name, (src, dest) => {
+      if (src !== lock) return move(src, dest);
+      throw Object.assign(new Error("simulated move failure"), { code });
+    });
+    const acquire = asyncLock ? nativeLock.lockDirectoryAsync : nativeLock.lockDirectory;
+    await assert.rejects(async () => acquire(lock, { bot: "waiting" }, 55), { code });
+    code = "ENOSPC";
+    await assert.rejects(async () => acquire(lock, { bot: "waiting" }, 0), { code });
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    assert.deepEqual(fs.readdirSync(dir), [".catalog.lock"]);
+  });
+
+  test("H103-02 recovery " + (asyncLock ? "async" : "sync") + " rechecks a new owner after contention", async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfb-lock-owner-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const lock = path.join(dir, ".catalog.lock");
+    const file = path.join(lock, "owner.json");
+    fs.mkdirSync(lock);
+    fs.writeFileSync(file, JSON.stringify({ pid: 99999999, token: "old" }));
+    const replacement = { pid: process.pid, token: "new", bot: "live" };
+    const api = asyncLock ? fs.promises : fs;
+    const name = asyncLock ? "rename" : "renameSync";
+    const move = api[name].bind(api);
+    let calls = 0;
+    t.mock.method(api, name, (src, dest) => {
+      if (src !== lock) return move(src, dest);
+      calls++;
+      fs.writeFileSync(file, JSON.stringify(replacement));
+      throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    });
+    const acquire = asyncLock ? nativeLock.lockDirectoryAsync : nativeLock.lockDirectory;
+    await assert.rejects(async () => acquire(lock, { bot: "waiting" }, 150), /共享会话正在 live/);
+    assert.equal(calls, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), replacement);
+    assert.deepEqual(fs.readdirSync(dir), [".catalog.lock"]);
+  });
+}

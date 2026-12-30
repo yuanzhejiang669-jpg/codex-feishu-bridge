@@ -107,7 +107,19 @@ function lockDirectory(directory, owner, waitMs = 0) {
           const latest = read(path.join(directory, 'owner.json'), null);
           const unchanged = previous ? latest?.token === previous.token && latest?.pid === previous.pid
             : !latest && age() > 5_000;
-          if (unchanged && (!latest || !alive(latest.pid))) fs.rmSync(directory, { recursive: true, force: true });
+          if (unchanged && (!latest || !alive(latest.pid))) {
+            // A second reclaimer can still have the dead owner's files open.
+            // Move once under the marker. Never retry rm on a reusable lock path.
+            const retired = marker + '.retired';
+            try { fs.renameSync(directory, retired); }
+            catch (moveError) {
+              if (moveError.code === 'ENOENT') continue;
+              if (!retryContention(moveError, deadline)) throw moveError;
+              Atomics.wait(sleepBuffer, 0, 0, 20);
+              continue; // Drop the marker and verify the owner from scratch.
+            }
+            fs.rmSync(retired, { recursive: true, force: true, maxRetries: 4, retryDelay: 20 });
+          }
         } finally { fs.unlinkSync(marker); }
         continue;
       }
@@ -187,7 +199,15 @@ async function lockDirectoryAsync(directory, owner, waitMs = 2000) {
             ? latest?.token === previous.token && latest?.pid === previous.pid
             : !latest && (await age()) > 5_000;
           if (unchanged && (!latest || !alive(latest.pid))) {
-            await fsp.rm(directory, { recursive: true, force: true });
+            const retired = marker + '.retired';
+            try { await fsp.rename(directory, retired); }
+            catch (moveError) {
+              if (moveError.code === 'ENOENT') continue;
+              if (!retryContention(moveError, deadline)) throw moveError;
+              await delay(20);
+              continue;
+            }
+            await fsp.rm(retired, { recursive: true, force: true, maxRetries: 4, retryDelay: 20 });
           }
         } finally {
           try { await fsp.unlink(marker); } catch {}

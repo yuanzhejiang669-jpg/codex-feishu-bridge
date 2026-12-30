@@ -4,7 +4,7 @@
 
 <a name="execution-settings"></a>
 
-## 执行权限与升级恢复（0.10.102）
+## 执行权限与升级恢复（0.10.103）
 
 固定实际二进制和版本，使用隔离 Home、临时工作区及回环服务。保存同一条原始输入作新建和恢复对照。协议能返回的字段属于 A，用户显式授权属于 D，身份隔离和保护属于 E，无法核验的真实上游行为属于 H。
 
@@ -96,7 +96,7 @@ npm run smoke:bridge-transport
 
 ## 一次本地检查
 
-在已安装项目依赖的隔离工作目录运行。需要 Node 支持原生测试、标准流和所测压缩格式。0.10.102 使用 Node 24.24.0。若 CLI 不在 PATH，可显式指定 `CODEX_CLI_BIN`、`CLAUDE_CLI_BIN` 和 `ANTIGRAVITY_CLI_BIN` 的单个可执行文件路径。不要把账号、令牌或启动参数拼入路径。
+在已安装项目依赖的隔离工作目录运行。需要 Node 支持原生测试、标准流和所测压缩格式。0.10.103 使用 Node 24.24.0。若 CLI 不在 PATH，可显式指定 `CODEX_CLI_BIN`、`CLAUDE_CLI_BIN` 和 `ANTIGRAVITY_CLI_BIN` 的单个可执行文件路径。不要把账号、令牌或启动参数拼入路径。
 
 ```powershell
 Get-Command codex, claude, agy, lark-cli -All

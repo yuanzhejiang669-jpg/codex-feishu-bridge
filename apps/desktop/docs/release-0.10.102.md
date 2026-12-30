@@ -1,6 +1,6 @@
 # 飞桥 FeiBridge 0.10.102 · 保留并核对 Bot 执行权限
 
-2026-12-30，Windows 和 Ubuntu。下载与校验值见 [v0.10.102 发布页](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases/tag/v0.10.102)。请在任务空闲后安装。
+2026-12-30 的候选版在 Windows 并发测试中发现共享会话旧锁清理冲突，未发布稳定安装包。完整改动和修复见 [0.10.103](release-0.10.103.md)。
 
 ## 已有 Bot 怎么设置
 
