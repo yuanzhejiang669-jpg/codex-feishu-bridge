@@ -3012,14 +3012,10 @@ git commit -m "v0.10.44: add /cron scheduled tasks, run-card buttons, doc-commen
    - 运行 `git tag v0.10.44`，再运行 `git push origin v0.10.44`。
    - 推送标签会触发 `.github/workflows/release-desktop.yml`。它会校验标签与 `apps/desktop/package.json` 版本一致、跑桌面端测试、构建 Windows 和 Ubuntu 安装包，然后发布正式 Release。
    - 用 `gh run list --workflow release-desktop.yml --limit 1` 和 `gh release view v0.10.44` 确认成功，资产齐全。
-3. 旧 Windows 设备（仓库 `C:\Users\12644\Documents\Codex\tools\codex-feishu-bridge`）：
-   - 只做快进更新（`git pull --ff-only`），保留它本地无关的未提交改动。
-   - 跑 `npm run check`。
-   - 只重启空闲的脚本管理 Bot。
-   - 访问方式沿用以往发布记录，参考 `docs/card-update-hardening-execution.md`。
+3. 核对本机源码提交和 GitHub `origin/main` 一致，保留无关本地改动。其他设备仅在本次用户明确指定时纳入。
 4. 当前设备：只重启空闲、且受影响的脚本管理 Bot。
 5. 通过已验证的 Release 升级已安装的桌面客户端，保留客户端和 Bot 数据。升级后核对客户端版本，以及受管 Bot 能否恢复。
-6. 核对以下 5 处是否都指向同一个提交或版本：当前源码、`origin/main`、旧设备源码、GitHub Release、已安装客户端。
+6. 核对正式版标签、包内引擎提交与本机客户端安装版本。后续纯文档提交另行核对。
 
 重启或安装更新之前，必须先查看每个 Bot 的 `state/active-runs.json`，看它的 `runs` 是否为空。
 
@@ -3294,10 +3290,10 @@ git commit -m "v0.10.44: add /cron scheduled tasks, run-card buttons, doc-commen
 - [ ] E4 提交哈希：
 - [ ] E5-1 已推送 origin/main
 - [ ] E5-2 GitHub Release v0.10.44 已发布，资产已核对
-- [ ] E5-3 旧设备已快进到：            ；npm run check：            ；已重启的空闲 Bot：
+- [ ] E5-3 本机源码与 `origin/main` 已对齐，保留无关改动
 - [ ] E5-4 当前设备已重启的空闲 Bot：            ；被跳过的活动 Bot：
 - [ ] E5-5 已安装客户端版本：
-- [ ] E5-6 当前源码 / origin/main / 旧设备 / Release / 客户端 是否一致：
+- [ ] E5-6 已核对 GitHub Release 与本机安装版本
 
 ## 步骤 F / G：功能开启与真机验收
 

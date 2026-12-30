@@ -33,10 +33,10 @@
    - 普通命令入口与旁路命令入口出现行为漂移；
    - 下载或 turn 生命周期竞争导致附件静默丢失；
    - 快速连续 steer 导致顺序错乱或重复附件。
-5. 发布后核对当前设备、旧 Windows、GitHub Release 和 Bot 在线状态。
+5. 发布后核对本机源码与 `origin/main`、GitHub Release、当前设备上的客户端及 Bot 在线状态。
 
 ## 发布边界
 
 - 只重启 `active-runs.json` 中无活动 run 的 Bot。
 - 当前承载发布会话的 Bot 不被中断，使用已有空闲后延迟升级机制。
-- 旧设备只允许快进更新，并保留其无关未提交改动。
+- 按[项目规则](../AGENTS.md#release-and-device-synchronization)核对本次范围，保留无关的本地改动。

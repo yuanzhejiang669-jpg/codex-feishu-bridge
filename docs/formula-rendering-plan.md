@@ -37,4 +37,4 @@ Bridge 只分析明确的 LaTeX 定界符：`$...$`、`\(...\)`、`$$...$$` 和 
 - 复杂行内公式段落和块级公式均可生成清晰 PNG。
 - 飞书图片上传使用 stdin JSON 和相对文件参数。
 - 完整测试、真实浏览器烟雾测试、桌面打包和已安装客户端验证通过。
-- 当前 Windows、旧 Windows、`origin/main`、GitHub Release 和已安装客户端版本一致。
+- 本机源码与 `origin/main` 一致，按[项目规则](../AGENTS.md#release-and-device-synchronization)核对 GitHub Release 和当前设备的安装版本。

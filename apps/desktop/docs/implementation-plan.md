@@ -1,5 +1,9 @@
 # Codex Feishu Bridge Desktop Implementation Plan
 
+## Deployment scope for new work
+
+Use the [current release process](release-process.md#deployment-scope) for all new updates. Earlier multi-device entries below describe the scope of their dated releases. The default scope today is the current device and the GitHub remote.
+
 ## 2026-12-27 · 0.10.101
 
 Compare the three CLI transports with a main request held open. Mark the first input of a new question fork with the visible action, preserve the literal request, and check the next main turn after reconnect. Exercise explicit file creation separately from context inheritance. Recheck native image paths and audio limits before updating the CLI baseline and bundled tools.

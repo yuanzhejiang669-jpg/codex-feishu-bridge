@@ -64,14 +64,13 @@
 4. 普通消息日志显示卡片创建不再阻塞 Codex 启动。
 5. 陈旧事件被记录为跳过，不产生用户回复。
 6. 当前 Windows 客户端升级后版本、Engine 提交和 Bot 恢复正常。
-7. 旧 Windows 设备源码快进、测试通过、空闲 Bot 重启并健康。
-8. 源码提交、`origin/main`、GitHub Release、新旧设备和已安装客户端版本一致。
+7. 本机源码与 `origin/main` 一致，按[项目规则](../AGENTS.md#release-and-device-synchronization)核对 GitHub Release 和当前设备的安装版本。
 
 ## 风险控制
 
 - 不让两个活动任务共享同一个 stdio app-server 客户端。
 - 不重启存在 `active-runs.json` 活动条目的 Bot。
-- 不覆盖旧设备未提交的本地改动。
+- 保留与本次升级无关的未提交改动。
 - 发布前保留冷启动与 Markdown 兜底路径。
 - 发现功能回归时优先关闭热复用，而不是牺牲现有功能。
 

@@ -1,5 +1,9 @@
 # Desktop Release Process
 
+## Deployment scope
+
+Follow the [project release rules](../../../AGENTS.md#release-and-device-synchronization). A routine update covers this device and the GitHub remote. Publish and install a verified build when the desktop or packaged engine changes. For a documentation-only update, verify the documents and synchronize the checkout with `origin/main`. Leave the released build, running Bots and other devices untouched. Access another computer only if the user explicitly requests it for this rollout.
+
 ## Engine checks before packaging
 
 The desktop release workflow runs a separate Windows engine regression job. It installs the Python MCP package needed by both router suites, installs the locked root dependencies and runs `npm run check`. Keep the Python version and MCP pin aligned with the clean Windows test environment. The CLI protocol check runs when all three CLIs are present. Missing binaries leave an explicit warning. Complete [the native transport checks](../../../docs/native-regression-guide.md) on a workstation with the target binaries and record the evidence before release. Verify the staged engine and package dependencies separately. A local unpacked build proves neither installation nor publication.
@@ -53,8 +57,8 @@ Count a manual Bot in the recovery roster if it was running before the update. A
 - Script-managed and legacy Bots remain read-only and are never stopped by the desktop updater.
 - Persistent Bot, Provider, workspace, Profile, and runtime data is outside the program directory and is preserved by NSIS upgrades.
 - macOS persistent data is stored under `~/Library/Application Support/CodexFeishuBridgeDesktop`, outside the `.app` bundle, and is preserved during SSH-managed updates.
-- Script-managed Bot restarts on either device are limited to Bots whose current `active-runs.json` contains no non-null run entries.
-- An unrelated dirty file on the old device must be preserved. A fast-forward pull is allowed only when Git confirms it will not overwrite that file.
+- On the current device, restart only affected script-managed Bots whose current `active-runs.json` contains no non-null run entries.
+- Preserve unrelated local changes in every authorized checkout. Use a fast-forward only when Git can keep those changes intact.
 
 ## Signing
 

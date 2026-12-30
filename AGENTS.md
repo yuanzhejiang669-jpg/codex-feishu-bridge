@@ -47,14 +47,13 @@ Whenever the user asks to inspect/audit this client for bugs, check stability, o
 
 ## Release And Device Synchronization
 
-A user-requested Bridge or desktop-client update is not complete after local code and tests alone. Unless the user explicitly limits the scope, complete and verify every affected target before reporting success:
+By default a Bridge update covers the **current device and the GitHub remote**. “本地和远程同步” means synchronizing the local checkout with `origin/main` and publishing a release when needed. Only operate another device when the user explicitly includes it in this request. Never probe, connect to, update, restart, wait for or request access to an old computer as a routine release step. Past deployment logs do not expand the current scope.
 
-1. Commit and push the tested source to `origin/main`.
-2. If desktop code or packaged engine content changed, publish the matching stable GitHub Release and verify its assets.
-3. Fast-forward the old Windows device repository without overwriting unrelated local changes, run its checks, and restart only idle script-managed Bots that need the new code.
-4. Restart only idle affected script-managed Bots on the current Windows device; never interrupt an active run.
-5. Upgrade the installed desktop client through the verified Release, preserving persistent client/Bot data, and verify its version and managed-Bot recovery.
-6. Confirm current source, `origin/main`, old-device source, GitHub Release, and installed client agree on the intended version or commit.
+1. Preserve unrelated changes. Commit the tested changes, push to `origin/main` and verify the local and remote commits.
+2. For documentation-only changes, verify the documents and finish after source synchronization. No tag, installer, Bot restart or device check is needed.
+3. When desktop code or packaged engine content changes, publish the matching stable GitHub Release and verify its assets.
+4. On the current device, restart only affected idle script-managed Bots. Upgrade the installed desktop client through the verified Release, preserve persistent data and verify managed-Bot recovery.
+5. Compare the release tag, shipped engine and installed version with the tested build. Verify any subsequent documentation-only commits separately from the build.
 
 Before any restart or update installation, inspect `active-runs.json` by its `runs` entries. If the current conversation Bot is active, skip it and arrange one idle restart after the turn instead of killing it.
 
