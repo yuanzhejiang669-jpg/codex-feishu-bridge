@@ -22,8 +22,10 @@ function executionStatus(bot, runtime, owner, pid, online) {
   const reported = typeof mode === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(mode) ? mode : "";
   if (engine === "antigravity" && typeof runtime.skipPermissionsArg === "boolean" &&
       (bot.antigravity?.permissionMode === "always-proceed" || runtime.skipPermissionsArg)) {
+    const expected = bot.antigravity?.permissionMode === "always-proceed" && (!planning ||
+      (bot.antigravity?.fullAccessScope === "owner-dialogs" && bot.antigravity?.ownerPlanExecution === true));
     return { ...base, verified: false,
-      mismatch: !planning && runtime.skipPermissionsArg !== (bot.antigravity?.permissionMode === "always-proceed"),
+      mismatch: runtime.skipPermissionsArg !== expected,
       text: (runtime.skipPermissionsArg ? "已带完全执行参数" : "未带完全执行参数") + " · 原生权限未确认" };
   }
   const configured = bot[engine]?.permissionMode;

@@ -60,7 +60,11 @@ async function updateManagedBotConfig(input = {}, options = {}) {
       if (mode && !antigravityConfig.NATIVE_MODES.has(mode)) {
         throw new Error(`Antigravity 权限模式无效：${mode}`);
       }
-      next.antigravity = antigravityConfig.withPermissionMode(next.antigravity, mode);
+      if (Object.hasOwn(input, "ownerPlanExecution") && (mode !== "always-proceed" || typeof input.ownerPlanExecution !== "boolean")) {
+        throw new Error("请在完全执行模式下明确选择是否授权本人规划");
+      }
+      next.antigravity = antigravityConfig.withPermissionMode(next.antigravity, mode, undefined,
+        Object.hasOwn(input, "ownerPlanExecution") ? input.ownerPlanExecution : undefined);
     }
     // A permission-only save must also work when the provider is offline.
     if (["providerId", "model", "reasoning"].some(key => Object.hasOwn(input, key) && input[key] !== undefined)) {

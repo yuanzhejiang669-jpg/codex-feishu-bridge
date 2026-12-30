@@ -299,6 +299,8 @@ function renderConfigTab(bot, state) {
   if (engine === "antigravity") {
     const currentMode = bot.antigravity?.permissionMode || "";
     const legacyGrant = currentMode === "always-proceed" && bot.antigravity?.fullAccessScope !== "owner-dialogs";
+    const selectedMode = !legacyGrant && currentMode === "always-proceed" && bot.antigravity?.ownerPlanExecution === true
+      ? "always-proceed-with-plans" : currentMode;
     const providers = state?.antigravityConfiguration?.providers || [];
     const currentProviderId = bot.provider?.id || "official";
     const currentModel = bot.provider?.model || "";
@@ -306,6 +308,7 @@ function renderConfigTab(bot, state) {
     const modeOptions = [
       ["", "沿用 Antigravity 设置"], ["auto", "原生自动审批（需 CLI 支持）"],
       ["always-proceed", "均完全执行（主会话、追加要求、本人私聊插问）"],
+      ["always-proceed-with-plans", "完全执行并单独授权本人「先做计划」"],
       ["default", "交互审批（default · 敏感工具需飞书内 /approve）"],
       ["accept-edits", "自动接受编辑（accept-edits）"],
       ["plan", "只规划（plan）"],
@@ -315,9 +318,9 @@ function renderConfigTab(bot, state) {
         <label for="cfg-perm-mode">工具授权模式</label>
         <select class="select" id="cfg-perm-mode" name="permissionMode">
           ${legacyGrant ? '<option disabled hidden selected>旧版授权仅限主进程，重新选择可更新</option>' : ""}
-          ${modeOptions.map(([val, text]) => `<option value="${escapeHtml(val)}" ${!legacyGrant && val === currentMode ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}
+          ${modeOptions.map(([val, text]) => `<option value="${escapeHtml(val)}" ${!legacyGrant && val === selectedMode ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}
         </select>
-        <span class="field-hint">均完全执行允许直接运行命令和修改共享工作区文件。计划模式和原生强制审批仍生效。修改后将在 Bot 空闲时重载。</span>
+        <span class="field-hint">单独授权规划后，确认方案前也可能执行命令、修改文件。原生额外审批仍需本人处理。Bot 空闲时重载。</span>
       </div>
     `;
     providerSection = `
@@ -995,7 +998,11 @@ export function renderBotDrawer() {
       // A saved main-only grant requires a fresh selection. Saving a label,
       // or a stale drawer after revocation, must not grant tool access.
       const option = perm?.selectedOptions?.[0];
-      if (perm && option && !option.disabled && !option.defaultSelected) payload.permissionMode = perm.value;
+      if (perm && option && !option.disabled && !option.defaultSelected) {
+        const includePlans = engine === "antigravity" && perm.value === "always-proceed-with-plans";
+        payload.permissionMode = includePlans ? "always-proceed" : perm.value;
+        if (engine === "antigravity" && payload.permissionMode === "always-proceed") payload.ownerPlanExecution = includePlans;
+      }
       if (prov && prov.value) payload.providerId = prov.value;
       if (model) payload.model = model.value.trim();
       if (reasoning) payload.reasoning = reasoning.value;

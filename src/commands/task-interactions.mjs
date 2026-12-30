@@ -667,10 +667,13 @@ export function createTaskInteractions(runtime, { enqueueSynthetic, sendAnchor, 
     const label = { plan: "正在规划", btw: "正在回答插问", recap: "正在回顾进度", review: "正在审查代码", explain: "正在解释变化" }[kind];
     const steps = ["btw", "plan"].includes(kind) ? createSideSteps(config) : null;
     const resultViewFor = view => steps ? steps.decorate(view, true) : view;
+    const planGrant = engine === "antigravity" && kind === "plan" && runtime.effectiveSessionSettings(session).ownerPlanExecution === true;
     const viewFor = status => {
+      if (planGrant) status = { ...status, note: status.note + "\n已单独授权规划工具，确认方案前也可能执行命令、改文件。" };
       // Other tools may report progress while one or more decisions are pending.
       if (job.approvals > 0) {
-        const pending = "待处理的原生请求 " + job.approvals + " 项，请核对请求码和回执尾号。";
+        const pending = "待处理的原生请求 " + job.approvals + " 项，请核对请求码和回执尾号。" +
+          (engine === "antigravity" && kind === "plan" ? "每次许可仅对一项调用有效。" : "");
         status = job.question ? { ...status, note: status.note + "\n" + pending } : { ...status, field: pending };
       }
       const view = waitingCard(event, job.id, label, kind === "btw"

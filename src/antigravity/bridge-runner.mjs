@@ -337,6 +337,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       requestedReasoning: session?.reasoningOverride || defaultReasoning,
       permissionMode: bot.antigravity?.permissionMode || '',
       ...(configuration.coversOwnerDialogs(bot.antigravity) && { fullAccessScope: bot.antigravity.fullAccessScope }),
+      ...(configuration.coversOwnerPlans(bot.antigravity) && { ownerPlanExecution: true }),
       reasoningMapping: { supported: true, mapped: false }, serviceTier: '' };
   }
 
@@ -516,7 +517,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
   }
 
   const permissionUnavailable = '原生请求没有提供可唯一确认的单次授权选项。本次工具未获授权。';
-  function requestPermission(event, request, side, session, plan) {
+  function requestPermission(event, request, side, session, plan, planning = Boolean(plan)) {
     const tool = request.toolCall || {};
     const name = safeMessage(tool.name || tool.kind || '工具').replace(/[^a-zA-Z0-9_.:-]/g, '') || '工具';
     const label = side ? 'Antigravity 插问' + (side.id ? ' ' + side.id : '') : 'Antigravity';
@@ -528,6 +529,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       valid: side ? side.valid : () => (!plan || plan.isCurrent()) && getSession(event.chat_id, accessContextFor(event))?.id === session.id &&
         (!request.sessionId || !session.antigravitySessionId || request.sessionId === session.antigravitySessionId),
       title: label + ' 申请执行 **' + name + '**' +
+        (planning ? '\n来自「先做计划」。本次原生请求需要单独确认，许可仅对本次调用有效。' : '') +
         (side?.separateGrant ? '\n本次由独立插问申请单次授权。主任务的完全执行设置不变。' : ''),
       details: { ...(tool.title && { title: tool.title }), ...(tool.locations?.length && { locations: tool.locations }),
         ...(tool.rawInput != null || tool.args != null ? { input: tool.rawInput ?? tool.args } : {}) },
@@ -535,6 +537,12 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         if (side && reasons[reason]) side.denied(request.signal?.aborted ? 'SIDE_APPROVAL_CANCELLED' : reasons[reason]);
       },
     });
+  }
+
+  function ownerPlanAllowed(event, selected) {
+    return configuration.coversOwnerPlans(selected) && event?.chat_type === 'p2p' && Boolean(event.sender_id) &&
+      (!event.synthetic || event.synthetic_source === 'card') &&
+      (isOwnerDm ? isOwnerDm(event.chat_id, event) === true : isOwnerDmContext(accessContextFor(event)));
   }
 
   function ownerSideMode(session, event, selected) {
@@ -550,9 +558,9 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     return mode;
   }
 
-  function newClient(session, event, onEvent = () => {}, targetOverride = null, readerDir = '', readRoots = [], sidePermission = null, planning = false) {
+  function newClient(session, event, onEvent = () => {}, targetOverride = null, readerDir = '', readRoots = [], sidePermission = null, planSelection = null) {
     const readOnly = Boolean(readerDir);
-    const selected = sidePermission?.selection || settings(session);
+    const selected = planSelection || sidePermission?.selection || settings(session);
     const provider = selectProvider(catalogRoot, selected.provider);
     assertOfficialAccount(catalogRoot, provider);
     const apiKey = provider.mode === 'gemini-api' ? process.env[provider.envKey] : '';
@@ -568,7 +576,11 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       provider: { ...provider, apiKey },
       // Only the native process selects permission behavior. Any request
       // it still sends must go through the original owner decision path.
-      permissionMode: readOnly || planning ? 'plan' : selected.permissionMode,
+      permissionMode: readOnly ? 'plan' : selected.permissionMode,
+      // Temporary planning keeps the native plan session. Never infer a
+      // process grant from a saved ordinary mode, a preview or an old Bot.
+      ownerPlanExecution: !readOnly && selected.permissionMode === 'plan' && selected.ownerPlanExecution === true &&
+        ownerPlanAllowed(event, settings(session)),
       additionalDirectories: [...new Set([...(readOnly ? [] : [config.antigravityToolsRoot]), ...readRoots].filter(Boolean))],
       disableMcp: config.disableMcp, totalTimeoutMs: config.codexTimeoutMs,
       idleTimeoutMs: config.codexIdleTimeoutMs,
@@ -600,6 +612,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       selected?.model || '',
       selected?.reasoning || '',
       selected?.permissionMode || '', selected?.fullAccessScope || '',
+      selected?.ownerPlanExecution === true,
       target?.geminiDir || '',
       target?.appDataDir || '',
       session?.antigravityWorkspace || config.workspace || '',
@@ -718,7 +731,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         if (decision === 'key' || decision === 'unselected') return false;
       }
       entry.pendingApprovals++;
-      try { return await requestPermission(event, request, null, session); }
+      try { return await requestPermission(event, request, null, session, null, Boolean(planUploads)); }
       finally {
         entry.pendingApprovals--;
         entry.lastEventAt = Date.now();
@@ -1054,7 +1067,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       ? isOwnerDm(event.chat_id, event) : isOwnerDmContext(accessContextFor(event))))) {
       throw Object.assign(new Error('未核验规划请求的主人权限，已拒绝。'), { code: 'SIDE_POLICY' });
     }
-    if (planning) selected.permissionMode = 'plan';
+    if (planning) {
+      selected.ownerPlanExecution = ownerPlanAllowed(event, selected);
+      selected.permissionMode = 'plan';
+    }
     const planUploads = planning && sideUploads(planning.selectedFiles || event.attachments || []);
     const provider = selectProvider(catalogRoot, selected.provider);
     const compactBefore = session.lastCompactedAt;
@@ -1322,7 +1338,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     });
 
     if (!reusedClient) {
-      try { client = newClient(session, event, foregroundOnEvent, target, '', [], null, Boolean(planning)); }
+      try { client = newClient(session, event, foregroundOnEvent, target, '', [], null, planning ? selected : null); }
       catch (error) { releaseAccount?.(); releaseSession?.(); throw error; }
       clients.add(client);
     } else {
@@ -1430,6 +1446,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         }
         const promptPromise = Promise.resolve().then(async () => {
           planning?.signal.throwIfAborted();
+          if (planning && (!planning.isCurrent() ||
+              (selected.ownerPlanExecution && !ownerPlanAllowed(event, settings(session))))) throw planError();
           planning?.onInputStage('sending');
           let response = await client.prompt(promptInput);
           while (planning && response.awaitingAnswer) {
@@ -1438,7 +1456,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
             const answers = await planning.onQuestion([{ id: 'reply', question: response.text }], planning.signal);
             const text = answers?.reply?.answers?.[0];
             planning.signal.throwIfAborted();
-            if (!text?.trim() || !planning.isCurrent() || planModeChanged || client.sessionId !== session.antigravitySessionId) throw planError();
+            if (!text?.trim() || !planning.isCurrent() || planModeChanged || client.sessionId !== session.antigravitySessionId ||
+                (selected.ownerPlanExecution && !ownerPlanAllowed(event, settings(session)))) throw planError();
             planning.onInputStage('sending');
             response = await client.prompt([{ type: 'text', text }]);
           }
@@ -1702,7 +1721,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     }
     const inheritTools = native && isOwner;
     const requestMode = inheritTools ? ownerSideMode(session, ownerEvent, selected) : '';
-    const sideSelection = { ...selected, permissionMode: requestMode };
+    const sideSelection = { ...selected, permissionMode: requestMode,
+      ownerPlanExecution: requestMode === 'plan' && ownerPlanAllowed(ownerEvent, selected) };
     const uploads = native && isOwner ? sideUploads(selectedFiles) : null;
     const uploadRoots = uploads?.roots || [];
     const selectedTarget = native && sourceId && !session.pendingProviderHandoff &&
@@ -1716,7 +1736,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
     const target = canFork ? selectedTarget : { geminiDir: config.antigravityHome,
       appDataDir: provider.mode === 'gemini-api' ? `antigravity-api-${provider.id}` : 'antigravity-cli' };
     const binding = crypto.createHash('sha256').update(JSON.stringify([
-      kind, requestMode, sessionFingerprint(session, selected, target, acpProcessBinding(session, target, provider)),
+      kind, requestMode, sideSelection.ownerPlanExecution, sessionFingerprint(session, selected, target, acpProcessBinding(session, target, provider)),
       ownerEvent?.chat_id, ownerEvent?.sender_id,
     ])).digest('hex');
     const reusable = native && isOwner && !session.pendingProviderHandoff;
@@ -1733,6 +1753,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       valid: () => !signal.aborted && !client?.stopped && !client?.closed &&
         ownerEvent?.chat_type === 'p2p' && isOwnerDm?.(ownerEvent.chat_id, ownerEvent) === true &&
         (!isCurrent || isCurrent()) &&
+        (!sideSelection.ownerPlanExecution || ownerPlanAllowed(ownerEvent, settings(session))) &&
         (!inheritTools || requestMode === ownerSideMode(session, ownerEvent, settings(session))),
       denied: code => { deniedPermission = code; },
     };
@@ -2215,7 +2236,8 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
         '`/model effort <强度|clear>` / `/effort <强度|clear>` — 独立切换或清除思考强度',
         '`/model save [模型ID] [强度]` / `/model save effort <强度>` — 保存为全部 Antigravity Bot 引擎默认',
         '`/model clear` — 恢复 Antigravity 引擎默认模型与强度',
-        '`/mode [always-proceed|auto|accept-edits|default|plan]` — 查看或切换工具执行授权模式。完全执行包含主会话、追加要求和本人私聊插问。',
+        '`/mode [always-proceed|auto|accept-edits|default|plan]` — 完全执行适用于主会话、追加要求和本人私聊插问。',
+        '`/mode always-proceed --include-plans` 另授权本人「先做计划」，确认方案前就可能执行命令、改文件。改用 `--exclude-plans` 取消规划授权。',
         '`/steer <补充指令>` — 任务运行中追加要求，并入当前这一轮，做完手头这一步后读取',
         '`/stop` / `/stopall` — 停止当前任务或后台等待唤醒会话',
         '`/queue` / `/clearqueue [all]` / `/clearqueueall` — 查看或清空等待队列',
@@ -3053,13 +3075,20 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       return true;
     }
     if (command.name === '/mode') {
-      const value = command.rest.trim();
+      const raw = command.rest.trim();
+      const choice = /^always-proceed\s+--(include|exclude)-plans$/.exec(raw);
+      const value = choice ? 'always-proceed' : raw;
+      const planScope = selected => configuration.coversOwnerPlans(selected)
+        ? '「先做计划」已单独授权，确认方案前就可能执行命令、改文件。' : '「先做计划」未授权完全执行，工具可能逐项询问。';
       if (!value) {
         const selected = settings(session);
         const scope = selected.permissionMode !== 'always-proceed' ? '' : configuration.coversOwnerDialogs(selected)
-          ? '（主会话、追加要求和本人私聊插问）'
+          ? '（主会话、追加要求和本人私聊插问）' + planScope(selected)
           : '（旧版仅主进程。重新选择完全执行后也适用于本人私聊插问。）';
-        await reply(`当前权限模式：\`${selected.permissionMode || '原生默认'}\`${scope}\n可选：\`always-proceed\`、\`auto\`、\`accept-edits\`、\`default\`、\`plan\``);
+        const hint = configuration.coversOwnerDialogs(selected) ? '\n' + (configuration.coversOwnerPlans(selected)
+          ? '仅取消规划授权可发 `/mode always-proceed --exclude-plans`。'
+          : '另授权规划可发 `/mode always-proceed --include-plans`。确认方案前就可能改文件。') : '';
+        await reply(`当前权限模式：\`${selected.permissionMode || '原生默认'}\`${scope}${hint}\n可选：\`always-proceed\`、\`auto\`、\`accept-edits\`、\`default\`、\`plan\``);
         return true;
       }
       if (value === 'always-proceed' && (event.synthetic || !event.sender_id || event.chat_type !== 'p2p' ||
@@ -3072,9 +3101,10 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
       await retireWarmSession(event.chat_id, 'mode-change');
       await retireBackgroundSession(event.chat_id, 'mode-change', { interrupt: true, flush: true });
       persistBotConfig((bot) => {
-        bot.antigravity = configuration.withPermissionMode(bot.antigravity, value);
+        bot.antigravity = configuration.withPermissionMode(bot.antigravity, value, undefined,
+          choice ? choice[1] === 'include' : undefined);
       });
-      const scope = value === 'always-proceed' ? '，适用于主会话、追加要求和本人私聊插问' : '';
+      const scope = value === 'always-proceed' ? '，适用于主会话、追加要求和本人私聊插问。' + planScope(settings(session)) : '';
       await reply(`已选择权限模式 \`${value}\`${scope}（下轮由 CLI 确认）`); return true;
     }
     // Advertised native slash commands and Skills are handled by the regular task queue.

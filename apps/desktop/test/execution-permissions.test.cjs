@@ -135,6 +135,11 @@ test("H102-03 a mismatched receipt warns without replay, stale PIDs and unrelate
   const actual = executionStatus(agy, launch, owner, 7, true);
   assert.equal(actual.verified, false);
   assert.equal(actual.mismatch, false);
+  const plan = { ...launch, planning: true };
+  assert.equal(executionStatus(agy, plan, owner, 7, true).mismatch, true);
+  const scoped = { ...agy, antigravity: { ...agy.antigravity, fullAccessScope: "owner-dialogs", ownerPlanExecution: true } };
+  assert.equal(executionStatus(scoped, plan, owner, 7, true).mismatch, false);
+  assert.equal(executionStatus(scoped, { ...plan, skipPermissionsArg: false }, owner, 7, true).mismatch, true);
   assert.equal(executionStatus(agy, { ...launch, skipPermissionsArg: false }, owner, 7, true).mismatch, true);
 });
 
@@ -157,6 +162,11 @@ test("H102-04 upgrade covers offline grants, both directions, owner scope, queue
   save("online", { codex: full, label: "different label" });
   assert.equal(executionFingerprint(dataRoot), before);
   const previous = load("offline");
+  const grant = { permissionMode: "always-proceed", fullAccessScope: "owner-dialogs" };
+  save("offline", { engine: "antigravity", antigravity: grant });
+  const dialogs = executionFingerprint(dataRoot);
+  save("offline", { engine: "antigravity", antigravity: { ...grant, ownerPlanExecution: true } });
+  assert.notEqual(executionFingerprint(dataRoot), dialogs);
   save("offline", { engine: "antigravity", antigravity: { permissionMode: "always-proceed", fullAccessScope: "owner-dialogs" } });
   await assert.rejects(restore, { code: "BOT_PERMISSION_DRIFT" });
   save("offline", previous);

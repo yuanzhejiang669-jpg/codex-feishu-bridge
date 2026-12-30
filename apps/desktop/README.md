@@ -1,5 +1,9 @@
 # 飞桥 FeiBridge Desktop
 
+## [0.10.104](docs/release-0.10.104.md) · Separate owner consent for Antigravity planning
+
+Use the Bot drawer to enable full execution during owner planning. A plan can then run commands and modify files before confirmation. Existing settings, passive previews and registration queues gain no new grants. The ACP adapter also preserves original file locations and checks the measured media limits on agy 1.6.6.
+
 ## [0.10.103](docs/release-0.10.103.md) · Execution settings across upgrades
 
 Choose the Codex sandbox and approval policy independently in Bot Center. You can also select Bots across all three engines and confirm full execution for those Bots. The System page offers a separate opt-in preset for future creations. Existing Bots and pending registrations keep their settings. Windows recovery isolates abandoned shared-session locks before cleanup. Compare the saved choice with the latest main-session report. Antigravity can confirm its launch flag without proving an effective grant.
@@ -8,7 +12,7 @@ Choose the Codex sandbox and approval policy independently in Bot Center. You ca
 
 When the main task is making a report, use a side question to discuss a figure. A new fork receives the visible side action separately from the question. Continue from its answer to stay on that branch. Codex and Antigravity retain the owner's existing grants. Tools can affect shared files. Claude side questions remain tool-free.
 
-Desktop bundles Node 24.24.0 and Lark CLI 1.0.102. The local comparison used separately installed Codex 0.180.0, Claude Code 2.1.358 and Antigravity 1.6.4.
+Desktop bundles Node 24.24.0 and Lark CLI 1.0.102. The local comparison used separately installed Codex 0.180.0, Claude Code 2.1.358 and Antigravity 1.6.6.
 
 ## [0.10.100](docs/release-0.10.100.md) · Forwarded replies
 

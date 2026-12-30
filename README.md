@@ -8,6 +8,10 @@
 
 [三引擎原生能力与限制对照表](docs/native-capability-matrix.md)列出 42 个命令在三种引擎上的路由、同名操作差异及验证范围。主人私聊按已授权的原生能力传递。飞书送达、CLI 接受、上游收到和模型理解分别核对。
 
+### [v0.10.104](apps/desktop/docs/release-0.10.104.md) · 单独设置反重力规划权限
+
+反重力的「先做计划」默认保留原生审批。若希望规划时也能直接运行命令，在 Bot 配置中选择「完全执行并单独授权本人『先做计划』」，或在空闲时由主人私聊发送 `/mode always-proceed --include-plans`。**确认方案前就可能修改文件。** 发 `/mode` 核对，发 `/mode always-proceed --exclude-plans` 只撤销规划授权。原生额外审批需逐项答复。此版还补齐 agy 1.6.6 的附件原件地址与大小边界。
+
 ### [v0.10.103](apps/desktop/docs/release-0.10.103.md) · 升级后核对每个 Bot 的执行权限
 
 在「Bot 中心」选择目标，点「批量完全执行」并核对列表。只改一个 Codex 时，在配置页分别选择沙箱和审批。列表显示最近主会话的权限回报，差异会出现在总览。系统页的「新建 Bot 时预选完全执行」默认关闭，可按需开启。已有 Bot 和待注册队列保留各自设置。详见[权限与安全边界](docs/configuration-and-security.md#bot-execution)。
@@ -28,7 +32,7 @@
 
 ### 日常使用
 
-可从 0.10.101 等旧版升级到 [v0.10.103](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases/tag/v0.10.103)。桌面端内置 Node 24.24.0 和 Lark CLI 1.0.102。Codex、Claude Code、Antigravity 仍使用本机安装的 CLI，版本与权限见[能力对照表](docs/native-capability-matrix.md)。
+可从 0.10.101 等旧版升级到 [v0.10.104](https://github.com/yuanzhejiang669-jpg/codex-feishu-bridge/releases/tag/v0.10.104)。桌面端内置 Node 24.24.0 和 Lark CLI 1.0.102。Codex、Claude Code、Antigravity 仍使用本机安装的 CLI，版本与权限见[能力对照表](docs/native-capability-matrix.md)。
 
 普通对话发“比较这三张截图”，运行中点「追加要求」补图 D，飞桥只交新增的一张。想单独聊另一件事，点「临时插问」。在最新回答点「继续插问」，有效分支只接收这次的文字与新附件。Claude 的同一条有效分支聊到第 22 轮也不会因轮数重新交图。CLI 仍会按自身规则管理和重放上下文。
 
@@ -42,7 +46,7 @@
 - **论文**　同一个有效 PDF 交给这三版 CLI，Codex 拿到原件地址，Claude 收到 PDF 文档块，反重力按 ACP 声明及原件大小使用资源块或链接。没有桥侧转录、OCR、抽帧或提炼。新格式、渠道和用户配置请核对[实际能力矩阵](docs/native-capability-matrix.md)。
 - **收不到结果**　若原生已返回而飞书未确认送达，先核对聊天。按提示用 `/status result` 或 `/btw result 请求码` 取回缓存，避免重新运行。重启、撤回、换会话、超过 30 分钟或已成功领取后可能无法取回。
 
-参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.103.md)。本机是否升级以运行中客户端和 Bot 回报为准。
+参见[本地对照和验收](docs/native-regression-guide.md)及[版本说明](apps/desktop/docs/release-0.10.104.md)。本机是否升级以运行中客户端和 Bot 回报为准。
 
 > 这是个人本机部署工具，不是云端托管服务。公开仓库只保存代码、示例配置、公开文档与脱敏示例截图；真实 API Key、飞书 Profile、运行日志、二维码、会话数据库与本机工作区内容不会提交。
 >
@@ -60,7 +64,7 @@
 
 - 粘贴含 `/stop` 的 JSON 示例会作为完整正文传递。附件先发三张，再发一张，再单发文字，桥分别只附上三张、一张、零张。原生 CLI 仍可沿用历史。
 - 普通任务或目标任务的回复送达不明时，先检查原会话。出现取回提示后，在有效期内按提示发 `/status result`，已有回复可以取回。
-- 反重力 1.6.4 按已复核的大小边界发送原件或文件链接。工具的实际审批由原生授权决定。插问卡合并相同失败原因，保留每条工具记录。
+- 反重力 1.6.6 按已复核的大小边界发送原件或文件链接。工具的实际审批由原生授权决定。插问卡合并相同失败原因，保留每条工具记录。
 - 首次保存失败时保留原会话中的待发文件。卡片或本机统计出错不会自动重做已受理的任务。
 
 ## 推荐安装方式
@@ -290,6 +294,7 @@ npm run panel
 - [Claude / Codex 命令对齐](docs/claude-command-parity.md)
 - [Claude 跨 Bot 共享会话](docs/claude-shared-sessions.md)
 - [Antigravity Feishu Bots 说明](docs/antigravity.md)
+- **[v0.10.104 更新说明（规划授权、反重力 1.6.6 附件）](apps/desktop/docs/release-0.10.104.md)**
 - **[v0.10.103 更新说明（执行权限、创建预选与升级核验）](apps/desktop/docs/release-0.10.103.md)**
 - **[v0.10.101 更新说明（插问上下文、工具与 CLI 兼容）](apps/desktop/docs/release-0.10.101.md)**
 - **[v0.10.100 更新说明（跨 Bot 转发、图文与输入归属）](apps/desktop/docs/release-0.10.100.md)**

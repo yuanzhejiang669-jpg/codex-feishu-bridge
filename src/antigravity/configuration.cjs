@@ -11,16 +11,24 @@ const NATIVE_MODES = new Set(['default', 'accept-edits', 'auto', 'plan', 'always
 // Earlier desktop versions offered a main-process grant only. A new, explicit
 // selection covers the owner's conversations. Never infer it from an old file.
 const OWNER_DIALOGS = 'owner-dialogs';
-function withPermissionMode(previous, permissionMode, scope = OWNER_DIALOGS) {
+// Planning can execute commands before the owner has seen the proposal.
+// Only a separate, explicit owner choice enables this process option.
+function withPermissionMode(previous, permissionMode, scope = OWNER_DIALOGS, ownerPlanExecution = coversOwnerPlans(previous)) {
   if (permissionMode !== '' && !NATIVE_MODES.has(permissionMode)) throw new Error('Antigravity 权限模式无效');
   const next = { ...previous, permissionMode };
   if (permissionMode === 'always-proceed' && scope === OWNER_DIALOGS) next.fullAccessScope = OWNER_DIALOGS;
   else delete next.fullAccessScope;
+  if (coversOwnerDialogs(next) && ownerPlanExecution === true) next.ownerPlanExecution = true;
+  else delete next.ownerPlanExecution;
   return next;
 }
 
 function coversOwnerDialogs(settings) {
   return settings?.permissionMode === 'always-proceed' && settings.fullAccessScope === OWNER_DIALOGS;
+}
+
+function coversOwnerPlans(settings) {
+  return coversOwnerDialogs(settings) && settings.ownerPlanExecution === true;
 }
 
 const CURRENT = Object.freeze({ id: 'official', name: '官方 Google 当前账号', mode: 'official', accountId: 'current', model: '', effort: '' });
@@ -138,5 +146,5 @@ function prepareNativeProfile(geminiDir, provider = {}, options = {}) {
   if (settings.modelProvider !== 'gemini') atomicJson(file, { ...settings, modelProvider: 'gemini' });
   return appDataDir;
 }
-module.exports = { CURRENT, ID, MODES, EFFORTS, NATIVE_MODES, withPermissionMode, coversOwnerDialogs, catalogPath, accountCatalogPath, defaultsPath,
+module.exports = { CURRENT, ID, MODES, EFFORTS, NATIVE_MODES, withPermissionMode, coversOwnerDialogs, coversOwnerPlans, catalogPath, accountCatalogPath, defaultsPath,
   atomicJson, readJson, readCatalog, readEngineDefaults, writeEngineDefaults, normalizeProvider, selectProvider, readAccounts, assertOfficialAccount, prepareNativeProfile };

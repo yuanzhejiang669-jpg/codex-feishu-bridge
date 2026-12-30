@@ -6,6 +6,7 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate as tick } from "node:timers/promises";
 import { environment } from "../scripts/native-smoke-fixtures.mjs";
+import { antigravityArguments } from "../src/antigravity/acp-client.mjs";
 import { planFixture } from "../scripts/native-plan-fixture.mjs";
 import { createEventDispatcher } from "../src/runtime/event-dispatcher.mjs";
 import { isPlanExecution, planBinding, planError } from "../src/runtime/native-plan.mjs";
@@ -359,6 +360,79 @@ for (const [engine, mode] of [["claude", "manual"], ["claude", "acceptEdits"], [
   });
 }
 
+test("H104-01 explicit owner plan access keeps ACP in plan, remains separate from execution and is revocable", async t => {
+  const f = streaming(t, "antigravity", "always-proceed");
+  const mode = rest => f.bridge.handleCommand(f.event(""), { name: "/mode", rest });
+  const skip = c => antigravityArguments(c).includes("--dangerously-skip-permissions");
+  await mode("always-proceed");
+  assert.match(f.replies.at(-1), /先做计划.*未授权/);
+  await f.command("/plan " + literal);
+  assert.ok(f.token());
+  assert.equal(skip(f.clients[0]), false);
+  await mode("always-proceed --include-plans");
+  assert.match(f.replies.at(-1), /先做计划.*已单独授权/);
+  await mode("always-proceed");
+  await mode("");
+  assert.match(f.replies.at(-1), /先做计划.*已单独授权/);
+  await f.command("/plan " + literal);
+  await f.command("/plan adjust " + changed);
+  const plan = f.clients.at(-1);
+  assert.equal(plan.permissionMode, "plan");
+  assert.equal(skip(plan), true);
+  assert.equal(skip({ ...plan, sideReader: true }), false);
+  assert.equal(skip({ ...plan, ownerPlanExecution: "true" }), false);
+  assert.equal(f.opens.at(-1).mode, "plan");
+  assert.match(JSON.stringify(f.cards), /确认方案前也可能执行命令/);
+  await f.run(await confirmed(f));
+  assert.notEqual(f.clients.at(-1), plan);
+  assert.equal(f.opens.at(-1).mode, "always-proceed");
+  assert.equal(skip(f.clients.at(-1)), true);
+  assert.deepEqual(f.sent.map(items => items.map(item => item.text)), [[literal], [literal], [changed], ["确认执行"]]);
+  await mode("always-proceed --exclude-plans");
+  assert.equal(f.bridge.settings(f.session).ownerPlanExecution, undefined);
+  await f.command("/plan third");
+  assert.equal(skip(f.clients.at(-1)), false);
+  await mode("always-proceed --include-plans");
+  await mode("default");
+  await mode("always-proceed");
+  assert.equal(f.bridge.settings(f.session).ownerPlanExecution, undefined);
+});
+
+test("H104-01 a revoked plan grant cannot submit an old draft or survive an owner decision", async t => {
+  const f = streaming(t, "antigravity", "always-proceed");
+  const mode = rest => f.bridge.handleCommand(f.event(""), { name: "/mode", rest });
+  await mode("always-proceed --include-plans");
+  await f.command("/plan original");
+  const previous = f.token();
+  assert.ok(previous);
+  await mode("always-proceed --exclude-plans");
+  await f.command("/plan confirm " + previous);
+  assert.equal(f.queue.length, 0);
+  await f.command("/plan updated");
+  assert.equal(f.clients.at(-1).ownerPlanExecution, false);
+  assert.equal(f.clients.at(-1).permissionMode, "plan");
+});
+
+test("H104-01 an extra native request during explicitly granted planning still waits for the owner", async t => {
+  const decisions = [];
+  const f = streaming(t, "antigravity", "default", async c => {
+    assert.equal(c.ownerPlanExecution, true);
+    decisions.push(await c.onPermission({ sessionId: c.sessionId, signal: AbortSignal.timeout(5000),
+      toolCall: { name: "run_command", kind: "execute", toolCallId: "sample" },
+      options: [{ kind: "allow_once", optionId: "one" }, { kind: "reject_once", optionId: "deny" }] }));
+    return { text: "after decision", stopReason: "end_turn" };
+  });
+  await f.bridge.handleCommand(f.event(""), { name: "/mode", rest: "always-proceed --include-plans" });
+  const draft = f.command("/plan prepare");
+  const token = await until(() => f.replies.join(" ").match(/\/approve (\w+)/)?.[1]);
+  assert.match(f.replies.join(" "), /先做计划.*仅对本次调用有效/);
+  assert.deepEqual(decisions, []);
+  await f.bridge.handleCommand(f.event(""), { name: "/deny", rest: token });
+  await draft;
+  assert.deepEqual(decisions, [false]);
+  assert.equal(f.queue.length, 0);
+});
+
 test("H93-08 owner's persistent plan mode is not an execution grant", async t => {
   for (const engine of ["claude", "antigravity"]) {
     const f = streaming(t, engine, "plan");
@@ -486,7 +560,7 @@ test("Parked Antigravity plan retains selected-file protection and waits for an 
   c.hasPendingTools = () => false;
   try {
     await new Promise(resolve => setTimeout(resolve, 160));
-    assert.ok(f.replies.some(msg => msg.includes("/approve")));
+    assert.ok(f.replies.some(msg => msg.includes("/approve") && msg.includes("先做计划")));
     assert.equal(f.bridge.hasBackground("oc_fixture"), true);
     assert.equal(f.queue.length, 0);
   } finally { owner.abort(); }

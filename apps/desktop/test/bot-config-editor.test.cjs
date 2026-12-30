@@ -66,6 +66,29 @@ test("updateManagedBotConfig switches Antigravity permissionMode and restarts id
   assert.equal(saved.provider.reasoning, "xhigh");
 });
 
+test("H104-01 owner plan access requires a separate choice, survives unrelated saves and clears on downgrade", async t => {
+  const { root } = createFixture(t);
+  const name = "antigravity-1";
+  const file = path.join(root, "managed-bots", name, "bot.json");
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8")).antigravity;
+  const apply = values => updateManagedBotConfig({ name, ...values },
+    { dataRoot: root, inspectBots: async () => [{ name, engine: "antigravity", online: false }] });
+  const full = { permissionMode: "always-proceed" };
+  await apply(full);
+  assert.equal(read().ownerPlanExecution, undefined);
+  await assert.rejects(apply({ ...full, ownerPlanExecution: "true" }), /规划/);
+  await apply({ ...full, ownerPlanExecution: true });
+  await apply({ label: "Keep" });
+  await apply(full);
+  assert.equal(read().ownerPlanExecution, true);
+  await apply({ ...full, ownerPlanExecution: false });
+  assert.equal(read().ownerPlanExecution, undefined);
+  await apply({ ...full, ownerPlanExecution: true });
+  await apply({ permissionMode: "default" });
+  await apply(full);
+  assert.equal(read().ownerPlanExecution, undefined);
+});
+
 test("H96-01 legacy main-only Bots require a fresh selection, and switching modes revokes the scope", async t => {
   const { root } = createFixture(t);
   const name = "antigravity-1";

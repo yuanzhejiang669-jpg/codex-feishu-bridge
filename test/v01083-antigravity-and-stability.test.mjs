@@ -143,6 +143,7 @@ test("H96-01 a fresh owner selection starts independent ACP clients with the nat
   assert.equal(JSON.parse(fs.readFileSync(botConfigPath)).antigravity.fullAccessScope, "owner-dialogs");
   assert.equal(bridge.settings(session).fullAccessScope, "owner-dialogs");
   assert.match(notices.at(-1), /本人私聊插问/);
+  assert.match(notices.at(-1), /先做计划.*未授权/);
   const responses = await Promise.all(Array.from({ length: 5 }, ask));
   assert.deepEqual(responses, Array(5).fill(input));
   assert.equal(captured.options.length, 6);
@@ -163,6 +164,8 @@ test("H96-01 no group, synthetic or unverified grant and no access for a differe
   const grant = event => bridge.handleCommand(event, { name: "/mode", rest: "always-proceed" });
   for (const changes of [{ chat_type: "group" }, { synthetic: true }, { sender_id: "ou_stranger" }]) {
     await assert.rejects(grant({ ...actor, ...changes }), /主人/);
+    await assert.rejects(bridge.handleCommand({ ...actor, ...changes },
+      { name: "/mode", rest: "always-proceed --include-plans" }), /主人/);
     assert.equal(bridge.settings({}).fullAccessScope, undefined);
   }
   await grant(actor);

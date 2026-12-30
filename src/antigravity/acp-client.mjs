@@ -15,14 +15,17 @@ import { attachmentSummary } from '../attachments/delivery.mjs';
 import { createNativeJsonl, lineLimit } from "../runtime/native-jsonl.mjs";
 export { DEFAULT_MAX_LINE_BYTES, MAX_ALLOWED_LINE_BYTES } from "../runtime/native-jsonl.mjs";
 
-export function antigravityArguments({ geminiDir, appDataDir = 'antigravity-cli', logFile, additionalDirectories = [], permissionMode = 'default', sideReader = false } = {}) {
+export function antigravityArguments({ geminiDir, appDataDir = 'antigravity-cli', logFile, additionalDirectories = [], permissionMode = 'default', sideReader = false, ownerPlanExecution = false } = {}) {
   const args = ['acp', '--process-per-session'];
   if (sideReader) args.push('--agent', 'feibridge-reader');
   if (geminiDir) args.push('--gemini-dir', path.resolve(geminiDir));
   if (appDataDir) args.push('--app-data-dir', appDataDir);
   if (logFile) args.push('--log-file', path.resolve(logFile));
   for (const directory of additionalDirectories) if (directory) args.push('--add-dir', path.resolve(directory));
-  if (!sideReader && permissionMode === 'always-proceed') args.push('--dangerously-skip-permissions');
+  // ACP session mode and the process permission switch are independent.
+  if (!sideReader && (permissionMode === 'always-proceed' || (permissionMode === 'plan' && ownerPlanExecution === true))) {
+    args.push('--dangerously-skip-permissions');
+  }
   return args;
 }
 
@@ -52,13 +55,14 @@ export function acpAttachmentOptions(client) {
   };
 }
 
-// ACP does not advertise these limits. Local agy 1.6.3 and 1.6.4 reject the entire
+// ACP does not advertise these limits. Local agy 1.6.3, 1.6.4 and 1.6.6 reject the entire
 // prompt at 20 MiB + 1 per block or 30 MiB + 1 combined (decoded bytes).
 // Keep original order and link only the items that would not fit. Do not
 // assume that another version has the same limits, or retry model requests.
 const mediaContracts = new Map([
   ['1.6.3', { single: 20 << 20, total: 30 << 20, includePaths: true }],
   ['1.6.4', { single: 20 << 20, total: 30 << 20, includePaths: true }],
+  ['1.6.6', { single: 20 << 20, total: 30 << 20, includePaths: true }],
 ]);
 
 function inlineBudget(contract) {
@@ -111,7 +115,7 @@ export function antigravityContent(text, attachments = [], options = {}) {
       content.push({ type: 'resource_link', uri, name: filename, ...(mimeType ? { mimeType } : {}) });
       continue;
     }
-    // agy 1.6.3/1.6.4 omit editable paths from image/audio and strips the
+    // Measured versions omit editable paths from image/audio and strip the
     // embedded resource URI on the model request. Links keep their own
     // path. Keep the command first and never duplicate the file content.
     if (contract?.includePaths && isOwnerUpload(attachment)) inlinePaths.push(attachment.path);
@@ -149,11 +153,11 @@ async function forkWhenAvailable(client, sessionId, send) {
 
 export class AntigravityAcpClient {
   constructor({ command, cwd, geminiDir, appDataDir, logFile, provider, environment = process.env,
-    additionalDirectories = [], permissionMode = 'default', sideReader = false, spawnProcess = spawn,
+    additionalDirectories = [], permissionMode = 'default', sideReader = false, ownerPlanExecution = false, spawnProcess = spawn,
     disableMcp = false, totalTimeoutMs = 0, requestTimeoutMs = 60_000, idleTimeoutMs = 0, maxLineBytes = undefined,
     onEvent = () => {}, onPermission = async () => false, onStarted = () => {}, onClosed = () => {} } = {}) {
     Object.assign(this, { command, cwd, geminiDir, appDataDir, logFile, provider, environment, additionalDirectories,
-      permissionMode, sideReader, spawnProcess, disableMcp, totalTimeoutMs, requestTimeoutMs, idleTimeoutMs, onEvent, onPermission, onStarted, onClosed });
+      permissionMode, sideReader, ownerPlanExecution, spawnProcess, disableMcp, totalTimeoutMs, requestTimeoutMs, idleTimeoutMs, onEvent, onPermission, onStarted, onClosed });
     this.pending = new Map(); this.permissions = new Map(); this.pendingTools = new Set(); this.pendingQuestions = new Set(); this.nextId = 1;
     this.maxLineBytes = lineLimit(maxLineBytes ?? process.env.CODEX_FEISHU_ANTIGRAVITY_MAX_LINE_BYTES);
     this.frames = createNativeJsonl("antigravity", this.maxLineBytes, bytes =>

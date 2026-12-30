@@ -31,7 +31,8 @@ function executionFingerprint(dataRoot) {
     const bot = readObject(path.join(managed, entry.name, "bot.json"));
     if (bot.name !== entry.name) throw new Error("无法核对 Bot 权限归属");
     rows.push([bot.name, bot.engine || "codex", codexPermissions(bot.codex),
-      bot.claude?.permissionMode || "", bot.antigravity?.permissionMode || "", bot.antigravity?.fullAccessScope || ""]);
+      bot.claude?.permissionMode || "", bot.antigravity?.permissionMode || "", bot.antigravity?.fullAccessScope || "",
+      ...(bot.antigravity?.ownerPlanExecution === true ? ["ownerPlanExecution"] : [])]);
   }
   const queued = (queue.bots || []).filter(bot => bot.status !== "created")
     .map(bot => [bot.name, bot.engine, codexPermissions(bot.codex), bot.permissionMode, bot.fullAccessScope]);
