@@ -1,3 +1,5 @@
+const { executionStatus } = require("./execution-status.cjs");
+const { codexPermissionEnv } = require("./codex-permissions.cjs");
 const fs = require("node:fs");
 const { inspectClaudeRuntime, normalizeEngine } = require('./agent-engines.cjs');
 const { inspectAntigravityRuntime } = require('./antigravity.cjs');
@@ -80,14 +82,19 @@ function buildManagedBotSnapshots(bots, dataRoot, localAppData, owners, identiti
     const messageEventVerified = seenSummary.verified;
     const messageEventVerifiedAt = seenSummary.verifiedAt;
     const featureState = resolveBotFeatures(localAppData, bot.name);
+    const runtimeFile = bot.engine === "claude" ? "claude-runtime.json"
+      : bot.engine === "antigravity" ? "antigravity-runtime.json" : "codex-runtime.json";
+    const receipt = readJson(path.join(stateDir, runtimeFile));
+    const runtimeOwner = owner || (online && readJson(path.join(stateDir, "bridge.lock.json")));
     return {
       ...bot,
       directApiConfigured: hasLarkSecret(bot.configPath),
       runtimeRoot,
       processId,
       backends,
-      ...(bot.engine === 'claude' ? { claudeRuntime: readJson(path.join(stateDir, 'claude-runtime.json')) || null } : {}),
-      ...(bot.engine === 'antigravity' ? { antigravityRuntime: readJson(path.join(stateDir, 'antigravity-runtime.json')) || null } : {}),
+      executionStatus: executionStatus(bot, receipt, runtimeOwner, processId, online),
+      ...(bot.engine === 'claude' ? { claudeRuntime: receipt || null } : {}),
+      ...(bot.engine === 'antigravity' ? { antigravityRuntime: receipt || null } : {}),
       online,
       activeRunCount: activeRunCount(active),
       messageEventVerified,
@@ -594,8 +601,7 @@ function directBridgeEnvironment(bot, codexHome, options, paths) {
     CODEX_FEISHU_INSTANCE_NAME: bot.name,
     CODEX_HOME: codexHome,
     CODEX_FEISHU_LARK_PROFILE: bot.profile,
-    ...(merged.CODEX_FEISHU_SANDBOX && { CODEX_FEISHU_SANDBOX: merged.CODEX_FEISHU_SANDBOX }),
-    ...(merged.CODEX_FEISHU_APPROVAL_POLICY && { CODEX_FEISHU_APPROVAL_POLICY: merged.CODEX_FEISHU_APPROVAL_POLICY }),
+    ...(normalizeEngine(bot.engine) === "codex" && codexPermissionEnv(bot.codex)),
     CODEX_FEISHU_RUN_MODE: merged.CODEX_FEISHU_RUN_MODE || "app-server",
     CODEX_FEISHU_EVENT_KEYS: merged.CODEX_FEISHU_EVENT_KEYS || "im.message.receive_v1",
     CODEX_FEISHU_MODEL: String(bot.provider?.model ?? merged.CODEX_FEISHU_MODEL ?? ""),

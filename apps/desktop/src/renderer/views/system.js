@@ -138,6 +138,13 @@ export function renderSystemView(container, actions = {}) {
             </span>
           </label>
           <label class="checkbox-row">
+            <input type="checkbox" id="sys-new-bot-access" ${settings.fullAccessForNewBots ? "checked" : ""} />
+            <span>
+              <strong>新建 Bot 时预选完全执行</strong>
+              <div class="field-hint">适用于三个引擎的单个和批量创建。创建前可调整，现有 Bot 与待注册队列保持原设置。</div>
+            </span>
+          </label>
+          <label class="checkbox-row">
             <input type="checkbox" id="sys-close-to-tray" ${settings.closeToTray ? "checked" : ""} />
             <span>
               <strong>关闭主窗口时最小化到托盘</strong>
@@ -280,6 +287,28 @@ export function renderSystemView(container, actions = {}) {
       showToast(formatIpcError(error), "error");
     } finally {
       input.disabled = false;
+    }
+  });
+
+  container.querySelector("#sys-new-bot-access")?.addEventListener("change", async (event) => {
+    const input = event.currentTarget;
+    const enable = input.checked;
+    input.checked = !enable;
+    const save = async () => {
+      await api.setSettings({ fullAccessForNewBots: enable });
+      input.checked = enable;
+      showToast(enable ? "新建 Bot 将预选完全执行" : "新建 Bot 将默认沿用原生设置", "ok");
+      await actions.onRefresh?.({ force: false });
+    };
+    if (enable) {
+      openConfirmModal({
+        title: "为新建 Bot 预选完全执行？", danger: true,
+        description: "Codex 预选完全访问且不请求审批，Claude 预选 bypassPermissions，Antigravity 预选主会话及本人私聊插问完全执行。",
+        warning: "命令可直接更改工作区外的文件。仅对你信任的环境启用，原生强制审批仍然有效。",
+        confirmLabel: "启用预选", onConfirm: save,
+      });
+    } else {
+      try { await save(); } catch (error) { showToast(formatIpcError(error), "error"); }
     }
   });
 

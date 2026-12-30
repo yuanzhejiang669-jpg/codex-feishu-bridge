@@ -106,23 +106,30 @@ async function probe(root, cwd, engine, direct, planning = false) {
     return items;
   }
 
+  async function openCodex() {
+    client = new AppServerClient({ tool: bin ? { command: bin } : resolveDefaultTools().codexCli, codexHome: env.CODEX_HOME,
+      workspace: cwd, cwd, spawnProcess: (cmd, args, opts) => spawn(cmd, args, { ...opts, env }) }).start();
+    client.denyServerRequests = true;
+    await client.request("initialize", { clientInfo: { name: "cfb-probe", version: "1" }, capabilities: { experimentalApi: true } });
+    client.notify("initialized");
+  }
+
   async function perform() {
     if (codex) {
       fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"),
         ['model_provider="fixture"', 'check_for_update_on_startup=false', 'web_search="disabled"',
           '[model_providers.fixture]', 'name="fixture"', 'base_url="' + baseUrl + '/v1"', 'wire_api="responses"',
           'requires_openai_auth=false', 'supports_websockets=false', 'request_max_retries=0'].join("\n"));
-      client = new AppServerClient({ tool: bin ? { command: bin } : resolveDefaultTools().codexCli, codexHome: env.CODEX_HOME,
-        workspace: cwd, cwd, spawnProcess: (cmd, args, opts) => spawn(cmd, args, { ...opts, env }) }).start();
-      client.denyServerRequests = true;
-      await client.request("initialize", { clientInfo: { name: "cfb-probe", version: "1" }, capabilities: { experimentalApi: true } });
-      client.notify("initialized");
+      await openCodex();
       if (planning) {
         const available = (await client.request("collaborationMode/list", {})).data;
         assert.ok(available.some(item => (item.mode || item.name) === "plan"));
       }
-      threadId = (await client.request("thread/start", { cwd, modelProvider: "fixture", model,
-        approvalPolicy: "on-request", sandbox: "read-only" })).thread.id;
+      const started = await client.request("thread/start", { cwd, modelProvider: "fixture", model,
+        approvalPolicy: "on-request", sandbox: "read-only" });
+      threadId = started.thread.id;
+      assert.equal(started.sandbox?.type, "readOnly");
+      assert.equal(started.approvalPolicy, "on-request");
     } else if (agy) {
       client = new AntigravityAcpClient({ command: bin || "agy", cwd, geminiDir: env.GEMINI_CLI_HOME,
         logFile: path.join(env.HOME, "local.log"), environment: env, onPermission: async () => false,
@@ -173,6 +180,29 @@ async function probe(root, cwd, engine, direct, planning = false) {
     assert.equal(result.steer, true);
     assert.deepEqual(result.media, [3, 4]);
     if (codex) assert.deepEqual(result.imagePaths, [[1, 1, 1, 0], [1, 1, 1, 1]]);
+    if (codex) {
+      // H102: Reopen this synthetic read-only conversation in a new CLI.
+      // Check only policy replies. Submit no input while full access is set.
+      await client.stop();
+      await openCodex();
+      const explicit = { sandbox: "danger-full-access", approvalPolicy: "never" };
+      const binding = createAppServerProtocol({
+        config: { workspace: cwd, codexSandbox: explicit.sandbox, codexApprovalPolicy: explicit.approvalPolicy },
+        applySessionThreadOverrides: params => ({ ...params, modelProvider: "fixture", model }),
+      });
+      const check = async (method, params) => {
+        const reply = await client.request(method, params);
+        assert.equal(reply.sandbox?.type, "dangerFullAccess");
+        assert.equal(reply.approvalPolicy, "never");
+        if (method === "thread/resume") assert.equal(reply.thread.id, threadId);
+        return [reply.sandbox.type, reply.approvalPolicy];
+      };
+      const params = { cwd, modelProvider: "fixture", model, ...explicit };
+      result.execution = {
+        resumed: await check("thread/resume", direct ? { threadId, ...params } : binding.resumeParams({ codexThreadId: threadId })),
+        fresh: await check("thread/start", direct ? params : binding.startParams({})),
+      };
+    }
     assert.deepEqual(result.tools, [true, true]);
     return result;
   }

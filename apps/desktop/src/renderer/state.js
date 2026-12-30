@@ -62,7 +62,7 @@ export function isBotFullAutoAuth(bot) {
   if (engine === "antigravity") {
     return bot?.antigravity?.permissionMode === "always-proceed";
   }
-  return false;
+  return bot?.codex?.sandbox === "danger-full-access" && bot?.codex?.approvalPolicy === "never";
 }
 
 export function getManagedBots(state = store.desktopState) {
@@ -192,6 +192,15 @@ export function computeOverviewMetrics(state = store.desktopState, mcpHealth = s
     for (const [name, entry] of Object.entries(queue?.bots || {})) {
       if (botsByName.has(name) && !pending.get(name)) pending.set(name, String(entry?.error || "").trim());
     }
+  }
+  const mismatches = onlineBots.filter(bot => bot.executionStatus?.mismatch && !pending.has(bot.name));
+  if (mismatches.length) {
+    alerts.push({
+      id: "permission-mismatch", severity: "danger",
+      title: `${mismatches.length} 个 Bot 最近的权限回报与保存设置不一致`,
+      detail: mismatches.map(bot => `${bot.name}（${bot.executionStatus.text}）`).join("、"),
+      actionLabel: "核对 Bot 配置", actionType: "goto-view", view: "bots",
+    });
   }
   const failedEntries = [];
   const busyNames = [];

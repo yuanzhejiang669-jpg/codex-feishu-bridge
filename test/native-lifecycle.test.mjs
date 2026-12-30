@@ -103,6 +103,24 @@ test("Codex binding validates requested identity and sandbox and keeps a stricte
   assert.match(client.lastThreadPolicy.notice, /readOnly/);
 });
 
+test("H102-03 Codex permission evidence excludes private fields and cannot accept or replay a rejected binding", async () => {
+  const client = new AppServerClient({ tool: { command: "fixture" } });
+  const calls = [];
+  client.write = ({ id, method }) => {
+    calls.push(method);
+    client.handleMessage({ id, result: {
+      thread: { id: "private" }, sandbox: { type: "workspaceWrite", writableRoots: ["private"] },
+      cwd: "private", approvalPolicy: method === "thread/start" ? "never" : { granular: { private: true } },
+    } });
+  };
+  await client.request("thread/start", { sandbox: "danger-full-access", approvalPolicy: "never" });
+  assert.deepEqual(client.lastPermissionReceipt, { method: "thread/start", sandbox: "workspaceWrite", approvalPolicy: "never" });
+  await assert.rejects(client.request("thread/resume", { threadId: "private", approvalPolicy: "never" }),
+    { code: "NATIVE_POLICY_UNKNOWN" });
+  assert.deepEqual(client.lastPermissionReceipt, { method: "thread/resume", sandbox: "workspaceWrite", approvalPolicy: "" });
+  assert.deepEqual(calls, ["thread/start", "thread/resume"]);
+});
+
 test("manual compaction ignores unrelated thread errors and waits through a native retry", async () => {
   const runner = createCodexRunner({ CONFIG: {} });
   const updates = [

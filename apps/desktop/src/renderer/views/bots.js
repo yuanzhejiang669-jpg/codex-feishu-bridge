@@ -1,3 +1,4 @@
+import { fullAccessPatch, permissionReceipt } from "../execution-permissions.js";
 import { api, escapeHtml, formatIpcError } from "../ipc.js";
 import {
   engineLabel,
@@ -138,6 +139,7 @@ export function renderBotsView(container, actions = {}) {
             <button class="btn btn-sm" type="button" id="clear-all-bots-button">取消选择</button>
             <button class="btn btn-sm" type="button" id="batch-start-bots-button">批量启动所选</button>
             <button class="btn btn-sm" type="button" id="batch-stop-bots-button">批量停止所选</button>
+            <button class="btn btn-sm" type="button" id="batch-access-bots-button">批量完全执行</button>
             <button class="btn btn-sm" type="button" id="batch-model-bots-button">批量改模型</button>
             <button class="btn btn-primary btn-sm" type="button" id="safe-restart-bots-button">安全重启所选 (${selectedNames.length})</button>
             <button class="btn btn-danger btn-sm" type="button" id="force-restart-bots-button">强制重启所选 (${selectedNames.length})</button>
@@ -218,7 +220,8 @@ export function renderBotsView(container, actions = {}) {
                   <td class="col-provider">
                     <div class="cell-stack">
                       <span class="truncate" title="${escapeHtml(`${providerId}${modelName ? ` / ${modelName}` : ""}`)}">${escapeHtml(providerId)}${modelName ? ` · <span class="mono">${escapeHtml(modelName)}</span>` : ""}</span>
-                      <div class="inline-actions">${fullAuth ? `<span class="pill pill-ok">完全授权</span>` : `<span class="pill">按配置执行</span>`}${bot.directApiConfigured ? `<span class="pill pill-ok">飞书直连</span>` : ""}${enabledFeatureTags.map((tag) => `<span class="pill pill-busy">${escapeHtml(tag)}</span>`).join("")}</div>
+                      <div class="inline-actions">${fullAuth ? `<span class="pill">已设主进程完全执行</span>` : `<span class="pill">按配置执行</span>`}${bot.directApiConfigured ? `<span class="pill pill-ok">飞书直连</span>` : ""}${enabledFeatureTags.map((tag) => `<span class="pill pill-busy">${escapeHtml(tag)}</span>`).join("")}</div>
+                      <span class="truncate ${bot.executionStatus?.mismatch ? "text-danger" : ""}" title="${escapeHtml(permissionReceipt(bot))}">${escapeHtml(permissionReceipt(bot))}</span>
                     </div>
                   </td>
                   <td class="col-workspace">
@@ -380,6 +383,33 @@ export function renderBotsView(container, actions = {}) {
       showToast(`批量停止完成：成功 ${ok}，失败 ${failed}`, failed ? "error" : "ok"); await actions.onRefresh?.({ force: false });
     } });
   });
+  container.querySelector("#batch-access-bots-button")?.addEventListener("click", () => {
+    const names = selectedManagedBotNames();
+    const selected = allBots.filter(bot => names.includes(bot.name));
+    if (!selected.length) return;
+    openConfirmModal({
+      dialogId: "batch-access-dialog", confirmButtonId: "batch-access-confirm", danger: true,
+      title: `为所选 ${selected.length} 个 Bot 开启完全执行？`,
+      description: "Codex 使用 danger-full-access 和 never，Claude 使用 bypassPermissions，Antigravity 使用 always-proceed，包含本人私聊插问。忙碌的 Bot 将等到空闲后重载。",
+      warning: "命令可直接修改工作区外的文件。原生强制审批、计划限制和身份校验仍然有效。",
+      details: [["仅限以下 Bot", selected.map(bot => bot.name).join("、")]],
+      confirmLabel: "确认完全执行", onConfirm: async () => {
+        let saved = 0, queued = 0;
+        const failed = [];
+        for (const bot of selected) {
+          const engine = normalizeEngine(bot.engine);
+          try {
+            const result = await api.updateBotConfig({ name: bot.name, expectedEngine: engine, ...fullAccessPatch(engine) });
+            if (result.applied === "queued-idle-reload") queued++;
+            saved++;
+          } catch (error) { failed.push(`${bot.name} ${formatIpcError(error)}`); }
+        }
+        showToast(`已保存 ${saved} 个，等待空闲 ${queued} 个${failed.length ? "。未完成 " + failed.join("、") : ""}`, failed.length ? "error" : "ok");
+        await actions.onRefresh?.({ force: false });
+      },
+    });
+  });
+
   container.querySelector("#batch-model-bots-button")?.addEventListener("click", async () => {
     const names = selectedManagedBotNames();
     const selected = allBots.filter((b) => names.includes(b.name));

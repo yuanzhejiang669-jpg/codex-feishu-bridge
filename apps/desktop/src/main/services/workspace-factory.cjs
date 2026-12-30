@@ -1,3 +1,4 @@
+const { codexBotFields } = require("./codex-permissions.cjs");
 const { writeAtomicFile: atomicWrite } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -84,6 +85,7 @@ function normalizeFactory(raw = {}, options = {}) {
   const reasoning = normalizeReasoningEffort(raw.reasoning);
   const reasoningPlan = resolveReasoningSelection({ provider: providerId, model, effort: reasoning });
   return {
+    ...codexBotFields(raw.codex),
     spaceName, slug, count, baseIndex, namePattern, labelPattern, providerId, model,
     reasoning,
     reasoningPlan,
@@ -125,6 +127,7 @@ function previewWorkspaceFactory(raw, options) {
       workspace,
       codexHome: factory.codexHome,
       codexHomeMode: "isolated",
+      ...codexBotFields(factory.codex),
       conflicts,
     });
   }

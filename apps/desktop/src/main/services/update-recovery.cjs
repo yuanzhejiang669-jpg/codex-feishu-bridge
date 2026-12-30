@@ -1,3 +1,4 @@
+const { executionFingerprint, assertExecutionUnchanged } = require("./execution-integrity.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -13,6 +14,7 @@ function writeRecoveryMarker(dataRoot, names, targetVersion, { exclusive = false
   const value = {
     schemaVersion: 1,
     ...(recoveryId ? { recoveryId } : {}),
+    ...(exclusive && { executionFingerprint: executionFingerprint(dataRoot) }),
     targetVersion: String(targetVersion || ""),
     createdAt: new Date().toISOString(),
     botNames: [...new Set((names || []).map((name) => String(name || "").trim()).filter(Boolean))],
@@ -65,6 +67,7 @@ function clearRecoveryMarker(dataRoot) {
 async function restoreUpdateBots(dataRoot, startBot, { concurrency = 6 } = {}) {
   const marker = readRecoveryMarker(dataRoot, true);
   if (!marker) return { restored: [], failed: [] };
+  assertExecutionUnchanged(dataRoot, marker.executionFingerprint);
   const slots = new Array(marker.botNames.length);
   const limit = Math.max(1, Math.min(16, Number(concurrency) || 6, marker.botNames.length));
   let cursor = 0;

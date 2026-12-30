@@ -1373,6 +1373,7 @@ export function createAntigravityBridge({ config, getSession, getChatState, getC
           const observedCatalog = extractAntigravityModelCatalog(opened.models, opened.configOptions);
           if (observedCatalog.baseModels.length) rememberCatalog(sourceKey, opened, observedCatalog);
           recordNativeProgress(() => atomicJson(runtimePath, { engine: 'antigravity', version: client.runtime.agentInfo?.version,
+            bridgePid: process.pid, skipPermissionsArg: client.skipPermissionsArg, planning: Boolean(planning),
             sessionId: opened.sessionId, pid: client.child?.pid, provider: selected.provider,
             accountId: selected.accountAlias, catalogSource: catalogCacheKey(provider), models: opened.models, configOptions: opened.configOptions,
             modes: opened.modes, observedAt: new Date().toISOString(), geminiDir: target.geminiDir, appDataDir: effectiveAppDataDir }), { engine: 'antigravity', phase: 'diagnostic', log });

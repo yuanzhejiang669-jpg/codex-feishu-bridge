@@ -1,3 +1,4 @@
+const { codexBotFields } = require("./codex-permissions.cjs");
 const { saveRegistrationSecret } = require("./lark-secret-store.cjs");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -80,6 +81,7 @@ function normalizeBotInput(raw = {}, { workspaceRoot, codexHomeRoot, defaultCode
     workspace,
     codexHome,
     codexHomeMode,
+    ...codexBotFields(raw.codex),
   };
 }
 

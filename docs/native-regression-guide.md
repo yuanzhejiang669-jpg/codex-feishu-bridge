@@ -2,6 +2,17 @@
 
 适用于维护飞桥的开发者。最高原则见 [AGENTS.md](../AGENTS.md)。先固定版本和证据，再修改。本文与[逐层清单](audit-and-upgrade-checklist.md)配合使用。**运行中的版本与源码工作区分开验收。**
 
+<a name="execution-settings"></a>
+
+## 执行权限与升级恢复（0.10.102）
+
+固定实际二进制和版本，使用隔离 Home、临时工作区及回环服务。保存同一条原始输入作新建和恢复对照。协议能返回的字段属于 A，用户显式授权属于 D，身份隔离和保护属于 E，无法核验的真实上游行为属于 H。
+
+1. **H102-01**　运行 `node --test apps/desktop/test/execution-permissions.test.cjs`。分别选继承、只读、工作区可写和完全访问，审批与沙箱独立修改。用原生 `thread/start`、`thread/resume` 的实际回报核对。先用只读线程验证仅修改工作区配置的结果，再传本次明确选择的参数。两个 Bot 共用 Home 时也应互不影响。
+2. **H102-02**　混选三种引擎，确认列表后批量设置。分别记录离线、正在执行和空闲实例的 PID、重载队列与原生启动参数。检查修改显示名称及创建草稿不会重新授予旧权限。新建预选关闭时保持原生默认。打开后在单个和批量表单检查选项，允许手动取消。
+3. **H102-03**　比较 Codex 沙箱与审批、Claude 初始化模式、Antigravity 进程开关。检查返回更严格或不匹配的值会告警，拒绝越权回报。独立验证计划、插问、原生强制审批和工具实际写入。过期 PID 和旧运行记录不能证明本次生效。运行 `check:native`、`smoke:native-inputs`、`smoke:native-plans`、`smoke:bridge-transport`。
+4. **H102-04**　先核对只读升级快照，再在隔离副本中更改离线 Bot 权限、主人归属或未完成队列。恢复不得启动 Bot 或覆盖更新后的选择。正常对照检查授权摘要一致、原 PID 已更新且连续稳定至少 60 秒。旧版本缺少摘要时只报告能核实的范围。故障处理见[排查指南](troubleshooting.md#execution-drift)。
+
 ## 主任务运行时的插问（0.10.101）
 
 逐引擎运行 `node scripts/smoke-bridge-transport.mjs codex side`，将 `codex` 换成 `claude`、`antigravity` 重测。使用下方的隔离环境和 CLI 路径。代码见[传输对照](../scripts/smoke-bridge-transport.mjs)及[输入断言](../test/native-side-boundary.test.mjs)。
@@ -85,7 +96,7 @@ npm run smoke:bridge-transport
 
 ## 一次本地检查
 
-在已安装项目依赖的隔离工作目录运行。需要 Node 支持原生测试、标准流和所测压缩格式。0.10.101 使用 Node 24.24.0。若 CLI 不在 PATH，可显式指定 `CODEX_CLI_BIN`、`CLAUDE_CLI_BIN` 和 `ANTIGRAVITY_CLI_BIN` 的单个可执行文件路径。不要把账号、令牌或启动参数拼入路径。
+在已安装项目依赖的隔离工作目录运行。需要 Node 支持原生测试、标准流和所测压缩格式。0.10.102 使用 Node 24.24.0。若 CLI 不在 PATH，可显式指定 `CODEX_CLI_BIN`、`CLAUDE_CLI_BIN` 和 `ANTIGRAVITY_CLI_BIN` 的单个可执行文件路径。不要把账号、令牌或启动参数拼入路径。
 
 ```powershell
 Get-Command codex, claude, agy, lark-cli -All

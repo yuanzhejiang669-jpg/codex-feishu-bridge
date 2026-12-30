@@ -1,3 +1,4 @@
+import { codexPermissionFields, newBotPermissions } from "../execution-permissions.js";
 import { api, escapeHtml, formatIpcError } from "../ipc.js";
 import { CODEX_HINTS, effortOptions, lookupClaudeEfforts, updateEffortSelectOptions } from "../effort-options.js";
 import { engineLabel, store } from "../state.js";
@@ -96,7 +97,6 @@ function defaultBatchValues(engine, state) {
       providerId: provider?.id || "",
       model: provider?.model || "",
       reasoning: provider?.effort || "",
-      permissionMode: "",
     };
   }
   if (engine === "antigravity") {
@@ -111,7 +111,6 @@ function defaultBatchValues(engine, state) {
       providerId: provider?.id || "official",
       model: provider?.model || "",
       reasoning: provider?.effort || "",
-      permissionMode: "",
     };
   }
   const provider = state?.providerCatalog?.providers?.[0];
@@ -125,7 +124,6 @@ function defaultBatchValues(engine, state) {
     providerId: provider?.id || "",
     model: state?.providerCatalog?.selectedModel || "",
     reasoning: "",
-    permissionMode: "",
   };
 }
 
@@ -151,6 +149,7 @@ function renderEnginePicker() {
 }
 
 function renderProviderFieldsForEngine(engine, state, defaults = {}) {
+  const permissions = { ...newBotPermissions(engine, state?.settings), ...defaults };
   const efforts = ["none", "low", "medium", "high", "xhigh", "max"];
   if (engine === "claude") {
     const allClaude = state?.claudeProviders?.allProviders || [
@@ -185,12 +184,12 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
         <label for="wiz-perm">权限模式</label>
         <select class="select" id="wiz-perm" name="permissionMode">
           <option value="" selected>沿用 Claude Code 设置</option>
-          <option value="acceptEdits">允许编辑（acceptEdits）</option>
-          <option value="auto">原生自动审批（需 CLI 支持）</option>
-          <option value="plan">规划模式（plan）</option>
-          <option value="dontAsk">拒绝需审批的操作（dontAsk）</option>
-          <option value="bypassPermissions">完全授权（bypassPermissions）</option>
-          <option value="manual">交互审批（manual）</option>
+          <option value="acceptEdits" ${(permissions.permissionMode || "") === "acceptEdits" ? "selected" : ""}>允许编辑（acceptEdits）</option>
+          <option value="auto" ${(permissions.permissionMode || "") === "auto" ? "selected" : ""}>原生自动审批（需 CLI 支持）</option>
+          <option value="plan" ${(permissions.permissionMode || "") === "plan" ? "selected" : ""}>规划模式（plan）</option>
+          <option value="dontAsk" ${(permissions.permissionMode || "") === "dontAsk" ? "selected" : ""}>拒绝需审批的操作（dontAsk）</option>
+          <option value="bypassPermissions" ${(permissions.permissionMode || "") === "bypassPermissions" ? "selected" : ""}>完全授权（bypassPermissions）</option>
+          <option value="manual" ${(permissions.permissionMode || "") === "manual" ? "selected" : ""}>交互审批（manual）</option>
         </select>
       </div>
     `;
@@ -221,11 +220,11 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
         <label for="wiz-perm">权限模式</label>
         <select class="select" id="wiz-perm" name="permissionMode">
           <option value="" selected>沿用 Antigravity 设置</option>
-          <option value="auto">原生自动审批（需 CLI 支持）</option>
-          <option value="always-proceed">均完全执行（主会话、追加要求、本人私聊插问）</option>
-          <option value="default">交互审批（default）</option>
-          <option value="accept-edits">自动接受编辑（accept-edits）</option>
-          <option value="plan">只规划（plan）</option>
+          <option value="auto" ${(permissions.permissionMode || "") === "auto" ? "selected" : ""}>原生自动审批（需 CLI 支持）</option>
+          <option value="always-proceed" ${(permissions.permissionMode || "") === "always-proceed" ? "selected" : ""}>均完全执行（主会话、追加要求、本人私聊插问）</option>
+          <option value="default" ${(permissions.permissionMode || "") === "default" ? "selected" : ""}>交互审批（default）</option>
+          <option value="accept-edits" ${(permissions.permissionMode || "") === "accept-edits" ? "selected" : ""}>自动接受编辑（accept-edits）</option>
+          <option value="plan" ${(permissions.permissionMode || "") === "plan" ? "selected" : ""}>只规划（plan）</option>
         </select>
         <span class="field-hint">均完全执行允许直接运行命令和修改共享工作区文件。计划模式和原生强制审批仍生效。</span>
       </div>
@@ -252,6 +251,7 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
           ${effortOptions(CODEX_HINTS, defaults.reasoning)}
         </select>
       </div>
+      ${codexPermissionFields("wiz", permissions)}
     `;
   }
 
@@ -263,8 +263,8 @@ function renderProviderFieldsForEngine(engine, state, defaults = {}) {
         <option value="global">继承全局 Codex 配置（~/.codex）</option>
         ${spaces.map((sp) => `<option value="space:${escapeHtml(sp.bots?.[0]?.name || "")}">加入已有隔离空间：${escapeHtml(sp.spaceName)}</option>`).join("")}
       </select>
-      <span class="field-hint">Codex 使用所选工作区的原生沙箱与审批配置。Bot 启动参数优先。</span>
     </div>
+    ${codexPermissionFields("wiz", permissions)}
   `;
 }
 
@@ -471,6 +471,7 @@ function collectSinglePayload(form) {
     workspace: String(raw.workspace || "").trim(),
   };
   if (selectedEngine === "codex") {
+    payload.codex = { sandbox: raw.sandbox || "", approvalPolicy: raw.approvalPolicy || "" };
     const target = String(raw.configurationTarget || "global");
     if (target.startsWith("space:")) {
       payload.configurationTarget = "space";
@@ -496,6 +497,7 @@ function collectBatchPayload(form) {
   const raw = Object.fromEntries(new FormData(form));
   return {
     ...raw,
+    ...(selectedEngine === "codex" && { codex: { sandbox: raw.sandbox || "", approvalPolicy: raw.approvalPolicy || "" } }),
     engine: selectedEngine,
     spaceName: raw.spaceName || (selectedEngine === "claude" ? "Claude" : "Antigravity"),
     slug: raw.slug || selectedEngine,

@@ -1,3 +1,4 @@
+const { codexPermissions } = require("./codex-permissions.cjs");
 const { writeAtomicFile } = require("./atomic-file.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -22,15 +23,20 @@ const { readSettings } = require(path.join(sourceEngineRoot, "src", "config", "e
 async function updateManagedBotConfig(input = {}, options = {}) {
   const name = String(input.name || "").trim();
   if (!name) throw new Error("请指定要更新的 Bot 名称");
+  if (!/^[\w.-]+$/.test(name) || name === "." || name === "..") throw new Error("Bot 标识无效");
   const configPath = path.join(options.dataRoot, "managed-bots", name, "bot.json");
   if (!fs.existsSync(configPath)) throw new Error(`找不到受管 Bot：${name}`);
 
   const originalRaw = fs.readFileSync(configPath, "utf8");
   const current = JSON.parse(originalRaw.replace(/^\uFEFF/, ""));
   const engine = normalizeEngine(current.engine);
+  if (current.name !== name || (input.expectedEngine !== undefined && engine !== input.expectedEngine)) {
+    throw new Error("Bot 标识或引擎已变化，请刷新后重试");
+  }
   const runtimeBefore = JSON.stringify({
     openaiAccount: current.openaiAccount || "",
     provider: current.provider,
+    codex: current.codex,
     claude: current.claude,
     antigravity: current.antigravity,
     features: resolveBotFeatures(options.localAppData, name, { env: options.env || process.env }).features,
@@ -56,28 +62,31 @@ async function updateManagedBotConfig(input = {}, options = {}) {
       }
       next.antigravity = antigravityConfig.withPermissionMode(next.antigravity, mode);
     }
-    const targetProviderId = Object.prototype.hasOwnProperty.call(input, "providerId") && input.providerId !== undefined
-      ? String(input.providerId || "").trim() || "official"
-      : (next.provider?.id || "official");
-    const providerDef = antigravityConfig.selectProvider(options.dataRoot, targetProviderId);
-    const targetModel = Object.prototype.hasOwnProperty.call(input, "model") && input.model !== undefined
-      ? String(input.model || "").trim()
-      : (targetProviderId !== next.provider?.id ? (providerDef.model || "") : (next.provider?.model || ""));
-    const targetReasoning = Object.prototype.hasOwnProperty.call(input, "reasoning") && input.reasoning !== undefined
-      ? String(input.reasoning || "").trim()
-      : (targetProviderId !== next.provider?.id ? (providerDef.effort || "") : (next.provider?.reasoning || ""));
-    if (targetReasoning && !effortToken(targetReasoning)) {
-      throw new Error(`Antigravity 思考强度无效：${targetReasoning}`);
+    // A permission-only save must also work when the provider is offline.
+    if (["providerId", "model", "reasoning"].some(key => Object.hasOwn(input, key) && input[key] !== undefined)) {
+      const targetProviderId = Object.prototype.hasOwnProperty.call(input, "providerId") && input.providerId !== undefined
+        ? String(input.providerId || "").trim() || "official"
+        : (next.provider?.id || "official");
+      const providerDef = antigravityConfig.selectProvider(options.dataRoot, targetProviderId);
+      const targetModel = Object.prototype.hasOwnProperty.call(input, "model") && input.model !== undefined
+        ? String(input.model || "").trim()
+        : (targetProviderId !== next.provider?.id ? (providerDef.model || "") : (next.provider?.model || ""));
+      const targetReasoning = Object.prototype.hasOwnProperty.call(input, "reasoning") && input.reasoning !== undefined
+        ? String(input.reasoning || "").trim()
+        : (targetProviderId !== next.provider?.id ? (providerDef.effort || "") : (next.provider?.reasoning || ""));
+      if (targetReasoning && !effortToken(targetReasoning)) {
+        throw new Error(`Antigravity 思考强度无效：${targetReasoning}`);
+      }
+      next.provider = {
+        ...(next.provider || {}),
+        mode: "antigravity",
+        id: providerDef.id,
+        name: providerDef.name,
+        model: targetModel,
+        reasoning: targetReasoning,
+        accountId: providerDef.accountId || "",
+      };
     }
-    next.provider = {
-      ...(next.provider || {}),
-      mode: "antigravity",
-      id: providerDef.id,
-      name: providerDef.name,
-      model: targetModel,
-      reasoning: targetReasoning,
-      accountId: providerDef.accountId || "",
-    };
   } else if (engine === "claude") {
     if (Object.prototype.hasOwnProperty.call(input, "permissionMode") && input.permissionMode !== undefined) {
       const mode = String(input.permissionMode || "").trim();
@@ -144,6 +153,17 @@ async function updateManagedBotConfig(input = {}, options = {}) {
       }
     }
   } else {
+    if (input.codex !== undefined) {
+      const patch = codexPermissions(input.codex);
+      const codex = { ...next.codex };
+      for (const key of ["sandbox", "approvalPolicy"]) {
+        if (!Object.hasOwn(input.codex, key)) continue;
+        if (patch[key]) codex[key] = patch[key];
+        else delete codex[key];
+      }
+      if (Object.keys(codex).length) next.codex = codex;
+      else delete next.codex;
+    }
     if (Object.prototype.hasOwnProperty.call(input, "reasoning") && input.reasoning !== undefined) {
       const targetReasoning = String(input.reasoning || "").trim();
       if (targetReasoning && !effortToken(targetReasoning)) throw new Error(`Codex 推理强度无效：${targetReasoning}`);
@@ -200,6 +220,7 @@ async function updateManagedBotConfig(input = {}, options = {}) {
   const runtimeChanged = runtimeBefore !== JSON.stringify({
     openaiAccount: next.openaiAccount || "",
     provider: next.provider,
+    codex: next.codex,
     claude: next.claude,
     antigravity: next.antigravity,
     features: featuresWrite?.features || resolveBotFeatures(options.localAppData, name, { env: options.env || process.env }).features,

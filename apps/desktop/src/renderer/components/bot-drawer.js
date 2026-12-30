@@ -1,3 +1,4 @@
+import { codexPermissionFields, permissionReceipt } from "../execution-permissions.js";
 import { api, escapeHtml, formatIpcError } from "../ipc.js";
 import { checkedModelProbe, CODEX_HINTS, effortOptions, lookupClaudeEfforts, missingProviderOption, updateEffortSelectOptions } from "../effort-options.js";
 import { engineLabel, getManagedBots, normalizeEngine, setState, store } from "../state.js";
@@ -7,7 +8,7 @@ import { showToast } from "./toast.js";
 let previousFocus = null;
 // One open drawer owns the draft. Never capture passwords, account bindings
 // or auto-start, which have their own immediate save operations.
-const draftFields = ["cfg-label", "cfg-model", "cfg-reasoning", "cfg-provider", "cfg-perm-mode",
+const draftFields = ["cfg-label", "cfg-model", "cfg-reasoning", "cfg-provider", "cfg-perm-mode", "cfg-sandbox", "cfg-approval",
   "cfg-feature-cron", "cfg-feature-card-buttons", "cfg-feature-doc-comments", "cfg-feature-bot-menu"];
 let draft = new Map();
 let drawerIdentity = "";
@@ -398,13 +399,7 @@ function renderConfigTab(bot, state) {
     const currentModel = bot.provider?.model || "";
     const currentReasoning = bot.provider?.reasoning || "";
 
-    authSection = `
-      <div class="field">
-        <label>工具授权策略</label>
-        <input class="input" id="cfg-perm-mode" value="沿用 Codex 配置或 Bot 启动参数" readonly />
-        <span class="field-hint">以原生会话返回的实际权限为准。</span>
-      </div>
-    `;
+    authSection = `<div class="form-grid-2">${codexPermissionFields("cfg", bot.codex)}</div>`;
     providerSection = `
       <div class="form-grid-2">
         <div class="field">
@@ -451,6 +446,10 @@ function renderConfigTab(bot, state) {
         <input class="input" id="cfg-label" name="label" value="${escapeHtml(bot.label || bot.name)}" required maxlength="100" />
       </div>
       ${authSection}
+      <div class="field-hint ${bot.executionStatus?.mismatch ? "text-danger" : ""}">
+        ${escapeHtml(permissionReceipt(bot))}
+        ${bot.executionStatus?.observedAt ? ` · ${escapeHtml(new Date(bot.executionStatus.observedAt).toLocaleString())}` : ""}
+      </div>
       ${providerSection}
       <label class="checkbox-row">
         <input type="checkbox" id="cfg-autostart" ${bot.autoStart ? "checked" : ""} />
@@ -996,13 +995,17 @@ export function renderBotDrawer() {
       // A saved main-only grant requires a fresh selection. Saving a label,
       // or a stale drawer after revocation, must not grant tool access.
       const option = perm?.selectedOptions?.[0];
-      if (perm && (engine === "claude" || (option && !option.disabled && !option.defaultSelected))) {
-        payload.permissionMode = perm.value;
-      }
+      if (perm && option && !option.disabled && !option.defaultSelected) payload.permissionMode = perm.value;
       if (prov && prov.value) payload.providerId = prov.value;
       if (model) payload.model = model.value.trim();
       if (reasoning) payload.reasoning = reasoning.value;
     } else {
+      const codex = {};
+      for (const id of ["cfg-sandbox", "cfg-approval"]) {
+        const field = form.querySelector("#" + id);
+        if (field?.selectedOptions?.[0]?.defaultSelected === false) codex[field.name] = field.value;
+      }
+      if (Object.keys(codex).length) payload.codex = codex;
       const model = form.querySelector("#cfg-model");
       const reasoning = form.querySelector("#cfg-reasoning");
       if (model) payload.model = model.value.trim();

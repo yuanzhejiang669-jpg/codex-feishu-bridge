@@ -1,3 +1,4 @@
+const { executionFingerprint, assertExecutionUnchanged } = require("./execution-integrity.cjs");
 const crypto = require("node:crypto");
 const { writeAtomicFile } = require("./atomic-file.cjs");
 const fs = require("node:fs");
@@ -74,6 +75,7 @@ function migrateDesktopData(dataRoot, options = {}) {
     && (!options.appVersion || String(before.value?.appVersion || "") === String(options.appVersion))
   ) return inspectDataSchema(dataRoot);
 
+  const permissions = executionFingerprint(dataRoot);
   fs.mkdirSync(dataRoot, { recursive: true });
   const transactionRoot = path.join(dataRoot, `.migration-${crypto.randomUUID()}`);
   fs.mkdirSync(transactionRoot, { recursive: true });
@@ -96,6 +98,7 @@ function migrateDesktopData(dataRoot, options = {}) {
     }
     if (resultingVersion !== CURRENT_SCHEMA_VERSION) throw new Error(`数据迁移未达到目标版本 ${CURRENT_SCHEMA_VERSION}`);
     options.beforeCommit?.();
+    assertExecutionUnchanged(dataRoot, permissions);
     const nextState = {
       schemaVersion: resultingVersion,
       appVersion: String(options.appVersion || ""),

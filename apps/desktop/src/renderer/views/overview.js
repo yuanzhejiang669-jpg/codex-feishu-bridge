@@ -1,5 +1,5 @@
 import { escapeHtml } from "../ipc.js";
-import { computeOverviewMetrics, store } from "../state.js";
+import { computeOverviewMetrics, isBotFullAutoAuth, store } from "../state.js";
 
 function engineOnlineBadge(bots) {
   const total = bots.length;
@@ -79,7 +79,7 @@ export function renderOverview(container, actions = {}) {
           <span class="engine-meta-k">当前渠道</span>
           <span class="engine-meta-v" title="${escapeHtml(codexProviderText)}">${escapeHtml(codexProviderText)}</span>
           <span class="engine-meta-k">授权策略</span>
-          <span class="engine-meta-v">沿用 CLI 配置与启动参数</span>
+          <span class="engine-meta-v">${codexBots.filter(isBotFullAutoAuth).length} / ${codexBots.length} 已设完全执行</span>
           <span class="engine-meta-k">MCP / Skills</span>
           <span class="engine-meta-v">${activeMcpCount(state.capabilities?.mcpServers)} 活跃 MCP · ${(state.capabilities?.skills || []).length} Skills</span>
         </div>
@@ -150,7 +150,7 @@ export function renderOverview(container, actions = {}) {
         ` : `
           <div class="alert-row ok">
             <div class="alert-text">
-              <strong>全部受管 Bot、授权策略与工具链状态正常，当前无待处理事项</strong>
+              <strong>当前没有待处理事项。各 Bot 的权限回报可在 Bot 中心查看。</strong>
               <div class="alert-sub">所有活跃任务与配置同步状态正常，可随时在 Bot 中心执行安全滚动重启。</div>
             </div>
           </div>

@@ -1191,7 +1191,7 @@ export function createClaudeBridge({ config, getSession, getChatState, getChats,
         state.meta.engine = 'claude'; state.meta.model = item.model || selected.model;
         state.meta.selection = claudeSelection(selected, client, item, reusedWarm, config.debugCards);
         recordNativeProgress(() => writeJsonFileAtomicSync(path.join(config.stateDir, 'claude-runtime.json'), {
-          engine: 'claude', pid: client.child?.pid, sessionId: item.sessionId,
+          engine: 'claude', bridgePid: process.pid, planning: Boolean(planning), pid: client.child?.pid, sessionId: item.sessionId,
           version: item.version, model: item.model, permissionMode: item.permissionMode,
           tools: item.tools, mcpServers: item.mcpServers, skills: item.skills,
           configHome: nativeHome, botConfigHome: config.claudeHome, workspace, observedAt: new Date().toISOString(),

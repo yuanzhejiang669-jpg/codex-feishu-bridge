@@ -219,7 +219,9 @@ export class AntigravityAcpClient {
       officialAppDataDir: this.appDataDir,
     });
     if (this.disableMcp) checkNativeMcpOff(this);
-    this.child = this.spawnProcess(this.command, antigravityArguments(this), {
+    const args = antigravityArguments(this);
+    this.skipPermissionsArg = args.includes('--dangerously-skip-permissions');
+    this.child = this.spawnProcess(this.command, args, {
       cwd: this.cwd, env: antigravityEnvironment(this.environment, this.provider),
       ...(process.platform !== 'win32' ? { detached: true } : {}),
       windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],

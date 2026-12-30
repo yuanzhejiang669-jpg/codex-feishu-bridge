@@ -1,5 +1,9 @@
 # 飞桥 FeiBridge Desktop
 
+## [0.10.102](docs/release-0.10.102.md) · Execution settings across upgrades
+
+Choose the Codex sandbox and approval policy independently in Bot Center. You can also select Bots across all three engines and confirm full execution for those Bots. The System page offers a separate opt-in preset for future creations. Existing Bots and pending registrations keep their settings. Compare the saved choice with the latest main-session report. Antigravity can confirm its launch flag without proving an effective grant.
+
 ## [0.10.101](docs/release-0.10.101.md) · Side questions during a running task
 
 When the main task is making a report, use a side question to discuss a figure. A new fork receives the visible side action separately from the question. Continue from its answer to stay on that branch. Codex and Antigravity retain the owner's existing grants. Tools can affect shared files. Claude side questions remain tool-free.

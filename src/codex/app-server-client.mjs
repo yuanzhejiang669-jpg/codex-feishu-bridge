@@ -146,6 +146,13 @@ export class AppServerClient {
             pending.reject(Object.assign(new Error("Codex 返回的会话与请求不匹配"), { code: "CODEX_SESSION_MISMATCH" }));
             return;
           }
+          // This diagnostic projection is never reused to construct a native request.
+          const approval = message.result?.approvalPolicy;
+          this.lastPermissionReceipt = {
+            sandbox: ["readOnly", "workspaceWrite", "dangerFullAccess", "externalSandbox"].includes(actual) ? actual : "",
+            approvalPolicy: ["never", "untrusted", "on-request", "on-failure"].includes(approval) ? approval : "",
+            method: pending.method,
+          };
           if (pending.sandbox && !actual) {
             pending.reject(Object.assign(new Error("Codex 未确认指定的沙箱权限，未提交输入。"), { code: "NATIVE_POLICY_UNKNOWN" }));
             return;

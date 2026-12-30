@@ -84,6 +84,7 @@ const {
   previewManagedSpaceRemoval,
 } = require("./services/managed-removal.cjs");
 const { componentState, pendingByEngine } = require("./services/component-state.cjs");
+const { assertExecutionUnchanged } = require("./services/execution-integrity.cjs");
 const { inspectDataSchema, migrateDesktopData } = require("./services/data-migrations.cjs");
 const { assessCompatibility } = require("./services/compatibility.cjs");
 const { inspectDesktopUpgrade, ensureStopped } = require("./services/upgrade-guard.cjs");
@@ -1461,6 +1462,7 @@ if (!singleInstance) {
   app.whenReady().then(async () => {
     if (!smokeTest && !capturePath) {
       try {
+        assertExecutionUnchanged(managedDataRoot(), readRecoveryMarker(managedDataRoot(), true)?.executionFingerprint);
         migrateDesktopData(managedDataRoot(), { appVersion: app.getVersion() });
         desktopSettings = readDesktopSettings(managedDataRoot());
         if (desktopSettings.error) throw new Error(`客户端设置损坏：${desktopSettings.error}`);
@@ -1476,7 +1478,8 @@ if (!singleInstance) {
         }));
         if (desktopSettings.launchAtLogin && desktopStartup.supported()) desktopStartup.setEnabled(true);
       } catch (error) {
-        startupError = "客户端数据初始化失败，已保留原文件。请检查桌面设置和数据版本。";
+        startupError = error.code === "BOT_PERMISSION_DRIFT" ? error.message
+          : "客户端数据初始化失败，已保留原文件。请检查桌面设置和数据版本。";
       }
     }
     if (smokeTest) {
@@ -1866,6 +1869,10 @@ if (!singleInstance) {
       }
       if (Object.prototype.hasOwnProperty.call(patch || {}, "releaseWindowInTray")) {
         next.releaseWindowInTray = patch.releaseWindowInTray === true;
+      }
+      if (Object.hasOwn(patch || {}, "fullAccessForNewBots")) {
+        if (typeof patch.fullAccessForNewBots !== "boolean") throw new Error("新建 Bot 的授权设置无效");
+        next.fullAccessForNewBots = patch.fullAccessForNewBots;
       }
       const prevIdleTimeoutMinutes = readDesktopSettings(managedDataRoot()).idleTimeoutMinutes;
       if (Object.prototype.hasOwnProperty.call(patch || {}, "idleTimeoutMinutes")) {

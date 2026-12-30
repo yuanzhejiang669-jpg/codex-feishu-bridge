@@ -40,11 +40,12 @@ function Get-UpgradeSnapshot {
     $snapshot = $json | ConvertFrom-Json
     if ($snapshot.bots -isnot [array] -or $null -eq $snapshot.active) { throw 'Incomplete runtime snapshot' }
     if (-not $CheckOnly -and -not $snapshot.bots.Count) { throw 'Cannot verify restart without online Bots' }
+    if ($snapshot.executionFingerprint -notmatch '^[0-9a-f]{64}$') { throw 'Missing Bot execution permissions fingerprint' }
     return $snapshot
 }
 
 function Get-UpgradeSignature($Snapshot) {
-    return (@($Snapshot.bots | Sort-Object name | ForEach-Object { "$($_.name):$($_.pid)" })) -join '|'
+    return $Snapshot.executionFingerprint + '|' + ((@($Snapshot.bots | Sort-Object name | ForEach-Object { "$($_.name):$($_.pid)" })) -join '|')
 }
 
 if (-not $CheckOnly) {
@@ -281,6 +282,7 @@ do {
         Start-Sleep -Seconds 2
         continue
     }
+    if ($restarted.executionFingerprint -ne $snapshot.executionFingerprint) { throw 'Bot execution permissions changed during upgrade' }
     $botRows = foreach ($name in $before.Keys | Sort-Object) {
         $current = $restarted.bots | Where-Object { $_.name -eq $name } | Select-Object -First 1
         [pscustomobject]@{
@@ -325,6 +327,7 @@ if ($desktopProcessHandle.HasExited -or $confirmed.pid -ne $desktopMain.pid -or 
     desktopSessionId = $desktopMain.sessionId
     desktopLaunch = 'explorer'
     recoveryMode = 'restart-after-client-upgrade'
+    executionPermissionsPreserved = $true
     stableSeconds = [int]((Get-Date) - $stableSince).TotalSeconds
     onlineVerification = 'verified-restart'
     managedBots = $botRows

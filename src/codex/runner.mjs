@@ -1,3 +1,4 @@
+import { writeJsonFileAtomicSync } from "../utils/json.mjs";
 import { selectionReceipt } from "../runtime/native-selection.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -1773,6 +1774,25 @@ export function createCodexRunner(deps = {}) {
     return id;
   }
 
+  async function openMainThread(client, session, options, planning) {
+    const previousReceipt = client.lastPermissionReceipt;
+    try {
+      return await startOrResumeAppServerThread(client, session, options);
+    } finally {
+      const receipt = client.lastPermissionReceipt;
+      if (receipt && receipt !== previousReceipt && CONFIG.stateDir) {
+        try {
+          writeJsonFileAtomicSync(path.join(CONFIG.stateDir, "codex-runtime.json"), {
+            engine: "codex", bridgePid: process.pid, observedAt: new Date().toISOString(),
+            planning: Boolean(planning), ...receipt,
+          });
+        } catch (error) {
+          log("WARN", "Could not record native permission receipt", { code: error.code });
+        }
+      }
+    }
+  }
+
   async function runCodexAppServer(event, session, state = null, onState = null, options = {}) {
     const chatId = event.chat_id;
     const messageId = event.message_id || event.id || crypto.randomUUID();
@@ -1865,7 +1885,7 @@ export function createCodexRunner(deps = {}) {
       markRunPhase(liveState, "initializing", { connection: "connected" });
       liveState.meta.runtimeUserAgent = initialized.userAgent || "";
 
-      const threadId = await startOrResumeAppServerThread(client, session, options);
+      const threadId = await openMainThread(client, session, options, planning);
       const threadReadyAt = Date.now();
       watchdog.touch();
       liveState.threadId = threadId;

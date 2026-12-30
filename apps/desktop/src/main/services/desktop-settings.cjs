@@ -38,6 +38,7 @@ function normalizeSettings(value = {}) {
   const ownerOpenId = String(value.ownerOpenId || "").trim();
   return {
     launchAtLogin: value.launchAtLogin === true,
+    ...(value.fullAccessForNewBots === true && { fullAccessForNewBots: true }),
     closeToTray: value.closeToTray !== false,
     releaseWindowInTray: value.releaseWindowInTray === true,
     ownerOpenId: OWNER_OPEN_ID_PATTERN.test(ownerOpenId) ? ownerOpenId : "",
